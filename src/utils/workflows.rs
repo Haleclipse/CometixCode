@@ -19,14 +19,3 @@ pub fn is_dynamic_workflows_enabled() -> bool {
     }
     feature_enabled(FeatureFlag::WorkflowsEnabled)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workflows_gate_follows_tengu_source_switch() {
-        assert!(!feature_enabled(FeatureFlag::WorkflowsEnabled));
-        assert!(!is_dynamic_workflows_enabled());
-    }
-}

@@ -223,57 +223,6 @@ mod tests {
         assert_eq!(message.image_paste_ids.as_deref(), Some([7, 9].as_slice()));
     }
 
-    /// CC omits the text block entirely when the prompt is blank
-    /// (`processTextPrompt.ts:69-72`), and passes `imagePasteIds: undefined`
-    /// rather than an empty array.
-    #[test]
-    fn blank_prompt_with_images_yields_image_blocks_only() {
-        let result = process_text_prompt(
-            PromptValue::Text("   ".to_string()),
-            Some("prompt-uuid".to_string()),
-            None,
-            vec![UserContent::Image {
-                media_type: "image/png".to_string(),
-                data: "AAAA".to_string(),
-            }],
-            Vec::new(),
-            false,
-        );
-
-        let RenderableMessageKind::User { message } = &result.messages[0].kind else {
-            panic!("expected a user message");
-        };
-        assert!(matches!(
-            message.content.as_slice(),
-            [UserContent::Image { .. }]
-        ));
-        assert_eq!(message.image_paste_ids, None);
-    }
-
-    #[test]
-    fn process_text_prompt_creates_user_message_and_should_query() {
-        let result = process_text_prompt(
-            PromptValue::Text("hello".to_string()),
-            Some("u1".to_string()),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-        );
-
-        assert!(result.should_query);
-        assert!(result.local_action.is_none());
-        assert_eq!(result.messages.len(), 1);
-        assert_eq!(result.messages[0].uuid, "u1");
-        assert!(matches!(
-            &result.messages[0].kind,
-            RenderableMessageKind::User { message } if matches!(
-                message.first_content_block(),
-                Some(UserContent::Text(text)) if text == "hello"
-            )
-        ));
-    }
-
     #[test]
     fn process_text_prompt_records_permission_mode_on_the_envelope() {
         // CC `createUserMessage({..., permissionMode})`

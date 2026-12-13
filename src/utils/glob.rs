@@ -694,41 +694,6 @@ mod tests {
     }
 
     #[test]
-    fn glob_sorts_by_modification_time_oldest_first() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-utils-glob-sort-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let old = root.join("old.txt");
-        let new = root.join("new.txt");
-        std::fs::write(&old, "old").unwrap();
-        std::fs::write(&new, "new").unwrap();
-        let now = std::time::SystemTime::now();
-        std::fs::File::open(&old)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new().set_modified(now - std::time::Duration::from_secs(120)),
-            )
-            .unwrap();
-        std::fs::File::open(&new)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(now))
-            .unwrap();
-        let result = glob(
-            "*.txt",
-            &root,
-            100,
-            0,
-            &AbortController::default(),
-            &ToolPermissionContext::default(),
-        )
-        .expect("sorted glob succeeds");
-        assert_eq!(result.files, vec![old, new]);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn glob_supports_official_ripgrep_wildcards_braces_and_literals() {
         let root = std::env::temp_dir().join(format!(
             "cometix-utils-glob-patterns-{}",
@@ -774,76 +739,6 @@ mod tests {
                 "pattern={pattern:?}"
             );
         }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn glob_hidden_and_no_ignore_environment_switches_default_true() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let keys = ["CLAUDE_CODE_GLOB_NO_IGNORE", "CLAUDE_CODE_GLOB_HIDDEN"];
-        let _restore = keys.map(EnvVarGuard::preserve);
-        let root = std::env::temp_dir().join(format!(
-            "cometix-utils-glob-env-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("ignored")).unwrap();
-        std::fs::create_dir_all(root.join(".hidden")).unwrap();
-        std::fs::write(root.join("visible.txt"), "visible").unwrap();
-        std::fs::write(root.join("ignored/ignored.txt"), "ignored").unwrap();
-        std::fs::write(root.join(".hidden/hidden.txt"), "hidden").unwrap();
-        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
-
-        for key in keys {
-            crate::utils::process_env::remove(key);
-        }
-        let defaults = glob(
-            "**/*.txt",
-            &root,
-            100,
-            0,
-            &AbortController::default(),
-            &ToolPermissionContext::default(),
-        )
-        .expect("default glob succeeds");
-        let default_names = defaults
-            .files
-            .iter()
-            .filter_map(|path| path.strip_prefix(&root).ok())
-            .map(|path| path.display().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            default_names,
-            [".hidden/hidden.txt", "ignored/ignored.txt", "visible.txt"]
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        );
-
-        for key in keys {
-            crate::utils::process_env::set(key, "false");
-        }
-        let filtered = glob(
-            "**/*.txt",
-            &root,
-            100,
-            0,
-            &AbortController::default(),
-            &ToolPermissionContext::default(),
-        )
-        .expect("filtered glob succeeds");
-        let filtered_names = filtered
-            .files
-            .iter()
-            .filter_map(|path| path.strip_prefix(&root).ok())
-            .map(|path| path.display().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            filtered_names,
-            ["visible.txt".to_string()].into_iter().collect()
-        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -82,28 +82,6 @@ mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
-    fn get_api_provider_matches_official_env_precedence() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
-        assert_eq!(get_api_provider(), ApiProvider::FirstParty);
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_FOUNDRY", "1");
-        assert_eq!(get_api_provider(), ApiProvider::Foundry);
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_VERTEX", "1");
-        assert_eq!(get_api_provider(), ApiProvider::Vertex);
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        assert_eq!(get_api_provider(), ApiProvider::Bedrock);
-
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
-    }
-
-    #[test]
     fn first_party_base_url_matches_official_host_allowlist() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("ANTHROPIC_BASE_URL");

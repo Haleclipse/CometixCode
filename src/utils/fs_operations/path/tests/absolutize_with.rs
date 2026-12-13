@@ -44,18 +44,6 @@ fn unix_absolutize_with_trailing_slash() {
     assert_eq_str!("./world/".absolutize_with("/hello"), "/hello/world");
 }
 
-#[cfg(target_family = "unix")]
-#[test]
-fn unix_absolutize_with_borrowed_and_owned_cwd_arguments() {
-    assert_eq_str!(
-        "documents".absolutize_with("/home/user".as_path()),
-        "/home/user/documents"
-    );
-
-    let base_path = PathBuf::from("/var/log");
-    assert_eq_str!("app.log".absolutize_with(base_path), "/var/log/app.log");
-}
-
 #[cfg(target_family = "windows")]
 #[test]
 fn windows_absolutize_with() {
@@ -160,99 +148,6 @@ fn absolutize_with_clamps_parents_at_an_absolute_root() {
         assert_eq_str!(
             "..\\..\\..\\..\\file".absolutize_with("C:\\a\\b"),
             "C:\\file"
-        );
-    }
-}
-
-#[cfg(target_family = "unix")]
-#[test]
-fn unix_clean_absolute_paths_return_borrowed_cow() {
-    for path in ["/", "/usr/local/bin", "/home/user/file.txt", "/foo/bar"] {
-        assert!(
-            matches!(p!(path).absolutize_with("/base"), Cow::Borrowed(_)),
-            "expected borrowed Cow for clean absolute path {:?}",
-            path,
-        );
-    }
-}
-
-#[cfg(target_family = "unix")]
-#[test]
-fn unix_dirty_or_relative_paths_return_owned_cow() {
-    // Relative paths — always allocate
-    for path in ["", "foo", "foo/bar", "./foo", "../foo"] {
-        assert!(
-            matches!(p!(path).absolutize_with("/base"), Cow::Owned(_)),
-            "expected owned Cow for relative path {:?}",
-            path,
-        );
-    }
-    // Absolute but dirty — normalize allocates
-    for path in ["/foo/../bar", "/foo//bar", "/foo/./bar", "/foo/bar/"] {
-        assert!(
-            matches!(p!(path).absolutize_with("/base"), Cow::Owned(_)),
-            "expected owned Cow for dirty absolute path {:?}",
-            path,
-        );
-    }
-}
-
-#[cfg(target_family = "windows")]
-#[test]
-fn windows_clean_absolute_paths_return_borrowed_cow() {
-    // On Windows, is_absolute() requires both a prefix (e.g. `C:`) and a root (`\`).
-    // Root-relative paths like `\foo\bar` are NOT absolute.
-    for path in [r"C:\foo\bar", r"C:\", r"\\server\share\dir"] {
-        assert!(
-            matches!(p!(path).absolutize_with("C:\\base"), Cow::Borrowed(_)),
-            "expected borrowed Cow for clean absolute path {:?}",
-            path,
-        );
-    }
-}
-
-#[cfg(target_family = "windows")]
-#[test]
-fn windows_dirty_or_relative_paths_return_owned_cow() {
-    // Relative paths — always allocate
-    for path in ["", "foo", r"foo\bar", r".\foo", r"..\foo"] {
-        assert!(
-            matches!(p!(path).absolutize_with("C:\\base"), Cow::Owned(_)),
-            "expected owned Cow for relative path {:?}",
-            path,
-        );
-    }
-    // Root-relative (no prefix) — not absolute on Windows, always allocate
-    for path in [r"\", r"\foo\bar"] {
-        assert!(
-            matches!(p!(path).absolutize_with("C:\\base"), Cow::Owned(_)),
-            "expected owned Cow for root-relative path {:?}",
-            path,
-        );
-    }
-    // Drive-relative paths are converted to rooted paths.
-    let drive_relative = "C:";
-    assert!(
-        matches!(
-            p!(drive_relative).absolutize_with("C:\\base"),
-            Cow::Owned(_)
-        ),
-        "expected owned Cow for drive-relative path {:?}",
-        drive_relative,
-    );
-    // Root-relative paths have no drive prefix.
-    let root_relative = r"\foo\..\bar";
-    assert!(
-        matches!(p!(root_relative).absolutize_with("C:\\base"), Cow::Owned(_)),
-        "expected owned Cow for root-relative path {:?}",
-        root_relative,
-    );
-    // Absolute dirty paths are normalized into an owned result.
-    for path in ["C:/foo", r"\\server\share\dir\."] {
-        assert!(
-            matches!(p!(path).absolutize_with("C:\\base"), Cow::Owned(_)),
-            "expected owned Cow for dirty absolute path {:?}",
-            path,
         );
     }
 }

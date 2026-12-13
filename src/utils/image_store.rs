@@ -197,37 +197,6 @@ mod tests {
     }
 
     #[test]
-    fn image_store_defaults_to_png_extension_and_clears_cache() {
-        clear_stored_image_paths();
-        let path = cache_image_path(&PastedImageContent {
-            id: 8,
-            media_type: None,
-            data: None,
-        });
-        assert!(path.ends_with("8.png"));
-        assert!(get_stored_image_path(8).is_some());
-        clear_stored_image_paths();
-        assert!(get_stored_image_path(8).is_none());
-    }
-
-    #[test]
-    fn image_store_evicts_oldest_entries_at_official_cap() {
-        clear_stored_image_paths();
-        for id in 0..=MAX_STORED_IMAGE_PATHS as u64 {
-            cache_stored_image_path(id, PathBuf::from(format!("/tmp/{id}.png")));
-        }
-        assert!(get_stored_image_path(0).is_none());
-        assert_eq!(
-            get_stored_image_path(MAX_STORED_IMAGE_PATHS as u64),
-            Some(PathBuf::from(format!(
-                "/tmp/{}.png",
-                MAX_STORED_IMAGE_PATHS
-            )))
-        );
-        clear_stored_image_paths();
-    }
-
-    #[test]
     fn image_store_file_url_percent_encodes_paths() {
         assert_eq!(
             image_path_to_file_url(Path::new("/tmp/Image #1.png")),

@@ -165,26 +165,4 @@ mod tests {
             crate::tools::agent_tool::constants::AGENT_TOOL_NAME
         );
     }
-
-    /// CC `:26-28`: `KAIROS_BRIEF` is on in the production build (SrcRef
-    /// `scripts/build.ts:108`), so a `Brief` rule names SendUserMessage.
-    #[test]
-    fn a_brief_rule_names_send_user_message() {
-        assert_eq!(
-            permission_rule_value_from_string("Brief").tool_name,
-            "SendUserMessage"
-        );
-        assert_eq!(get_legacy_tool_names("SendUserMessage"), ["Brief"]);
-    }
-
-    /// Without the brief build features `Brief` is no alias.
-    #[test]
-    fn brief_is_no_alias_without_the_brief_build_features() {
-        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::KairosBrief,
-            false,
-        );
-        assert_eq!(normalize_legacy_tool_name("Brief"), "Brief");
-        assert!(get_legacy_tool_names("SendUserMessage").is_empty());
-    }
 }

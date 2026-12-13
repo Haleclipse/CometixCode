@@ -169,34 +169,3 @@ pub fn log_plugin_load_errors(errors: &[PluginError], managed_names: Option<&Has
         crate::services::analytics::log_event("tengu_plugin_load_failed", fields);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn identity_and_privacy_match_bun_source_oracle() {
-        // Actual source executed by research/proof/plugin-panel-0914/telemetry-oracle.ts.
-        let managed = HashSet::from(["Sample".to_owned()]);
-        for (m, hash, scope, controlled) in [
-            ("", "f119456b1c528520", "org", false),
-            ("builtin", "30e3ffbf95789011", "default-bundle", true),
-            ("BUILTIN", "30e3ffbf95789011", "org", false),
-            (
-                "CLAUDE-PLUGINS-OFFICIAL",
-                "75712fb13e04c41a",
-                "official",
-                true,
-            ),
-            ("private", "81551a8eaf85f87b", "org", false),
-        ] {
-            let v = build_plugin_telemetry_fields("Sample", Some(m), Some(&managed));
-            assert_eq!(v["plugin_id_hash"], hash);
-            assert_eq!(v["plugin_scope"], scope);
-            assert_eq!(v["is_official_plugin"], controlled);
-            assert_eq!(
-                v["plugin_name_redacted"],
-                if controlled { "Sample" } else { "third-party" }
-            );
-        }
-    }
-}

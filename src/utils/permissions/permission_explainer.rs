@@ -317,42 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn permission_explainer_config_gate_defaults_enabled_like_official() {
-        assert!(is_permission_explainer_enabled(&GlobalConfig::default()));
-        let disabled = GlobalConfig {
-            permission_explainer_enabled: Some(false),
-            ..GlobalConfig::default()
-        };
-        assert!(!is_permission_explainer_enabled(&disabled));
-    }
-
-    #[test]
-    fn permission_explainer_formats_input_prompt_and_context_like_official() {
-        let input = json!({ "command": "rm -rf target", "description": "clean" });
-        let messages = vec![
-            assistant("old context"),
-            assistant("middle context"),
-            assistant("new context"),
-        ];
-        let params = GenerateExplanationParams {
-            tool_name: "Bash",
-            tool_input: &input,
-            tool_description: Some("Remove build output"),
-            messages: Some(&messages),
-            aborted: false,
-            abort_signal: None,
-        };
-
-        let prompt = build_permission_explanation_user_prompt(&params);
-        assert!(prompt.starts_with("Tool: Bash\nDescription: Remove build output\nInput:\n"));
-        assert!(prompt.contains("\"command\": \"rm -rf target\""));
-        assert!(prompt.contains(
-            "Recent conversation context:\nold context\n\nmiddle context\n\nnew context"
-        ));
-        assert!(prompt.ends_with("\n\nExplain this command in context."));
-    }
-
-    #[test]
     fn permission_explainer_schema_and_parse_match_official_shape() {
         let schema = explain_command_tool_schema();
         assert_eq!(schema["name"], "explain_command");

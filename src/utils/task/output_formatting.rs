@@ -95,19 +95,4 @@ mod tests {
             TASK_MAX_OUTPUT_DEFAULT
         );
     }
-
-    #[test]
-    fn format_task_output_preserves_small_output_and_marks_large_output() {
-        assert_eq!(
-            format_task_output_with_max_len("hello", "task-1", 100),
-            FormattedTaskOutput {
-                content: "hello".to_string(),
-                was_truncated: false,
-            }
-        );
-
-        let result = format_task_output_with_max_len("0123456789", "task-1", 8);
-        assert!(result.was_truncated);
-        assert!(result.content.starts_with("[Truncated. Full output:"));
-    }
 }

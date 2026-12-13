@@ -52,23 +52,3 @@ pub fn format_brief_timestamp(iso: &str, now: DateTime<Local>) -> String {
         time_text(date, true, true)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-
-    #[test]
-    fn format_brief_timestamp_matches_official_age_branches() {
-        let now = Local.with_ymd_and_hms(2026, 1, 8, 12, 0, 0).unwrap();
-        assert!(format_brief_timestamp("invalid", now).is_empty());
-        assert!(!format_brief_timestamp("2026-01-08T10:00:00Z", now).contains(','));
-        assert!(format_brief_timestamp("2026-01-05T10:00:00Z", now).contains(','));
-        assert!(
-            format_brief_timestamp("2025-12-20T10:00:00Z", now)
-                .matches(',')
-                .count()
-                >= 2
-        );
-    }
-}

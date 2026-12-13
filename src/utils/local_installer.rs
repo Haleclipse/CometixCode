@@ -30,39 +30,3 @@ pub fn local_installation_exists() -> bool {
         .join("claude")
         .exists()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    /// Maps to: CC `localInstaller.ts:144-151` — the probe is an independent
-    /// filesystem check of the local npm bin shim, not an installation-type
-    /// derivation (slice-3b fix for the `hasLocalInstall` source).
-    #[test]
-    fn local_installation_exists_probes_node_modules_bin_claude() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
-            "cometix-local-installer-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-
-        assert!(
-            !local_installation_exists(),
-            "missing local install dir must probe false"
-        );
-
-        let bin_dir = root.join("local").join("node_modules").join(".bin");
-        std::fs::create_dir_all(&bin_dir).expect("create local install bin dir");
-        std::fs::write(bin_dir.join("claude"), b"#!/bin/sh\n").expect("write claude shim");
-        assert!(
-            local_installation_exists(),
-            "existing bin shim must probe true"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}

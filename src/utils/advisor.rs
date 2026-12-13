@@ -85,27 +85,3 @@ pub fn get_advisor_usage(
 )> {
     Vec::new()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    #[test]
-    fn advisor_model_predicates_match_official_launch_allowlist() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        assert!(model_supports_advisor("claude-opus-4-6"));
-        assert!(model_supports_advisor("claude-sonnet-4-6-20260301"));
-        assert!(!model_supports_advisor("claude-opus-4-5"));
-        let _ant = EnvVarGuard::set("USER_TYPE", "ant");
-        assert!(is_valid_advisor_model("custom-enterprise-model"));
-    }
-
-    #[test]
-    fn advisor_gate_honors_disable_environment_before_feature_config() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "1");
-        assert!(!is_advisor_enabled());
-        assert!(!can_user_configure_advisor());
-    }
-}

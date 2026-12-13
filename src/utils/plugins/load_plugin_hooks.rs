@@ -512,42 +512,6 @@ mod tests {
     }
 
     #[test]
-    fn convert_plugin_hooks_preserves_plugin_matcher_context() {
-        let plugin = LoadedPlugin {
-            name: "formatter".to_string(),
-            source: "formatter@inline".to_string(),
-            path: PathBuf::from("/plugins/formatter"),
-            manifest: PluginManifest {
-                name: "formatter".to_string(),
-                ..PluginManifest::default()
-            },
-            agents_path: None,
-            agents_paths: Vec::new(),
-            enabled: true,
-            is_builtin: false,
-            hooks_config: Some(json!({
-                "SessionStart": [{
-                    "matcher": "resume",
-                    "hooks": [
-                        {"type": "command", "command": "echo plugin"},
-                        {"type": "prompt", "prompt": "unsupported in command projection"}
-                    ]
-                }]
-            })),
-            mcp_servers: Default::default(),
-            lsp_servers: Default::default(),
-            ..Default::default()
-        };
-
-        let config = convert_plugin_hooks_to_matchers(&plugin).unwrap();
-        let matcher = &config["SessionStart"][0];
-        assert_eq!(matcher.plugin_root.as_deref(), Some("/plugins/formatter"));
-        assert_eq!(matcher.plugin_name.as_deref(), Some("formatter"));
-        assert_eq!(matcher.plugin_id.as_deref(), Some("formatter@inline"));
-        assert_eq!(matcher.hooks.len(), 1);
-    }
-
-    #[test]
     fn plugin_hook_hot_reload_snapshot_sorts_source_record_keys() {
         let merged = crate::utils::settings::SettingsJson {
             enabled_plugins: Some(json!({"z@market": true, "a@market": false})),

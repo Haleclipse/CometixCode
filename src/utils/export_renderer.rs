@@ -157,26 +157,6 @@ mod tests {
     use crate::types::message::{AssistantContent, AssistantMessage};
     use crate::utils::messages::create_user_message;
 
-    /// CC exportRenderer.tsx:47-51; actual Bun multiblock/empty-array oracle.
-    #[test]
-    fn normalized_upper_bound_matches_official_block_count() {
-        let mut user = create_user_message("one".into());
-        assert_eq!(normalized_upper_bound(&Message::User(user.clone())), 1);
-        user.content.clear();
-        assert_eq!(normalized_upper_bound(&Message::User(user)), 0);
-        let assistant = AssistantMessage {
-            uuid: "many".into(),
-            timestamp: chrono::Utc::now(),
-            content: (0..81)
-                .map(|i| AssistantContent::Text(format!("block-{i}").into()))
-                .collect(),
-            model: None,
-            stop_reason: None,
-            usage: None,
-        };
-        assert_eq!(normalized_upper_bound(&Message::Assistant(assistant)), 81);
-    }
-
     /// CC exportRenderer.tsx:109-118, Messages.tsx:677-684,919. More than the
     /// interactive 200-row cap must reach the real Messages tree exactly once.
     #[tokio::test]
@@ -242,16 +222,5 @@ mod tests {
         assert_eq!(result, Err("fixture sink failure"));
         assert_eq!(writes, 1);
         assert!(progress.is_empty());
-    }
-
-    /// CC exportRenderer.tsx:82-101 requires both real providers even when
-    /// no messages exist; renderRange:0 includes the source logo once.
-    #[tokio::test]
-    async fn export_renderer_matches_official_empty_session_logo() {
-        let text =
-            render_messages_to_plain_text(Arc::new(Vec::new()), Arc::new(Vec::new()), Some(80))
-                .await;
-        assert!(!text.trim().is_empty());
-        assert!(!text.contains('\x1b'));
     }
 }

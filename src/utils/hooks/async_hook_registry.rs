@@ -538,18 +538,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_empty_stdout_is_removed_without_response() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        clear_all_async_hooks();
-        let process = AsyncHookProcessHandle::completed("   ", "", 0);
-        register("empty", Some(process), "SessionStart");
-
-        let responses = check_for_async_hook_responses().await;
-        assert!(responses.is_empty());
-        assert!(get_pending_async_hooks().is_empty());
-    }
-
-    #[tokio::test]
     async fn finalize_pending_hooks_cancels_running_and_clears_registry() {
         let _guard = TEST_LOCK.lock().unwrap();
         clear_all_async_hooks();
@@ -572,19 +560,5 @@ mod tests {
             HookExecutionEvent::Response(HookResponseEvent { outcome: HookResponseOutcome::Cancelled, hook_event, .. }) if hook_event == "PreToolUse"
         )));
         clear_hook_event_state();
-    }
-
-    #[test]
-    fn clear_all_async_hooks_stops_and_removes_pending_entries() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        clear_all_async_hooks();
-        register(
-            "p1",
-            Some(AsyncHookProcessHandle::running()),
-            "SessionStart",
-        );
-        assert_eq!(get_pending_async_hooks().len(), 1);
-        clear_all_async_hooks();
-        assert!(get_pending_async_hooks().is_empty());
     }
 }

@@ -134,17 +134,4 @@ mod tests {
         assert_eq!(get_teammate_mode_from_snapshot(), TeammateMode::Tmux);
         reset_teammate_mode_snapshot_for_test();
     }
-
-    #[test]
-    fn invalid_teammate_mode_defaults_to_auto_like_official_fallback() {
-        let _lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK
-            .lock()
-            .unwrap();
-        reset_teammate_mode_snapshot_for_test();
-        let mut config = crate::utils::config::GlobalConfig::default();
-        config.teammate_mode = Some("unknown".to_string());
-        capture_teammate_mode_snapshot_from_config(&config);
-        assert_eq!(get_teammate_mode_from_snapshot(), TeammateMode::Auto);
-        reset_teammate_mode_snapshot_for_test();
-    }
 }

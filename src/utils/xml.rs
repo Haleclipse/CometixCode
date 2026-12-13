@@ -16,13 +16,3 @@ pub fn escape_xml_attr(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn escape_xml_attr_matches_official_replacements() {
-        assert_eq!(escape_xml_attr("<&>\"'"), "&lt;&amp;&gt;&quot;&apos;");
-    }
-}

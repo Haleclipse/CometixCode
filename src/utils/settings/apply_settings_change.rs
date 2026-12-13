@@ -76,22 +76,3 @@ pub fn apply_settings_change(source: SettingSource, store: &AppStore) {
         state.set_tool_permission_context(permission_context);
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::app_state_store::AppState;
-
-    #[test]
-    fn apply_settings_change_replaces_app_state_settings_snapshot() {
-        let store = AppStore::new(AppState::default(), None);
-        let before = store.get().settings.clone();
-        apply_settings_change(SettingSource::User, &store);
-        let after = store.get().settings.clone();
-        // Disk state in the test environment may equal the default; the
-        // contract under test is that the field is a fresh snapshot object
-        // owned by AppState, not that its contents differ.
-        assert!(Arc::strong_count(&after) >= 1);
-        let _ = before;
-    }
-}

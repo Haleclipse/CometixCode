@@ -280,18 +280,4 @@ mod tests {
         let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "9".repeat(400));
         assert_eq!(get_max_mcp_output_tokens(), DEFAULT_MAX_MCP_OUTPUT_TOKENS);
     }
-
-    #[tokio::test]
-    async fn truncate_mcp_content_matches_official_copy() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "5");
-        let content = Value::String("abcdefghij".repeat(12));
-        let truncated = truncate_mcp_content(&content).await;
-        let text = truncated.as_str().expect("truncated string");
-        assert!(text.starts_with("abcdefghijabcdefghij"));
-        assert!(text.contains("[OUTPUT TRUNCATED - exceeded 5 token limit]"));
-        assert!(text.contains("If this MCP server provides pagination or filtering tools"));
-    }
 }

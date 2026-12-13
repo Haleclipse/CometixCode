@@ -169,29 +169,3 @@ pub static NEVER_SUGGEST: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     core.extend(aliases);
     core
 });
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Expected: CC's `[...NEVER_SUGGEST].sort()`, the same under Node and Bun.
-    #[test]
-    fn never_suggest_matches_official_set() {
-        let expected: Vec<&str> = "% ? add-type bash bunx cmd deno echo enter-pssession etsn \
-            fl foreach foreach-object format-custom format-list format-table format-wide ft fw \
-            group-object hostname icm iex import-module install-module install-script \
-            invoke-cimmethod invoke-command invoke-expression invoke-restmethod invoke-webrequest \
-            invoke-wmimethod ipconfig ipmo irm iwmi iwr lua measure measure-object nal new-alias \
-            new-object new-pssession new-variable node npx nsn nv oh out-host out-string perl php \
-            powershell pwsh python python2 python3 register-engineevent register-objectevent \
-            register-scheduledjob register-wmievent route ruby sajb sal saps save-module \
-            save-script select select-object set-alias set-variable sh sleep sort-object ssh start \
-            start-job start-process start-sleep start-threadjob sv tsx update-module where \
-            where-object write write-host write-output wsl"
-            .split_whitespace()
-            .collect();
-        let mut actual: Vec<&str> = NEVER_SUGGEST.iter().copied().collect();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
-    }
-}

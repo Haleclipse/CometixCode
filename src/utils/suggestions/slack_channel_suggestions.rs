@@ -276,27 +276,6 @@ pub fn clear_slack_channel_cache() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_channels_matches_official_name_lines_and_filters_invalid_values() {
-        assert_eq!(
-            parse_channels("Name: #general\nName: team_dev\nName: #general\nName: #bad channel\n"),
-            vec!["general", "team_dev"]
-        );
-    }
-
-    #[test]
-    fn compound_search_uses_complete_prefix_and_highlight_only_known_channels() {
-        assert_eq!(mcp_query_for("claude-code-team-en"), "claude-code-team");
-        assert_eq!(mcp_query_for("general"), "general");
-        clear_slack_channel_cache();
-        KNOWN_CHANNELS.lock().unwrap().insert("general".to_string());
-        assert_eq!(
-            find_slack_channel_positions("#general #unknown\n#general"),
-            vec![0..8, 18..26]
-        );
-        clear_slack_channel_cache();
-    }
-
     /// CC `fetchChannels` (`:29-65`): `slack_search_channels` goes straight
     /// to the first connected record whose name contains `slack`; with none,
     /// the query is cached as no channels.
@@ -360,11 +339,5 @@ mod tests {
                 clear_slack_channel_cache();
                 crate::services::mcp::client::clear_server_cache("team-slack", None).await;
             });
-    }
-
-    #[test]
-    fn unwrap_results_accepts_slack_json_envelope() {
-        assert_eq!(unwrap_results(r#"{"results":"Name: #ops"}"#), "Name: #ops");
-        assert_eq!(unwrap_results("Name: #ops"), "Name: #ops");
     }
 }

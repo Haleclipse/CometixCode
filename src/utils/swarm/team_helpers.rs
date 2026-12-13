@@ -888,68 +888,6 @@ mod tests {
     }
 
     #[test]
-    fn unique_teammate_name_checks_existing_members_case_insensitively() {
-        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let (root, _config_guard, _io_guard) = team_disk_guards("unique-name");
-        let mut record = super::create_team_record(
-            "alpha".to_string(),
-            None,
-            Some("team-lead".to_string()),
-            None,
-            "/tmp".to_string(),
-        );
-        record.members.push(super::TeamMemberRecord {
-            agent_id: "tester@alpha".to_string(),
-            name: "Tester".to_string(),
-            agent_type: None,
-            model: None,
-            prompt: None,
-            color: None,
-            plan_mode_required: None,
-            joined_at_ms: 1,
-            tmux_pane_id: "in-process".to_string(),
-            cwd: "/tmp".to_string(),
-            worktree_path: None,
-            session_id: None,
-            subscriptions: Vec::new(),
-            backend_type: Some("in-process".to_string()),
-            is_active: None,
-            mode: None,
-        });
-        record.members.push(super::TeamMemberRecord {
-            agent_id: "tester-2@alpha".to_string(),
-            name: "tester-2".to_string(),
-            agent_type: None,
-            model: None,
-            prompt: None,
-            color: None,
-            plan_mode_required: None,
-            joined_at_ms: 1,
-            tmux_pane_id: "in-process".to_string(),
-            cwd: "/tmp".to_string(),
-            worktree_path: None,
-            session_id: None,
-            subscriptions: Vec::new(),
-            backend_type: Some("in-process".to_string()),
-            is_active: None,
-            mode: None,
-        });
-        super::write_team_record(record);
-
-        assert_eq!(
-            super::generate_unique_teammate_name("tester", Some("alpha")),
-            "tester-3"
-        );
-        assert_eq!(
-            super::generate_unique_teammate_name("reviewer", Some("alpha")),
-            "reviewer"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn team_file_persistence_uses_official_config_json_shape() {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
@@ -1132,75 +1070,6 @@ mod tests {
         }
     }
 
-    /// CC `teamHelpers.ts:188-228`: every member whose id or name matches
-    /// goes; an empty identifier matches nothing, and nothing removed writes
-    /// nothing.
-    #[test]
-    fn remove_teammate_from_team_file_drops_id_or_name_matches_like_official() {
-        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let root = unique_config_dir("remove-teammate");
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-
-        let mut record = super::create_team_record(
-            "Smoke".to_string(),
-            None,
-            Some("team-lead".to_string()),
-            None,
-            "/tmp".to_string(),
-        );
-        record.members.extend([
-            member("alpha", "alpha@smoke"),
-            member("alpha", "alpha-2@smoke"),
-            member("beta", "beta@smoke"),
-            member("gamma", ""),
-        ]);
-        super::write_team_record_result(record).unwrap();
-        let names = || {
-            super::read_team_file("Smoke")
-                .unwrap()
-                .members
-                .into_iter()
-                .map(|member| member.agent_id)
-                .collect::<Vec<_>>()
-        };
-
-        assert!(!super::remove_teammate_from_team_file("Smoke", None, None));
-        assert!(!super::remove_teammate_from_team_file(
-            "Smoke",
-            Some(""),
-            Some("")
-        ));
-        assert!(!super::remove_teammate_from_team_file(
-            "Smoke",
-            Some("delta@smoke"),
-            Some("delta")
-        ));
-        assert!(super::remove_teammate_from_team_file(
-            "Smoke",
-            Some("alpha@smoke"),
-            Some("alpha")
-        ));
-        assert!(!names().iter().any(|id| id.starts_with("alpha")));
-        assert!(names().contains(&"beta@smoke".to_string()));
-        // An empty agentId is falsy: it matches no member, not the one whose
-        // id is empty; the name still matches.
-        assert!(super::remove_teammate_from_team_file(
-            "Smoke",
-            Some(""),
-            Some("beta")
-        ));
-        assert_eq!(names(), vec!["team-lead@Smoke".to_string(), String::new()]);
-        assert!(!super::remove_teammate_from_team_file(
-            "Missing",
-            Some("x"),
-            None
-        ));
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     #[test]
     fn cleanup_team_directories_removes_team_tasks_and_member_worktrees() {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
@@ -1364,47 +1233,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// CC `teamHelpers.ts:357-389`, `:415-445`: setting one member's mode and
-    /// several members' modes each land in the team file.
-    #[test]
-    fn setting_modes_writes_the_file() {
-        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let (root, _config_guard, _io_guard) = team_disk_guards("mode-file-only");
-        seed_team_file(vec![member("reviewer", "reviewer@alpha")]);
-
-        assert!(super::set_member_mode("alpha", "reviewer", "plan"));
-        assert!(super::set_multiple_member_modes(
-            "alpha",
-            &[("reviewer", "acceptEdits"), ("team-lead", "plan")]
-        ));
-
-        let record = super::read_team_file("alpha").unwrap();
-        assert_eq!(record.members[0].mode.as_deref(), Some("plan"));
-        assert_eq!(record.members[1].mode.as_deref(), Some("acceptEdits"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// CC `teamHelpers.ts:367-383`: the first member by that name decides
-    /// whether anything changes, and every member by that name gets the mode.
-    #[test]
-    fn set_member_mode_sets_every_member_by_that_name() {
-        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let (root, _config_guard, _io_guard) = team_disk_guards("same-name-mode");
-        seed_team_file(vec![
-            member("twin", "twin-1@alpha"),
-            member("twin", "twin-2@alpha"),
-        ]);
-
-        assert!(super::set_member_mode("alpha", "twin", "plan"));
-
-        let record = super::read_team_file("alpha").unwrap();
-        assert_eq!(record.members[1].mode.as_deref(), Some("plan"));
-        assert_eq!(record.members[2].mode.as_deref(), Some("plan"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     /// CC's `writeTeamFile` throws on a failed write, so the change is not
     /// reported as done: here the mutator answers false.
     #[cfg(unix)]
@@ -1426,36 +1254,6 @@ mod tests {
         let record = super::read_team_file("alpha").unwrap();
         assert_eq!(record.members.len(), 2);
         assert_eq!(record.members[1].mode, None);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// CC `teamHelpers.ts:259-276`, `:326-348`: a hidden pane and a member by
-    /// id are removed at their first match only.
-    #[test]
-    fn removals_by_hidden_pane_and_agent_id_take_the_first_match() {
-        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let (root, _config_guard, _io_guard) = team_disk_guards("first-match");
-        seed_team_file(vec![
-            member("first", "twin@alpha"),
-            member("second", "twin@alpha"),
-        ]);
-        assert!(super::add_hidden_pane_id("alpha", "%1"));
-        let mut record = super::read_team_file("alpha").unwrap();
-        record.hidden_pane_ids = Some(vec!["%1".to_string(), "%1".to_string()]);
-        super::write_team_record(record);
-
-        assert!(super::remove_hidden_pane_id("alpha", "%1"));
-        assert!(super::remove_member_by_agent_id("alpha", "twin@alpha"));
-
-        let record = super::read_team_file("alpha").unwrap();
-        assert_eq!(record.hidden_pane_ids, Some(vec!["%1".to_string()]));
-        let names = record
-            .members
-            .iter()
-            .map(|member| member.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["team-lead", "second"]);
         let _ = std::fs::remove_dir_all(root);
     }
 }

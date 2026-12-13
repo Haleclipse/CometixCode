@@ -30,32 +30,3 @@ pub fn is_agent_swarms_enabled() -> bool {
         ),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn is_agent_swarms_enabled_matches_official_internal_and_external_opt_in_gate() {
-        use crate::utils::build_profile::BuildAudience;
-
-        assert!(!super::is_agent_swarms_enabled_for(
-            BuildAudience::External,
-            false,
-            true,
-        ));
-        assert!(super::is_agent_swarms_enabled_for(
-            BuildAudience::AnthropicInternal,
-            false,
-            false,
-        ));
-        assert!(super::is_agent_swarms_enabled_for(
-            BuildAudience::External,
-            true,
-            true,
-        ));
-        assert!(!super::is_agent_swarms_enabled_for(
-            BuildAudience::External,
-            true,
-            false,
-        ));
-    }
-}

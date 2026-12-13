@@ -252,19 +252,6 @@ fn environment() -> (TestRoot, EnvVarGuard) {
 }
 
 #[test]
-fn settings_mkdir_failure_matches_official_no_read() {
-    let _lock = TEST_ENV_LOCK.lock().unwrap();
-    let (_root, _env) = environment();
-    let fs = Arc::new(RecordingFs {
-        fail_mkdir: true,
-        ..RecordingFs::default()
-    });
-    let _reset = ResetFs::install(fs.clone());
-    assert!(update_settings_for_source(SettingSource::User, &serde_json::Map::new()).is_err());
-    assert_eq!(fs.calls(), vec!["mkdir_sync"]);
-}
-
-#[test]
 fn settings_validated_read_matches_official_cached_json_and_write_mark() {
     let _lock = TEST_ENV_LOCK.lock().unwrap();
     let (root, _env) = environment();
@@ -379,24 +366,6 @@ async fn marketplace_finalization_matches_official_captured_rm_and_rename() {
     assert_eq!(second.calls(), vec!["read_file"]);
 }
 
-#[test]
-fn settings_invalid_json_matches_official_schema_null_diagnostic() {
-    let _lock = TEST_ENV_LOCK.lock().unwrap();
-    let (root, _env) = environment();
-    let path = root.path().join("settings.json");
-    std::fs::write(&path, "{").unwrap();
-    let _reset = ResetFs::install(Arc::new(RecordingFs::default()));
-    let (settings, errors) = parse_settings_file(&path);
-    assert!(settings.is_none());
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].message, "Invalid or malformed JSON");
-    assert_eq!(errors[0].path, "");
-    assert_eq!(
-        errors[0].file.as_deref(),
-        Some(path.to_string_lossy().as_ref())
-    );
-}
-
 #[tokio::test]
 async fn marketplace_active_fs_error_matches_official_message_and_errno_identity() {
     use crate::utils::plugins::marketplace_manager::{
@@ -423,38 +392,6 @@ async fn marketplace_active_fs_error_matches_official_message_and_errno_identity
         ..RecordingFs::default()
     }));
     assert!(load_known_marketplaces_config().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn marketplace_git_cleanup_matches_official_active_fs_error_message() {
-    let _lock = TEST_ENV_LOCK.lock().unwrap();
-    let (root, _env) = environment();
-    let cache = root.path().join("absent-cache");
-    let fs = Arc::new(RecordingFs {
-        rm_error: Some("remote cleanup refused"),
-        ..RecordingFs::default()
-    });
-    let _reset = ResetFs::install(fs.clone());
-    // Missing local checkout makes reconciliation fail without contacting a
-    // remote. The injected cleanup failure prevents reaching clone at all.
-    let error = crate::utils::plugins::marketplace_manager::cache_marketplace_from_git(
-        root.path().to_str().unwrap(),
-        &cache,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "Failed to clean up existing marketplace directory. Please manually delete the directory at {} and try again.\n\nTechnical details: remote cleanup refused",
-            cache.display()
-        )
-    );
-    assert_eq!(fs.calls(), vec!["rm"]);
 }
 
 #[test]

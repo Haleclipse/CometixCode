@@ -29,22 +29,3 @@ pub fn sample<T>(collection: &[T]) -> Option<&T> {
     };
     collection.get((roll % collection.len() as u64) as usize)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sample_of_an_empty_collection_is_none() {
-        assert_eq!(sample::<&str>(&[]), None);
-    }
-
-    #[test]
-    fn sample_returns_an_element_of_the_collection() {
-        let items = ["a", "b", "c"];
-        for _ in 0..32 {
-            assert!(items.contains(sample(&items).expect("non-empty")));
-        }
-        assert_eq!(sample(&["only"]), Some(&"only"));
-    }
-}

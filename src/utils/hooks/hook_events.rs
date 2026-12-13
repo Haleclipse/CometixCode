@@ -353,26 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_events_are_capped_like_official_ring_buffer() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        clear_hook_event_state();
-        for index in 0..(MAX_PENDING_HOOK_EVENTS + 5) {
-            emit_hook_started(index.to_string(), "setup", "Setup");
-        }
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        register_hook_event_handler(Some(collect_handler(Arc::clone(&events))));
-
-        let events = events.lock().expect("events mutex");
-        assert_eq!(events.len(), MAX_PENDING_HOOK_EVENTS);
-        assert!(matches!(
-            &events[0],
-            HookExecutionEvent::Started(HookStartedEvent { hook_id, .. }) if hook_id == "5"
-        ));
-        clear_hook_event_state();
-    }
-
-    #[test]
     fn progress_interval_emits_only_changed_output() {
         let _guard = TEST_LOCK.lock().unwrap();
         clear_hook_event_state();

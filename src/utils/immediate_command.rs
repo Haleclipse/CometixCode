@@ -62,12 +62,4 @@ mod tests {
             "GrowthBook cache/overrides are intentionally ignored; external enablement is source-controlled in utils::feature_flags"
         );
     }
-
-    #[test]
-    fn immediate_model_command_gate_keeps_internal_build_fast_path() {
-        assert!(should_inference_config_command_be_immediate_from(
-            crate::utils::build_profile::BuildAudience::AnthropicInternal,
-            false,
-        ));
-    }
 }

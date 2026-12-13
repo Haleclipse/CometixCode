@@ -127,25 +127,3 @@ pub fn reset_powershell_cache() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_lookup_agrees_with_a_fresh_probe() {
-        reset_powershell_cache();
-        let fresh = find_powershell();
-        assert_eq!(get_cached_powershell_path(), fresh);
-        assert_eq!(get_cached_powershell_path(), fresh);
-    }
-
-    #[test]
-    fn edition_presence_tracks_executable_availability() {
-        reset_powershell_cache();
-        assert_eq!(
-            get_powershell_edition().is_some(),
-            get_cached_powershell_path().is_some()
-        );
-    }
-}

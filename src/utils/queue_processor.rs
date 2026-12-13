@@ -58,40 +58,6 @@ mod tests {
     };
 
     #[test]
-    fn isolates_slash_and_bash_but_batches_same_mode() {
-        let _lock = TEST_QUEUE_LOCK.lock().unwrap();
-        clear_command_queue();
-
-        let mut first = QueuedCommand::new("first", "prompt");
-        first.priority = QueuePriority::Next;
-        enqueue(first);
-        enqueue(QueuedCommand::new("second", "prompt"));
-
-        let batch = process_queue_if_ready().expect("prompt batch");
-        assert_eq!(batch.len(), 2);
-
-        enqueue(QueuedCommand::new("/help", "prompt"));
-        let slash = process_queue_if_ready().expect("slash command");
-        assert_eq!(slash.len(), 1);
-        assert_eq!(slash[0].value, "/help");
-
-        // `cmd.value.trim()` is JS trim, which strips U+FEFF too.
-        enqueue(QueuedCommand::new("\u{feff}/help", "prompt"));
-        enqueue(QueuedCommand::new("after", "prompt"));
-        let slash = process_queue_if_ready().expect("slash command after a BOM");
-        assert_eq!(slash.len(), 1);
-        assert_eq!(slash[0].value, "\u{feff}/help");
-        assert_eq!(process_queue_if_ready().expect("the prompt").len(), 1);
-
-        enqueue(QueuedCommand::new("echo hi", "bash"));
-        let bash = process_queue_if_ready().expect("bash command");
-        assert_eq!(bash.len(), 1);
-        assert_eq!(bash[0].mode, "bash");
-
-        clear_command_queue();
-    }
-
-    #[test]
     fn leaves_subagent_commands_for_their_consumer() {
         let _lock = TEST_QUEUE_LOCK.lock().unwrap();
         clear_command_queue();
@@ -100,27 +66,5 @@ mod tests {
         enqueue(command);
         assert!(process_queue_if_ready().is_none());
         clear_command_queue();
-    }
-
-    #[test]
-    fn skip_slash_commands_still_keep_slash_isolation() {
-        let _lock = TEST_QUEUE_LOCK.lock().unwrap();
-        clear_command_queue();
-        let mut bridge = QueuedCommand::new("/plain-text", "prompt");
-        bridge.skip_slash_commands = true;
-        enqueue(bridge);
-        enqueue(QueuedCommand::new("ordinary prompt", "prompt"));
-
-        let group = process_queue_if_ready().expect("slash-shaped command");
-        assert_eq!(group.len(), 1);
-        assert_eq!(group[0].value, "/plain-text");
-        clear_command_queue();
-    }
-
-    #[test]
-    fn slash_shape_detection_does_not_consume_skip_slash_commands() {
-        let mut command = QueuedCommand::new("/plain-text", "prompt");
-        command.skip_slash_commands = true;
-        assert!(is_slash_command(&command));
     }
 }

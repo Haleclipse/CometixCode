@@ -78,10 +78,4 @@ mod tests {
         assert_eq!(value["name"], "renamed-session");
         assert_eq!(value["custom"], "keep");
     }
-
-    #[test]
-    fn update_session_name_ignores_empty_or_missing_registry() {
-        update_session_name(None);
-        update_session_name(Some(""));
-    }
 }

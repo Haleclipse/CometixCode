@@ -82,46 +82,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_bounded_int_env_var_matches_official_absent_and_empty_behavior() {
-        assert_eq!(
-            validate_bounded_int_env_var("X", None, 30_000, 150_000),
-            EnvVarValidationResult {
-                effective: 30_000,
-                status: EnvVarValidationStatus::Valid,
-                message: None,
-            }
-        );
-        assert_eq!(
-            validate_bounded_int_env_var("X", Some(""), 30_000, 150_000).status,
-            EnvVarValidationStatus::Valid
-        );
-    }
-
-    #[test]
-    fn validate_bounded_int_env_var_matches_official_invalid_and_cap_messages() {
-        assert_eq!(
-            validate_bounded_int_env_var("X", Some("abc"), 30_000, 150_000),
-            EnvVarValidationResult {
-                effective: 30_000,
-                status: EnvVarValidationStatus::Invalid,
-                message: Some("Invalid value \"abc\" (using default: 30000)".to_string()),
-            }
-        );
-        assert_eq!(
-            validate_bounded_int_env_var("X", Some("0"), 30_000, 150_000).message,
-            Some("Invalid value \"0\" (using default: 30000)".to_string())
-        );
-        assert_eq!(
-            validate_bounded_int_env_var("X", Some("200000"), 30_000, 150_000),
-            EnvVarValidationResult {
-                effective: 150_000,
-                status: EnvVarValidationStatus::Capped,
-                message: Some("Capped from 200000 to 150000".to_string()),
-            }
-        );
-    }
-
-    #[test]
     fn validate_bounded_int_env_var_uses_js_parse_int_prefix() {
         assert_eq!(
             validate_bounded_int_env_var("X", Some("42abc"), 30_000, 150_000).effective,

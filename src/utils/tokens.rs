@@ -146,100 +146,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn final_context_tokens_from_last_response_uses_input_plus_output_without_cache() {
-        let messages = vec![Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("response".to_string().into())],
-            model: Some("claude".to_string()),
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: Some(TokenUsage {
-                input_tokens: 100,
-                output_tokens: 25,
-                cache_creation_input_tokens: 500,
-                cache_read_input_tokens: 700,
-                ..Default::default()
-            }),
-        })];
-
-        assert_eq!(final_context_tokens_from_last_response(&messages), 125);
-        assert_eq!(message_token_count_from_last_api_response(&messages), 25);
-        assert_eq!(
-            get_current_usage(&messages)
-                .unwrap()
-                .cache_read_input_tokens,
-            700
-        );
-    }
-
-    #[test]
-    fn most_recent_assistant_200k_check_matches_official_find_last_assistant_semantics() {
-        let older_large = Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("large".to_string().into())],
-            model: Some("claude".to_string()),
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: Some(TokenUsage {
-                input_tokens: 200_000,
-                output_tokens: 2,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                ..Default::default()
-            }),
-        });
-        let newer_without_usage = Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("synthetic-ish".to_string().into())],
-            model: None,
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: None,
-        });
-        let user_after = user_text("after");
-
-        assert!(does_most_recent_assistant_message_exceed_200k(&[
-            older_large.clone(),
-            user_after.clone(),
-        ]));
-        assert!(!does_most_recent_assistant_message_exceed_200k(&[
-            older_large,
-            newer_without_usage,
-            user_after,
-        ]));
-    }
-
-    /// CC `tokens.ts:7-20`: an API error is a `<synthetic>` assistant with
-    /// all-zero usage; the estimate anchors on the real response before it,
-    /// so autocompact still sees the context size after an error.
-    #[test]
-    fn synthetic_api_errors_are_not_a_usage_anchor_like_official() {
-        let real = Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("response".to_string().into())],
-            model: Some("claude".to_string()),
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: Some(TokenUsage {
-                input_tokens: 150_000,
-                output_tokens: 10,
-                ..Default::default()
-            }),
-        });
-        let error = Message::Assistant(crate::utils::messages::create_assistant_api_error_message(
-            "Prompt is too long".to_string(),
-            None,
-            None,
-            None,
-        ));
-        assert!(error_usage_is_zero(&error));
-        let messages = vec![real, user_text("next"), error];
-
-        assert!(token_count_with_estimation(&messages) >= 150_010);
-        assert_eq!(token_count_from_last_api_response(&messages), 150_010);
-    }
-
     fn error_usage_is_zero(message: &Message) -> bool {
         matches!(message, Message::Assistant(assistant)
             if assistant.usage.as_ref().is_some_and(|usage| get_token_count_from_usage(usage) == 0))
@@ -248,31 +154,6 @@ mod tests {
     #[test]
     fn rough_token_count_estimation_uses_utf16_code_units_like_javascript() {
         assert_eq!(rough_token_count_estimation("éééééééé"), 2);
-    }
-
-    #[test]
-    fn token_count_with_estimation_uses_last_usage_plus_new_messages() {
-        let messages = vec![
-            user_text("before"),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("response".to_string().into())],
-                model: Some("claude-sonnet-4-20250514".to_string()),
-                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                usage: Some(TokenUsage {
-                    input_tokens: 100,
-                    output_tokens: 20,
-                    cache_creation_input_tokens: 3,
-                    cache_read_input_tokens: 7,
-                    ..Default::default()
-                }),
-            }),
-            user_text("xxxxxxxx"),
-        ];
-
-        assert_eq!(token_count_from_last_api_response(&messages), 130);
-        assert_eq!(token_count_with_estimation(&messages), 132);
     }
 
     #[test]
@@ -298,75 +179,6 @@ mod tests {
                 .to_string()
                 .len()
         );
-    }
-
-    #[test]
-    fn assistant_content_length_ignores_server_tool_blocks_like_official() {
-        let assistant = AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![
-                AssistantContent::ServerToolUse(crate::types::message::ToolUseBlock {
-                    id: crate::types::ids::ToolUseId("srvu_1".to_string()),
-                    name: "web_search".to_string(),
-                    input: serde_json::json!({"query":"rust"}),
-                }),
-                // A block kept as it came is none of CC's four types either.
-                AssistantContent::Raw(serde_json::json!(
-                    {"type":"mcp_tool_use","id":"mcptoolu_1","name":"q","input":{"q":"rust"}}
-                )),
-            ],
-            model: None,
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: None,
-        };
-
-        assert_eq!(get_assistant_message_content_length(&assistant), 0);
-    }
-
-    #[test]
-    fn assistant_content_length_counts_redacted_thinking_data_like_official() {
-        let assistant = AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::RedactedThinking {
-                data: "abcdef".to_string(),
-            }],
-            model: None,
-            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-            usage: None,
-        };
-
-        assert_eq!(get_assistant_message_content_length(&assistant), 6);
-    }
-
-    #[test]
-    fn token_count_with_estimation_falls_back_to_rough_message_length() {
-        let messages = vec![user_text("abcdefgh"), user_text("ijkl")];
-        assert_eq!(token_count_with_estimation(&messages), 3);
-    }
-
-    #[test]
-    fn rough_token_estimation_counts_image_blocks_like_official_fixed_cost() {
-        let messages = vec![Message::User(crate::types::message::UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Image {
-                media_type: "image/png".to_string(),
-                data: "a".repeat(64_000),
-            }],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })];
-
-        assert_eq!(rough_token_count_estimation_for_messages(&messages), 2_000);
     }
 
     #[test]

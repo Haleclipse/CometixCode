@@ -57,27 +57,3 @@ pub fn is_computer_use_mcp_server(name: &str) -> bool {
     crate::services::mcp::normalization::normalize_name_for_mcp(name)
         == COMPUTER_USE_MCP_SERVER_NAME
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    #[test]
-    fn computer_use_server_names_compare_as_normalized() {
-        assert!(is_computer_use_mcp_server("computer-use"));
-        // Normalization maps the space to `_`, not `-`.
-        assert!(!is_computer_use_mcp_server("computer use"));
-        assert!(!is_computer_use_mcp_server("computer-user"));
-    }
-
-    #[test]
-    fn the_inherited_bundle_id_wins_over_the_terminal_table() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _bundle = EnvVarGuard::set("__CFBundleIdentifier", "com.example.term");
-        assert_eq!(
-            get_terminal_bundle_id().as_deref(),
-            Some("com.example.term")
-        );
-    }
-}

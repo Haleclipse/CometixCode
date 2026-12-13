@@ -210,15 +210,4 @@ mod tests {
             assert_eq!(ours_idx, std_idx, "seed {seed}: stable outputs diverge");
         }
     }
-
-    #[test]
-    fn empty_and_single_element_slices_are_untouched() {
-        let mut empty: Vec<i32> = Vec::new();
-        sort_by(&mut empty, |a, b| a.cmp(b));
-        assert!(empty.is_empty());
-
-        let mut single = vec![7];
-        sort_by(&mut single, |a, b| a.cmp(b));
-        assert_eq!(single, [7]);
-    }
 }

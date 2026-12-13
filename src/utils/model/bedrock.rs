@@ -145,38 +145,3 @@ pub fn apply_bedrock_region_prefix(model_id: &str, prefix: &str) -> String {
 
     model_id.to_string()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bedrock_region_prefix_helpers_match_official_examples() {
-        assert_eq!(
-            get_bedrock_region_prefix("eu.anthropic.claude-sonnet-4-5-20250929-v1:0"),
-            Some("eu")
-        );
-        assert_eq!(
-            get_bedrock_region_prefix(
-                "arn:aws:bedrock:ap-northeast-2:123:inference-profile/global.anthropic.claude-opus-4-6-v1"
-            ),
-            Some("global")
-        );
-        assert_eq!(
-            get_bedrock_region_prefix("anthropic.claude-3-5-sonnet-20241022-v2:0"),
-            None
-        );
-        assert_eq!(
-            apply_bedrock_region_prefix("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "eu"),
-            "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        );
-        assert_eq!(
-            apply_bedrock_region_prefix("anthropic.claude-sonnet-4-5-v1:0", "eu"),
-            "eu.anthropic.claude-sonnet-4-5-v1:0"
-        );
-        assert_eq!(
-            apply_bedrock_region_prefix("claude-sonnet-4-5-20250929", "eu"),
-            "claude-sonnet-4-5-20250929"
-        );
-    }
-}

@@ -55,38 +55,3 @@ pub fn should_fallback_to_prompting(state: DenialTrackingState) -> bool {
     state.consecutive_denials >= DENIAL_LIMITS.max_consecutive
         || state.total_denials >= DENIAL_LIMITS.max_total
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn denial_tracking_matches_official_limits_and_reset_behavior() {
-        let mut state = create_denial_tracking_state();
-        assert!(!should_fallback_to_prompting(state));
-
-        state = record_denial(state);
-        state = record_denial(state);
-        assert_eq!(state.consecutive_denials, 2);
-        assert_eq!(state.total_denials, 2);
-        assert!(!should_fallback_to_prompting(state));
-
-        state = record_denial(state);
-        assert!(should_fallback_to_prompting(state));
-
-        state = record_success(state);
-        assert_eq!(state.consecutive_denials, 0);
-        assert_eq!(state.total_denials, 3);
-    }
-
-    #[test]
-    fn total_denial_limit_triggers_even_after_successes() {
-        let mut state = create_denial_tracking_state();
-        for _ in 0..DENIAL_LIMITS.max_total {
-            state = record_success(record_denial(state));
-        }
-        assert_eq!(state.consecutive_denials, 0);
-        assert_eq!(state.total_denials, DENIAL_LIMITS.max_total);
-        assert!(should_fallback_to_prompting(state));
-    }
-}

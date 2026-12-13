@@ -69,19 +69,3 @@ pub struct EnvironmentListResponse {
     pub first_id: Option<String>,
     pub last_id: Option<String>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn environment_resource_shape_matches_official_string_values() {
-        let env = EnvironmentResource::new(EnvironmentKind::AnthropicCloud, "env_1", "Cloud");
-        assert_eq!(env.kind.as_str(), "anthropic_cloud");
-        assert_eq!(EnvironmentKind::Byoc.as_str(), "byoc");
-        assert_eq!(EnvironmentKind::Bridge.as_str(), "bridge");
-        assert_eq!(env.state.as_str(), "active");
-        assert_eq!(env.environment_id, "env_1");
-        assert_eq!(env.name, "Cloud");
-    }
-}

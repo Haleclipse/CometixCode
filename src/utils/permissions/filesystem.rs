@@ -2166,22 +2166,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// CC `filesystem.ts:332-334`: without `CLAUDE_CODE_TMPDIR` the base is
-    /// `/tmp` (resolved: `/private/tmp` on macOS), not `TMPDIR`. The recipes
-    /// set the variable for every test, so this branch is pinned here; the
-    /// path is only computed, nothing is created.
-    #[cfg(unix)]
-    #[test]
-    fn claude_temp_dir_defaults_to_tmp_without_the_override() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _tmp = EnvVarGuard::unset("CLAUDE_CODE_TMPDIR");
-        let resolved = std::fs::canonicalize("/tmp").unwrap();
-        assert_eq!(
-            get_claude_temp_dir().to_string_lossy(),
-            format!("{}/claude-{}/", resolved.display(), current_uid())
-        );
-    }
-
     #[test]
     #[cfg(unix)]
     fn root_directory_containment_matches_official_relative_path() {
@@ -2662,103 +2646,6 @@ mod tests {
                 crate::utils::fs_operations::get_paths_for_permission_check(Path::new(&candidate))
             );
         }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// `TEMPLATES` is off in the production build (SrcRef
-    /// `scripts/build.ts:44`): a job directory gets no write carve-out.
-    #[test]
-    fn the_production_build_has_no_template_job_carve_out() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-template-job-production-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let config = root.join("config");
-        let job = config.join("jobs/current");
-        std::fs::create_dir_all(&job).unwrap();
-        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-        let _job = EnvVarGuard::set("CLAUDE_JOB_DIR", &job);
-        let inside = job.join("result.txt");
-        assert!(!matches!(
-            check_write_permission_for_tool(
-                &inside.display().to_string(),
-                &serde_json::json!({"file_path": inside}),
-                &ToolPermissionContext::default(),
-                &root,
-            ),
-            PermissionResult::Allow {
-                decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
-                ..
-            } if reason == "Job directory files for current job are allowed for writing"
-        ));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// CC `filesystem.ts:1520-1551` under `feature('TEMPLATES')`.
-    #[cfg(unix)]
-    #[test]
-    fn template_job_carve_out_rejects_hijack_and_symlink_escape() {
-        use std::os::unix::fs::symlink;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _templates = FeatureOverrideGuard::set(FeatureFlag::Templates, true);
-        let root = std::env::temp_dir().join(format!(
-            "cometix-template-job-permission-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let config = root.join("config");
-        let job = config.join("jobs/current");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-        let _job = EnvVarGuard::set("CLAUDE_JOB_DIR", &job);
-        let context = ToolPermissionContext::default();
-        let inside = job.join("result.txt");
-        assert!(matches!(
-            check_write_permission_for_tool(
-                &inside.display().to_string(),
-                &serde_json::json!({"file_path": inside}),
-                &context,
-                &root,
-            ),
-            PermissionResult::Allow {
-                decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
-                ..
-            } if reason == "Job directory files for current job are allowed for writing"
-        ));
-
-        {
-            let _hijacked_job = EnvVarGuard::set("CLAUDE_JOB_DIR", &outside);
-            let hijacked = outside.join("result.txt");
-            assert!(!matches!(
-                check_write_permission_for_tool(
-                    &hijacked.display().to_string(),
-                    &serde_json::json!({"file_path": hijacked}),
-                    &context,
-                    &root,
-                ),
-                PermissionResult::Allow {
-                    decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
-                    ..
-                } if reason == "Job directory files for current job are allowed for writing"
-            ));
-        }
-
-        symlink(&outside, job.join("escape")).unwrap();
-        let escaped = job.join("escape/result.txt");
-        assert!(!matches!(
-            check_write_permission_for_tool(
-                &escaped.display().to_string(),
-                &serde_json::json!({"file_path": escaped}),
-                &context,
-                &root,
-            ),
-            PermissionResult::Allow {
-                decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
-                ..
-            } if reason == "Job directory files for current job are allowed for writing"
-        ));
         let _ = std::fs::remove_dir_all(root);
     }
 

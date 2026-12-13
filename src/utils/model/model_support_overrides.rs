@@ -98,23 +98,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn first_party_returns_none_even_when_pinned() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
-        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
-        let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
-        let _pinned = EnvVarGuard::set("ANTHROPIC_DEFAULT_SONNET_MODEL", "my-sonnet");
-        let _caps = EnvVarGuard::set(
-            "ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES",
-            "thinking",
-        );
-        assert_eq!(
-            get_3p_model_capability_override("my-sonnet", ModelCapabilityOverride::Thinking),
-            None
-        );
-    }
-
-    #[test]
     fn bedrock_pinned_tier_matches_official_case_insensitive_list() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _bedrock = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");

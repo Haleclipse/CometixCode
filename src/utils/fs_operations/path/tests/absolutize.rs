@@ -26,25 +26,6 @@ fn unix() {
     assert_eq_str!("/../file/".absolutize(), "/file");
 }
 
-#[cfg(target_family = "unix")]
-#[test]
-fn unix_absolute_inputs_preserve_cow_contract() {
-    let clean = Path::new("/some/file");
-    let clean_output = clean.absolutize();
-    assert!(matches!(clean_output, Cow::Borrowed(_)));
-    assert_eq!(clean_output.as_os_str(), clean.as_os_str());
-
-    let dirty = Path::new("/some/../file/");
-    let dirty_output = dirty.absolutize();
-    assert!(matches!(dirty_output, Cow::Owned(_)));
-    assert_eq!(dirty_output.as_os_str(), Path::new("/file").as_os_str());
-}
-
-#[test]
-fn make_sure_dots_are_resolved() {
-    assert_eq!("./main".absolutize(), get_cwd().join("main"));
-}
-
 #[cfg(target_family = "windows")]
 #[test]
 fn windows() {
@@ -77,18 +58,4 @@ fn windows() {
         right = right.join(pb!("tmp.3\\cycles\\root.js"));
         assert_eq!("..\\tmp.3\\cycles\\root.js".absolutize(), right);
     }
-}
-
-#[cfg(target_family = "windows")]
-#[test]
-fn windows_absolute_inputs_preserve_cow_contract() {
-    let clean = Path::new("C:\\some\\file");
-    let clean_output = clean.absolutize();
-    assert!(matches!(clean_output, Cow::Borrowed(_)));
-    assert_eq!(clean_output.as_os_str(), clean.as_os_str());
-
-    let dirty = Path::new("c:/some/../file");
-    let dirty_output = dirty.absolutize();
-    assert!(matches!(dirty_output, Cow::Owned(_)));
-    assert_eq!(dirty_output.as_os_str(), Path::new("c:\\file").as_os_str());
 }

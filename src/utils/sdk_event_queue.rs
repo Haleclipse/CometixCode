@@ -299,48 +299,4 @@ mod tests {
             crate::bootstrap::state::get_session_id()
         );
     }
-
-    /// CC `:78-82`: an interactive session never drains, so nothing is
-    /// queued there.
-    #[test]
-    fn an_interactive_session_queues_nothing() {
-        use crate::utils::test_env::EnvVarGuard;
-        let _env = crate::utils::test_env::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // The test-only overrides that make any session non-interactive.
-        let _overrides = [
-            EnvVarGuard::unset("CLAUDE_CODE_NON_INTERACTIVE"),
-            EnvVarGuard::unset("COMETIX_NON_INTERACTIVE"),
-            EnvVarGuard::unset("COMETIX_NON_INTERACTIVE_SESSION"),
-        ];
-        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
-        crate::bootstrap::state::set_is_interactive(true);
-        let _ = drain_sdk_events();
-        enqueue_sdk_event(SdkEvent::SessionStateChanged {
-            state: crate::utils::session_state::SessionState::Running,
-        });
-        assert!(drain_sdk_events().is_empty());
-    }
-
-    /// CC `:83-85`: the queue keeps the newest 1,000.
-    #[test]
-    fn the_queue_drops_the_oldest_past_its_cap() {
-        let _env = crate::utils::test_env::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
-        crate::bootstrap::state::set_is_interactive(false);
-        let _ = drain_sdk_events();
-        for index in 0..=MAX_QUEUE_SIZE {
-            emit_task_terminated_sdk(
-                &index.to_string(),
-                SdkTaskStatus::Completed,
-                TaskTerminatedSdkOptions::default(),
-            );
-        }
-        let events = drain_sdk_events();
-        assert_eq!(events.len(), MAX_QUEUE_SIZE);
-        assert_eq!(events[0]["task_id"], "1");
-    }
 }

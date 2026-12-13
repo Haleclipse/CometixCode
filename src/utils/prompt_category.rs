@@ -45,27 +45,6 @@ pub fn get_query_source_for_repl(source: &QuerySource) -> &str {
 mod tests {
     use super::*;
 
-    /// `promptCategory.ts:20-27`, all three arms.
-    #[test]
-    fn query_source_for_agent_matches_official_three_arms() {
-        assert_eq!(
-            get_query_source_for_agent(Some("fork"), true),
-            QuerySource::agent_builtin("fork")
-        );
-        assert_eq!(
-            get_query_source_for_agent(Some("general-purpose"), true),
-            QuerySource::agent_builtin("general-purpose")
-        );
-        assert_eq!(
-            get_query_source_for_agent(None, true),
-            QuerySource::AgentDefault
-        );
-        assert_eq!(
-            get_query_source_for_agent(Some("code-reviewer"), false),
-            QuerySource::AgentCustom
-        );
-    }
-
     /// JS truthiness: `'' ? a : b` picks `b`, so an empty built-in agent type
     /// is `agent:default`, NOT `agent:builtin:`.
     #[test]

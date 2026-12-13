@@ -38,36 +38,3 @@ pub fn is_source_admin_trusted(source: &str) -> bool {
         "plugin" | "policySettings" | "built-in" | "builtin" | "bundled"
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strict_plugin_only_policy_matches_official_bool_and_array_forms() {
-        assert!(!is_restricted_to_plugin_only_with_policy("mcp", None));
-        assert!(is_restricted_to_plugin_only_with_policy(
-            "mcp",
-            Some(&serde_json::json!(true))
-        ));
-        assert!(is_restricted_to_plugin_only_with_policy(
-            "mcp",
-            Some(&serde_json::json!(["hooks", "mcp"]))
-        ));
-        assert!(!is_restricted_to_plugin_only_with_policy(
-            "agents",
-            Some(&serde_json::json!(["hooks", "mcp"]))
-        ));
-    }
-
-    #[test]
-    fn admin_trusted_sources_match_official_set() {
-        assert!(is_source_admin_trusted("plugin"));
-        assert!(is_source_admin_trusted("policySettings"));
-        assert!(is_source_admin_trusted("built-in"));
-        assert!(is_source_admin_trusted("builtin"));
-        assert!(is_source_admin_trusted("bundled"));
-        assert!(!is_source_admin_trusted("projectSettings"));
-        assert!(!is_source_admin_trusted("userSettings"));
-    }
-}

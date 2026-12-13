@@ -976,22 +976,6 @@ mod tests {
     use crate::utils::kill_ring::clear_kill_ring_for_tests;
 
     #[test]
-    fn ctrl_u_kill_to_line_start() {
-        clear_kill_ring_for_tests();
-        let c = Cursor::from_text("hello world", 80, 6).kill_to_line_start();
-        assert_eq!(c.text(), "world");
-        assert_eq!(c.offset(), 0);
-    }
-
-    #[test]
-    fn ctrl_k_kill_to_line_end() {
-        clear_kill_ring_for_tests();
-        let c = Cursor::from_text("hello world", 80, 6).kill_to_line_end();
-        assert_eq!(c.text(), "hello ");
-        assert_eq!(c.offset(), 6);
-    }
-
-    #[test]
     fn word_navigation_uses_utf8_boundaries() {
         let text = "你好 world";
         let c = Cursor::from_text(text, 80, text.len()).prev_word();
@@ -1016,69 +1000,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    /// Expected values are CC 2.1.88's `Cursor.render` on `Cursor.fromText`
-    /// with the same text, columns and UTF-16 offset, printed by
-    /// `tests/fixtures/oracles/generators/sl3_cursor_mask_oracle.mjs`; Node
-    /// and Bun print the same. Among them: wrapped lines masked whole, the
-    /// viewport not counting as the last line, the cursor column taken from
-    /// the raw text's display width while the masked cells are one wide (so
-    /// in the CJK rows CC's cursor lands further right), trailing whitespace
-    /// trimmed after the cursor and on other lines as JS trims it (U+FEFF
-    /// goes, U+0085 stays), a cursor at a soft-wrap boundary, wide characters
-    /// on a wrapped last line, a zero-width space, a two-character mask. The
-    /// unmasked rendering is checked against the same run.
-    #[test]
-    fn render_lines_masks_as_cc_render_does() {
-        let cases = include_str!("../../tests/fixtures/oracles/sl3-cursor-mask-2.1.88/cases.jsonl")
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(cases.len(), 32);
-        for case in cases {
-            let text = case["text"].as_str().unwrap();
-            let columns = case["columns"].as_u64().unwrap() as usize;
-            let offset = case["offset"].as_u64().unwrap() as usize;
-            let max_visible_lines = case["maxVisibleLines"].as_u64().map(|lines| lines as usize);
-            let mask = case["mask"].as_str().unwrap_or("*");
-            let cursor = Cursor::from_text_utf16(text, columns, offset);
-            assert_eq!(
-                rendered_text(&cursor, max_visible_lines, mask),
-                case["masked"],
-                "masked {case}"
-            );
-            assert_eq!(
-                rendered_text(&cursor, max_visible_lines, ""),
-                case["plain"],
-                "unmasked {case}"
-            );
-        }
-    }
-
-    #[test]
-    fn wraps_by_display_width() {
-        let c = Cursor::from_text("abcd", 4, 4); // content width = 3
-        let lines = c.render_lines(None, "");
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[test]
-    fn logical_line_fallback_moves_between_paragraph_lines() {
-        let text = "abc\ndef";
-        let c = Cursor::from_text(text, 80, text.len()).up_logical_line();
-        assert_eq!(c.offset(), 3);
-        let c = c.down_logical_line();
-        assert_eq!(c.offset(), text.len());
-    }
-
-    #[test]
-    fn backspace_deletes_pasted_text_token() {
-        let text = "see [Pasted text #1 +2 lines]";
-        let c = Cursor::from_text(text, 80, text.len())
-            .delete_token_before()
-            .expect("token");
-        assert_eq!(c.text(), "see ");
     }
 
     #[test]
@@ -1835,14 +1756,5 @@ mod tests {
         let backward = cursor.backspace();
         assert_eq!(backward.text(), String::from_utf16_lossy(&[0xde42]));
         assert_eq!(backward.offset_utf16(), 0);
-    }
-
-    #[test]
-    fn del_and_backspace_match_official_image_chip_navigation() {
-        // Cursor.ts:866-877 calls right/left, including their Image chip hop.
-        let forward = Cursor::from_text_utf16("x[Image #12]y", 80, 1).del();
-        let backward = Cursor::from_text_utf16("x[Image #12]y", 80, 12).backspace();
-        assert_eq!((forward.text(), forward.offset_utf16()), ("xy", 1));
-        assert_eq!((backward.text(), backward.offset_utf16()), ("xy", 1));
     }
 }

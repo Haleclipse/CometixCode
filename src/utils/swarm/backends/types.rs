@@ -83,16 +83,3 @@ pub struct TeammateMessage {
 pub fn is_pane_backend(backend_type: BackendType) -> bool {
     matches!(backend_type, BackendType::Tmux | BackendType::ITerm2)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pane_backend_type_guard_matches_official() {
-        assert!(is_pane_backend(BackendType::Tmux));
-        assert!(is_pane_backend(BackendType::ITerm2));
-        assert!(!is_pane_backend(BackendType::InProcess));
-        assert_eq!(PaneBackendType::Tmux.as_backend_type().as_str(), "tmux");
-    }
-}

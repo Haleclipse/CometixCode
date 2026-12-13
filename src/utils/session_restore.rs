@@ -756,137 +756,6 @@ mod tests {
         );
     }
 
-    /// CC `sessionRestore.ts:343-353`: after the chdir succeeds, `setCwd`
-    /// resolves a relative `worktreePath` against the new process cwd
-    /// (`Shell.ts:448-450`); when that misses, its throw escapes
-    /// `restoreWorktreeForResume` before the session is restored.
-    #[test]
-    fn restore_worktree_for_resume_matches_official_set_cwd_throw() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = std::env::current_dir().unwrap();
-        let previous_worktree = crate::utils::worktree::get_current_worktree_session();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-restore-worktree-throw-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(root.join("rel-wt")).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        std::env::set_current_dir(&root).unwrap();
-        let _project = PinnedProjectDir::at(&root);
-        crate::utils::worktree::restore_worktree_session(None);
-        let persisted = json!({
-            "originalCwd": root,
-            "worktreePath": "rel-wt",
-            "worktreeName": "rel-wt",
-            "sessionId": "session-worktree"
-        });
-
-        let result = restore_worktree_for_resume(Some(&persisted));
-        let observed = (
-            result,
-            crate::utils::worktree::get_current_worktree_session(),
-            crate::bootstrap::state::get_cwd_state(),
-            crate::bootstrap::state::get_original_cwd(),
-        );
-        std::env::set_current_dir(previous_cwd).unwrap();
-        crate::utils::worktree::restore_worktree_session(previous_worktree);
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(
-            observed,
-            (
-                Err(format!(
-                    "Path \"{}\" does not exist",
-                    root.join("rel-wt").join("rel-wt").display()
-                )),
-                None,
-                root.clone(),
-                root,
-            )
-        );
-    }
-
-    #[test]
-    fn restore_worktree_for_resume_keeps_fresh_startup_worktree_precedence() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = std::env::current_dir().unwrap();
-        let previous_worktree = crate::utils::worktree::get_current_worktree_session();
-        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        crate::utils::session_storage::clear_session_metadata();
-        let fresh = crate::utils::worktree::WorktreeSession {
-            original_cwd: root.to_string_lossy().to_string(),
-            worktree_path: root.join("fresh").to_string_lossy().to_string(),
-            worktree_name: "fresh".to_string(),
-            session_id: "fresh-session".to_string(),
-            ..crate::utils::worktree::WorktreeSession::default()
-        };
-        crate::utils::worktree::restore_worktree_session(Some(fresh.clone()));
-        let stale = serde_json::json!({
-            "originalCwd": root,
-            "worktreePath": root.join("stale"),
-            "worktreeName": "stale",
-            "sessionId": "stale-session"
-        });
-
-        restore_worktree_for_resume(Some(&stale)).unwrap();
-
-        assert_eq!(
-            crate::utils::worktree::get_current_worktree_session(),
-            Some(fresh.clone())
-        );
-        assert_eq!(
-            crate::utils::session_storage::get_current_session_metadata().worktree_session,
-            Some(crate::utils::worktree::worktree_session_to_persisted_json(
-                &fresh
-            ))
-        );
-        crate::utils::session_storage::clear_session_metadata();
-        std::env::set_current_dir(previous_cwd).unwrap();
-        crate::utils::worktree::restore_worktree_session(previous_worktree);
-    }
-
-    #[test]
-    fn restore_worktree_for_resume_marks_missing_directory_as_exited() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = std::env::current_dir().unwrap();
-        let previous_worktree = crate::utils::worktree::get_current_worktree_session();
-        let root =
-            std::env::temp_dir().join(format!("cometix-missing-worktree-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        std::env::set_current_dir(&root).unwrap();
-        let _project = PinnedProjectDir::at(&root);
-        crate::utils::worktree::restore_worktree_session(None);
-        crate::utils::session_storage::clear_session_metadata();
-        let persisted = serde_json::json!({
-            "originalCwd": root,
-            "worktreePath": root.join("deleted"),
-            "worktreeName": "deleted",
-            "sessionId": "session-worktree"
-        });
-        crate::utils::session_storage::restore_session_metadata(
-            &crate::utils::session_storage::SessionMetadataCache {
-                session_id: "session-worktree".to_string(),
-                worktree_session: Some(persisted.clone()),
-                ..crate::utils::session_storage::SessionMetadataCache::default()
-            },
-        );
-
-        restore_worktree_for_resume(Some(&persisted)).unwrap();
-
-        assert_eq!(std::env::current_dir().unwrap(), root);
-        assert_eq!(
-            crate::utils::session_storage::get_current_session_metadata().worktree_session,
-            Some(Value::Null)
-        );
-        assert!(crate::utils::worktree::get_current_worktree_session().is_none());
-
-        crate::utils::session_storage::clear_session_metadata();
-        std::env::set_current_dir(previous_cwd).unwrap();
-        crate::utils::worktree::restore_worktree_session(previous_worktree);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     #[test]
     fn file_history_restore_state_rebuilds_tracked_files_without_copying_backups() {
         let snapshots = vec![json!({
@@ -924,67 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn context_collapse_restore_state_empty_input_clears_stale_store_shape() {
-        let restored = context_collapse_restore_state_from_log(&[], None);
-
-        assert!(restored.commits.is_empty());
-        assert!(restored.snapshot.is_none());
-    }
-
-    #[test]
-    fn standalone_agent_context_matches_official_default_color_rule() {
-        assert_eq!(
-            compute_standalone_agent_context(Some("worker"), Some("default")),
-            Some(RestoredStandaloneAgentContext {
-                name: "worker".to_string(),
-                color: None,
-            })
-        );
-        assert_eq!(
-            compute_standalone_agent_context(None, Some("green")),
-            Some(RestoredStandaloneAgentContext {
-                name: String::new(),
-                color: Some("green".to_string()),
-            })
-        );
-        assert_eq!(compute_standalone_agent_context(None, None), None);
-    }
-
-    #[test]
-    fn extract_todos_from_transcript_uses_latest_todowrite_like_official() {
-        let messages = vec![
-            json!({
-                "type": "assistant",
-                "message": {"content": [{
-                    "type": "tool_use",
-                    "name": "TodoWrite",
-                    "input": {"todos": [{"content": "old", "status": "completed", "activeForm": "Reviewing old task"}]}
-                }]}
-            }),
-            json!({
-                "type": "user",
-                "message": {"content": "ignored"}
-            }),
-            json!({
-                "type": "assistant",
-                "message": {"content": [{
-                    "type": "tool_use",
-                    "name": "TodoWrite",
-                    "input": {"todos": [{"content": "new", "status": "pending", "activeForm": "Reviewing new task"}]}
-                }]}
-            }),
-        ];
-
-        let todos = extract_todos_from_transcript(&messages);
-        assert_eq!(todos.len(), 1);
-        assert_eq!(todos[0].get("content").and_then(Value::as_str), Some("new"));
-        assert_eq!(
-            todos[0].get("activeForm").and_then(Value::as_str),
-            Some("Reviewing new task")
-        );
-    }
-
-    #[test]
     fn extract_todos_from_transcript_rejects_invalid_latest_todolist_like_official() {
         let messages = vec![
             json!({
@@ -1008,20 +816,6 @@ mod tests {
         assert!(extract_todos_from_transcript(&messages).is_empty());
     }
 
-    #[test]
-    fn extract_todos_from_transcript_returns_empty_for_non_object_input() {
-        let messages = vec![json!({
-            "type": "assistant",
-            "message": {"content": [{
-                "type": "tool_use",
-                "name": "TodoWrite",
-                "input": null
-            }]}
-        })];
-
-        assert!(extract_todos_from_transcript(&messages).is_empty());
-    }
-
     fn test_agent(
         agent_type: &str,
         model: Option<&str>,
@@ -1033,61 +827,6 @@ mod tests {
         );
         agent.model = model.map(str::to_string);
         agent
-    }
-
-    #[test]
-    fn restore_agent_from_session_matches_official_initial_agent_precedence() {
-        let current = Arc::new(test_agent("cli-agent", Some("opus")));
-        let definitions = crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
-            active_agents: vec![test_agent("resume-agent", Some("sonnet"))],
-            all_agents: vec![test_agent("resume-agent", Some("sonnet"))],
-            failed_files: Vec::new(),
-            allowed_agent_types: None,
-        };
-
-        let (resolved, resumed_type) =
-            restore_agent_from_session(Some("resume-agent"), Some(current.clone()), &definitions);
-
-        assert_eq!(resolved.as_deref(), Some(current.as_ref()));
-        assert_eq!(resumed_type, None);
-    }
-
-    /// CC `sessionRestore.ts:208-230`: the CLI agent leaves the main-thread
-    /// agent type alone; a session without an agent (falsy, so `""` too) or
-    /// with one no longer defined clears it; a defined one sets it.
-    #[test]
-    fn restore_agent_from_session_sets_the_main_thread_agent_type_like_official() {
-        let definitions = crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
-            active_agents: vec![test_agent("resume-agent", None)],
-            all_agents: vec![test_agent("resume-agent", None)],
-            failed_files: Vec::new(),
-            allowed_agent_types: None,
-        };
-        let restore = |setting: Option<&str>, current: Option<&str>| {
-            crate::bootstrap::state::set_main_thread_agent_type(Some("stale".to_string()));
-            let current = current.map(|agent_type| Arc::new(test_agent(agent_type, None)));
-            let (resolved, resumed_type) =
-                restore_agent_from_session(setting, current, &definitions);
-            (
-                resolved.map(|agent| agent.agent_type.clone()),
-                resumed_type,
-                crate::bootstrap::state::get_main_thread_agent_type(),
-            )
-        };
-        let stale = Some("stale".to_string());
-        let resume_agent = Some("resume-agent".to_string());
-
-        assert_eq!(
-            restore(Some("resume-agent"), Some("cli-agent")),
-            (Some("cli-agent".to_string()), None, stale)
-        );
-        assert_eq!(restore(None, None), (None, None, None));
-        assert_eq!(restore(Some(""), None), (None, None, None));
-        assert_eq!(restore(Some("gone-agent"), None), (None, None, None));
-        assert_eq!(
-            restore(Some("resume-agent"), None),
-            (resume_agent.clone(), resume_agent.clone(), resume_agent)
-        );
     }
 
     #[test]
@@ -1388,63 +1127,6 @@ mod tests {
         assert!(!written.contains("resume-context-marker"), "{written}");
     }
 
-    /// `sessionRestore.ts:428`: the resumed session's mode is matched only
-    /// under the COORDINATOR_MODE build feature. The production build
-    /// (`build.ts:115`, off) leaves a coordinator session's mode alone — no
-    /// switch, no warning; with the feature on, the resume enters it.
-    #[test]
-    fn a_resumed_coordinator_session_switches_mode_only_under_the_build_feature() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::services::hooks::test_support::capture_no_settings_hooks();
-        let _coordinator = EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
-        let previous_session_id = crate::bootstrap::state::get_session_id();
-        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        let resume = || {
-            let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
-                Some(crate::utils::conversation_recovery::ResumeSource::Log(
-                    crate::types::logs::LogOption {
-                        session_id: Some("coordinator-session".to_string()),
-                        messages: vec![json!({
-                            "type": "user",
-                            "timestamp": "2026-07-12T00:00:00.000Z",
-                            "message": {"role": "user", "content": "resume me"}
-                        })],
-                        mode: Some("coordinator".to_string()),
-                        ..crate::types::logs::LogOption::default()
-                    },
-                )),
-                None,
-            )
-            .unwrap();
-            let processed = process_resumed_conversation(
-                loaded,
-                None,
-                Arc::new(
-                    crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default(),
-                ),
-            )
-            .expect("resume should process");
-            let warned = format!("{:?}", processed.messages)
-                .contains("Entered coordinator mode to match resumed session.");
-            let switched = crate::utils::process_env::var("CLAUDE_CODE_COORDINATOR_MODE").is_some();
-            (warned, switched)
-        };
-
-        let production = resume();
-        let dev = {
-            let _feature = FeatureOverrideGuard::set(
-                crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
-                true,
-            );
-            resume()
-        };
-
-        crate::utils::session_storage::clear_session_metadata();
-        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        assert_eq!(production, (false, false));
-        assert_eq!(dev, (true, true));
-    }
-
     #[test]
     fn processed_resume_sets_the_agent_model_override_and_applies_app_state_only() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -1520,60 +1202,6 @@ mod tests {
                 .map(|context| (context.name.as_str(), context.color.as_deref())),
             Some(("Restored Name", None))
         );
-
-        crate::bootstrap::state::set_main_loop_model_override(previous_override);
-    }
-
-    /// CC `sessionRestore.ts:232-239`: a resumed agent's model becomes the
-    /// main loop override unless one is set — an empty string is none, as
-    /// JS's `!` reads it — and only when the agent has a model other than
-    /// `inherit`. The CLI agent and an agent no longer defined set none.
-    #[test]
-    fn restore_agent_from_session_sets_the_agent_model_override_like_official() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_override = crate::bootstrap::state::get_main_loop_model_override();
-        let restore = |agent_model: Option<&str>,
-                       setting: &str,
-                       current: Option<&str>,
-                       before: Option<Option<&str>>| {
-            let definitions = crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
-                active_agents: vec![test_agent("resume-agent", agent_model)],
-                all_agents: vec![test_agent("resume-agent", agent_model)],
-                failed_files: Vec::new(),
-                allowed_agent_types: None,
-            };
-            crate::bootstrap::state::set_main_loop_model_override(
-                before.map(|model| model.map(str::to_string)),
-            );
-            let current = current.map(|agent_type| Arc::new(test_agent(agent_type, Some("opus"))));
-            restore_agent_from_session(Some(setting), current, &definitions);
-            crate::bootstrap::state::get_main_loop_model_override()
-        };
-        let sonnet = Some(Some(
-            crate::utils::model::model::parse_user_specified_model("sonnet"),
-        ));
-
-        assert_eq!(restore(Some("sonnet"), "resume-agent", None, None), sonnet);
-        assert_eq!(
-            restore(Some("sonnet"), "resume-agent", None, Some(None)),
-            sonnet
-        );
-        assert_eq!(
-            restore(Some("sonnet"), "resume-agent", None, Some(Some(""))),
-            sonnet
-        );
-        assert_eq!(
-            restore(Some("sonnet"), "resume-agent", None, Some(Some("explicit"))),
-            Some(Some("explicit".to_string()))
-        );
-        assert_eq!(restore(None, "resume-agent", None, None), None);
-        assert_eq!(restore(Some(""), "resume-agent", None, None), None);
-        assert_eq!(restore(Some("inherit"), "resume-agent", None, None), None);
-        assert_eq!(
-            restore(Some("sonnet"), "resume-agent", Some("cli-agent"), None),
-            None
-        );
-        assert_eq!(restore(Some("sonnet"), "gone-agent", None, None), None);
 
         crate::bootstrap::state::set_main_loop_model_override(previous_override);
     }

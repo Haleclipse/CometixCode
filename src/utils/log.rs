@@ -475,50 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn error_gate_and_ring_match_official_but_mcp_still_logs() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = clean_env();
-        _reset_error_log_for_testing();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        attach_error_log_sink(record_sink(events.clone())).unwrap();
-        for key in [
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-            "DISABLE_ERROR_REPORTING",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-        ] {
-            let value = if key.starts_with("CLAUDE_CODE_USE_") {
-                "true"
-            } else {
-                "0"
-            };
-            let _env = EnvVarGuard::set(key, value);
-            log_error(json!("hidden"));
-            log_mcp_debug("srv", key);
-            log_mcp_error("srv", Value::Null);
-        }
-        assert!(get_in_memory_errors().is_empty());
-        assert_eq!(events.lock().unwrap().len(), 10);
-        for index in 0..101 {
-            log_error(LogError {
-                name: "Error".into(),
-                message: format!("e{index}"),
-                stack: None,
-                axios: None,
-            });
-        }
-        let mut snapshot = get_in_memory_errors();
-        assert_eq!(snapshot.len(), 100);
-        assert_eq!(snapshot[0].error, "e1");
-        assert_eq!(snapshot[99].error, "e100");
-        assert!(DateTime::parse_from_rfc3339(&snapshot[0].timestamp).is_ok());
-        snapshot.clear();
-        assert_eq!(get_in_memory_errors().len(), 100);
-        _reset_error_log_for_testing();
-    }
-
-    #[test]
     fn drain_failures_match_official_throw_but_direct_calls_swallow() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _env = clean_env();

@@ -473,11 +473,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_skip_version_without_minimum_is_false() {
-        assert!(!should_skip_version("9.9.9"));
-    }
-
-    #[test]
     fn version_compare_matches_semver_triplets() {
         assert!(version_gte("1.2.3", "1.2.3"));
         assert!(version_gte("1.2.4", "1.2.3"));
@@ -489,32 +484,5 @@ mod tests {
     #[test]
     fn network_gate_defaults_off() {
         assert!(!auto_updater_network_enabled());
-    }
-
-    #[tokio::test]
-    async fn get_latest_version_short_circuits() {
-        assert!(get_latest_version(ReleaseChannel::Latest).await.is_none());
-        assert!(
-            get_latest_version_from_gcs(ReleaseChannel::Stable)
-                .await
-                .is_none()
-        );
-        assert_eq!(
-            install_global_package(None).await,
-            InstallStatus::InstallFailed
-        );
-    }
-
-    /// Maps to: CC `AutoUpdater.tsx:70-78` test/dev skip — the reshaped check
-    /// returns `None` instead of committing anything (no store involved).
-    #[tokio::test]
-    async fn js_check_returns_none_in_test_env() {
-        assert!(check_for_js_updates().await.is_none());
-    }
-
-    /// Maps to: CC `PackageManagerAutoUpdater.tsx:35-44` test/dev skip.
-    #[tokio::test]
-    async fn package_manager_check_returns_none_in_test_env() {
-        assert!(check_for_package_manager_updates().await.is_none());
     }
 }

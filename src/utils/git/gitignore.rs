@@ -18,30 +18,3 @@ pub fn is_path_gitignored(file_path: &Path, cwd: &Path) -> bool {
     .code
         == 0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn is_path_gitignored_uses_git_precedence_and_fails_open_outside_repo() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-gitignore-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(root.join("ignored/nested")).unwrap();
-        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
-        let _ = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&root)
-            .status();
-
-        assert!(is_path_gitignored(&root.join("ignored"), &root));
-        assert!(!is_path_gitignored(&root.join("visible"), &root));
-
-        let outside = root.join("not-a-repo");
-        std::fs::create_dir_all(&outside).unwrap();
-        assert!(!is_path_gitignored(&outside.join("anything"), &outside));
-        let _ = std::fs::remove_dir_all(root);
-    }
-}

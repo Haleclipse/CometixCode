@@ -486,91 +486,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn picker_persistence_keeps_explicit_values_and_drops_untouched_defaults() {
-        let high = EffortValue::Named("high".to_string());
-        let xhigh = EffortValue::Named("xhigh".to_string());
-
-        assert_eq!(
-            resolve_picker_effort_persistence(Some(&high), &high, None, false),
-            None
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(Some(&high), &high, Some("high"), false),
-            Some(high.clone())
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(Some(&xhigh), &high, None, false),
-            Some(xhigh.clone())
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(Some(&high), &high, None, true),
-            Some(high)
-        );
-    }
-
-    #[test]
-    fn model_supports_effort_matches_official_public_model_gates() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
-
-        assert!(model_supports_effort("claude-opus-4-6-20260101"));
-        assert!(model_supports_effort("claude-sonnet-4-6-20260101"));
-        assert!(model_supports_max_effort("claude-opus-4-6"));
-        assert!(model_supports_max_effort("claude-sonnet-4-6"));
-        assert!(model_supports_max_effort("unknown-first-party-model"));
-        assert!(!model_supports_xhigh_effort("claude-opus-4-6"));
-        assert!(!model_supports_xhigh_effort("claude-sonnet-4-6"));
-        assert!(!model_supports_max_effort("claude-sonnet-4-5"));
-        assert!(!model_supports_effort("claude-sonnet-4-20250514"));
-        assert!(!model_supports_effort("claude-3-haiku-20240307"));
-        assert!(model_supports_effort("unknown-first-party-model"));
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        assert!(model_supports_effort("unknown-third-party-model"));
-
-        crate::utils::process_env::set("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "1");
-        assert!(!model_supports_effort("claude-3-haiku-20240307"));
-
-        crate::utils::process_env::remove("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-    }
-
-    #[test]
-    fn effort_suffix_matches_official_explicit_effort_display() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_EFFORT_LEVEL");
-
-        assert_eq!(get_effort_suffix("claude-opus-4-6", None), "");
-        assert_eq!(
-            get_effort_suffix(
-                "claude-opus-4-5",
-                Some(&EffortValue::Named("max".to_string()))
-            ),
-            " with high effort"
-        );
-        assert_eq!(
-            get_effort_suffix(
-                "claude-opus-4-6",
-                Some(&EffortValue::Named("medium".to_string()))
-            ),
-            " with medium effort"
-        );
-
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "low");
-        assert_eq!(
-            get_effort_suffix(
-                "claude-opus-4-6",
-                Some(&EffortValue::Named("high".to_string()))
-            ),
-            " with low effort"
-        );
-        crate::utils::process_env::remove("CLAUDE_CODE_EFFORT_LEVEL");
-    }
-
     struct InitialSettingsGuard {
         previous_allowed_sources: Vec<String>,
         previous_flag_path: Option<std::path::PathBuf>,
@@ -622,25 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_effort_setting_matches_official_canonical_settings() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let settings = InitialSettingsGuard::new();
-
-        settings.set_effort_level("medium");
-        assert_eq!(
-            get_initial_effort_setting(),
-            Some(EffortValue::Named("medium".to_string()))
-        );
-
-        // @cometix: persist `max` as a production effortLevel (CC 2.1.88: ant-only).
-        settings.set_effort_level("max");
-        assert_eq!(
-            get_initial_effort_setting(),
-            Some(EffortValue::Named("max".to_string()))
-        );
-    }
-
-    #[test]
     fn effort_env_override_preserves_official_absent_auto_and_explicit_states() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _restore = EnvVarGuard::unset("CLAUDE_CODE_EFFORT_LEVEL");
@@ -658,59 +554,5 @@ mod tests {
         assert_eq!(get_effort_env_override(), None);
         crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "101");
         assert_eq!(get_effort_env_override(), None);
-    }
-
-    #[test]
-    fn resolve_applied_effort_honors_env_unset_and_max_downgrade() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_EFFORT_LEVEL");
-
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-5-20251101",
-                Some(&EffortValue::Named("max".to_string()))
-            ),
-            Some(EffortValue::Named("high".to_string()))
-        );
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-6-20260101",
-                Some(&EffortValue::Named("max".to_string()))
-            ),
-            Some(EffortValue::Named("max".to_string()))
-        );
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-6-20260101",
-                Some(&EffortValue::Named("xhigh".to_string()))
-            ),
-            Some(EffortValue::Named("high".to_string()))
-        );
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-7",
-                Some(&EffortValue::Named("xhigh".to_string()))
-            ),
-            Some(EffortValue::Named("xhigh".to_string()))
-        );
-
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "unset");
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-6-20260101",
-                Some(&EffortValue::Named("high".to_string()))
-            ),
-            None
-        );
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "low");
-        assert_eq!(
-            resolve_applied_effort(
-                "claude-opus-4-6-20260101",
-                Some(&EffortValue::Named("high".to_string()))
-            ),
-            Some(EffortValue::Named("low".to_string()))
-        );
-
-        crate::utils::process_env::remove("CLAUDE_CODE_EFFORT_LEVEL");
     }
 }

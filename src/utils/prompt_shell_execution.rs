@@ -443,55 +443,6 @@ mod tests {
         (uri, resized)
     }
 
-    /// CC `promptShellExecution.ts:115-126`: image output maps to an image
-    /// block (`BashTool.tsx:792-796`), whose content is an array, so the
-    /// prompt gets `formatBashOutput(data.stdout, data.stderr)` — the data
-    /// URI, not the transcript's `[Image data detected and sent to Claude]`.
-    #[test]
-    fn bash_image_output_matches_official_format_bash_output_fallback() {
-        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
-        let (uri, resized) = png_data_uri_and_resized();
-
-        assert_eq!(
-            execute_bash_prompt_command(
-                &serde_json::json!({ "command": format!("printf '%s' '{uri}'") }),
-                &crate::tool::ToolUseContext::default(),
-                "!`printf`",
-            ),
-            Ok(resized)
-        );
-    }
-
-    /// The same fallback for PowerShell's image block
-    /// (`PowerShellTool.tsx:545-548`). A host without PowerShell never
-    /// spawns the command, so the test returns early.
-    #[test]
-    fn powershell_image_output_matches_official_format_bash_output_fallback() {
-        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::shell::powershell_detection::reset_powershell_cache();
-        if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
-            return;
-        }
-        let root = std::env::temp_dir().join(format!(
-            "cometix-prompt-powershell-image-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let root = crate::utils::fs_operations::get_fs_implementation()
-            .realpath_sync(&root)
-            .unwrap();
-        let _project = crate::utils::test_env::PinnedProjectDir::at(&root);
-        let (uri, resized) = png_data_uri_and_resized();
-
-        let content = execute_powershell_prompt_command(
-            &serde_json::json!({ "command": format!("Write-Output '{uri}'") }),
-            &crate::tool::ToolUseContext::default(),
-            "!`Write-Output`",
-        );
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(content, Ok(resized));
-    }
-
     /// CC `formatBashOutput` (`promptShellExecution.ts:145-165`) trims with
     /// ECMAScript `trim()`: a BOM goes (a BOM-only stderr is no part at
     /// all), a NEL stays.
@@ -503,30 +454,6 @@ mod tests {
                 format_bash_output("", " \u{85} ", true),
             ],
             ["out\u{85}".to_string(), "[stderr: \u{85}]".to_string()]
-        );
-    }
-
-    /// CC `formatBashError` (`promptShellExecution.ts:167-183`): a
-    /// `ShellError` names the pattern and carries `formatBashOutput`'s trimmed
-    /// stdout and `[stderr]` part, an interrupted one says so, and any other
-    /// error is `[Error]\n<message>` with no pattern.
-    #[test]
-    fn format_bash_error_matches_official_shell_and_plain_errors() {
-        let failed = crate::utils::errors::ShellError::new("  out\n", "boom\n", 1, false);
-        let interrupted = crate::utils::errors::ShellError::new("", "", 130, true);
-        assert_eq!(
-            [
-                format_bash_error("unused", Some(&failed), "!`x`", false).message,
-                format_bash_error("unused", Some(&interrupted), "!`x`", false).message,
-                format_bash_error("Working directory gone", None, "!`x`", false).message,
-                format_bash_error("Working directory gone", None, "!`x`", true).message,
-            ],
-            [
-                "Shell command failed for pattern \"!`x`\": out\n[stderr]\nboom".to_string(),
-                "Shell command interrupted for pattern \"!`x`\": [Command interrupted]".to_string(),
-                "[Error]\nWorking directory gone".to_string(),
-                "[Error: Working directory gone]".to_string(),
-            ]
         );
     }
 

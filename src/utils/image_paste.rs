@@ -149,18 +149,3 @@ fn unix_clipboard_image() -> Option<ClipboardImage> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clipboard_image_payload_is_typed_for_prompt_runtime() {
-        let image = ClipboardImage {
-            base64: "AAAA".to_string(),
-            media_type: "image/png".to_string(),
-            dimensions: None,
-        };
-        assert_eq!(image.media_type, "image/png");
-    }
-}

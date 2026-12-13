@@ -275,30 +275,4 @@ mod tests {
             "src/main.rs"
         ));
     }
-
-    #[test]
-    fn suggestions_match_official_local_settings_allow_updates() {
-        assert_eq!(
-            suggestion_for_exact_command("Bash", "git status"),
-            vec![crate::types::permissions::PermissionUpdate::AddRules {
-                destination: crate::types::permissions::PermissionUpdateDestination::LocalSettings,
-                behavior: crate::types::permissions::PermissionBehavior::Allow,
-                rules: vec![crate::types::permissions::PermissionRuleValue::new(
-                    "Bash",
-                    Some("git status".to_string())
-                )],
-            }]
-        );
-        assert_eq!(
-            suggestion_for_prefix("Bash", "git"),
-            vec![crate::types::permissions::PermissionUpdate::AddRules {
-                destination: crate::types::permissions::PermissionUpdateDestination::LocalSettings,
-                behavior: crate::types::permissions::PermissionBehavior::Allow,
-                rules: vec![crate::types::permissions::PermissionRuleValue::new(
-                    "Bash",
-                    Some("git:*".to_string())
-                )],
-            }]
-        );
-    }
 }

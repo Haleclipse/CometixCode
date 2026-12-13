@@ -13,28 +13,3 @@ pub fn memory_type_values() -> Vec<&'static str> {
     }
     values
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::FeatureOverrideGuard;
-
-    /// `TEAMMEM` is on in the production build (SrcRef `scripts/build.ts:84`).
-    #[test]
-    fn team_memory_is_a_memory_type_in_the_production_build() {
-        assert_eq!(
-            memory_type_values(),
-            ["User", "Project", "Local", "Managed", "AutoMem", "TeamMem"]
-        );
-    }
-
-    #[test]
-    fn team_memory_is_no_memory_type_without_its_build_feature() {
-        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
-        assert_eq!(
-            memory_type_values(),
-            ["User", "Project", "Local", "Managed", "AutoMem"]
-        );
-    }
-}

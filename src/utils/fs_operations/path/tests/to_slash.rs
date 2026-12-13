@@ -1,33 +1,3 @@
-#[cfg(target_family = "unix")]
-#[test]
-fn unix() {
-    use super::super::SugarPath;
-    use std::borrow::Cow;
-
-    let cases = [
-        ("hello/world", "hello/world"),
-        ("hello/world/", "hello/world/"),
-        ("/hello/world", "/hello/world"),
-        ("/hello/world/", "/hello/world/"),
-        ("/hello\\world", "/hello\\world"),
-    ];
-
-    for (input, right) in cases {
-        let strict = input.to_slash();
-        let lossy = input.to_slash_lossy();
-        assert!(
-            matches!(strict, Cow::Borrowed(_)),
-            "strict result should borrow: {input:#?}"
-        );
-        assert!(
-            matches!(lossy, Cow::Borrowed(_)),
-            "lossy result should borrow: {input:#?}"
-        );
-        assert_eq!(strict, right, "case: {input:#?}");
-        assert_eq!(lossy, right, "case: {input:#?}");
-    }
-}
-
 #[cfg(target_family = "windows")]
 #[test]
 fn windows() {

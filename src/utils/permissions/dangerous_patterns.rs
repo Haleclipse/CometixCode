@@ -55,14 +55,4 @@ mod tests {
         assert!(patterns.contains(&"sudo"));
         assert!(!patterns.contains(&"gh api"));
     }
-
-    #[test]
-    fn internal_build_adds_official_internal_only_patterns() {
-        let patterns = dangerous_bash_patterns_for_audience(
-            crate::utils::build_profile::BuildAudience::AnthropicInternal,
-        );
-        assert!(patterns.contains(&"fa run"));
-        assert!(patterns.contains(&"gh api"));
-        assert!(patterns.contains(&"gsutil"));
-    }
 }

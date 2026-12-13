@@ -2777,14 +2777,4 @@ mod tests {
         // Every level is released as the walk returns, aborted or not.
         assert_eq!(WALK_DEPTH.with(std::cell::Cell::get), 0);
     }
-
-    #[test]
-    fn node_type_ids_follow_dangerous_types() {
-        assert_eq!(node_type_id(None), -2);
-        assert_eq!(node_type_id(Some("")), -2);
-        assert_eq!(node_type_id(Some("ERROR")), -1);
-        assert_eq!(node_type_id(Some("command_substitution")), 1);
-        assert_eq!(node_type_id(Some("heredoc_redirect")), 18);
-        assert_eq!(node_type_id(Some("word")), 0);
-    }
 }

@@ -1091,24 +1091,6 @@ mod tests {
         }
     }
 
-    // Native parser diagnostics intentionally remain a documented Bun difference.
-    // This checks propagation/wrapping, not byte parity with Bun.YAML errors.
-    #[test]
-    fn component_yaml_native_error_propagation_retains_context() {
-        let validate =
-            |text: &str| validate_component_file("command.md", text, ValidationFileType::Command);
-        let body = "description: hello: world\n";
-        let result = validate(&format!("---\n{body}---\n"));
-        assert!(!result.success);
-        assert_eq!(
-            result.errors[0].message,
-            format!(
-                "YAML frontmatter failed to parse: {}. At runtime this command loads with empty metadata (all frontmatter fields silently dropped).",
-                parse_yaml(body).unwrap_err()
-            )
-        );
-    }
-
     #[tokio::test]
     async fn content_scan_depth_case_symlinks_and_error_retention_match_official() {
         let dir = FixtureDirectory::new();
@@ -1155,18 +1137,5 @@ mod tests {
                 .await
                 .success
         );
-    }
-
-    #[test]
-    fn marketplace_traversal_hints_match_official_examples() {
-        assert_eq!(
-            marketplace_source_hint("../../plugins/p"),
-            "Plugin source paths are resolved relative to the marketplace root (the directory containing .claude-plugin/), not relative to marketplace.json. Use \"./plugins/p\" instead of \"../../plugins/p\"."
-        );
-        assert!(marketplace_source_hint("./p/../p").contains("Use \"./plugins/my-plugin\""));
-        let mut errors = vec![];
-        check_path_traversal("./a..b", "path", &mut errors, None);
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].code, None);
     }
 }

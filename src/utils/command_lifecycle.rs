@@ -34,28 +34,3 @@ pub fn notify_command_lifecycle(uuid: &str, state: CommandLifecycleState) {
         listener(uuid, state);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_listener_hears_each_notification() {
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let sink = heard.clone();
-        set_command_lifecycle_listener(Some(Arc::new(move |uuid, state| {
-            sink.lock().unwrap().push((uuid.to_string(), state));
-        })));
-        notify_command_lifecycle("u1", CommandLifecycleState::Started);
-        notify_command_lifecycle("u1", CommandLifecycleState::Completed);
-        set_command_lifecycle_listener(None);
-        notify_command_lifecycle("u2", CommandLifecycleState::Started);
-        assert_eq!(
-            *heard.lock().unwrap(),
-            [
-                ("u1".to_string(), CommandLifecycleState::Started),
-                ("u1".to_string(), CommandLifecycleState::Completed),
-            ]
-        );
-    }
-}

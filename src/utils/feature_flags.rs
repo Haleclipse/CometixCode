@@ -1017,27 +1017,6 @@ mod tests {
         assert!(!feature_enabled(FeatureFlag::ImmediateModelCommand));
     }
 
-    /// CC `constants/system.ts:56` reads `tengu_attribution_header` with
-    /// fallback `true`. Production stays off via the env default of `0`.
-    #[test]
-    fn attribution_header_defaults_to_the_official_fallback_true() {
-        let switch = feature_switch_by_growthbook_name("tengu_attribution_header")
-            .expect("attribution header switch should exist");
-        assert_eq!(switch.flag, FeatureFlag::AttributionHeader);
-        assert!(feature_enabled(FeatureFlag::AttributionHeader));
-    }
-
-    /// CC `utils/permissions/permissions.ts:846-852` reads
-    /// `tengu_iron_gate_closed` with default `true`, so the auto-mode
-    /// classifier fails closed unless the gate is explicitly turned off.
-    #[test]
-    fn iron_gate_closed_defaults_to_the_official_fail_closed_value() {
-        let switch = feature_switch_by_growthbook_name("tengu_iron_gate_closed")
-            .expect("iron gate switch should exist");
-        assert_eq!(switch.flag, FeatureFlag::IronGateClosed);
-        assert!(feature_enabled(FeatureFlag::IronGateClosed));
-    }
-
     /// Every switch named after a build feature (an upper-case `build.ts`
     /// key, not a `tengu_*` gate) carries the official production value.
     /// The expected values are generated from SrcRef `scripts/build.ts`

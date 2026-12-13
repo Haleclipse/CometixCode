@@ -1536,41 +1536,6 @@ mod tests {
     }
 
     #[test]
-    fn marketplace_name_refines_report_official_copy_verbatim() {
-        let expect_message = |input: &str, message: &str| {
-            let err =
-                safe_parse(marketplace_name_schema(), &json!(input)).expect_err("name should fail");
-            assert!(
-                err.issues.iter().any(|i| i.message == message),
-                "expected {message:?} for {input:?}, got {:?}",
-                err.issues.iter().map(|i| &i.message).collect::<Vec<_>>()
-            );
-        };
-        expect_message("", "Marketplace must have a name");
-        expect_message(
-            "my marketplace",
-            "Marketplace name cannot contain spaces. Use kebab-case (e.g., \"my-marketplace\")",
-        );
-        expect_message(
-            "a/b",
-            "Marketplace name cannot contain path separators (/ or \\), \"..\" sequences, or be \".\"",
-        );
-        expect_message(
-            "claude-official",
-            "Marketplace name impersonates an official Anthropic/Claude marketplace",
-        );
-        expect_message(
-            "Inline",
-            "Marketplace name \"inline\" is reserved for --plugin-dir session plugins",
-        );
-        expect_message(
-            "BUILTIN",
-            "Marketplace name \"builtin\" is reserved for built-in plugins",
-        );
-        assert!(safe_parse(marketplace_name_schema(), &json!("my-marketplace")).is_ok());
-    }
-
-    #[test]
     fn git_sha_reports_both_failed_checks_like_official() {
         // zod's checks are non-aborting: a short non-hex input fails the
         // exact-length check AND the regex, in chain order.

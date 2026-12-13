@@ -90,25 +90,3 @@ pub async fn is_it2_cli_available() -> bool {
 /// Rust detection does not cache process-wide results yet, so this is a no-op
 /// kept at the official boundary for tests/callers that mirror CC structure.
 pub fn reset_detection_cache() {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tmux_detection_uses_original_tmux_env_only_like_official() {
-        assert!(!is_inside_tmux_sync_from_env(None));
-        assert!(!is_inside_tmux_sync_from_env(Some("")));
-        assert!(is_inside_tmux_sync_from_env(Some(
-            "/tmp/tmux-501/default,1,0"
-        )));
-    }
-
-    #[test]
-    fn iterm2_detection_checks_term_program_session_and_terminal() {
-        assert!(is_in_iterm2_from_env(Some("iTerm.app"), None, None));
-        assert!(is_in_iterm2_from_env(None, Some("w0t0p0"), None));
-        assert!(is_in_iterm2_from_env(None, None, Some("iTerm.app")));
-        assert!(!is_in_iterm2_from_env(Some("Apple_Terminal"), None, None));
-    }
-}

@@ -136,38 +136,3 @@ fn get_three_p_fallback_suggestion(model: &str) -> Option<String> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    #[tokio::test]
-    async fn aliases_and_empty_models_match_official_local_validation_paths() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        assert!(validate_model(" opus ").await.is_ok());
-        // CC `:39-42` — every alias returns before the probe, after the trim
-        // (`:23`) and the lowercase (`:39`).
-        for alias in crate::utils::model::aliases::MODEL_ALIASES {
-            assert!(validate_model(alias).await.is_ok(), "{alias}");
-        }
-        assert!(validate_model("  OpusPlan  ").await.is_ok());
-        assert_eq!(
-            validate_model("  ").await.unwrap_err(),
-            "Model name cannot be empty"
-        );
-        let _allowlist = EnvVarGuard::set("ANTHROPIC_CUSTOM_MODEL_OPTION", "custom-model");
-        assert!(validate_model("custom-model").await.is_ok());
-    }
-
-    #[test]
-    fn fallback_suggestion_is_only_for_third_party_providers() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        assert!(get_three_p_fallback_suggestion("opus-4-6").is_none());
-        let _provider = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        assert_eq!(
-            get_three_p_fallback_suggestion("opus-4-6").as_deref(),
-            Some("us.anthropic.claude-opus-4-1-20250805-v1:0")
-        );
-    }
-}

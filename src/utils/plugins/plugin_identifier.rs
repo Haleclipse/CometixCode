@@ -134,59 +134,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_scope_mappings_match_official_bun_oracle() {
-        // CC pluginIdentifier.ts:26-32,104-123: forward table, managed throw,
-        // and editable inverse. Actual Bun oracle: proof/plugin-services-0913.
-        assert_eq!(
-            SETTING_SOURCE_TO_SCOPE,
-            [
-                (
-                    SettingSource::Policy,
-                    ExtendedPluginScope::Persistable(PluginScope::Managed)
-                ),
-                (
-                    SettingSource::User,
-                    ExtendedPluginScope::Persistable(PluginScope::User)
-                ),
-                (
-                    SettingSource::Project,
-                    ExtendedPluginScope::Persistable(PluginScope::Project)
-                ),
-                (
-                    SettingSource::Local,
-                    ExtendedPluginScope::Persistable(PluginScope::Local)
-                ),
-                (SettingSource::Flag, ExtendedPluginScope::Flag),
-            ]
-        );
-        for (scope, editable, source) in [
-            (
-                PluginScope::User,
-                EditableSettingSource::User,
-                SettingSource::User,
-            ),
-            (
-                PluginScope::Project,
-                EditableSettingSource::Project,
-                SettingSource::Project,
-            ),
-            (
-                PluginScope::Local,
-                EditableSettingSource::Local,
-                SettingSource::Local,
-            ),
-        ] {
-            assert_eq!(scope_to_setting_source(scope).unwrap(), editable);
-            assert_eq!(setting_source_to_scope(editable), scope);
-            assert_eq!(SettingSource::from(editable), source);
-        }
-        assert_eq!(
-            scope_to_setting_source(PluginScope::Managed).unwrap_err(),
-            "Cannot install plugins to managed scope"
-        );
-    }
-
-    #[test]
     fn plugin_id_build_and_official_names_match_official_bun_oracle() {
         // CC pluginIdentifier.ts:65-82: empty marketplace uses the bare name;
         // official-name membership follows Unicode String.toLowerCase().

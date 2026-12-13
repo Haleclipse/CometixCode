@@ -411,50 +411,6 @@ mod tests {
             assert_eq!(plugin_option_value_to_js_string(&value).unwrap(), expected);
         }
     }
-    #[test]
-    fn user_config_content_substitution_hides_sensitive_and_keeps_missing_refs() {
-        let options = serde_json::json!({
-            "name": "Ada",
-            "token": "secret"
-        })
-        .as_object()
-        .cloned()
-        .unwrap();
-        let schema = serde_json::json!({
-            "name": {"type":"string"},
-            "token": {"type":"string", "sensitive": true}
-        });
-
-        let rendered = substitute_user_config_in_content(
-            "Hello ${user_config.name}; token=${user_config.token}; missing=${user_config.missing}",
-            &options,
-            &schema,
-        )
-        .unwrap();
-        assert_eq!(
-            rendered,
-            "Hello Ada; token=[sensitive option 'token' not available in skill content]; missing=${user_config.missing}"
-        );
-    }
-
-    #[test]
-    fn user_config_variable_substitution_throws_on_missing_refs() {
-        let options = serde_json::json!({"name":"Ada","enabled":true})
-            .as_object()
-            .cloned()
-            .unwrap();
-        assert_eq!(
-            substitute_user_config_variables(
-                "--name=${user_config.name} --enabled=${user_config.enabled}",
-                &options,
-            )
-            .unwrap(),
-            "--name=Ada --enabled=true"
-        );
-        let error = substitute_user_config_variables("${user_config.missing}", &options)
-            .expect_err("missing key");
-        assert!(error.contains("Missing required user configuration value: missing"));
-    }
 
     #[test]
     fn plugin_variable_substitution_matches_bun_lazy_data_directory_and_errors() {

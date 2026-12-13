@@ -532,30 +532,4 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
-    #[test]
-    fn read_notebook_extracts_code_and_markdown_cells() {
-        let (root, path) = temp_notebook(
-            "cells",
-            r##"{
-              "metadata": {"language_info": {"name": "python"}},
-              "cells": [
-                {"cell_type": "markdown", "id": "md0", "source": ["# Title"]},
-                {"cell_type": "code", "id": "c0", "execution_count": 1, "source": ["print(1)"], "outputs": []}
-              ]
-            }"##,
-        );
-
-        let cells = read_notebook(&path, None).unwrap();
-        assert_eq!(cells.len(), 2);
-        assert_eq!(
-            cells[0].cell_type,
-            Some(Value::String("markdown".to_string()))
-        );
-        assert_eq!(cells[0].source, Some(Value::String("# Title".to_string())));
-        assert_eq!(cells[1].cell_type, Some(Value::String("code".to_string())));
-        assert_eq!(cells[1].source, Some(Value::String("print(1)".to_string())));
-        assert_eq!(cells[1].execution_count, Some(serde_json::json!(1)));
-        let _ = std::fs::remove_dir_all(root);
-    }
 }

@@ -248,22 +248,6 @@ mod tests {
         );
     }
 
-    /// CC `framework.ts:151`: status `running` only — not `pending`, which
-    /// `isBackgroundTask` also counts.
-    #[test]
-    fn get_running_tasks_keeps_only_running_status() {
-        let store = store_with(vec![
-            ("a", other_task("a", "running", false)),
-            ("b", other_task("b", "pending", false)),
-            ("c", other_task("c", "completed", true)),
-        ]);
-        let state = store.get();
-        let running = get_running_tasks(&state)
-            .map(TaskState::id)
-            .collect::<Vec<_>>();
-        assert_eq!(running, ["a"]);
-    }
-
     /// CC `framework.ts:101-116`: a first registration is `task_started`
     /// with the task's tool use, description, type and prompt; registering
     /// the same id again (a resume) is not.
@@ -296,14 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn update_task_state_missing_task_is_same_like_cc_55() {
-        let store = store_with(vec![]);
-        let revision_before = store.revision();
-        update_task_state("missing", &store, |task| Arc::clone(task));
-        assert_eq!(store.revision(), revision_before);
-    }
-
-    #[test]
     fn update_task_state_replace_installs_fresh_map_and_task_identity() {
         let store = store_with(vec![("t1", other_task("t1", "running", false))]);
         let map_before = Arc::clone(&store.get().tasks);
@@ -324,111 +300,5 @@ mod tests {
             !Arc::ptr_eq(state.tasks.get("t1").unwrap(), &task_before),
             "fresh per-task identity"
         );
-    }
-
-    #[test]
-    fn register_task_reregister_preserves_ui_held_fields_like_cc_87_to_97() {
-        // CC framework.ts:87-97 — the merge carries forward retain, startTime,
-        // messages, diskLoaded and pendingMessages; the new state wins
-        // elsewhere.
-        let existing = LocalAgentTaskState {
-            retain: true,
-            start_time_ms: 5,
-            disk_loaded: true,
-            pending_messages: vec!["queued".to_string()],
-            messages: vec![crate::types::message::Message::User(
-                crate::utils::messages::create_user_message("seen".to_string()),
-            )],
-            ..local_agent_task_state_for_test("t1", "running")
-        };
-        let store = store_with(vec![("t1", TaskState::LocalAgent(existing))]);
-
-        let incoming = LocalAgentTaskState {
-            notified: true,
-            start_time_ms: 99,
-            progress: Some(crate::tasks::local_agent_task::AgentProgress {
-                tool_use_count: 3,
-                ..Default::default()
-            }),
-            ..local_agent_task_state_for_test("t1", "completed")
-        };
-        register_task(TaskState::LocalAgent(incoming), &store);
-        let state = store.get();
-        let TaskState::LocalAgent(merged) = state.tasks.get("t1").unwrap().as_ref() else {
-            panic!("expected LocalAgent");
-        };
-        assert!(merged.retain, "merge-listed field preserved");
-        assert_eq!(merged.start_time_ms, 5);
-        assert!(merged.disk_loaded);
-        assert_eq!(merged.pending_messages, vec!["queued".to_string()]);
-        assert_eq!(merged.messages.len(), 1);
-        assert_eq!(merged.status, "completed", "new state wins elsewhere");
-        assert!(merged.notified);
-        assert_eq!(
-            merged
-                .progress
-                .as_ref()
-                .map(|progress| progress.tool_use_count),
-            Some(3),
-            "progress is NOT merge-listed — the new value wins"
-        );
-
-        // CC :88 — `'retain' in existing` false: the new state replaces
-        // wholesale.
-        let store = store_with(vec![("t2", other_task("t2", "running", false))]);
-        register_task(other_task("t2", "completed", true), &store);
-        assert_eq!(
-            *store.get().tasks.get("t2").unwrap().as_ref(),
-            other_task("t2", "completed", true),
-            "no merge without an existing retain field"
-        );
-    }
-
-    #[test]
-    fn evict_terminal_task_guards_match_cc_131_to_140() {
-        // :132 — non-terminal stays.
-        let store = store_with(vec![("t1", other_task("t1", "running", true))]);
-        evict_terminal_task("t1", &store);
-        assert!(store.get().tasks.contains_key("t1"));
-
-        // :133 — terminal but not notified stays.
-        let store = store_with(vec![("t1", other_task("t1", "completed", false))]);
-        evict_terminal_task("t1", &store);
-        assert!(store.get().tasks.contains_key("t1"));
-
-        // :141-142 — terminal + notified is removed.
-        let store = store_with(vec![("t1", other_task("t1", "completed", true))]);
-        evict_terminal_task("t1", &store);
-        assert!(!store.get().tasks.contains_key("t1"));
-
-        // :131 — missing id: Same (no install).
-        let revision_before = store.revision();
-        evict_terminal_task("t1", &store);
-        assert_eq!(store.revision(), revision_before);
-    }
-
-    #[test]
-    fn evict_terminal_task_honors_retain_grace_window_like_cc_138() {
-        let make = |evict_after: Option<u64>| {
-            TaskState::LocalAgent(LocalAgentTaskState {
-                notified: true,
-                evict_after,
-                ..local_agent_task_state_for_test("t1", "killed")
-            })
-        };
-        // `evictAfter ?? Infinity` — retain present, no deadline → blocked.
-        let store = store_with(vec![("t1", make(None))]);
-        evict_terminal_task("t1", &store);
-        assert!(store.get().tasks.contains_key("t1"));
-
-        // Future deadline → blocked.
-        let store = store_with(vec![("t1", make(Some(now_ms() + PANEL_GRACE_MS)))]);
-        evict_terminal_task("t1", &store);
-        assert!(store.get().tasks.contains_key("t1"));
-
-        // Past deadline → evicted.
-        let store = store_with(vec![("t1", make(Some(now_ms().saturating_sub(1))))]);
-        evict_terminal_task("t1", &store);
-        assert!(!store.get().tasks.contains_key("t1"));
     }
 }

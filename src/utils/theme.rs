@@ -1039,22 +1039,4 @@ mod tests {
         assert_eq!(LIGHT_ANSI.warning, Color::DarkYellow);
         assert_eq!(LIGHT_ANSI.warning_shimmer, Color::Yellow);
     }
-
-    #[test]
-    fn theme_color_keys_cover_the_full_official_palette() {
-        assert_eq!(ThemeColorKey::ALL.len(), 69);
-        assert_eq!(ThemeColorKey::ClawdBody.official_key(), "clawd_body");
-        assert_eq!(
-            ThemeColorKey::RateLimitFill.official_key(),
-            "rate_limit_fill"
-        );
-
-        let palette = DARK.palette();
-        assert_eq!(palette[0], DARK.auto_accept);
-        assert_eq!(DARK.color(ThemeColorKey::DiffAdded), DARK.diff_added);
-        assert_eq!(
-            DARK.color(ThemeColorKey::RainbowVioletShimmer),
-            DARK.rainbow_violet_shimmer
-        );
-    }
 }

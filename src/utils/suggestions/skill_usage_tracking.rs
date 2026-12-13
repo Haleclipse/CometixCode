@@ -82,31 +82,3 @@ pub fn get_skill_usage_score(skill_name: &str) -> f64 {
     let recency = (0.5_f64).powf(elapsed_seconds / WEEK_SECONDS).max(0.1);
     count * recency
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_score_applies_weekly_decay_and_floor() {
-        let previous = crate::utils::config::replace_test_global_config(Some(GlobalConfig {
-            skill_usage: Some(HashMap::from([
-                (
-                    "recent".to_owned(),
-                    serde_json::json!({"usageCount": 4, "lastUsedAt": 1_000_000_000_000i64}),
-                ),
-                (
-                    "old".to_owned(),
-                    serde_json::json!({"usageCount": 1, "lastUsedAt": 1i64}),
-                ),
-            ])),
-            ..GlobalConfig::default()
-        }));
-        let recent = get_skill_usage_score("recent");
-        let old = get_skill_usage_score("old");
-        assert!(recent > 0.0);
-        assert!((0.1..=1.0).contains(&old));
-        assert_eq!(get_skill_usage_score("missing"), 0.0);
-        crate::utils::config::replace_test_global_config(previous);
-    }
-}

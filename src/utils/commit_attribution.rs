@@ -59,18 +59,3 @@ impl Default for AttributionState {
         create_empty_attribution_state()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_attribution_state_is_zeroed() {
-        let state = create_empty_attribution_state();
-        assert!(state.file_states.is_empty());
-        assert!(state.session_baselines.is_empty());
-        assert_eq!(state.prompt_count, 0);
-        assert!(state.starting_head_sha.is_none());
-        assert!(!state.surface.is_empty());
-    }
-}

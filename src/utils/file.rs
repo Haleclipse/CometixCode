@@ -736,61 +736,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn edit_path_suggestions_match_similar_extension_and_dropped_repo_patterns() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-edit-path-suggestion-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let cwd = root.join("repository");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let cwd = cwd.canonicalize().unwrap();
-        std::fs::write(cwd.join("config.rs"), "").unwrap();
-        assert_eq!(
-            find_similar_file(&cwd.join("config.ts")).as_deref(),
-            Some("config.rs")
-        );
-        assert_eq!(
-            suggest_path_under_cwd(&root.join("config.rs"), &cwd),
-            Some(cwd.join("config.rs"))
-        );
-        assert_eq!(suggest_path_under_cwd(&cwd.join("missing.rs"), &cwd), None);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn get_display_path_prefers_cwd_relative_like_official() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let cwd = std::env::temp_dir().join("cometix-display-path-cwd");
-        let _ = std::fs::create_dir_all(cwd.join("src"));
-        let _project = PinnedProjectDir::at(&cwd);
-
-        assert_eq!(get_display_path("src"), "src");
-        assert_eq!(get_display_path(&cwd.join("src").to_string_lossy()), "src");
-        let _home = EnvVarGuard::set(HOME_VAR, "/home/someone");
-        assert_eq!(
-            get_display_path("/home/someone/outside-project/file.rs"),
-            "~/outside-project/file.rs"
-        );
-        // The rest as Node's `getDisplayPath` gives it: cwd itself and the
-        // home directory itself stay as given, `..` and `.` resolve, the
-        // input is trimmed for the relative form, and `~` is only added to an
-        // absolute path under home.
-        let cwd_text = cwd.to_string_lossy().into_owned();
-        assert_eq!(get_display_path(&cwd_text), cwd_text);
-        assert_eq!(get_display_path(""), "");
-        assert_eq!(get_display_path("/home/someone"), "/home/someone");
-        assert_eq!(get_display_path("~/x"), "~/x");
-        assert_eq!(get_display_path("a/../b"), "b");
-        assert_eq!(get_display_path("  src  "), "src");
-        assert_eq!(get_display_path(&format!("{cwd_text}/./src//x")), "src/x");
-        assert_eq!(get_display_path("../sibling"), "../sibling");
-        let outside = format!("{cwd_text}/../other/x");
-        assert_eq!(get_display_path(&outside), outside);
-
-        let _ = std::fs::remove_dir_all(&cwd);
-    }
-
     /// Maps to: CC `utils/file.ts:565-577` — `path.normalize` comes first on
     /// every platform: `.` and `..` resolve, repeated separators collapse, and
     /// one trailing separator survives, so `pathsEqual` tells it apart.

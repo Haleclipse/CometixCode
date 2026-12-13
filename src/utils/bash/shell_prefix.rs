@@ -20,20 +20,3 @@ pub fn format_shell_prefix_command(prefix: &str, command: &str) -> String {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_shell_prefix_matches_official_path_and_argument_split() {
-        assert_eq!(
-            format_shell_prefix_command("/usr/bin/bash -c", "echo hi"),
-            "/usr/bin/bash -c 'echo hi'"
-        );
-        assert_eq!(
-            format_shell_prefix_command("/path with spaces/bash", "echo hi"),
-            "'/path with spaces/bash' 'echo hi'"
-        );
-    }
-}

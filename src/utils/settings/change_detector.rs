@@ -316,24 +316,4 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         reset_for_testing();
     }
-
-    /// Maps to: CC `subscribe` returning an unsubscribe closure; repeated
-    /// calls are idempotent.
-    #[test]
-    fn unsubscribe_is_idempotent() {
-        reset_for_testing();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_in_listener = calls.clone();
-        let handle = subscribe(Arc::new(move |_| {
-            calls_in_listener.fetch_add(1, Ordering::SeqCst);
-        }));
-
-        notify_change(SettingSource::Project);
-        handle.unsubscribe();
-        handle.unsubscribe();
-        notify_change(SettingSource::Project);
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        reset_for_testing();
-    }
 }

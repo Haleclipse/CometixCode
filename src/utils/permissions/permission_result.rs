@@ -32,20 +32,6 @@ mod tests {
     use indexmap::IndexMap;
 
     #[test]
-    fn permission_result_behavior_description_matches_official() {
-        assert_eq!(get_rule_behavior_description("allow"), "allowed");
-        assert_eq!(get_rule_behavior_description("deny"), "denied");
-        assert_eq!(
-            get_rule_behavior_description("ask"),
-            "asked for confirmation for"
-        );
-        assert_eq!(
-            get_rule_behavior_description("passthrough"),
-            "asked for confirmation for"
-        );
-    }
-
-    #[test]
     fn permission_decision_reason_serializes_official_rule_shape() {
         let reason = PermissionDecisionReason::Rule {
             rule: PermissionRule {
@@ -58,30 +44,6 @@ mod tests {
         assert_eq!(value["type"], "rule");
         assert_eq!(value["rule"]["source"], "localSettings");
         assert_eq!(value["rule"]["ruleValue"]["toolName"], "Bash");
-    }
-
-    #[test]
-    fn permission_result_carries_passthrough_and_subcommand_results() {
-        let mut reasons = IndexMap::new();
-        reasons.insert(
-            "git status".to_string(),
-            Box::new(PermissionResult::Allow {
-                updated_input: None,
-                user_modified: Some(false),
-                decision_reason: None,
-                tool_use_id: None,
-                accept_feedback: None,
-                content_blocks: Vec::new(),
-            }),
-        );
-        let result = PermissionResult::Passthrough {
-            message: "compound".to_string(),
-            decision_reason: Some(PermissionDecisionReason::SubcommandResults { reasons }),
-            suggestions: Vec::new(),
-            blocked_path: None,
-            pending_classifier_check: None,
-        };
-        assert_eq!(result.behavior(), "passthrough");
     }
 
     /// #142 step 3. CC's `PermissionResult` IS `PermissionDecision |

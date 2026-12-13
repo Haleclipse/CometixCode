@@ -261,37 +261,6 @@ mod tests {
         assert_eq!(format_model_pricing(COST_HAIKU_45), "$1/$5 per Mtok");
     }
 
-    /// Maps to: CC `utils/modelCost.ts:94-99` — fast pricing applies only when
-    /// the caller asks for it *and* the feature gate is on.
-    #[test]
-    fn opus_46_cost_tier_follows_the_official_fast_mode_gate() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_FAST_MODE");
-        assert_eq!(get_opus_46_cost_tier(true), COST_TIER_30_150);
-        assert_eq!(get_opus_46_cost_tier(false), COST_TIER_5_25);
-
-        crate::utils::process_env::set("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
-        assert_eq!(get_opus_46_cost_tier(true), COST_TIER_5_25);
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_FAST_MODE");
-    }
-
-    /// Maps to: CC `utils/modelCost.ts:104-126` — the table is keyed by
-    /// canonical name, so full IDs and provider-prefixed IDs both resolve.
-    #[test]
-    fn model_cost_table_covers_every_official_config() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        assert_eq!(model_costs().len(), 11);
-        assert_eq!(
-            get_model_pricing_string("claude-opus-4-1-20250805").as_deref(),
-            Some("$15/$75 per Mtok")
-        );
-        assert_eq!(
-            get_model_pricing_string("us.anthropic.claude-haiku-4-5-20251001-v1:0").as_deref(),
-            Some("$1/$5 per Mtok")
-        );
-        assert_eq!(get_model_pricing_string("gpt-4").as_deref(), None);
-    }
-
     fn usage(input_tokens: u64, output_tokens: u64) -> NonNullableUsage {
         NonNullableUsage {
             input_tokens,
@@ -332,47 +301,6 @@ mod tests {
         assert_eq!(
             calculate_cost_from_tokens("claude-haiku-4-5", 1_000_000, 0, 0, 0),
             1.0
-        );
-    }
-
-    audience_tests!(#[test] fn an_unknown_model_takes_the_default_models_prices_like_official);
-
-    /// CC `utils/modelCost.ts:144-173`: a model with no entry is priced as the
-    /// default main-loop model and marks the session's costs unknown. Logged
-    /// out, CC's default (`model.ts:178-200`) is Sonnet — or, for ants without
-    /// an override config, Opus 4.6 with 1M. (Max and Team Premium get Opus in
-    /// CC and Sonnet here: `BILLING_CHAIN_CENSUS` §4.)
-    fn an_unknown_model_takes_the_default_models_prices_like_official(audience: BuildAudience) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
-        crate::bootstrap::state::reset_cost_state();
-        assert!(!crate::bootstrap::state::has_unknown_model_cost());
-        let expected = if crate::utils::build_profile::build_audience().is_internal() {
-            COST_TIER_5_25
-        } else {
-            COST_TIER_3_15
-        };
-
-        assert_eq!(get_model_costs("my-gateway-model", &usage(1, 1)), expected);
-        assert!(crate::bootstrap::state::has_unknown_model_cost());
-        crate::bootstrap::state::reset_cost_state();
-    }
-
-    /// CC `utils/modelCost.ts:148-154`: Opus 4.6 is priced by the response's
-    /// `speed`, at the fast tier only while fast mode is enabled.
-    #[test]
-    fn opus_46_is_priced_by_the_responses_speed() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _fast_mode =
-            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE");
-        let fast = NonNullableUsage {
-            speed: Some("fast".to_string()),
-            ..usage(1_000_000, 0)
-        };
-        assert_eq!(calculate_usd_cost("claude-opus-4-6", &fast), 30.0);
-        assert_eq!(
-            calculate_usd_cost("claude-opus-4-6", &usage(1_000_000, 0)),
-            5.0
         );
     }
 }

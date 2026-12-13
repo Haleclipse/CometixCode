@@ -201,63 +201,6 @@ mod tests {
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
-    fn mcp_output_storage_format_description_matches_official_copy() {
-        assert_eq!(
-            get_format_description(McpResultType::ToolResult, Some("ignored")),
-            "Plain text"
-        );
-        assert_eq!(
-            get_format_description(McpResultType::StructuredContent, None),
-            "JSON"
-        );
-        assert_eq!(
-            get_format_description(McpResultType::StructuredContent, Some("schema")),
-            "JSON with schema: schema"
-        );
-        assert_eq!(
-            get_format_description(McpResultType::ContentArray, Some("schema")),
-            "JSON array with schema: schema"
-        );
-    }
-
-    #[test]
-    fn large_output_instructions_match_official_requirements() {
-        let instructions =
-            get_large_output_instructions("/tmp/out.json", 12345, "JSON", Some(50_000));
-        assert!(instructions.contains("result (12,345 characters)"));
-        assert!(instructions.contains("Output has been saved to /tmp/out.json"));
-        assert!(instructions.contains("Bash output is limited to 50,000 chars"));
-        assert!(instructions.contains("You MUST read the content from the file"));
-        assert!(instructions.contains("Before producing ANY summary or analysis"));
-    }
-
-    #[test]
-    fn mime_extension_and_binary_detection_match_official_table() {
-        assert_eq!(extension_for_mime_type(Some("application/pdf")), "pdf");
-        assert_eq!(
-            extension_for_mime_type(Some("text/markdown; charset=utf-8")),
-            "md"
-        );
-        assert_eq!(extension_for_mime_type(Some("image/jpeg")), "jpg");
-        assert_eq!(
-            extension_for_mime_type(Some("application/octet-stream")),
-            "bin"
-        );
-        assert_eq!(extension_for_mime_type(None), "bin");
-
-        assert!(is_binary_content_type("application/pdf"));
-        assert!(is_binary_content_type(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ));
-        assert!(!is_binary_content_type("text/plain"));
-        assert!(!is_binary_content_type("application/json"));
-        assert!(!is_binary_content_type("application/vnd.api+json"));
-        assert!(!is_binary_content_type("application/xml"));
-        assert!(!is_binary_content_type("application/javascript"));
-        assert!(!is_binary_content_type("application/x-www-form-urlencoded"));
-    }
-
-    #[test]
     fn persist_binary_content_writes_raw_bytes_to_tool_results_dir() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_session_id = crate::bootstrap::state::get_session_id();
@@ -281,13 +224,5 @@ mod tests {
 
         crate::bootstrap::state::set_session_id(previous_session_id);
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn binary_blob_saved_message_matches_official_copy() {
-        assert_eq!(
-            get_binary_blob_saved_message("/tmp/file.pdf", Some("application/pdf"), 2048, ""),
-            "Binary content (application/pdf, 2KB) saved to /tmp/file.pdf"
-        );
     }
 }

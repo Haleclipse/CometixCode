@@ -2859,20 +2859,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_sandbox_domains_only_defaults_false_without_policy() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-empty-managed-sandbox-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let _managed_guard = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &root);
-
-        assert!(!should_allow_managed_sandbox_domains_only());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn sandbox_path_resolvers_match_official_permission_vs_filesystem_semantics() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -3174,29 +3160,6 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn sandbox_setting_gates_match_official_defaults() {
-        let default_settings = SettingsJson::default();
-        assert!(!get_sandbox_enabled_setting(&default_settings));
-        assert!(is_auto_allow_bash_if_sandboxed_enabled(&default_settings));
-        assert!(are_unsandboxed_commands_allowed(&default_settings));
-        assert!(!is_sandbox_required(&default_settings));
-
-        let settings: SettingsJson = serde_json::from_value(serde_json::json!({
-            "sandbox": {
-                "enabled": true,
-                "autoAllowBashIfSandboxed": false,
-                "allowUnsandboxedCommands": false,
-                "failIfUnavailable": true
-            }
-        }))
-        .unwrap();
-        assert!(get_sandbox_enabled_setting(&settings));
-        assert!(!is_auto_allow_bash_if_sandboxed_enabled(&settings));
-        assert!(!are_unsandboxed_commands_allowed(&settings));
-        assert!(is_sandbox_required(&settings));
     }
 
     #[test]

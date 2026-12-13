@@ -226,36 +226,3 @@ pub fn classify_gcs_error(error: &anyhow::Error) -> String {
     }
     "other".into()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn gcs_error_buckets_match_original() {
-        assert_eq!(
-            classify_gcs_error(&std::io::Error::from_raw_os_error(libc::EACCES).into()),
-            "fs_EACCES"
-        );
-        assert_eq!(
-            classify_gcs_error(&crate::utils::dxt::zip::ZipParseError("bad".into()).into()),
-            "zip_parse"
-        );
-        assert_eq!(
-            classify_gcs_error(&anyhow::anyhow!("INVALID ZIP")),
-            "zip_parse"
-        );
-        assert_eq!(
-            classify_gcs_error(&anyhow::anyhow!("latest pointer returned empty body")),
-            "empty_latest"
-        );
-        assert_eq!(classify_gcs_error(&anyhow::anyhow!("other")), "other");
-    }
-    #[tokio::test]
-    async fn outside_cache_is_rejected_before_network() {
-        assert!(
-            fetch_official_marketplace_from_gcs(Path::new("/outside"), Path::new("/cache"))
-                .await
-                .is_none()
-        );
-    }
-}

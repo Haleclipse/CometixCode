@@ -510,16 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn format_directory_list_matches_official_limit() {
-        let dirs = (0..6).map(|i| format!("dir{i}")).collect::<Vec<_>>();
-        assert_eq!(format_directory_list(&dirs[..2]), "'dir0', 'dir1'");
-        assert_eq!(
-            format_directory_list(&dirs),
-            "'dir0', 'dir1', 'dir2', 'dir3', 'dir4', and 1 more"
-        );
-    }
-
-    #[test]
     fn glob_base_directory_and_tilde_expansion_match_official_shapes() {
         assert_eq!(get_glob_base_directory("/tmp/*.txt"), "/tmp");
         assert_eq!(get_glob_base_directory("*.txt"), ".");

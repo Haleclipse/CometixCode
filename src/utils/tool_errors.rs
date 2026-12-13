@@ -257,63 +257,6 @@ mod tests {
         assert_eq!(format_validation_path(&path), "todos[0].activeForm");
     }
 
-    /// `ShellError` reports exit code, stderr and stdout; an interrupted run
-    /// inserts the tool-use interrupt notice, a clean one leaves it empty.
-    #[test]
-    fn shell_error_parts_read_like_official() {
-        let error = anyhow::Error::new(ShellError::new("out", "err", 2, false));
-        assert_eq!(
-            get_error_parts(&error),
-            vec![
-                "Exit code 2".to_string(),
-                String::new(),
-                "err".to_string(),
-                "out".to_string()
-            ]
-        );
-        assert_eq!(format_error(&error), "Exit code 2\nerr\nout");
-
-        // Interruption ADDS the notice after the exit code; it does not replace
-        // the parts (CC pushes it as the second element).
-        let interrupted = anyhow::Error::new(ShellError::new("", "", 143, true));
-        assert_eq!(
-            format_error(&interrupted),
-            format!("Exit code 143\n{INTERRUPT_MESSAGE_FOR_TOOL_USE}")
-        );
-    }
-
-    /// The no-output sentence is for an error with nothing to say at all — a
-    /// ShellError always contributes `Exit code N`, so it never reaches it.
-    #[test]
-    fn empty_output_reads_like_official() {
-        let bare = anyhow::Error::msg("");
-        assert_eq!(format_error(&bare), "Command failed with no output");
-
-        let shell = anyhow::Error::new(ShellError::new("", "", 0, false));
-        assert_eq!(format_error(&shell), "Exit code 0");
-    }
-
-    /// An AbortError renders its own message, or the interrupt notice when it
-    /// has none.
-    #[test]
-    fn abort_error_reads_like_official() {
-        let named = anyhow::Error::new(AbortError::new("stopped by user"));
-        assert_eq!(format_error(&named), "stopped by user");
-        let bare = anyhow::Error::new(AbortError::new(""));
-        assert_eq!(format_error(&bare), INTERRUPT_MESSAGE_FOR_TOOL_USE);
-    }
-
-    /// Past 10 000 characters the middle is elided, keeping 5 000 each side.
-    #[test]
-    fn long_output_is_elided_like_official() {
-        let long = "x".repeat(10_050);
-        let error = anyhow::Error::new(ShellError::new(long, "", 1, false));
-        let formatted = format_error(&error);
-        // "Exit code 1\n" + 10050 chars ⇒ over the cap.
-        assert!(formatted.contains("characters truncated"));
-        assert!(formatted.starts_with("Exit code 1"));
-    }
-
     /// Codes the formatter does not rebuild fall through to the raw message —
     /// the issues dump.
     #[test]

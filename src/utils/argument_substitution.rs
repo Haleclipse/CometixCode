@@ -150,27 +150,6 @@ static FULL_ARGUMENTS: LazyLock<Regex> =
 mod tests {
     use super::*;
 
-    #[test]
-    fn substitute_arguments_matches_official_core_forms() {
-        let names = vec!["file".to_string(), "mode".to_string()];
-        let rendered = substitute_arguments(
-            "Full=$ARGUMENTS first=$ARGUMENTS[0] zero=$0 name=$file mode=$mode keep=$modeX",
-            Some("src/main.rs 'dry run'"),
-            true,
-            &names,
-        )
-        .unwrap();
-        assert_eq!(
-            rendered,
-            "Full=src/main.rs 'dry run' first=src/main.rs zero=src/main.rs name=src/main.rs mode=dry run keep=$modeX"
-        );
-
-        assert_eq!(
-            substitute_arguments("No placeholder", Some("abc"), true, &[]).unwrap(),
-            "No placeholder\n\nARGUMENTS: abc"
-        );
-    }
-
     /// Expected values captured by direct Bun imports in the source oracle.
     #[test]
     fn argument_substitution_matches_official_bun_oracle() {

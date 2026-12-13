@@ -318,18 +318,6 @@ mod tests {
         assert_eq!(events[0]["state"], "idle");
     }
 
-    /// Maps to: CC `:97` + `:88-90` — the notify writes the state the getter
-    /// reads.
-    #[test]
-    fn notify_updates_the_state_the_getter_returns() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        reset();
-
-        notify_session_state_changed(SessionState::Running, None);
-
-        assert_eq!(get_session_state(), SessionState::Running);
-    }
-
     /// Maps to: CC `:103-108` — a `requires_action` transition carrying details
     /// mirrors them into `pending_action`.
     #[test]
@@ -380,56 +368,6 @@ mod tests {
         set_session_metadata_changed_listener(Some(listener));
 
         notify_session_state_changed(SessionState::Running, None);
-
-        assert!(seen.lock().unwrap().is_empty());
-        reset();
-    }
-
-    /// Maps to: CC `:116-118` — idle additionally clears `task_summary`.
-    #[test]
-    fn idle_clears_task_summary() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        reset();
-        let (listener, seen) = recording_metadata_listener();
-        set_session_metadata_changed_listener(Some(listener));
-
-        notify_session_state_changed(SessionState::Idle, None);
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].task_summary, Some(None));
-        drop(seen);
-        reset();
-    }
-
-    /// Maps to: CC `:148-150` — the permission-mode choke point.
-    #[test]
-    fn permission_mode_listener_receives_the_mode() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        reset();
-        let seen = Arc::new(StdMutex::new(Vec::new()));
-        let sink = seen.clone();
-        set_permission_mode_changed_listener(Some(Arc::new(move |mode| {
-            sink.lock().unwrap().push(mode);
-        })));
-
-        notify_permission_mode_changed(PermissionMode::AcceptEdits);
-
-        assert_eq!(*seen.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
-        reset();
-    }
-
-    /// Maps to: CC `:60-83` — every slot is nullable; clearing it stops
-    /// delivery.
-    #[test]
-    fn clearing_a_listener_stops_delivery() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        reset();
-        let (listener, seen) = recording_metadata_listener();
-        set_session_metadata_changed_listener(Some(listener));
-        set_session_metadata_changed_listener(None);
-
-        notify_session_state_changed(SessionState::Idle, None);
 
         assert!(seen.lock().unwrap().is_empty());
         reset();

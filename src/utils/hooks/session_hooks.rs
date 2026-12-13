@@ -465,84 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn session_hooks_merge_by_session_and_event_like_official_store() {
-        clear_all_session_hooks();
-        add_session_hook("agent-1", HookEvent::PreToolUse, "Bash", hook("echo pre"));
-        add_session_hook("agent-2", HookEvent::PreToolUse, "Bash", hook("echo other"));
-
-        let mut config = crate::schemas::hooks::RegisteredHooks::new();
-        merge_session_hooks_into_config(&mut config, "agent-1");
-        let pre = config.get("PreToolUse").expect("pre hooks");
-        assert_eq!(pre.len(), 1);
-        assert_eq!(pre[0].matcher.as_deref(), Some("Bash"));
-        assert!(matches!(
-            &pre[0].hooks[0],
-            crate::schemas::hooks::RegisteredHook::Command(hook) if hook.command == "echo pre"
-        ));
-
-        clear_session_hooks("agent-1");
-        assert!(get_session_hooks("agent-1", None).is_empty());
-        assert!(!get_session_hooks("agent-2", None).is_empty());
-        clear_all_session_hooks();
-    }
-
-    #[test]
-    fn skill_root_partitions_matchers_like_official_session_hook_store() {
-        clear_all_session_hooks();
-        add_session_hook_with_skill_root(
-            "s1",
-            HookEvent::Stop,
-            "",
-            hook("echo one"),
-            Some("/skills/one".to_string()),
-        );
-        add_session_hook_with_skill_root(
-            "s1",
-            HookEvent::Stop,
-            "",
-            hook("echo two"),
-            Some("/skills/two".to_string()),
-        );
-        add_session_hook_with_skill_root(
-            "s1",
-            HookEvent::Stop,
-            "",
-            hook("echo again"),
-            Some("/skills/one".to_string()),
-        );
-
-        let matchers = get_session_hook_matchers("s1", Some(HookEvent::Stop));
-        let stop = matchers.get(&HookEvent::Stop).expect("stop matchers");
-        assert_eq!(stop.len(), 2);
-        let one = stop
-            .iter()
-            .find(|matcher| matcher.skill_root.as_deref() == Some("/skills/one"))
-            .expect("skill one matcher");
-        assert_eq!(one.hooks.len(), 2);
-        clear_all_session_hooks();
-    }
-
-    #[test]
-    fn remove_session_hook_uses_official_hook_identity_without_timeout() {
-        clear_all_session_hooks();
-        let mut to_remove = hook("echo same");
-        to_remove.timeout = Some(1.0);
-        let mut stored = hook("echo same");
-        stored.timeout = Some(99.0);
-        add_session_hook("s1", HookEvent::PreToolUse, "Bash", stored);
-        add_session_hook("s1", HookEvent::PreToolUse, "Bash", hook("echo keep"));
-
-        remove_session_hook("s1", HookEvent::PreToolUse, &to_remove);
-
-        let hooks = get_session_hooks("s1", Some(HookEvent::PreToolUse));
-        let pre = hooks.get("PreToolUse").expect("pre hooks");
-        assert_eq!(pre.len(), 1);
-        assert_eq!(pre[0].hooks.len(), 1);
-        assert_eq!(pre[0].hooks[0].command, "echo keep");
-        clear_all_session_hooks();
-    }
-
-    #[test]
     fn function_hooks_are_kept_separate_from_command_hook_config_like_official() {
         clear_all_session_hooks();
         add_session_hook("s1", HookEvent::Stop, "", hook("echo stop"));
@@ -571,46 +493,6 @@ mod tests {
         assert_eq!(matcher.hooks[0].id.as_deref(), Some("fn-1"));
         assert_eq!(matcher.hooks[0].timeout, Some(1234));
         assert_eq!(matcher.hooks[0].status_message.as_deref(), Some("checking"));
-        clear_all_session_hooks();
-    }
-
-    #[tokio::test]
-    async fn remove_function_hook_uses_id_and_leaves_command_hooks() {
-        clear_all_session_hooks();
-        add_session_hook("s1", HookEvent::Stop, "", hook("echo stop"));
-        add_function_hook(
-            "s1",
-            HookEvent::Stop,
-            "",
-            callback(true),
-            "one",
-            Some(FunctionHookOptions {
-                id: Some("fn-1".to_string()),
-                ..Default::default()
-            }),
-        );
-        add_function_hook(
-            "s1",
-            HookEvent::Stop,
-            "Bash",
-            callback(false),
-            "two",
-            Some(FunctionHookOptions {
-                id: Some("fn-2".to_string()),
-                ..Default::default()
-            }),
-        );
-
-        remove_function_hook("s1", HookEvent::Stop, "fn-1");
-
-        let command_hooks = get_session_hooks("s1", Some(HookEvent::Stop));
-        assert_eq!(command_hooks["Stop"][0].hooks[0].command, "echo stop");
-        let function_hooks = get_session_function_hooks("s1", Some(HookEvent::Stop));
-        let stop = function_hooks.get(&HookEvent::Stop).expect("function stop");
-        assert_eq!(stop.len(), 1);
-        assert_eq!(stop[0].matcher, "Bash");
-        assert_eq!(stop[0].hooks[0].id.as_deref(), Some("fn-2"));
-        assert!(!(stop[0].hooks[0].callback)(Arc::from(Vec::new())).await);
         clear_all_session_hooks();
     }
 

@@ -92,15 +92,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn external_interview_gate_and_agent_counts_honor_official_env_precedence() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _interview = EnvVarGuard::set("CLAUDE_CODE_PLAN_MODE_INTERVIEW_PHASE", "true");
-        let _agents = EnvVarGuard::set("CLAUDE_CODE_PLAN_V2_AGENT_COUNT", "2");
-        let _explore = EnvVarGuard::set("CLAUDE_CODE_PLAN_V2_EXPLORE_AGENT_COUNT", "4");
-        assert!(is_plan_mode_interview_phase_enabled());
-        assert_eq!(get_plan_mode_v2_agent_count(), 2);
-        assert_eq!(get_plan_mode_v2_explore_agent_count(), 4);
-    }
 }

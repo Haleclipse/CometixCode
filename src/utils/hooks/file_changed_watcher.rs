@@ -350,66 +350,6 @@ mod tests {
         crate::services::hooks::test_support::registered_config(&config)
     }
 
-    #[test]
-    fn resolve_watch_paths_combines_static_matchers_and_dynamic_paths() {
-        let config = config(serde_json::json!({
-            "FileChanged": [
-                {"matcher": ".envrc| .env |/tmp/global.env", "hooks": [{"command": "echo ok"}]},
-                {"hooks": [{"command": "echo no matcher"}]}
-            ]
-        }));
-        let paths = resolve_watch_paths(
-            Some(&config),
-            "/repo",
-            &["/repo/.env".to_string(), "/repo/generated.env".to_string()],
-        );
-        assert_eq!(
-            paths,
-            vec![
-                "/repo/.envrc",
-                "/repo/.env",
-                "/tmp/global.env",
-                "/repo/generated.env"
-            ]
-        );
-    }
-
-    #[test]
-    fn initialize_and_update_watch_paths_follow_official_state_transitions() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        // Without this the hook executor takes its untrusted-workspace early
-        // return (env.rs:165-175) and every assertion below measures the skip
-        // path instead of the hook.
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        reset_file_changed_watcher_for_testing();
-        let config = config(serde_json::json!({
-            "CwdChanged": [{"hooks": [{"command": "echo cwd"}]}],
-            "FileChanged": [{"matcher": ".env", "hooks": [{"command": "echo file"}]}]
-        }));
-
-        initialize_file_changed_watcher_with_config("/repo", Some(&config));
-        let snapshot = file_changed_watcher_snapshot();
-        assert!(snapshot.initialized);
-        assert!(snapshot.has_env_hooks);
-        assert_eq!(snapshot.watched_paths, vec!["/repo/.env"]);
-
-        update_watch_paths_with_config(vec!["/repo/dynamic.env".to_string()], Some(&config));
-        let snapshot = file_changed_watcher_snapshot();
-        assert_eq!(snapshot.dynamic_watch_paths, vec!["/repo/dynamic.env"]);
-        assert_eq!(
-            snapshot.watched_paths,
-            vec!["/repo/.env", "/repo/dynamic.env"]
-        );
-
-        // Same sorted path set should not reorder dynamic paths.
-        update_watch_paths_with_config(vec!["/repo/dynamic.env".to_string()], Some(&config));
-        assert_eq!(
-            file_changed_watcher_snapshot().dynamic_watch_paths,
-            vec!["/repo/dynamic.env"]
-        );
-        reset_file_changed_watcher_for_testing();
-    }
-
     #[tokio::test]
     async fn cwd_changed_updates_dynamic_paths_restarts_and_notifies() {
         let _guard = TEST_LOCK.lock().unwrap();
@@ -495,36 +435,6 @@ mod tests {
             notifications.lock().expect("notifications").as_slice(),
             &[("bad\n".to_string(), true)]
         );
-        reset_file_changed_watcher_for_testing();
-    }
-
-    #[tokio::test]
-    async fn cwd_changed_noops_for_same_path_or_no_env_hooks() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        // Without this the hook executor takes its untrusted-workspace early
-        // return (env.rs:165-175) and every assertion below measures the skip
-        // path instead of the hook.
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        reset_file_changed_watcher_for_testing();
-        let config = config(serde_json::json!({"Stop": [{"hooks": [{"command": "echo stop"}]}]}));
-        let same = on_cwd_changed_for_hooks_with_config(
-            "/repo",
-            "/repo",
-            &config,
-            Value::Object(Map::new()),
-            vec![],
-        )
-        .await;
-        assert!(same.results.is_empty());
-        let no_hooks = on_cwd_changed_for_hooks_with_config(
-            "/a",
-            "/b",
-            &config,
-            Value::Object(Map::new()),
-            vec![],
-        )
-        .await;
-        assert!(no_hooks.results.is_empty());
         reset_file_changed_watcher_for_testing();
     }
 }

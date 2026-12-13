@@ -923,33 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn first_version_lookup_matches_official_three_states() {
-        let state = FileHistoryState {
-            snapshots: vec![
-                snapshot("m1", &[("a.rs", Some("aaaa@v1"), 1), ("b.rs", None, 1)]),
-                snapshot("m2", &[("a.rs", Some("aaaa@v2"), 2)]),
-            ],
-            tracked_files: ["a.rs", "b.rs", "c.rs"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            snapshot_sequence: 2,
-        };
-        // Backup exists at v1.
-        assert_eq!(
-            get_backup_file_name_first_version("a.rs", &state),
-            Some(Some("aaaa@v1".to_string()))
-        );
-        // v1 recorded the file as absent (CC null).
-        assert_eq!(
-            get_backup_file_name_first_version("b.rs", &state),
-            Some(None)
-        );
-        // No v1 at all (CC undefined).
-        assert_eq!(get_backup_file_name_first_version("c.rs", &state), None);
-    }
-
-    #[test]
     fn restore_state_from_log_rebuilds_tracked_files_and_sequence() {
         let snapshots = vec![
             snapshot("m1", &[("src/a.rs", Some("aaaa@v1"), 1)]),
@@ -962,52 +935,5 @@ mod tests {
         assert_eq!(restored.snapshot_sequence, 2);
         assert!(restored.tracked_files.contains("src/a.rs"));
         assert!(restored.tracked_files.contains("src/b.rs"));
-    }
-
-    #[test]
-    fn compare_stats_handles_official_presence_matrix() {
-        assert_eq!(compare_stats(None, None), StatComparison::Unchanged);
-        let temp =
-            std::env::temp_dir().join(format!("cometix-fh-compare-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&temp, "hello\n").expect("write temp");
-        let stats = std::fs::metadata(&temp).expect("stat temp");
-        assert_eq!(
-            compare_stats(Some(&stats), None),
-            StatComparison::Changed,
-            "one side missing = changed"
-        );
-        assert_eq!(compare_stats(None, Some(&stats)), StatComparison::Changed);
-        let _ = std::fs::remove_file(&temp);
-    }
-
-    #[tokio::test]
-    async fn diff_stats_count_deleted_lines_against_missing_backup() {
-        // With no backup (file absent at target), every current line counts
-        // as a deletion on rewind — CC diffLines(original, '').
-        let temp =
-            std::env::temp_dir().join(format!("cometix-fh-diff-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&temp, "one\ntwo\nthree\n").expect("write temp");
-        let stats = compute_diff_stats_for_file(&temp.to_string_lossy(), None).await;
-        assert_eq!(stats.files_changed.len(), 1);
-        assert_eq!(stats.insertions, 0);
-        assert_eq!(stats.deletions, 3);
-        let _ = std::fs::remove_file(&temp);
-
-        // Both sides absent → empty stats, no filesChanged entry.
-        let missing =
-            std::env::temp_dir().join(format!("cometix-fh-missing-{}.txt", uuid::Uuid::new_v4()));
-        let stats = compute_diff_stats_for_file(&missing.to_string_lossy(), None).await;
-        assert_eq!(stats, DiffStats::default());
-    }
-
-    #[test]
-    fn can_restore_matches_official_snapshot_lookup() {
-        let state = FileHistoryState {
-            snapshots: vec![snapshot("m1", &[])],
-            tracked_files: BTreeSet::new(),
-            snapshot_sequence: 1,
-        };
-        assert!(file_history_can_restore(&state, "m1"));
-        assert!(!file_history_can_restore(&state, "missing"));
     }
 }

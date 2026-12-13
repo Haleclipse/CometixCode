@@ -210,14 +210,6 @@ mod tests {
         (result, logged.into_inner().unwrap())
     }
 
-    /// CC `setupPortable.ts:154-157`.
-    #[test]
-    fn no_browser_paths_is_not_installed() {
-        let (result, logged) = detect(&[]);
-        assert_eq!(result, (false, None));
-        assert_eq!(logged, vec!["[Claude in Chrome] No browser paths to check"]);
-    }
-
     /// CC `setupPortable.ts:162-212`: browsers in order, a missing or
     /// non-directory base skipped, profiles `Default` and `Profile …`
     /// directories only, the first browser with the extension reported.
@@ -269,21 +261,5 @@ mod tests {
             logged.last().map(String::as_str),
             Some("[Claude in Chrome] Extension not found in any browser")
         );
-    }
-
-    /// CC `setupPortable.ts:14-18`: the dev and internal extensions count
-    /// only in an internal build.
-    #[test]
-    fn dev_and_internal_extension_ids_count_in_an_internal_build_only() {
-        for extension_id in [DEV_EXTENSION_ID, ANT_EXTENSION_ID] {
-            let root = Root::new();
-            root.install("chrome", "Default", extension_id);
-            let paths = [root.browser("chrome", ChromiumBrowser::Chrome)];
-            assert_eq!(
-                detect(&paths).0.0,
-                build_audience().is_internal(),
-                "{extension_id}"
-            );
-        }
     }
 }

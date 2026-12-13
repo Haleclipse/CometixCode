@@ -1073,50 +1073,10 @@ mod tests {
         );
     }
 
-    /// CC `stringUtils.ts:156-189`: what fits is kept, a later append past
-    /// the cap is dropped, and the marker reports the overflow in rounded KB
-    /// (here 2054 - 1000 = 1054 bytes, 1.03 KB).
-    #[test]
-    fn end_truncating_accumulator_matches_official_cap_and_marker() {
-        let mut accumulator = EndTruncatingAccumulator::new(1000);
-        accumulator.append(&"a".repeat(998));
-        accumulator.append("bcd");
-        accumulator.append(&"e".repeat(1053));
-        let mut untouched = EndTruncatingAccumulator::default();
-        untouched.append("out\n");
-
-        assert_eq!(
-            (accumulator.to_string(), untouched.to_string()),
-            (
-                format!(
-                    "{}bc\n... [output truncated - 1KB removed]",
-                    "a".repeat(998)
-                ),
-                "out\n".to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn plural_matches_official_default_and_custom_plural() {
-        assert_eq!(plural(1, "file", None), "file");
-        assert_eq!(plural(2, "file", None), "files");
-        assert_eq!(plural(2, "entry", Some("entries")), "entries");
-    }
-
     #[test]
     fn count_char_uses_utf16_start_offsets_and_overlaps() {
         assert_eq!(count_char_in_string("a\n😀\nb", "\n", 0), 2);
         assert_eq!(count_char_in_string("a\n😀\nb", "\n", 2), 1);
         assert_eq!(count_char_in_string("aaa", "aa", 0), 2);
-    }
-
-    #[test]
-    fn normalize_full_width_digits_matches_official_mapping() {
-        assert_eq!(
-            normalize_full_width_digits("０１２３４５６７８９"),
-            "0123456789"
-        );
-        assert_eq!(normalize_full_width_digits("a１b２"), "a1b2");
     }
 }

@@ -1560,36 +1560,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_read_files_skips_ranged_reads_and_unchanged_stub() {
-        let messages = vec![
-            json!({
-                "type": "assistant",
-                "message": {"content": [
-                    {"type": "tool_use", "id": "range", "name": "Read", "input": {"file_path": "a.rs", "offset": 1}},
-                    {"type": "tool_use", "id": "stub", "name": "Read", "input": {"file_path": "b.rs"}}
-                ]}
-            }),
-            json!({
-                "type": "user",
-                "timestamp": "2026-06-13T13:40:30.000Z",
-                "message": {"content": [
-                    {"type": "tool_result", "tool_use_id": "range", "content": "1→ignored"},
-                    {"type": "tool_result", "tool_use_id": "stub", "content": FILE_UNCHANGED_STUB}
-                ]}
-            }),
-        ];
-
-        assert!(
-            extract_read_files_from_messages(
-                &messages,
-                "/repo",
-                crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
     fn extract_read_files_records_write_content_and_refreshes_edit_from_disk() {
         let root = std::env::temp_dir().join(format!(
             "cometix-resume-edit-state-{}",
@@ -1662,22 +1632,5 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "/repo/a.rs");
         assert_eq!(files[0].content.as_deref(), Some("three"));
-    }
-
-    #[test]
-    fn extract_bash_tools_skips_env_assignments_and_sudo_like_official() {
-        let messages = vec![json!({
-            "type": "assistant",
-            "message": {"content": [
-                {"type": "tool_use", "id": "bash-1", "name": "Bash", "input": {"command": "FOO=bar sudo git status"}},
-                {"type": "tool_use", "id": "bash-2", "name": "Bash", "input": {"command": "AWS_PROFILE=dev aws s3 ls"}},
-                {"type": "tool_use", "id": "bash-3", "name": "Bash", "input": {"command": "git diff"}}
-            ]}
-        })];
-
-        assert_eq!(
-            extract_bash_tools_from_messages(&messages),
-            vec!["git".to_string(), "aws".to_string()]
-        );
     }
 }

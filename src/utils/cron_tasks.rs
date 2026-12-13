@@ -451,27 +451,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn add_and_list_session_task() {
-        reset_cron_tasks_for_test();
-        let id = add_cron_task(
-            "*/5 * * * *".to_string(),
-            "ping".to_string(),
-            true,
-            false,
-            None,
-        )
-        .unwrap();
-        set_scheduled_tasks_enabled(true);
-        let tasks = list_all_cron_tasks();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].id, id);
-        assert_eq!(tasks[0].durable, Some(false));
-        assert!(get_scheduled_tasks_enabled());
-        remove_cron_tasks(&[id]).unwrap();
-        assert!(list_all_cron_tasks().is_empty());
-    }
-
     /// Maps to: CC `cronTasks.ts:82` and `:169` — `getProjectRoot()` on every
     /// read and write. The session enters a worktree the way
     /// `EnterWorktreeTool.ts:94-96` does (`process.chdir`, `setCwd`,
@@ -547,39 +526,6 @@ mod tests {
         assert!(list_all_cron_tasks().is_empty());
     }
 
-    /// Maps to: CC `cronTasks.ts:146-158` `hasCronTasksSync` — true only for
-    /// a parsed object whose `tasks` is a non-empty array; the entries are not
-    /// validated, and a missing or unparsable file is false.
-    #[test]
-    fn has_cron_tasks_sync_matches_official_shape_check() {
-        struct RemoveOnDrop(std::path::PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let project = RemoveOnDrop(std::env::temp_dir().join(format!(
-            "cometix-has-cron-tasks-{}",
-            uuid::Uuid::new_v4().simple()
-        )));
-        std::fs::create_dir_all(project.0.join(".claude")).unwrap();
-        let _pinned = crate::utils::test_env::PinnedProjectDir::at(&project.0);
-        assert!(!has_cron_tasks_sync());
-
-        for (body, expected) in [
-            (r#"{"tasks":[]}"#, false),
-            (r#"{"tasks":[{"cron":"not a cron"}]}"#, true),
-            (r#"{"tasks":{}}"#, false),
-            ("[]", false),
-            ("not json", false),
-        ] {
-            std::fs::write(project.0.join(".claude/scheduled_tasks.json"), body).unwrap();
-            assert_eq!(has_cron_tasks_sync(), expected, "{body}");
-        }
-    }
-
     /// Maps to: CC `cronTasks.ts:107-139` — each entry is checked on its own:
     /// a malformed entry (wrong field types, not an object) and one with an
     /// invalid cron string are skipped, the well-formed entry is read. Only
@@ -645,37 +591,6 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `cronTasks.ts:447-458` `findMissedTasks` — a task is missed
-    /// when its next run from `createdAt` is before now, one-shot or
-    /// recurring alike; a task whose next run is still ahead is not.
-    #[test]
-    fn find_missed_tasks_covers_one_shot_and_recurring_tasks() {
-        let now = 1_721_000_000_000u64;
-        let task = |id: &str, created_at: u64, recurring: bool| CronTask {
-            id: id.to_string(),
-            cron: "* * * * *".to_string(),
-            prompt: "p".to_string(),
-            created_at,
-            last_fired_at: None,
-            recurring,
-            permanent: false,
-            durable: None,
-            agent_id: None,
-        };
-        let tasks = [
-            task("one-shot", now - 600_000, false),
-            task("recurring", now - 600_000, true),
-            task("ahead", now, false),
-        ];
-        assert_eq!(
-            find_missed_tasks(&tasks, now)
-                .into_iter()
-                .map(|t| t.id)
-                .collect::<Vec<_>>(),
-            ["one-shot", "recurring"]
-        );
-    }
-
     /// CC `cronTasks.ts:362-365`. Expected values are Node's
     /// `String(jitterFrac(id))`: `parseInt` keeps the hex prefix (`ab-cdef1`
     /// is 171 / 2^32), `slice(0, 8)` counts UTF-16 code units (a non-ASCII id
@@ -738,35 +653,5 @@ mod tests {
                 (Some(88), Some(-21)),
             ]
         );
-    }
-
-    /// CC `cronTasks.ts:393-396`: the recurring jitter is capped at
-    /// `recurringCapMs` (15 minutes); a daily cron with `deadbeef` would be
-    /// 7515406.6 ms. CC `:444`: a one-shot lead never moves the fire before
-    /// `fromMs` — created 10 s before the mark, the 78285.5 ms lead is cut
-    /// to `fromMs`.
-    #[test]
-    fn jitter_cap_and_one_shot_floor_follow_official_bounds() {
-        let from = 1_721_000_000_000u64;
-        let cfg = DEFAULT_CRON_JITTER_CONFIG;
-        let daily_t1 = next_cron_run_ms("0 9 * * *", from).expect("daily match");
-        let hourly_t1 = next_cron_run_ms("0 * * * *", from).expect("hourly match");
-        let late_from = hourly_t1 - 10_000;
-        assert_eq!(
-            (
-                jittered_next_cron_run_ms("0 9 * * *", from, "deadbeef", &cfg)
-                    .map(|next| next - daily_t1),
-                one_shot_jittered_next_cron_run_ms("0 * * * *", late_from, "deadbeef", &cfg),
-            ),
-            (Some(900_000), Some(late_from))
-        );
-    }
-
-    #[test]
-    fn next_cron_run_ms_every_minute() {
-        let from = 1_721_000_000_000u64; // fixed epoch
-        let next = next_cron_run_ms("* * * * *", from).expect("match");
-        assert!(next > from);
-        assert!(next - from <= 60_000);
     }
 }

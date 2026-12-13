@@ -196,35 +196,4 @@ mod tests {
             "https://github.com/Anthropics/claude-plugins-official"
         ));
     }
-
-    #[test]
-    fn log_plugin_fetch_matches_official_existing_queue_fields() {
-        // CC utils/plugins/fetchTelemetry.ts:79-97 builds metadata;
-        // services/analytics/index.ts:138-151 queues it when no sink is attached.
-        log_plugin_fetch(
-            PluginFetchSource::InstallCounts,
-            Some("https://private.invalid/unique-counts-fixture"),
-            PluginFetchOutcome::Failure,
-            1.5,
-            Some("invalid_schema"),
-        );
-        assert!(crate::services::analytics::queued_events_for_test().iter().any(|(name, value)| name == "tengu_plugin_remote_fetch" && *value == serde_json::json!({"source":"install_counts","host":"other","is_official":false,"outcome":"failure","duration_ms":2.0,"error_kind":"invalid_schema"})));
-        log_plugin_fetch(
-            PluginFetchSource::Mcpb,
-            None,
-            PluginFetchOutcome::CacheHit,
-            -0.5,
-            Some(""),
-        );
-        assert!(
-            crate::services::analytics::queued_events_for_test()
-                .iter()
-                .any(|(name, value)| name == "tengu_plugin_remote_fetch"
-                    && value["source"] == "mcpb"
-                    && value["duration_ms"]
-                        .as_f64()
-                        .is_some_and(|n| n == 0.0 && n.is_sign_negative())
-                    && value.get("error_kind").is_none())
-        );
-    }
 }

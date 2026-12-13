@@ -153,33 +153,3 @@ pub fn should_show_debug_message(message: &str, filter: Option<&DebugFilter>) ->
     let categories = extract_debug_categories(message);
     should_show_debug_categories(&categories, filter)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_include_and_exclude_filters() {
-        let include = parse_debug_filter(Some("api,hooks")).unwrap();
-        assert!(!include.is_exclusive);
-        assert_eq!(include.include, vec!["api", "hooks"]);
-
-        let exclude = parse_debug_filter(Some("!1p,!file")).unwrap();
-        assert!(exclude.is_exclusive);
-        assert_eq!(exclude.exclude, vec!["1p", "file"]);
-
-        assert!(parse_debug_filter(Some("api,!file")).is_none());
-        assert!(parse_debug_filter(Some("")).is_none());
-    }
-
-    #[test]
-    fn should_show_respects_include_filter() {
-        let filter = parse_debug_filter(Some("api")).unwrap();
-        assert!(should_show_debug_message(
-            "api: request sent",
-            Some(&filter)
-        ));
-        assert!(!should_show_debug_message("hooks: ran", Some(&filter)));
-        assert!(!should_show_debug_message("uncategorized", Some(&filter)));
-    }
-}

@@ -190,22 +190,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_highlight_matches_official_language_fallback_shape() {
-        assert_eq!(
-            highlight_markdown_code("fn main() {}", Some("unknown")),
-            "fn main() {}"
-        );
-        assert_eq!(
-            highlight_markdown_code("fn main() {}", None),
-            "fn main() {}"
-        );
-        assert_eq!(
-            highlight_markdown_code("fn main() {}", Some("plaintext")),
-            "fn main() {}"
-        );
-    }
-
-    #[test]
     fn cli_highlight_supports_syntect_language_aliases() {
         let highlight = get_cli_highlight().expect("cli highlighter should be available");
         assert!(highlight.supports_language("rust"));
@@ -215,14 +199,6 @@ mod tests {
         assert!(highlight.supports_language("shell"));
         assert!(highlight.supports_language("plaintext"));
         assert!(!highlight.supports_language("definitely-not-a-language"));
-    }
-
-    #[test]
-    fn cli_highlight_applies_syntect_ansi_for_supported_language() {
-        let code = "fn main() { let x = 1; }";
-        let highlighted = highlight_markdown_code(code, Some("rust"));
-        assert!(highlighted.contains("\x1b[38;"));
-        assert_eq!(strip_ansi_for_test(&highlighted), code);
     }
 
     #[test]

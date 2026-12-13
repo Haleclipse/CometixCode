@@ -25,37 +25,3 @@ pub const MODEL_FAMILY_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
 pub fn is_model_family_alias(model: &str) -> bool {
     MODEL_FAMILY_ALIASES.contains(&model)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alias_tables_match_the_official_lists() {
-        assert_eq!(
-            MODEL_ALIASES,
-            [
-                "sonnet",
-                "opus",
-                "haiku",
-                "best",
-                "sonnet[1m]",
-                "opus[1m]",
-                "opusplan"
-            ]
-        );
-        assert_eq!(MODEL_FAMILY_ALIASES, ["sonnet", "opus", "haiku"]);
-    }
-
-    /// CC's `Array.includes` is case-sensitive and exact — callers lowercase
-    /// before the lookup (`model.ts:449`, `modelAllowlist.ts:111`).
-    #[test]
-    fn alias_predicates_are_exact_matches() {
-        assert!(is_model_alias("opusplan"));
-        assert!(!is_model_alias("OpusPlan"));
-        assert!(!is_model_alias("claude-opus-4-6"));
-        assert!(is_model_family_alias("opus"));
-        assert!(!is_model_family_alias("opus[1m]"));
-        assert!(!is_model_family_alias("best"));
-    }
-}

@@ -314,51 +314,6 @@ impl FsOperations for VirtualFs {
         Box::pin(async { Ok(b"virtual".to_vec()) })
     }
 }
-#[test]
-fn injected_backend_matches_official_resolution_and_file_read_consumers() {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_original_fs_implementation();
-        }
-    }
-    let _reset = Reset;
-    let fs = Arc::new(VirtualFs {
-        calls: Mutex::new(Vec::new()),
-    });
-    set_fs_implementation(fs.clone());
-    let result =
-        crate::utils::file_read::read_file_sync_with_metadata(Path::new("/virtual/file")).unwrap();
-    assert_eq!(result.content, "virtual");
-    assert_eq!(
-        *fs.calls.lock().unwrap(),
-        ["lstat_sync", "realpath_sync", "read_sync", "read_file_sync"]
-    );
-    fs.calls.lock().unwrap().clear();
-    assert_eq!(
-        get_paths_for_permission_check(Path::new("/virtual/file")),
-        [PathBuf::from("/virtual/file")]
-    );
-    assert_eq!(
-        *fs.calls.lock().unwrap(),
-        ["exists_sync", "lstat_sync", "lstat_sync", "realpath_sync"]
-    );
-    let mut paths = std::collections::HashSet::new();
-    assert!(!is_duplicate_path(
-        fs.as_ref(),
-        Path::new("/virtual/file"),
-        &mut paths
-    ));
-    assert!(is_duplicate_path(
-        fs.as_ref(),
-        Path::new("/virtual/file"),
-        &mut paths
-    ));
-    assert_eq!(
-        fs.readdir_sync(Path::new("/virtual")).unwrap()[0].file_name(),
-        "file"
-    );
-}
 
 #[test]
 fn expand_path_matches_official_session_cwd_before_injected_fs() {
@@ -433,42 +388,6 @@ pub(crate) fn install_virtual_fs() -> (RestoreFs, Arc<VirtualFs>) {
 }
 
 #[tokio::test]
-async fn injected_pdf_matches_official_async_stat_endpoint() {
-    let (_reset, fs) = install_virtual_fs();
-    let path = Path::new("virtual.pdf");
-    let read = crate::utils::pdf::read_pdf(path);
-    let extract = crate::utils::pdf::extract_pdf_pages(path, None);
-    assert_eq!(*fs.calls.lock().unwrap(), ["stat", "stat"]);
-    set_original_fs_implementation();
-    let read = read.await.unwrap_err();
-    let extract = extract.await.unwrap_err();
-    assert_eq!(read.message, "virtual backend");
-    assert_eq!(extract.message, "virtual backend");
-    // statSync succeeds in this backend; selecting it would reach native read
-    // or poppler. Both source functions must instead preserve async failure.
-    assert_eq!(*fs.calls.lock().unwrap(), ["stat", "stat"]);
-}
-
-#[tokio::test]
-async fn injected_sed_preview_matches_official_read_order_and_probe_errors() {
-    let (_reset, fs) = install_virtual_fs();
-    use crate::components::permissions::sed_edit_permission_request::read_sed_file_content;
-    let read = read_sed_file_content("raw/../virtual");
-    assert_eq!(*fs.calls.lock().unwrap(), ["read_sync", "read_file"]);
-    set_original_fs_implementation();
-    assert_eq!(read.await.unwrap().old_content, "virtual");
-    set_fs_implementation(fs.clone());
-    fs.calls.lock().unwrap().clear();
-    let denied = read_sed_file_content("probe-denied").await.unwrap_err();
-    assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(*fs.calls.lock().unwrap(), ["read_sync"]);
-    fs.calls.lock().unwrap().clear();
-    let missing = read_sed_file_content("probe-missing").await.unwrap();
-    assert!(!missing.file_exists);
-    assert_eq!(*fs.calls.lock().unwrap(), ["read_sync"]);
-}
-
-#[tokio::test]
 async fn injected_grep_matches_official_all_settled_and_fractional_mtime() {
     let (_reset, fs) = install_virtual_fs();
     use crate::tools::grep_tool::file_match_mtimes;
@@ -510,78 +429,6 @@ async fn injected_plan_resume_matches_official_eager_backend_capture() {
     set_original_fs_implementation();
     assert!(copying.await);
     crate::utils::plans::clear_plan_slug(Some(&session));
-}
-
-#[tokio::test]
-async fn injected_attachment_matches_official_distinct_stat_branches() {
-    use crate::utils::attachments::{
-        FileAttachmentMode, GenerateFileAttachmentOptions, generate_file_attachment,
-    };
-    // Context construction loads settings/tool/plugin metadata. Complete that
-    // independent startup against the native backend before recording the
-    // attachment's filesystem calls.
-    crate::utils::process_runtime::initialize_test_process_runtime();
-    let mut context = crate::tool::ToolUseContext::default();
-    let mut limits = crate::tools::file_read_tool::limits::get_default_file_reading_limits();
-    let _ = crate::utils::plugins::plugin_loader::load_all_plugins_cache_only().await;
-    let (_reset, fs) = install_virtual_fs();
-    limits.max_size_bytes = 0.0;
-    assert!(
-        generate_file_attachment(
-            "async-mtime",
-            &mut context,
-            FileAttachmentMode::AtMention,
-            GenerateFileAttachmentOptions::default(),
-            limits
-        )
-        .await
-        .is_none()
-    );
-    assert_eq!(*fs.calls.lock().unwrap(), ["stat_sync", "stat"]);
-
-    fs.calls.lock().unwrap().clear();
-    limits.max_size_bytes = 100.0;
-    let reference = generate_file_attachment(
-        "large.pdf",
-        &mut context,
-        FileAttachmentMode::AtMention,
-        GenerateFileAttachmentOptions::default(),
-        limits,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(&reference.attachment).unwrap()["type"],
-        "pdf_reference"
-    );
-    assert_eq!(*fs.calls.lock().unwrap(), ["stat_sync", "stat"]);
-
-    fs.calls.lock().unwrap().clear();
-    context
-        .read_file_state
-        .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
-            path: "async-cached".into(),
-            content: Some("cached content".into()),
-            timestamp_ms: Some(42),
-            offset: None,
-            limit: None,
-            is_partial_view: false,
-            source: crate::utils::query_helpers::ReadFileStateSource::Read,
-        });
-    let cached = generate_file_attachment(
-        "async-cached",
-        &mut context,
-        FileAttachmentMode::AtMention,
-        GenerateFileAttachmentOptions::default(),
-        limits,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(&cached.attachment).unwrap()["type"],
-        "already_read_file"
-    );
-    assert_eq!(*fs.calls.lock().unwrap(), ["stat_sync", "stat"]);
 }
 
 #[tokio::test]

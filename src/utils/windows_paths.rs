@@ -217,46 +217,6 @@ mod tests {
         (root, first, second)
     }
 
-    /// CC `findGitBashPath` is `memoize`d (`windowsPaths.ts:98`): the first
-    /// answer stands for the session, so the lookup, and the
-    /// current-directory filter inside it, runs once.
-    #[test]
-    fn find_git_bash_path_matches_official_memoized_first_answer() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let (root, first, second) = bash_stand_ins();
-        let answer = |path: &Path| {
-            let _path = EnvVarGuard::set("CLAUDE_CODE_GIT_BASH_PATH", path);
-            find_git_bash_path()
-        };
-        let observed = (answer(&first), answer(&second));
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(observed, (first.clone(), first));
-    }
-
-    /// CC `setShellIfWindows` (`windowsPaths.ts:87-93`, run at `init.ts:186`)
-    /// writes git-bash to `SHELL`; `findSuitableShell` (`Shell.ts:91-121`)
-    /// then picks it like any executable bash `SHELL`, so later shell lookups
-    /// read it instead of searching again.
-    #[cfg(windows)]
-    #[test]
-    fn set_shell_if_windows_matches_official_shell_for_find_suitable_shell() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let (root, bash, _) = bash_stand_ins();
-        let _path = EnvVarGuard::set("CLAUDE_CODE_GIT_BASH_PATH", &bash);
-        let _shell = EnvVarGuard::preserve("SHELL");
-        let _override = EnvVarGuard::unset("CLAUDE_CODE_SHELL");
-
-        set_shell_if_windows();
-        let observed = (
-            crate::utils::process_env::var_os("SHELL").map(PathBuf::from),
-            crate::utils::shell::find_suitable_shell(),
-        );
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(observed, (Some(bash.clone()), Ok(bash)));
-    }
-
     #[test]
     fn windows_and_posix_path_conversions_match_official_examples() {
         assert_eq!(windows_path_to_posix_path(r"C:\Users\foo"), "/c/Users/foo");

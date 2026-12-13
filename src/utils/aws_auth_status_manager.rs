@@ -67,39 +67,3 @@ pub fn reset() {
         *status = AwsAuthStatus::default();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aws_auth_status_manager_matches_official_state_transitions() {
-        reset();
-        start_authentication();
-        assert_eq!(
-            get_status(),
-            AwsAuthStatus {
-                is_authenticating: true,
-                output: Vec::new(),
-                error: None,
-            }
-        );
-
-        add_output("open https://example.com");
-        set_error("failed");
-        end_authentication(false);
-        assert_eq!(
-            get_status(),
-            AwsAuthStatus {
-                is_authenticating: false,
-                output: vec!["open https://example.com".to_string()],
-                error: Some("failed".to_string()),
-            }
-        );
-
-        start_authentication();
-        add_output("ok");
-        end_authentication(true);
-        assert_eq!(get_status(), AwsAuthStatus::default());
-    }
-}

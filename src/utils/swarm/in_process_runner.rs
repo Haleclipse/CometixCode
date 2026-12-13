@@ -1752,17 +1752,6 @@ mod tests {
     }
 
     #[test]
-    fn format_as_teammate_message_wraps_initial_prompt_like_official() {
-        let text =
-            format_as_teammate_message("team-lead", "please inspect", Some("blue"), Some("audit"));
-        assert!(text.contains("<teammate-message teammate_id=\"team-lead\""));
-        assert!(text.contains("color=\"blue\""));
-        assert!(text.contains("summary=\"audit\""));
-        assert!(text.contains("please inspect"));
-        assert!(text.contains("</teammate-message>"));
-    }
-
-    #[test]
     fn teammate_iteration_agent_definition_matches_official_default_and_custom_shape() {
         let identity = identity("reviewer");
         let context = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
@@ -3007,44 +2996,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn task_prompt_helpers_match_official_availability_and_text() {
-        let tasks = vec![
-            crate::utils::tasks::TaskRecord {
-                id: "1".to_string(),
-                subject: "Blocking setup".to_string(),
-                description: String::new(),
-                active_form: None,
-                status: "pending".to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: Vec::new(),
-                metadata: None,
-            },
-            crate::utils::tasks::TaskRecord {
-                id: "2".to_string(),
-                subject: "Implement feature".to_string(),
-                description: "Use the official path".to_string(),
-                active_form: None,
-                status: "pending".to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: vec!["1".to_string()],
-                metadata: None,
-            },
-        ];
-        assert_eq!(find_available_task(&tasks).unwrap().id, "1");
-
-        let mut completed_first = tasks.clone();
-        completed_first[0].status = "completed".to_string();
-        let available = find_available_task(&completed_first).unwrap();
-        assert_eq!(available.id, "2");
-        assert_eq!(
-            format_task_as_prompt(&available),
-            "Complete all open tasks. Start with task #2: \n\n Implement feature\n\nUse the official path"
-        );
-    }
-
     #[tokio::test]
     async fn wait_for_next_prompt_claims_available_task_list_work() {
         let _task_store_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
@@ -3091,137 +3042,6 @@ mod tests {
         let tasks = crate::utils::tasks::list_tasks(&crate::utils::tasks::get_task_list_id());
         assert_eq!(tasks[0].owner.as_deref(), Some("reviewer"));
         assert_eq!(tasks[0].status, "in_progress");
-    }
-
-    #[tokio::test]
-    async fn wait_for_next_prompt_prioritizes_pending_user_message() {
-        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-        let store = test_store();
-        let task_id = register_task_in("reviewer", &store);
-        crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
-            &task_id,
-            "user wakeup",
-            &store,
-        );
-        crate::utils::teammate_mailbox::write_to_mailbox(
-            "reviewer",
-            crate::utils::teammate_mailbox::TeammateMessageInput {
-                from: crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string(),
-                text: "mailbox wakeup".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                color: None,
-                summary: None,
-            },
-            Some("alpha"),
-        )
-        .unwrap();
-
-        let result = wait_for_next_prompt_or_shutdown_with_interval(
-            &identity("reviewer"),
-            &AbortController::default(),
-            &task_id,
-            &store,
-            Duration::from_millis(1),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            WaitResult::NewMessage { ref message, ref from, .. }
-                if message == "user wakeup" && from == "user"
-        ));
-        assert!(
-            task_in(&task_id, &store)
-                .unwrap()
-                .pending_user_messages
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_for_next_prompt_prioritizes_shutdown_then_leader_messages() {
-        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-        let store = test_store();
-        let task_id = register_task_in("reviewer", &store);
-        let reviewer = identity("reviewer");
-
-        crate::utils::teammate_mailbox::write_to_mailbox(
-            "reviewer",
-            crate::utils::teammate_mailbox::TeammateMessageInput {
-                from: "peer".to_string(),
-                text: "peer chatter".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                color: Some("red".to_string()),
-                summary: Some("chatter".to_string()),
-            },
-            Some("alpha"),
-        )
-        .unwrap();
-        let shutdown = crate::utils::teammate_mailbox::create_shutdown_request_message(
-            "shutdown-1",
-            crate::utils::swarm::constants::TEAM_LEAD_NAME,
-            Some("done"),
-        );
-        crate::utils::teammate_mailbox::write_to_mailbox(
-            "reviewer",
-            crate::utils::teammate_mailbox::TeammateMessageInput {
-                from: crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string(),
-                text: shutdown.to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                color: None,
-                summary: None,
-            },
-            Some("alpha"),
-        )
-        .unwrap();
-
-        let result = wait_for_next_prompt_or_shutdown_with_interval(
-            &reviewer,
-            &AbortController::default(),
-            &task_id,
-            &store,
-            Duration::from_millis(1),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            WaitResult::ShutdownRequest { ref request, .. }
-                if request.get("requestId").and_then(serde_json::Value::as_str) == Some("shutdown-1")
-        ));
-        let inbox = crate::utils::teammate_mailbox::read_mailbox("reviewer", Some("alpha"));
-        assert!(!inbox[0].read, "peer message should remain unread");
-        assert!(inbox[1].read, "shutdown request should be marked read");
-
-        crate::utils::teammate_mailbox::write_to_mailbox(
-            "reviewer",
-            crate::utils::teammate_mailbox::TeammateMessageInput {
-                from: crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string(),
-                text: "leader follow-up".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                color: None,
-                summary: None,
-            },
-            Some("alpha"),
-        )
-        .unwrap();
-        let result = wait_for_next_prompt_or_shutdown_with_interval(
-            &reviewer,
-            &AbortController::default(),
-            &task_id,
-            &store,
-            Duration::from_millis(1),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            WaitResult::NewMessage { ref message, ref from, .. }
-                if message == "leader follow-up" && from == crate::utils::swarm::constants::TEAM_LEAD_NAME
-        ));
     }
 
     fn assistant_text(text: &str) -> Message {

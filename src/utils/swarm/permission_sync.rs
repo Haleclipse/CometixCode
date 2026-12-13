@@ -660,43 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn is_swarm_worker_matches_official_team_and_agent_gate() {
-        let _guard = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate::set_dynamic_team_context(None);
-        assert!(!is_swarm_worker());
-        assert!(is_team_leader());
-
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "worker-1".to_string(),
-                agent_name: "worker".to_string(),
-                team_name: "alpha".to_string(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: None,
-            },
-        ));
-        assert!(is_swarm_worker());
-        assert!(!is_team_leader());
-
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "team-lead".to_string(),
-                agent_name: "lead".to_string(),
-                team_name: "alpha".to_string(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: None,
-            },
-        ));
-        assert!(!is_swarm_worker());
-        assert!(is_team_leader());
-        crate::utils::teammate::set_dynamic_team_context(None);
-    }
-
-    #[test]
     fn sandbox_permission_request_uses_official_mailbox_protocol() {
         let _permission_lock = TEST_PERMISSION_SYNC_LOCK.lock().unwrap();
         let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK

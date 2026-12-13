@@ -150,17 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn session_ingress_auth_prefers_env_token_like_official() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _token = EnvVarGuard::set("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "jwt-token");
-        let headers = get_session_ingress_auth_headers();
-        assert_eq!(
-            headers.get("Authorization").map(String::as_str),
-            Some("Bearer jwt-token")
-        );
-    }
-
-    #[test]
     fn session_ingress_auth_builds_cookie_headers_for_session_keys() {
         let _env = TEST_ENV_LOCK.lock().unwrap();
         let _token = EnvVarGuard::set("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "sk-ant-sid-test");

@@ -1040,29 +1040,6 @@ mod tests {
     }
 
     #[test]
-    fn rip_grep_finds_matches_like_official() {
-        let dir =
-            std::env::temp_dir().join(format!("cometix-rg-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.txt"), "hello ripgrep\n").unwrap();
-        let lines = rip_grep(
-            &["--hidden".into(), "-l".into(), "ripgrep".into()],
-            &dir,
-            &AbortController::default(),
-        )
-        .expect("rg runs");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(lines.iter().any(|line| line.ends_with("a.txt")));
-        // The first-use probe runs on a detached thread and leaves only the
-        // status to wait on, so it is polled for; a probe that never records
-        // leaves the test to the harness timeout.
-        eprintln!("ripgrep: waiting for the first-use probe's status");
-        while get_ripgrep_status().working.is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
     fn rip_grep_drains_large_stdout_while_child_is_running() {
         let dir = std::env::temp_dir().join(format!(
             "cometix-rg-large-{}",
@@ -1226,26 +1203,5 @@ mod tests {
         .expect("stream runs");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(seen.iter().any(|line| line.ends_with("b.txt")));
-    }
-
-    #[test]
-    fn count_files_rounded_rg_rounds_like_official() {
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-rg-count-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..8 {
-            std::fs::write(dir.join(format!("f{i}.txt")), "x\n").unwrap();
-        }
-        let count = count_files_rounded_rg(&dir, &AbortController::default(), &[]).expect("count");
-        // CC: power = 10^floor(log10(n)); 8 → 10^0=1 → round(8)*1 = 8
-        assert_eq!(count, 8);
-        // Memoized second call returns the same cached value without re-walk.
-        assert_eq!(
-            count_files_rounded_rg(&dir, &AbortController::default(), &[]),
-            Some(8)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

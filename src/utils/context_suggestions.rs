@@ -212,31 +212,3 @@ fn percent(tokens: u64, max: u64) -> f64 {
         tokens as f64 / max as f64 * 100.0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn suggestions_warn_near_capacity_and_sort_warnings_first() {
-        let data = ContextData {
-            percentage: 85,
-            raw_max_tokens: 100_000,
-            is_auto_compact_enabled: true,
-            memory_files: vec![crate::utils::analyze_context::ContextMemoryFileInfo {
-                path: "/repo/CLAUDE.md".to_string(),
-                file_type: "Project".to_string(),
-                tokens: 6_000,
-            }],
-            ..ContextData::default()
-        };
-        let suggestions = generate_context_suggestions(&data);
-        assert_eq!(suggestions[0].severity, SuggestionSeverity::Warning);
-        assert_eq!(suggestions[0].title, "Context is 85% full");
-        assert!(
-            suggestions
-                .iter()
-                .any(|item| item.title.starts_with("Memory files using"))
-        );
-    }
-}

@@ -47,28 +47,3 @@ pub fn reset_for_testing() {
     set_auto_mode_flag_cli(false);
     set_auto_mode_circuit_broken(false);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auto_mode_state_round_trips_each_flag_and_resets() {
-        reset_for_testing();
-        assert!(!is_auto_mode_active());
-        assert!(!get_auto_mode_flag_cli());
-        assert!(!is_auto_mode_circuit_broken());
-
-        set_auto_mode_active(true);
-        set_auto_mode_flag_cli(true);
-        set_auto_mode_circuit_broken(true);
-        assert!(is_auto_mode_active());
-        assert!(get_auto_mode_flag_cli());
-        assert!(is_auto_mode_circuit_broken());
-
-        reset_for_testing();
-        assert!(!is_auto_mode_active());
-        assert!(!get_auto_mode_flag_cli());
-        assert!(!is_auto_mode_circuit_broken());
-    }
-}

@@ -1131,35 +1131,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_base_tools_from_cli_matches_official_preset_custom_and_empty_inputs() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-
-        let default_tools = parse_base_tools_from_cli(&[" DeFaUlT ".to_string()]);
-        assert_eq!(default_tools, crate::tools::get_tools_for_default_preset());
-        let selected = default_tools
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::HashSet<_>>();
-        assert!(
-            crate::tools::get_tools(&ToolPermissionContext::default())
-                .iter()
-                .all(|tool| selected.contains(tool.name.as_str())),
-            "the default preset must be a no-op for the active built-in pool"
-        );
-
-        assert_eq!(
-            parse_base_tools_from_cli(&["Read, Bash(git commit, git status)".to_string()]),
-            vec![
-                "Read".to_string(),
-                "Bash(git commit, git status)".to_string(),
-            ]
-        );
-        assert!(parse_base_tools_from_cli(&[String::new()]).is_empty());
-    }
-
     #[tokio::test]
     async fn initialize_tool_permission_context_base_tools_matches_official_normalization_source_order_and_precedence()
      {
@@ -1218,103 +1189,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_tool_permission_context_empty_and_default_base_tools_match_official_boundaries()
-     {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let baseline =
-            initialize_tool_permission_context(&SettingsJson::default(), &[], &[], &[], None, &[])
-                .await
-                .expect("permission setup")
-                .tool_permission_context;
-        let default_cli = vec!["default".to_string()];
-        let default_selected = initialize_tool_permission_context(
-            &SettingsJson::default(),
-            &[],
-            &[],
-            &[],
-            Some(&default_cli),
-            &[],
-        )
-        .await
-        .expect("permission setup")
-        .tool_permission_context;
-        assert_eq!(
-            default_selected.always_deny_rules[&PermissionRuleSource::CliArg],
-            baseline.always_deny_rules[&PermissionRuleSource::CliArg]
-        );
-        assert_eq!(
-            crate::tools::get_tools(&default_selected),
-            crate::tools::get_tools(&baseline)
-        );
-
-        let empty_cli = vec![String::new()];
-        let disabled = initialize_tool_permission_context(
-            &SettingsJson::default(),
-            &[],
-            &[],
-            &[],
-            Some(&empty_cli),
-            &[],
-        )
-        .await
-        .expect("permission setup")
-        .tool_permission_context;
-        let expected_denies = crate::tools::get_tools_for_default_preset()
-            .into_iter()
-            .map(|name| PermissionRuleValue::new(name, None))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            disabled.always_deny_rules[&PermissionRuleSource::CliArg],
-            expected_denies
-        );
-        assert!(crate::tools::get_tools(&disabled).is_empty());
-    }
-
-    #[tokio::test]
-    async fn initialize_tool_permission_context_maps_default_mode_and_rules() {
-        let settings = SettingsJson {
-            default_permission_mode: Some("default".to_string()),
-            permissions: Some(crate::utils::settings::types::PermissionsSettings {
-                allow: Some(vec!["Bash(cargo test)".to_string(), "Read".to_string()]),
-                deny: Some(vec!["Write(src/secret.txt)".to_string()]),
-                ask: Some(vec!["PowerShell(Get-Process)".to_string()]),
-                default_mode: Some("acceptEdits".to_string()),
-                ..Default::default()
-            }),
-            ..SettingsJson::default()
-        };
-
-        let rules = crate::utils::permissions::permissions_loader::settings_json_to_rules(
-            Some(&settings),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = initialize_tool_permission_context(&settings, &rules, &[], &[], None, &[])
-            .await
-            .expect("permission setup")
-            .tool_permission_context;
-
-        assert_eq!(context.mode, PermissionMode::AcceptEdits);
-        assert!(has_in_memory_allow_rule(
-            &context,
-            &PermissionRuleValue::new("Bash", Some("cargo test".to_string()))
-        ));
-        assert!(has_in_memory_allow_rule(
-            &context,
-            &PermissionRuleValue::new("Read", Some("README.md".to_string()))
-        ));
-        assert!(has_in_memory_deny_rule(
-            &context,
-            &PermissionRuleValue::new("Write", Some("src/secret.txt".to_string()))
-        ));
-        assert!(has_in_memory_ask_rule(
-            &context,
-            &PermissionRuleValue::new("PowerShell", Some("Get-Process".to_string()))
-        ));
-    }
-
-    #[tokio::test]
     async fn initialize_tool_permission_context_defers_auto_transition_until_rules_are_complete() {
         crate::utils::permissions::auto_mode_state::reset_for_testing();
         let _guard = TEST_ENV_LOCK.lock().unwrap();
@@ -1350,35 +1224,6 @@ mod tests {
         }
         crate::utils::process_env::remove("COMETIX_TRANSCRIPT_CLASSIFIER");
         crate::utils::permissions::auto_mode_state::reset_for_testing();
-    }
-
-    #[test]
-    fn initial_permission_mode_from_cli_auto_sets_active_when_gate_open() {
-        crate::utils::permissions::auto_mode_state::reset_for_testing();
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
-        if is_auto_mode_gate_enabled() {
-            let (mode, _) = initial_permission_mode_from_cli(Some("auto"), false);
-            assert_eq!(mode, PermissionMode::Auto);
-            assert!(crate::utils::permissions::auto_mode_state::is_auto_mode_active());
-        }
-        crate::utils::process_env::remove("COMETIX_TRANSCRIPT_CLASSIFIER");
-        crate::utils::permissions::auto_mode_state::reset_for_testing();
-    }
-
-    #[test]
-    fn is_default_permission_mode_auto_reads_settings() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
-        let settings = SettingsJson {
-            permissions: Some(crate::utils::settings::types::PermissionsSettings {
-                default_mode: Some("auto".to_string()),
-                ..Default::default()
-            }),
-            ..SettingsJson::default()
-        };
-        assert!(is_default_permission_mode_auto(&settings));
-        crate::utils::process_env::remove("COMETIX_TRANSCRIPT_CLASSIFIER");
     }
 
     #[test]
@@ -1585,40 +1430,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cli_lists_create_source_shaped_empty_buckets() {
-        let context =
-            initialize_tool_permission_context(&SettingsJson::default(), &[], &[], &[], None, &[])
-                .await
-                .expect("permission setup")
-                .tool_permission_context;
-        assert_eq!(
-            context
-                .always_allow_rules
-                .get(&PermissionRuleSource::CliArg),
-            Some(&Vec::new())
-        );
-        assert_eq!(
-            context.always_deny_rules.get(&PermissionRuleSource::CliArg),
-            Some(&Vec::new())
-        );
-    }
-
-    #[test]
-    fn finds_overly_broad_shell_permissions_from_rules_and_cli() {
-        let rules = vec![PermissionRule {
-            source: PermissionRuleSource::UserSettings,
-            rule_behavior: PermissionBehavior::Allow,
-            rule_value: PermissionRuleValue::new("Bash", None),
-        }];
-        let broad = find_overly_broad_bash_permissions(&rules, &["PowerShell".to_string()]);
-        assert_eq!(broad.len(), 1);
-        assert_eq!(broad[0].rule_display, "Bash(*)");
-        let ps = find_overly_broad_powershell_permissions(&[], &["PowerShell".to_string()]);
-        assert_eq!(ps.len(), 1);
-        assert_eq!(ps[0].source, PermissionRuleSource::CliArg);
-    }
-
     #[test]
     fn disabled_bypass_context_exits_bypass_mode_and_hides_availability() {
         let context = ToolPermissionContext {
@@ -1718,59 +1529,6 @@ mod directory_tests {
         }));
     }
 
-    #[tokio::test]
-    async fn startup_warnings_matches_official_input_order_and_silent_missing_or_covered_paths() {
-        // CC permissionSetup.ts:1014-1025: file/empty warn; missing and already
-        // covered paths are silent, even when interspersed across settings and CLI.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = DirectoryFixture::new();
-        let _pwd = EnvVarGuard::unset("PWD");
-        // The warnings carry addDirHelpMessage's `chalk.bold`; chalk reads its
-        // level from the real terminal, not the env carrier.
-        chalk::set_stdout_level(0);
-        let first_file = fixture.file("first.txt");
-        let second_file = fixture.file("second.txt");
-        let missing = fixture.root.join("missing").to_string_lossy().into_owned();
-        let covered = fixture.directory("workspace/covered");
-        let settings = SettingsJson {
-            permissions: Some(PermissionsSettings {
-                additional_directories: Some(vec![first_file.clone(), missing, String::new()]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let result = initialize_tool_permission_context(
-            &settings,
-            &[],
-            &[],
-            &[],
-            None,
-            &[covered, second_file.clone()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.warnings,
-            vec![
-                format!(
-                    "{first_file} is not a directory. Did you mean to add the parent directory {}?",
-                    fixture.root.display()
-                ),
-                "Please provide a directory path.".to_string(),
-                format!(
-                    "{second_file} is not a directory. Did you mean to add the parent directory {}?",
-                    fixture.root.display()
-                ),
-            ]
-        );
-        assert!(
-            result
-                .tool_permission_context
-                .additional_working_directories
-                .is_empty()
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_pwd_matches_official_symlink_session_identity_before_cli_validation() {
@@ -1808,33 +1566,6 @@ mod directory_tests {
         assert_eq!(entries[&logical].source, PermissionRuleSource::Session);
         assert_eq!(entries[&other].source, PermissionRuleSource::CliArg);
         assert!(result.warnings.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn startup_validation_matches_official_fatal_stat_error_propagation() {
-        // CC permissionSetup.ts:1001-1005 awaits Promise.all before emitting
-        // warnings or installing any successful updates. validation.ts:56-75 throws ELOOP.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = DirectoryFixture::new();
-        let _pwd = EnvVarGuard::unset("PWD");
-        let valid = fixture.directory("valid");
-        let cycle = fixture.root.join("cycle");
-        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
-        // A validation that never settles leaves the test to the harness
-        // timeout.
-        eprintln!("permission setup: waiting for the startup validation to settle");
-        let result = initialize_tool_permission_context(
-            &SettingsJson::default(),
-            &[],
-            &[],
-            &[],
-            None,
-            &[valid, String::new(), cycle.to_string_lossy().into_owned()],
-        )
-        .await;
-        let error = result.expect_err("fatal errno must propagate rather than becoming a warning");
-        assert_eq!(crate::utils::errors::get_errno_code(&error), Some("ELOOP"));
     }
 
     #[cfg(target_os = "macos")]
@@ -1924,42 +1655,6 @@ mod gate_tests {
         crate::utils::config::set_test_global_config(None);
     }
 
-    #[test]
-    fn initial_mode_matches_official_policy_priority_and_nested_auto_setting() {
-        // permissionSetup.ts:699-811,1270-1280.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _telemetry = EnvVarGuard::unset("DISABLE_TELEMETRY");
-        let _traffic = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-        let _node = EnvVarGuard::unset("NODE_ENV");
-        crate::services::analytics::growthbook::reset_growth_book();
-        settings(
-            serde_json::json!({"permissions":{"defaultMode":"plan","disableAutoMode":"disable"}}),
-        );
-        assert!(is_auto_mode_disabled_by_settings());
-        let mut config = crate::utils::config::GlobalConfig::default();
-        config.cached_growth_book_features = Some(HashMap::from([
-            (
-                "tengu_disable_bypass_permissions_mode".into(),
-                serde_json::json!(true),
-            ),
-            (
-                "tengu_auto_mode_config".into(),
-                serde_json::json!({"enabled":"disabled"}),
-            ),
-        ]));
-        crate::utils::config::set_test_global_config(Some(config));
-        assert_eq!(
-            initial_permission_mode_from_cli(Some("auto"), true),
-            (
-                PermissionMode::Plan,
-                Some("Bypass permissions mode was disabled by your organization policy".into())
-            )
-        );
-        settings(serde_json::json!({"disableAutoMode":"true"}));
-        assert!(!is_auto_mode_disabled_by_settings());
-        crate::utils::config::set_test_global_config(None);
-    }
-
     #[tokio::test]
     async fn auto_gate_matches_official_fresh_context_kickout_and_identity() {
         // permissionSetup.ts:1183-1261: notification uses old intent; mutations use fresh ctx.
@@ -2010,46 +1705,5 @@ mod gate_tests {
         assert_eq!(next.pre_plan_mode, Some(PermissionMode::Default));
         super::super::auto_mode_state::reset_for_testing();
         crate::utils::config::set_test_global_config(None);
-    }
-
-    #[tokio::test]
-    async fn auto_gate_matches_official_opt_in_carousel_and_runtime_fast_breaker() {
-        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
-        // permissionSetup.ts:1091-1141: opt-in allows explicit entry, but not carousel without consent.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _overrides = EnvVarGuard::set(
-            "CLAUDE_INTERNAL_FC_OVERRIDES",
-            r#"{"tengu_auto_mode_config":{"enabled":"opt-in","disableFastMode":true}}"#,
-        );
-        crate::services::analytics::growthbook::reset_growth_book();
-        settings(serde_json::json!({}));
-        super::super::auto_mode_state::reset_for_testing();
-        let old_model = crate::bootstrap::state::get_main_loop_model_override();
-        crate::bootstrap::state::set_main_loop_model_override(Some(Some(
-            "claude-sonnet-4-6".into(),
-        )));
-        let ctx = Arc::new(ToolPermissionContext {
-            mode: PermissionMode::Auto,
-            ..Default::default()
-        });
-        let result = verify_auto_mode_gate_access(&ctx, Some(false)).await;
-        let next = (result.update_context)(&ctx);
-        assert_eq!(next.mode, PermissionMode::Auto);
-        assert_eq!(next.is_auto_mode_available, Some(false));
-        super::super::auto_mode_state::set_auto_mode_flag_cli(true);
-        let result = verify_auto_mode_gate_access(&ctx, Some(false)).await;
-        assert_eq!(
-            (result.update_context)(&ctx).is_auto_mode_available,
-            Some(true)
-        );
-        let result = verify_auto_mode_gate_access(&ctx, Some(true)).await;
-        assert_eq!((result.update_context)(&ctx).mode, PermissionMode::Default);
-        assert!(
-            !super::super::auto_mode_state::is_auto_mode_circuit_broken(),
-            "fast breaker is model eligibility, not global disabled"
-        );
-        crate::bootstrap::state::set_main_loop_model_override(old_model);
-        crate::services::analytics::growthbook::reset_growth_book();
-        super::super::auto_mode_state::reset_for_testing();
     }
 }

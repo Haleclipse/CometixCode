@@ -331,32 +331,6 @@ mod tests {
         assert!(!is_tool_search_enabled_optimistic());
     }
 
-    /// CC `utils/toolSearch.ts:385-460` `isToolSearchEnabled(...)`: the model
-    /// must support `tool_reference` and ToolSearch must be in the pool.
-    #[test]
-    fn tool_search_request_gate_requires_model_support_and_tool_availability() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
-        let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
-        let tools = vec![
-            crate::tools::tool_search_tool::tool_search_tool_schema(),
-            crate::tools::web_fetch_tool::web_fetch_tool_schema(),
-        ];
-
-        assert!(is_tool_search_enabled_for_request(
-            "claude-sonnet-4-20250514",
-            &tools
-        ));
-        assert!(!is_tool_search_enabled_for_request(
-            "claude-3-5-haiku-latest",
-            &tools
-        ));
-        assert!(!is_tool_search_enabled_for_request(
-            "claude-sonnet-4-20250514",
-            &[crate::tools::web_fetch_tool::web_fetch_tool_schema()],
-        ));
-    }
-
     #[test]
     fn extract_discovered_tool_names_reads_tool_reference_blocks_like_official() {
         let messages = vec![

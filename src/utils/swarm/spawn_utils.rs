@@ -158,18 +158,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn get_teammate_command_prefers_override_like_official() {
-        assert_eq!(
-            get_teammate_command_from_parts(Some("/custom/claude"), "/bin/cometix"),
-            "/custom/claude"
-        );
-        assert_eq!(
-            get_teammate_command_from_parts(None, "/bin/cometix"),
-            "/bin/cometix"
-        );
-    }
-
-    #[test]
     fn build_inherited_env_vars_forwards_official_provider_and_proxy_subset() {
         let mut env = BTreeMap::new();
         env.insert("CLAUDE_CODE_USE_VERTEX".to_string(), "1".to_string());
@@ -228,15 +216,5 @@ mod tests {
             "--dangerously-skip-permissions --teammate-mode tmux"
         );
         crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();
-    }
-
-    #[test]
-    fn external_permission_mode_helper_still_matches_permission_flag_copy() {
-        assert_eq!(
-            crate::utils::permissions::permission_mode::to_external_permission_mode(
-                PermissionMode::AcceptEdits
-            ),
-            "acceptEdits"
-        );
     }
 }

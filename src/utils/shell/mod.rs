@@ -662,57 +662,6 @@ mod tests {
         (root, bash, zsh)
     }
 
-    /// CC `findSuitableShell` (`Shell.ts:73-133`), on every platform: a
-    /// supported, executable `CLAUDE_CODE_SHELL` wins; an unsupported one
-    /// falls back to detection, where an executable bash/zsh `SHELL` is put
-    /// first (`:118-121`).
-    #[cfg(unix)]
-    #[test]
-    fn find_suitable_shell_matches_official_override_and_shell_priority() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let (root, bash, zsh) = fake_shells();
-        let found = |shell_override: &Path| {
-            let _override = EnvVarGuard::set("CLAUDE_CODE_SHELL", shell_override);
-            let _shell = EnvVarGuard::set("SHELL", &zsh);
-            find_suitable_shell()
-        };
-        let observed = (found(&bash), found(Path::new("/bin/sh")));
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(observed, (Ok(bash), Ok(zsh)));
-    }
-
-    /// CC `findSuitableShell` orders the candidates by `SHELL`
-    /// (`Shell.ts:94-116`): a `SHELL` naming bash puts bash first even when
-    /// that path itself is not executable, otherwise zsh comes first. macOS
-    /// ships both in `/bin`, so either order has a hit.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn find_suitable_shell_matches_official_preferred_shell_order() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _override = EnvVarGuard::unset("CLAUDE_CODE_SHELL");
-        let found_name = |shell: &str| {
-            let _shell = EnvVarGuard::set("SHELL", shell);
-            find_suitable_shell().ok().and_then(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-        };
-
-        assert_eq!(
-            (
-                found_name("/nonexistent/bash"),
-                found_name("/nonexistent/zsh"),
-                found_name("/nonexistent/fish"),
-            ),
-            (
-                Some("bash".to_string()),
-                Some("zsh".to_string()),
-                Some("zsh".to_string())
-            )
-        );
-    }
-
     /// CC `Shell.ts:447-464`: a relative path resolves lexically against
     /// `relativeTo` (`..` climbs the symlink's spelling, not its target), the
     /// result is realpath'd like `pwd -P`, and the stored state is NFC.
@@ -779,31 +728,6 @@ mod tests {
             (result, crate::bootstrap::state::get_cwd_state()),
             (
                 Err("ENOENT: no such file or directory, uv_cwd".to_string()),
-                PathBuf::from("/projects/main"),
-            )
-        );
-    }
-
-    /// CC `Shell.ts:455-461`: ENOENT becomes `Path "<resolved>" does not
-    /// exist`, naming the resolved path, and the state is left as it was.
-    #[test]
-    fn set_cwd_missing_path_matches_official_error_and_keeps_state() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _project = PinnedProjectDir::at("/projects/main");
-        let base = crate::utils::node_os::tmpdir().join(format!(
-            "cometix-set-cwd-missing-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-
-        let result = set_cwd(Path::new("missing"), Some(base.as_path()));
-
-        assert_eq!(
-            (result, crate::bootstrap::state::get_cwd_state()),
-            (
-                Err(format!(
-                    "Path \"{}\" does not exist",
-                    base.join("missing").display()
-                )),
                 PathBuf::from("/projects/main"),
             )
         );

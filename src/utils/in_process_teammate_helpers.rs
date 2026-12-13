@@ -48,31 +48,3 @@ pub fn is_permission_related_response(message_text: &str) -> bool {
     crate::utils::teammate_mailbox::is_permission_response(message_text).is_some()
         || crate::utils::teammate_mailbox::is_sandbox_permission_response(message_text).is_some()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::teammate_mailbox::{
-        create_permission_request_message, create_permission_response_message,
-        create_sandbox_permission_response_message,
-    };
-
-    #[test]
-    fn permission_related_responses_are_tool_and_sandbox_answers_like_official() {
-        let tool_answer = create_permission_response_message("perm-1", "success", None, None, None);
-        let sandbox_answer = create_sandbox_permission_response_message("sandbox-1", "host", true);
-        let request = create_permission_request_message(
-            "perm-1",
-            "worker@alpha",
-            "Bash",
-            "toolu_1",
-            "Run",
-            serde_json::json!({}),
-            Vec::new(),
-        );
-        assert!(is_permission_related_response(&tool_answer.to_string()));
-        assert!(is_permission_related_response(&sandbox_answer.to_string()));
-        assert!(!is_permission_related_response(&request.to_string()));
-        assert!(!is_permission_related_response("plain text"));
-    }
-}

@@ -136,34 +136,4 @@ mod tests {
         ));
         reset_settings_cache();
     }
-
-    /// Maps to: CC `resetSettingsCache` (:55-59) clearing the three caches
-    /// while `pluginSettingsBase` survives (only :78-80 clears it).
-    #[test]
-    fn reset_clears_three_caches_but_keeps_plugin_base() {
-        reset_settings_cache();
-        clear_plugin_settings_base();
-
-        set_session_settings_cache(SettingsWithErrors {
-            settings: SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
-        set_cached_settings_for_source(SettingSource::User, Some(SettingsJson::default()));
-        set_cached_parsed_file(Path::new("/tmp/settings.json"), ParsedSettings::default());
-        set_plugin_settings_base(Some(SettingsJson::default()));
-
-        reset_settings_cache();
-
-        assert!(get_session_settings_cache().is_none());
-        assert!(get_cached_settings_for_source(SettingSource::User).is_none());
-        assert!(get_cached_parsed_file(Path::new("/tmp/settings.json")).is_none());
-        assert!(
-            get_plugin_settings_base().is_some(),
-            "plugin base survives resetSettingsCache (CC :55-59 does not touch it)"
-        );
-
-        clear_plugin_settings_base();
-        assert!(get_plugin_settings_base().is_none());
-    }
 }

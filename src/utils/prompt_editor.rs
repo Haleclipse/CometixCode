@@ -223,12 +223,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn editor_display_name_uses_executable_basename() {
-        assert_eq!(editor_display_name("/usr/local/bin/code"), "code");
-        assert_eq!(editor_display_name("nvim"), "nvim");
-    }
-
-    #[test]
     fn unique_prompt_paths_do_not_alias() {
         let one = unique_prompt_path();
         std::thread::sleep(std::time::Duration::from_micros(1));

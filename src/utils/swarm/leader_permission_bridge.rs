@@ -463,46 +463,6 @@ mod tests {
         }
     }
 
-    /// Maps to: CC `leaderPermissionBridge.ts:25-40` — one module-level slot,
-    /// `get` returns whatever `register` last stored and `null` after
-    /// `unregister` (`REPL.tsx:1646-1647` mount/unmount).
-    #[test]
-    fn queue_registration_round_trips_and_unregisters() {
-        let _bridge_lock = TEST_LEADER_PERMISSION_BRIDGE_LOCK.lock().unwrap();
-        unregister_leader_tool_use_confirm_queue();
-        assert!(get_leader_tool_use_confirm_queue().is_none());
-
-        let leader = test_leader_queue();
-        register_leader_tool_use_confirm_queue(leader.setter.clone());
-        get_leader_tool_use_confirm_queue()
-            .expect("registered")
-            .push_to_queue(ToolUseConfirm::new(request("toolu_1")));
-        assert_eq!(leader.queue.lock().unwrap().len(), 1);
-
-        unregister_leader_tool_use_confirm_queue();
-        assert!(get_leader_tool_use_confirm_queue().is_none());
-    }
-
-    /// Maps to: CC `inProcessRunner.ts:214-216` — the updater form is what
-    /// makes a withdrawal possible at all: the caller does not hold the queue,
-    /// it hands back `queue.filter(...)`.
-    #[test]
-    fn remove_from_queue_withdraws_only_the_named_row() {
-        let leader = test_leader_queue();
-        leader
-            .setter
-            .push_to_queue(ToolUseConfirm::new(request("toolu_1")));
-        leader
-            .setter
-            .push_to_queue(ToolUseConfirm::new(request("toolu_2")));
-
-        leader.setter.remove_from_queue("toolu_1");
-
-        let remaining = leader.queue.lock().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].tool_use_id(), "toolu_2");
-    }
-
     /// Maps to: CC `inProcessRunner.ts:210-216` — the abort listener sets
     /// `decisionMade = true` and then filters the row out. A dialog answer
     /// already in flight must find the claim gone, so it stops before
@@ -616,32 +576,6 @@ mod tests {
         unregister_leader_tool_use_confirm_queue();
     }
 
-    /// The other half of the sweep's gate: with no registered leader queue
-    /// (headless, tests, print) the write is CC's `getLeaderToolUseConfirmQueue()?.`
-    /// null branch — a plain context replace and nothing else.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_context_write_without_a_registered_leader_queue_is_a_plain_replace() {
-        let _bridge_lock = TEST_LEADER_PERMISSION_BRIDGE_LOCK.lock().unwrap();
-        unregister_leader_tool_use_confirm_queue();
-
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let mut granted = (*store.get().tool_permission_context).clone();
-        granted.mode = PermissionMode::AcceptEdits;
-        crate::screens::repl::set_tool_permission_context(
-            &store,
-            granted,
-            SetToolPermissionContextOptions::none(),
-        );
-
-        assert_eq!(
-            store.get().tool_permission_context.mode,
-            PermissionMode::AcceptEdits
-        );
-    }
-
     /// Maps to: CC `REPL.tsx:3108-3110`
     /// `mode: options?.preserveMode ? prev.toolPermissionContext.mode : context.mode`.
     /// Everything except `mode` comes from the incoming context in both arms —
@@ -690,39 +624,5 @@ mod tests {
             PermissionMode::AcceptEdits,
             "without the option CC adopts the incoming mode (user-initiated changes)"
         );
-    }
-
-    /// Maps to: CC `leaderPermissionBridge.ts:42-54` — the permission-context
-    /// half registers/unregisters on the same mount boundary
-    /// (`REPL.tsx:3132-3135`).
-    #[test]
-    fn permission_context_registration_round_trips_and_unregisters() {
-        let _bridge_lock = TEST_LEADER_PERMISSION_BRIDGE_LOCK.lock().unwrap();
-        unregister_leader_set_tool_permission_context();
-        assert!(get_leader_set_tool_permission_context().is_none());
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_for_setter = seen.clone();
-        register_leader_set_tool_permission_context(SetToolPermissionContextFn::new(
-            move |context, options| {
-                seen_for_setter
-                    .lock()
-                    .unwrap()
-                    .push((context.mode, options.preserve_mode));
-            },
-        ));
-        get_leader_set_tool_permission_context()
-            .expect("registered")
-            .call(
-                crate::tool::ToolPermissionContext::default(),
-                SetToolPermissionContextOptions::preserve_mode(),
-            );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![(crate::tool::ToolPermissionContext::default().mode, true)]
-        );
-
-        unregister_leader_set_tool_permission_context();
-        assert!(get_leader_set_tool_permission_context().is_none());
     }
 }

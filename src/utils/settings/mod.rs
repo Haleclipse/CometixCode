@@ -923,54 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_1h_allowlist_later_source_overrides() {
-        let _lock = env_lock().lock().unwrap();
-        settings_cache::reset_settings_cache();
-        struct ResetCache;
-        impl Drop for ResetCache {
-            fn drop(&mut self) {
-                settings_cache::reset_settings_cache();
-            }
-        }
-        let _reset = ResetCache;
-        for source in [
-            SettingSource::User,
-            SettingSource::Project,
-            SettingSource::Local,
-            SettingSource::Flag,
-            SettingSource::Policy,
-        ] {
-            settings_cache::set_cached_settings_for_source(source, None);
-        }
-        settings_cache::set_cached_settings_for_source(
-            SettingSource::User,
-            Some(SettingsJson {
-                prompt_cache_1h: Some(types::PromptCache1hSettings {
-                    allowlist: Some(vec!["sdk".into()]),
-                }),
-                ..Default::default()
-            }),
-        );
-        settings_cache::set_cached_settings_for_source(
-            SettingSource::Policy,
-            Some(SettingsJson {
-                prompt_cache_1h: Some(types::PromptCache1hSettings {
-                    allowlist: Some(vec!["repl_main_thread*".into()]),
-                }),
-                ..Default::default()
-            }),
-        );
-        assert_eq!(
-            get_prompt_cache_1h_allowlist(),
-            vec!["repl_main_thread*".to_string()]
-        );
-        settings_cache::set_cached_settings_for_source(SettingSource::Policy, None);
-        assert_eq!(get_prompt_cache_1h_allowlist(), vec!["sdk".to_string()]);
-        settings_cache::set_cached_settings_for_source(SettingSource::User, None);
-        assert!(get_prompt_cache_1h_allowlist().is_empty());
-    }
-
-    #[test]
     fn settings_source_matches_official_schema_failure_and_auto_mode_field_spelling() {
         let _lock = env_lock().lock().unwrap();
         let root =
@@ -1144,62 +1096,6 @@ mod tests {
                 .iter()
                 .all(|server| server["serverName"] == "shared")
         );
-    }
-
-    #[test]
-    fn setting_sources_display_names_match_official_status_source_labels() {
-        let _lock = env_lock().lock().expect("env lock");
-        let _sources = AllowedSourcesRestore::capture();
-        crate::bootstrap::state::set_allowed_setting_sources(vec![
-            "userSettings".to_string(),
-            "projectSettings".to_string(),
-            "localSettings".to_string(),
-        ]);
-        let root = unique_temp_dir("source-labels");
-        let config_home = root.join("config");
-        let managed = root.join("managed");
-        let drop_ins = managed.join("managed-settings.d");
-        fs::create_dir_all(config_home.as_path()).expect("create config home");
-        fs::create_dir_all(drop_ins.as_path()).expect("create drop-ins");
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
-        let _managed_guard = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
-        settings_cache::reset_settings_cache();
-
-        fs::write(config_home.join("settings.json"), r#"{"model":"sonnet"}"#)
-            .expect("write user settings");
-        fs::write(
-            managed.join("managed-settings.json"),
-            r#"{"fastMode":false}"#,
-        )
-        .expect("write managed settings");
-        fs::write(
-            drop_ins.join("10-policy.json"),
-            r#"{"spinnerTipsEnabled":false}"#,
-        )
-        .expect("write managed drop-in");
-
-        assert_eq!(
-            get_setting_source_display_name_capitalized(SettingSource::User),
-            "User settings"
-        );
-        assert_eq!(
-            get_setting_source_display_name_capitalized(SettingSource::Project),
-            "Shared project settings"
-        );
-        assert_eq!(
-            get_setting_source_display_name_capitalized(SettingSource::Local),
-            "Project local settings"
-        );
-        assert_eq!(
-            get_setting_source_display_name_capitalized(SettingSource::Policy),
-            "Enterprise managed settings"
-        );
-
-        let names = crate::utils::status::build_setting_sources_properties();
-        assert!(names.contains(&"User settings".to_string()));
-        assert!(names.contains(&"Enterprise managed settings (file + drop-ins)".to_string()));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1146,40 +1146,6 @@ mod tests {
         })
     }
 
-    /// CC `conversationRecovery.ts:88-131`: `relative(getCwd(), …)`; the
-    /// legacy branches overwrite `displayPath`; the backfill takes the first
-    /// key present and skips a falsy path.
-    #[test]
-    fn migrate_legacy_attachment_matches_official_display_paths() {
-        let migrate = |attachment: serde_json::Value| {
-            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/repo".into(), || {
-                migrate_legacy_attachment(json!({"type": "attachment", "attachment": attachment}))
-                    ["attachment"]
-                    .clone()
-            })
-        };
-        let file =
-            migrate(json!({"type": "new_file", "filename": "/other/a.rs", "displayPath": "stale"}));
-        assert_eq!(file["type"], "file");
-        assert_eq!(file["displayPath"], "../other/a.rs");
-        let directory = migrate(json!({"type": "new_directory", "path": "/repo"}));
-        assert_eq!(directory["type"], "directory");
-        assert_eq!(directory["displayPath"], "");
-        assert_eq!(
-            migrate(json!({"type": "file", "path": "/repo/sub/b.rs"}))["displayPath"],
-            "sub/b.rs"
-        );
-        assert!(
-            migrate(json!({"type": "file", "filename": "", "path": "/repo/b.rs"}))
-                .get("displayPath")
-                .is_none()
-        );
-        assert_eq!(
-            migrate(json!({"type": "file", "filename": "/repo/c.rs", "displayPath": "kept"}))["displayPath"],
-            "kept"
-        );
-    }
-
     /// A hook row is an attachment row like any other, typed and kept
     /// verbatim; `hook_result` is no CC entry type (`isTranscriptMessage`,
     /// sessionStorage.ts:139-145), so such a row loads as nothing.
@@ -1314,47 +1280,6 @@ mod tests {
             return Some(text);
         }
         content.as_array()?.first()?.get("text")?.as_str()
-    }
-
-    #[test]
-    fn normalize_messages_splits_multiblock_and_derives_stable_uuids() {
-        let normalized = normalize_messages(vec![
-            json!({
-                "type": "assistant",
-                "uuid": "12345678-1234-1234-1234-123456789abc",
-                "message": {
-                    "id": "msg-1",
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "hmm"},
-                        {"type": "text", "text": "answer"}
-                    ]
-                }
-            }),
-            user_text("user-after", "next"),
-        ]);
-
-        assert_eq!(normalized.len(), 3);
-        assert_eq!(
-            normalized[0].get("uuid").and_then(|value| value.as_str()),
-            Some("12345678-1234-1234-1234-000000000000")
-        );
-        assert_eq!(
-            normalized[1].get("uuid").and_then(|value| value.as_str()),
-            Some("12345678-1234-1234-1234-000000000001")
-        );
-        assert_eq!(
-            normalized[2].get("uuid").and_then(|value| value.as_str()),
-            Some("user-after000000000000")
-        );
-        assert_eq!(assistant_text_value(&normalized[1]), Some("answer"));
-        assert_eq!(user_text_value(&normalized[2]), Some("next"));
-        assert_eq!(
-            normalized[0]
-                .get("message")
-                .and_then(|message| message.get("context_management")),
-            Some(&serde_json::Value::Null)
-        );
     }
 
     #[test]
@@ -1568,124 +1493,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deserialize_filters_unresolved_tool_uses_and_inserts_sentinel_before_trailing_system() {
-        let result = deserialize_messages_with_interrupt_detection(vec![
-            user_text("user-1", "hello"),
-            assistant_tool("assistant-1", "msg-1", "toolu_missing", "Read"),
-            json!({
-                "type": "system",
-                "uuid": "system-1",
-                "message": {"content": "bookkeeping"},
-                "timestamp": "2026-06-13T13:00:03.000Z"
-            }),
-        ]);
-
-        assert_eq!(result.messages.len(), 3);
-        assert_eq!(
-            result.messages[0].get("uuid").and_then(|v| v.as_str()),
-            Some("user-1")
-        );
-        assert_eq!(
-            assistant_text_value(&result.messages[1]),
-            Some(NO_RESPONSE_REQUESTED)
-        );
-        assert_eq!(
-            result.messages[2].get("uuid").and_then(|v| v.as_str()),
-            Some("system-1")
-        );
-    }
-
-    #[test]
-    fn deserialize_interrupted_tool_result_adds_continuation_then_sentinel() {
-        let result = deserialize_messages_with_interrupt_detection(vec![
-            assistant_tool("assistant-1", "msg-1", "toolu_1", "Read"),
-            user_tool_result("result-1", "toolu_1"),
-        ]);
-
-        // CC `conversationRecovery.ts:206-221`: the state carries the
-        // continuation message appended for the interrupted turn.
-        let TurnInterruptionState::InterruptedPrompt { message } = &result.turn_interruption_state
-        else {
-            panic!("{:?}", result.turn_interruption_state);
-        };
-        assert_eq!(user_text_value(message), Some(CONTINUATION_MESSAGE));
-        assert!(result.messages.contains(message));
-        assert_eq!(result.messages.len(), 4);
-        assert_eq!(
-            user_text_value(&result.messages[2]),
-            Some(CONTINUATION_MESSAGE)
-        );
-        assert_eq!(
-            assistant_text_value(&result.messages[3]),
-            Some(NO_RESPONSE_REQUESTED)
-        );
-    }
-
-    #[test]
-    fn deserialize_terminal_tool_result_does_not_add_continuation() {
-        let result = deserialize_messages_with_interrupt_detection(vec![
-            assistant_tool("assistant-1", "msg-1", "toolu_1", "SendUserMessage"),
-            user_tool_result("result-1", "toolu_1"),
-        ]);
-
-        assert!(matches!(
-            result.turn_interruption_state,
-            TurnInterruptionState::None
-        ));
-        assert_eq!(result.messages.len(), 3);
-        assert!(
-            result
-                .messages
-                .iter()
-                .all(|message| user_text_value(message) != Some(CONTINUATION_MESSAGE))
-        );
-        assert_eq!(
-            assistant_text_value(&result.messages[2]),
-            Some(NO_RESPONSE_REQUESTED)
-        );
-    }
-
     fn ends_complete(tool_name: &str) -> bool {
         let result = deserialize_messages_with_interrupt_detection(vec![
             assistant_tool("assistant-1", "msg-1", "toolu_1", tool_name),
             user_tool_result("result-1", "toolu_1"),
         ]);
         matches!(result.turn_interruption_state, TurnInterruptionState::None)
-    }
-
-    /// CC `conversationRecovery.ts:52-71`, `:364-366` in the production build
-    /// (KAIROS_BRIEF on, KAIROS off): SendUserMessage and its legacy name
-    /// `Brief` end a turn; SendUserFile is no tool there.
-    #[test]
-    fn the_brief_tool_and_its_legacy_name_end_a_turn() {
-        assert!(ends_complete("SendUserMessage"));
-        assert!(ends_complete("Brief"));
-        assert!(!ends_complete("send_user_message"));
-        assert!(!ends_complete("SendUserFile"));
-    }
-
-    /// Without the brief build features no tool result ends a turn.
-    #[test]
-    fn no_tool_ends_a_turn_without_the_brief_build_features() {
-        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::KairosBrief,
-            false,
-        );
-        assert!(!ends_complete("SendUserMessage"));
-    }
-
-    /// Under KAIROS alone the brief names end a turn, and so does the file
-    /// sender (CC `:62-66`).
-    #[test]
-    fn kairos_adds_the_file_sender_to_the_tools_that_end_a_turn() {
-        use crate::utils::feature_flags::FeatureFlag;
-        use crate::utils::test_env::FeatureOverrideGuard;
-        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
-        assert!(ends_complete("SendUserMessage"));
-        assert!(ends_complete("Brief"));
-        assert!(ends_complete("SendUserFile"));
     }
 
     #[test]

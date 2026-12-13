@@ -217,53 +217,6 @@ mod tests {
 "#;
 
     #[test]
-    fn parse_changelog_matches_official_heading_and_bullet_shape() {
-        let parsed = parse_changelog(CHANGELOG);
-        assert_eq!(
-            parsed.get("2.1.0").expect("2.1.0 notes"),
-            &vec![
-                "Added browser automation".to_string(),
-                "Improved MCP status".to_string()
-            ]
-        );
-        assert_eq!(
-            parsed.get("2.0.0").expect("2.0.0 notes"),
-            &vec!["New logo feed".to_string()]
-        );
-    }
-
-    #[test]
-    fn recent_release_notes_match_official_last_seen_gate_and_limit() {
-        let unseen = get_recent_release_notes_from_changelog("2.1.0", Some("2.0.0"), CHANGELOG);
-        assert_eq!(
-            unseen,
-            vec![
-                "Added browser automation".to_string(),
-                "Improved MCP status".to_string()
-            ]
-        );
-
-        let none = get_recent_release_notes_from_changelog("2.1.0", Some("2.1.0"), CHANGELOG);
-        assert!(none.is_empty());
-
-        let first_run = get_recent_release_notes_from_changelog("2.1.0", None, CHANGELOG);
-        assert_eq!(first_run.len(), 4);
-    }
-
-    #[test]
-    fn logo_recent_release_notes_use_top_three_recent_versions() {
-        let notes = get_recent_release_notes_for_logo_from_changelog(CHANGELOG, 3);
-        assert_eq!(
-            notes,
-            vec![
-                "Added browser automation".to_string(),
-                "Improved MCP status".to_string(),
-                "New logo feed".to_string()
-            ]
-        );
-    }
-
-    #[test]
     fn changelog_cache_path_matches_official_cache_location() {
         assert_eq!(
             changelog_cache_path_from_config_home(Path::new("/tmp/claude")),

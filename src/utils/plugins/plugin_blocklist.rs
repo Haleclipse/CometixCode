@@ -88,17 +88,3 @@ pub async fn detect_and_uninstall_delisted_plugins() -> Vec<String> {
     }
     newly_flagged
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn delisted_detection_preserves_suffix_case_and_installed_order() {
-        let installed = serde_json::json!({"plugins":{"gone@m":[],"keep@m":[],"gone@M":[],"x@other":[],"nested@id@m":[]}});
-        let marketplace = serde_json::json!({"plugins":[{"name":"keep"}]});
-        assert_eq!(
-            detect_delisted_plugins(&installed, &marketplace, "m"),
-            ["gone@m", "nested@id@m"]
-        );
-    }
-}

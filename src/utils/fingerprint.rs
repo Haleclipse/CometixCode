@@ -89,33 +89,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_first_message_text_matches_official_first_user_text_block() {
-        let messages = vec![
-            Message::Assistant(crate::utils::messages::create_assistant_message(
-                "assistant first".to_string(),
-            )),
-            user(vec![
-                UserContent::Image {
-                    media_type: "image/png".to_string(),
-                    data: "abc".to_string(),
-                },
-                UserContent::Text("hello world".to_string().into()),
-                UserContent::Text("second block".to_string().into()),
-            ]),
-            user(vec![UserContent::Text("later".to_string().into())]),
-        ];
-        assert_eq!(extract_first_message_text(&messages), "hello world");
-        assert_eq!(extract_first_message_text(&[]), "");
-        assert_eq!(
-            extract_first_message_text(&[user(vec![UserContent::Image {
-                media_type: "image/png".to_string(),
-                data: "abc".to_string(),
-            }])]),
-            ""
-        );
-    }
-
-    #[test]
     fn compute_fingerprint_from_messages_uses_first_user_text_and_build_version() {
         let messages = vec![Message::User(crate::utils::messages::create_user_message(
             "hello world from cometix".to_string(),

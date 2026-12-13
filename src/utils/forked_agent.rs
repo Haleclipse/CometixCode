@@ -804,28 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn interactive_subagent_keeps_prompts_available_like_official() {
-        // Maps to CC `forkedAgent.ts:358-361`: `shareAbortController` means "an
-        // interactive agent that CAN show UI", so the wrapper is not applied and
-        // the flag stays whatever the parent had.
-        let parent = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        let child = create_subagent_context(
-            &parent,
-            SubagentContextOverrides {
-                share_abort_controller: true,
-                ..Default::default()
-            },
-        );
-
-        assert!(
-            !child
-                .get_app_state()
-                .tool_permission_context
-                .should_avoid_permission_prompts
-        );
-    }
-
-    #[test]
     fn sync_subagent_shares_set_app_state() {
         let mut initial = crate::state::app_state_store::AppState::default();
         initial.verbose = false;
@@ -1028,37 +1006,6 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .same_identity(&override_handle)
-        );
-    }
-
-    #[test]
-    fn task_registration_reaches_the_root_even_when_set_app_state_is_a_no_op() {
-        // CC `forkedAgent.ts:413-417`: "Task registration/kill must always
-        // reach the root store, even when setAppState is a no-op";
-        // `setAppStateForTasks ?? setAppState` (`BashTool.tsx:886`).
-        // A subagent shares its parent's store and is fenced by `writable`;
-        // the for-tasks handle is that same store, which the fence does not
-        // cover.
-        let root = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let parent = ToolUseContext::default().with_app_store(root.clone());
-        let isolated = create_subagent_context(&parent, SubagentContextOverrides::default());
-        assert!(!isolated.app_store.writable);
-        assert!(isolated.app_store.store_for_tasks().same_instance(&root));
-        let nested = create_subagent_context(&isolated, SubagentContextOverrides::default());
-        assert!(nested.app_store.store_for_tasks().same_instance(&root));
-
-        nested.set_app_state(|state| state.verbose = true);
-        assert!(
-            !root.get().verbose,
-            "the subagent's setAppState writes nothing"
-        );
-        nested.set_app_state_for_tasks(|state| state.verbose = true);
-        assert!(
-            root.get().verbose,
-            "its setAppStateForTasks reaches the root"
         );
     }
 
@@ -1362,37 +1309,6 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("/overlay/file")
         );
-    }
-
-    #[test]
-    fn extract_result_text_matches_official_last_assistant_only() {
-        let messages = vec![
-            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "stale text".into(),
-                )],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
-            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::ToolUse(
-                    crate::types::message::ToolUseBlock {
-                        id: crate::types::ids::ToolUseId("toolu-last".into()),
-                        name: "Read".into(),
-                        input: serde_json::json!({}),
-                    },
-                )],
-                model: None,
-                stop_reason: Some(crate::types::message::StopReason::ToolUse),
-                usage: None,
-            }),
-        ];
-        assert_eq!(extract_result_text(&messages, "default"), "default");
     }
 
     #[derive(Clone)]

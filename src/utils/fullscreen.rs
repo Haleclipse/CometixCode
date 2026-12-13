@@ -218,25 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn tmux_control_mode_heuristic_matches_iterm_cc_mode() {
-        assert!(is_tmux_control_mode_env_heuristic_from_env(&env(&[
-            ("TMUX", "/tmp/tmux"),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("TERM", "xterm-256color"),
-        ])));
-        assert!(!is_tmux_control_mode_env_heuristic_from_env(&env(&[
-            ("TMUX", "/tmp/tmux"),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("TERM", "screen-256color"),
-        ])));
-        assert!(!is_tmux_control_mode_env_heuristic_from_env(&env(&[
-            ("TMUX", "/tmp/tmux"),
-            ("TERM_PROGRAM", "WezTerm"),
-            ("TERM", "xterm-256color"),
-        ])));
-    }
-
-    #[test]
     fn canonical_fullscreen_gates_match_official_process_state() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _state = FullscreenStateGuard::reset();

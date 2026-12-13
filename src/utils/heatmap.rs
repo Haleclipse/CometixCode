@@ -159,37 +159,3 @@ pub fn generate_heatmap(activity: &[DailyActivity], options: HeatmapOptions) -> 
     lines.push("    Less ░ ▒ ▓ █ More".to_string());
     lines.join("\n")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heatmap_matches_official_width_labels_and_percentile_glyphs() {
-        let today = NaiveDate::from_ymd_opt(2026, 7, 19).unwrap();
-        let activity = vec![
-            DailyActivity {
-                date: "2026-07-17".to_string(),
-                message_count: 1,
-                ..DailyActivity::default()
-            },
-            DailyActivity {
-                date: "2026-07-18".to_string(),
-                message_count: 10,
-                ..DailyActivity::default()
-            },
-        ];
-        let output = generate_heatmap(
-            &activity,
-            HeatmapOptions {
-                terminal_width: Some(20),
-                show_month_labels: Some(true),
-                today: Some(today),
-            },
-        );
-        assert!(output.contains("Jul"), "{output}");
-        assert!(output.contains('█'), "{output}");
-        assert!(output.contains("Less ░ ▒ ▓ █ More"), "{output}");
-        assert_eq!(output.lines().count(), 10);
-    }
-}

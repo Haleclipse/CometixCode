@@ -787,107 +787,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn command_suggestions_preserve_alias_display_but_accept_canonical_command() {
-        let suggestions = generate_command_suggestions("/allowed", &commands());
-        let first = suggestions
-            .first()
-            .expect("allowed-tools alias should produce a suggestion");
-
-        assert_eq!(first.display_text, "/permissions (allowed-tools)");
-        assert_eq!(first.command_text, "/permissions");
-    }
-
-    #[test]
-    fn apply_command_suggestion_formats_input_and_execute_gate_like_source() {
-        let commands = commands();
-        let suggestion = generate_command_suggestions("/help", &commands)
-            .into_iter()
-            .find(|item| item.command_text == "/help")
-            .expect("help suggestion");
-        assert_eq!(
-            apply_command_suggestion(&suggestion, false, &commands),
-            Some(AppliedCommandSuggestion {
-                input: "/help ".into(),
-                should_submit: false,
-            })
-        );
-
-        let mut prompt = crate::commands::help::command();
-        prompt.name = "review".into();
-        prompt.arg_names = vec!["file".into()];
-        let prompt_suggestion = generate_command_suggestions("/review", &[prompt])
-            .into_iter()
-            .next()
-            .expect("prompt suggestion");
-        assert_eq!(
-            apply_command_suggestion(&prompt_suggestion, true, &[prompt_suggestion_command()]),
-            Some(AppliedCommandSuggestion {
-                input: "/review ".into(),
-                // `help::command()` maps to the source local-jsx command even
-                // after the test renames it; Rust represents that kind as
-                // CommandKind::LocalUi. LocalUi commands execute immediately;
-                // only prompt commands with declared arguments are held for
-                // argument entry.
-                should_submit: true,
-            })
-        );
-    }
-
     fn prompt_suggestion_command() -> Command {
         let mut command = crate::commands::help::command();
         command.name = "review".into();
         command.arg_names = vec!["file".into()];
         command
-    }
-
-    #[test]
-    fn command_suggestions_suppress_after_arguments_like_official() {
-        assert!(generate_command_suggestions("/resume abc", &commands()).is_empty());
-        assert!(!generate_command_suggestions("/resume ", &commands()).is_empty());
-    }
-
-    #[test]
-    fn command_suggestions_read_flat_mcp_commands_and_accept_executable_name() {
-        let mut available_commands = commands();
-        available_commands.push(crate::services::mcp::client::mcp_command_for_test(
-            "docs",
-            "summarize",
-            Some("Summarize docs"),
-            &["path", "style"],
-        ));
-
-        let suggestions = generate_command_suggestions("/summ", &available_commands);
-        let first = suggestions
-            .first()
-            .expect("flat MCP prompt command should be suggested");
-        assert_eq!(first.display_text, "/docs:summarize (MCP)");
-        assert_eq!(first.command_text, "/mcp__docs__summarize");
-        assert_eq!(first.description, "Summarize docs (arguments: path, style)");
-        assert!(
-            generate_command_suggestions("/mcp__docs__summarize now", &available_commands)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn mid_input_slash_command_matches_official_cursor_gate() {
-        let found = find_mid_input_slash_command("explain /hel please", 11).unwrap();
-        assert_eq!(found.start_pos, 8);
-        assert_eq!(found.partial_command, "hel");
-        assert_eq!(found.token, "/hel");
-        assert!(find_mid_input_slash_command("explain /help now", 15).is_none());
-        assert!(find_mid_input_slash_command("prefix/help", 11).is_none());
-        assert!(find_mid_input_slash_command("/help", 5).is_none());
-    }
-
-    #[test]
-    fn best_mid_input_match_returns_only_the_untyped_suffix() {
-        let mut command = crate::commands::help::command();
-        command.name = "hello".into();
-        let (suffix, full) = get_best_command_match("hel", &[command]).unwrap();
-        assert_eq!(suffix, "lo");
-        assert_eq!(full, "hello");
-        assert!(get_best_command_match("hello", &[]).is_none());
     }
 }

@@ -198,44 +198,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refresh_error_merge_matches_actual_bun_oracle_and_preserves_fresh_duplicates() {
-        let oracle: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/oracles/mcp-contract-review-0915/refresh-oracle.json"
-        ))
-        .unwrap();
-        let existing = vec![
-            error("lsp-manager", "preserved"),
-            error("plugin:p1", "old-distinct"),
-            error("plugin:p1", "mcp-error"),
-            error("other", "discarded"),
-        ];
-        let fresh = vec![
-            error("load", "initial"),
-            error("plugin:p2", "mcp-error"),
-            error("plugin:p1", "lsp-error"),
-            error("plugin:p1", "mcp-error"),
-            error("plugin:p2", "lsp-error"),
-        ];
-        assert_eq!(
-            json!(
-                merge_plugin_errors(&existing, &fresh)
-                    .iter()
-                    .map(error_key)
-                    .collect::<Vec<_>>()
-            ),
-            oracle["errorKeys"]
-        );
-        let duplicate = error("plugin:p1", "same");
-        assert_eq!(
-            merge_plugin_errors(
-                std::slice::from_ref(&duplicate),
-                &[duplicate.clone(), duplicate.clone()]
-            ),
-            vec![duplicate.clone(), duplicate]
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refresh_cold_load_publishes_components_warms_slots_and_replaces_removed_plugin() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();

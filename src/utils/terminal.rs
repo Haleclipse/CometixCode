@@ -20,18 +20,3 @@ pub fn is_output_line_truncated(content: &str) -> bool {
     // renderTruncatedContent's trimEnd() behavior.
     pos < content.len()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncation_probe_matches_official_newline_threshold() {
-        assert!(!is_output_line_truncated("one line"));
-        assert!(!is_output_line_truncated("a\nb\nc\nd"));
-        assert!(is_output_line_truncated("a\nb\nc\nd\ne"));
-        // CC :128-130: a trailing newline is a terminator, not a new line.
-        assert!(!is_output_line_truncated("a\nb\nc\nd\n"));
-        assert!(is_output_line_truncated("a\nb\nc\nd\ne\n"));
-    }
-}

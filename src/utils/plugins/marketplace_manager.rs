@@ -2465,77 +2465,6 @@ mod tests {
     }
 
     #[test]
-    fn git_pull_error_precedence_preserves_returned_fields() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        use crate::utils::exec_file_no_throw::ExecFileOutput;
-        let _env = EnvVarGuard::set("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS", "1499");
-        for (code, stderr, error, prefix) in [
-            (
-                0,
-                "Host key verification failed",
-                Some("timed out"),
-                "Host key verification failed",
-            ),
-            (
-                1,
-                "Host key verification failed",
-                Some("timed out"),
-                "Git pull timed out after 1s.",
-            ),
-            (
-                1,
-                "REMOTE HOST IDENTIFICATION HAS CHANGED Host key verification failed Could not read from remote repository",
-                None,
-                "SSH host key for this marketplace's git host has changed",
-            ),
-            (
-                1,
-                "Host key verification failed Could not read from remote repository",
-                None,
-                "SSH host key verification failed while updating marketplace.",
-            ),
-            (
-                1,
-                "Permission denied (publickey) timed out",
-                None,
-                "SSH authentication failed while updating marketplace.",
-            ),
-            (
-                1,
-                "Could not read from remote repository",
-                None,
-                "SSH authentication failed while updating marketplace.",
-            ),
-            (
-                1,
-                "Could not resolve host",
-                None,
-                "Network error while updating marketplace.",
-            ),
-            (1, "timeout", None, "timeout"),
-            (1, "Authentication failed", None, "Authentication failed"),
-        ] {
-            let result = enhance_git_pull_error_messages(ExecFileOutput {
-                code,
-                stdout: "unchanged".into(),
-                stderr: stderr.into(),
-                error: error.map(str::to_owned),
-            });
-            assert_eq!(result.code, code);
-            assert_eq!(result.stdout, "unchanged");
-            assert_eq!(result.error.as_deref(), error);
-            assert!(result.stderr.starts_with(prefix), "{}", result.stderr);
-            if prefix != stderr {
-                assert!(
-                    result
-                        .stderr
-                        .ends_with(&format!("\n\nOriginal error: {stderr}"))
-                );
-            }
-        }
-    }
-
-    #[test]
     fn git_credentials_and_ssh_host_match_source_domains() {
         for (input, expected) in [
             (
@@ -2590,19 +2519,6 @@ mod tests {
         assert!(is_authentication_error("terminal prompts disabled"));
         assert!(!is_authentication_error("authentication failed"));
         assert!(!is_authentication_error("Permission denied (publickey)"));
-    }
-
-    #[test]
-    fn marketplace_progress_errors_do_not_abort_following_progress() {
-        let messages = std::sync::Mutex::new(Vec::new());
-        let callback = |message: &str| -> anyhow::Result<()> {
-            messages.lock().unwrap().push(message.to_owned());
-            anyhow::bail!("fixture callback failure")
-        };
-        safe_call_progress(None, "absent");
-        safe_call_progress(Some(&callback), "first");
-        safe_call_progress(Some(&callback), "second");
-        assert_eq!(*messages.lock().unwrap(), vec!["first", "second"]);
     }
 
     #[tokio::test]

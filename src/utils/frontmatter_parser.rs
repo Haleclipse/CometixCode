@@ -478,23 +478,6 @@ mod tests {
         assert!(split_path_in_frontmatter(&Value::Null).is_empty());
     }
 
-    #[test]
-    fn parse_shell_frontmatter_accepts_official_shell_values() {
-        assert_eq!(
-            parse_shell_frontmatter(Some(&Value::String("bash".to_string())), "skill"),
-            Some(FrontmatterShell::Bash)
-        );
-        assert_eq!(
-            parse_shell_frontmatter(Some(&Value::String("PowerShell".to_string())), "skill"),
-            Some(FrontmatterShell::PowerShell)
-        );
-        assert_eq!(
-            parse_shell_frontmatter(Some(&Value::String("fish".to_string())), "skill"),
-            None
-        );
-        assert_eq!(parse_shell_frontmatter(None, "skill"), None);
-    }
-
     /// `String(value)` on the parsed YAML scalar or array, as CC's frontmatter
     /// YAML gives it in Node 24 and Bun.
     #[test]

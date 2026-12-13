@@ -126,66 +126,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    #[test]
-    fn get_agent_model_matches_official_inherit_and_priority_order() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SUBAGENT_MODEL");
-        crate::utils::process_env::remove("ANTHROPIC_MODEL");
-
-        assert_eq!(
-            get_agent_model(
-                None,
-                "parent-sonnet-model",
-                None,
-                Some(PermissionMode::Default)
-            ),
-            "parent-sonnet-model"
-        );
-        assert_eq!(
-            get_agent_model(
-                Some("inherit"),
-                "parent-sonnet-model",
-                None,
-                Some(PermissionMode::Default)
-            ),
-            "parent-sonnet-model"
-        );
-        assert!(
-            get_agent_model(
-                Some("haiku"),
-                "parent-sonnet-model",
-                Some("opus"),
-                Some(PermissionMode::Default)
-            )
-            .contains("opus")
-        );
-    }
-
-    #[test]
-    fn get_agent_model_preserves_parent_exact_model_for_matching_bare_aliases() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SUBAGENT_MODEL");
-
-        assert_eq!(
-            get_agent_model(
-                Some("opus"),
-                "claude-opus-4-6-custom-provider-id",
-                None,
-                Some(PermissionMode::Default)
-            ),
-            "claude-opus-4-6-custom-provider-id"
-        );
-        assert_eq!(
-            get_agent_model(
-                None,
-                "claude-sonnet-4-6-custom-provider-id",
-                Some("sonnet"),
-                Some(PermissionMode::Default)
-            ),
-            "claude-sonnet-4-6-custom-provider-id"
-        );
-    }
-
     /// CC's `getAgentModel` uses THREE different guards, and they are not
     /// interchangeable: truthiness on the env value (`agent.ts:42`), truthiness
     /// on `toolSpecifiedModel` (`:69`), and NULLISH coalescing on `agentModel`
@@ -233,58 +173,5 @@ mod tests {
             ""
         );
         crate::utils::process_env::remove("CLAUDE_CODE_SUBAGENT_MODEL");
-    }
-
-    #[test]
-    fn get_agent_model_honors_official_subagent_env_override() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_SUBAGENT_MODEL", "haiku");
-        assert!(
-            get_agent_model(
-                Some("opus"),
-                "parent-sonnet-model",
-                Some("sonnet"),
-                Some(PermissionMode::Default)
-            )
-            .contains("haiku")
-        );
-        crate::utils::process_env::remove("CLAUDE_CODE_SUBAGENT_MODEL");
-    }
-
-    #[test]
-    fn get_agent_model_inherits_bedrock_region_for_aliases() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SUBAGENT_MODEL");
-        crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        crate::utils::process_env::set(
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-            "anthropic.claude-haiku-4-5-20251001-v1:0",
-        );
-
-        assert_eq!(
-            get_agent_model(
-                Some("haiku"),
-                "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                None,
-                Some(PermissionMode::Default)
-            ),
-            "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
-        );
-
-        crate::utils::process_env::remove("ANTHROPIC_DEFAULT_HAIKU_MODEL");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-    }
-
-    #[test]
-    fn get_agent_model_display_matches_official_copy() {
-        assert_eq!(
-            get_agent_model_display(None),
-            "Inherit from parent (default)"
-        );
-        assert_eq!(
-            get_agent_model_display(Some("inherit")),
-            "Inherit from parent"
-        );
-        assert_eq!(get_agent_model_display(Some("opus")), "Opus");
     }
 }

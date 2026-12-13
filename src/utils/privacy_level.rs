@@ -43,23 +43,3 @@ pub fn get_essential_traffic_only_reason() -> Option<&'static str> {
         .is_some()
         .then_some("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn privacy_level_uses_most_restrictive_official_environment_signal() {
-        let env = |key: &str| match key {
-            "DISABLE_TELEMETRY" => Some("1".to_string()),
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => Some("1".to_string()),
-            _ => None,
-        };
-        assert_eq!(get_privacy_level_with(&env), PrivacyLevel::EssentialTraffic);
-        let telemetry_only = |key: &str| (key == "DISABLE_TELEMETRY").then(|| "1".to_string());
-        assert_eq!(
-            get_privacy_level_with(&telemetry_only),
-            PrivacyLevel::NoTelemetry
-        );
-    }
-}

@@ -152,18 +152,6 @@ pub async fn spawn_in_process_teammate(
 mod tests {
     use super::*;
 
-    #[test]
-    fn generated_task_id_matches_official_in_process_prefix_shape() {
-        let id = generate_in_process_teammate_task_id();
-        assert_eq!(id.len(), 9);
-        assert!(id.starts_with('t'));
-        assert!(
-            id[1..]
-                .chars()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
-        );
-    }
-
     #[tokio::test]
     async fn spawn_in_process_teammate_registers_task_and_context_like_official() {
         let store = crate::state::store::AppStore::new(

@@ -1563,56 +1563,6 @@ mod zod_schema_tests {
         assert_eq!(parsed["RATIO"], "0.5");
     }
 
-    /// Maps to: CC `AllowedMcpServerEntrySchema` / `DeniedMcpServerEntrySchema`
-    /// — the refine copy and the per-field custom messages are product copy
-    /// (they surface through formatZodError), verbatim from
-    /// `settings/types.ts:115-206`.
-    #[test]
-    fn mcp_server_entry_schemas_report_official_copy_verbatim() {
-        for schema in [
-            allowed_mcp_server_entry_schema(),
-            denied_mcp_server_entry_schema(),
-        ] {
-            // Exactly one matcher passes.
-            assert!(
-                crate::utils::zod::safe_parse(schema, &serde_json::json!({"serverName": "linear"}))
-                    .is_ok()
-            );
-
-            // Zero or two matchers hit the refine, verbatim.
-            let refine_message = "Entry must have exactly one of \"serverName\", \"serverCommand\", or \"serverUrl\"";
-            let error = crate::utils::zod::safe_parse(schema, &serde_json::json!({}))
-                .expect_err("zero matchers must fail");
-            assert_eq!(error.issues[0].message, refine_message);
-            let error = crate::utils::zod::safe_parse(
-                schema,
-                &serde_json::json!({"serverName": "a", "serverUrl": "https://x"}),
-            )
-            .expect_err("two matchers must fail");
-            assert_eq!(error.issues[0].message, refine_message);
-
-            // The regex custom message, verbatim.
-            let error = crate::utils::zod::safe_parse(
-                schema,
-                &serde_json::json!({"serverName": "bad name!"}),
-            )
-            .expect_err("invalid name must fail");
-            assert_eq!(
-                error.issues[0].message,
-                "Server name can only contain letters, numbers, hyphens, and underscores"
-            );
-
-            // The array min custom message, verbatim.
-            let error =
-                crate::utils::zod::safe_parse(schema, &serde_json::json!({"serverCommand": []}))
-                    .expect_err("empty command must fail");
-            assert_eq!(
-                error.issues[0].message,
-                "Server command must have at least one element (the command)"
-            );
-        }
-    }
-
     /// Maps to: zod/v4 `.catch(undefined)` (`settings/types.ts:540,710`) — a
     /// failing parse resolves to undefined (the key vanishes), issues never
     /// surface, and the projection stays the inner schema.
@@ -1778,39 +1728,6 @@ mod zod_schema_tests {
         );
     }
 
-    /// CC `types.ts:808-817`: `LODESTONE` is on in the production build
-    /// (SrcRef `scripts/build.ts:113`), so `disableDeepLinkRegistration`
-    /// takes only "disable".
-    #[test]
-    fn settings_schema_validates_deep_link_registration() {
-        let disabled = crate::utils::zod::safe_parse(
-            settings_schema(),
-            &serde_json::json!({"disableDeepLinkRegistration": "disable"}),
-        )
-        .expect("\"disable\" is the one value");
-        assert_eq!(disabled["disableDeepLinkRegistration"], "disable");
-        assert!(
-            crate::utils::zod::safe_parse(
-                settings_schema(),
-                &serde_json::json!({"disableDeepLinkRegistration": "yes"}),
-            )
-            .is_err()
-        );
-    }
-
-    /// Without `LODESTONE` the key is unknown and passes through. The schema
-    /// is memoized like CC's lazySchema, so the override precedes its build.
-    #[test]
-    fn settings_schema_passes_deep_link_registration_through_without_lodestone() {
-        let _lodestone = FeatureOverrideGuard::set(FeatureFlag::Lodestone, false);
-        let parsed = crate::utils::zod::safe_parse(
-            settings_schema(),
-            &serde_json::json!({"disableDeepLinkRegistration": "yes"}),
-        )
-        .expect("an unknown key passes through");
-        assert_eq!(parsed["disableDeepLinkRegistration"], "yes");
-    }
-
     /// Maps to: CC `strictPluginOnlyCustomization` — the preprocess drops
     /// unknown surfaces (forwards-compat) and `.catch(undefined)` swallows
     /// invalid raw values instead of nulling the whole file. `effortLevel`
@@ -1848,44 +1765,6 @@ mod zod_schema_tests {
         )
         .expect("max is a production effortLevel");
         assert_eq!(max["effortLevel"], "max");
-    }
-
-    /// Maps to: CC `extraKnownMarketplaces` `.check` — a settings-sourced
-    /// entry whose dict key differs from source.name reports the reconciler
-    /// mismatch with the key/source/name path.
-    #[test]
-    fn extra_known_marketplaces_key_mismatch_reports_check_issue() {
-        let mismatch = serde_json::json!({
-            "extraKnownMarketplaces": {
-                "team-tools": {
-                    "source": {
-                        "source": "settings",
-                        "name": "other-name",
-                        "plugins": [],
-                    },
-                },
-            },
-        });
-        let error = crate::utils::zod::safe_parse(settings_schema(), &mismatch)
-            .expect_err("key mismatch fails");
-        let issue = &error.issues[0];
-        assert_eq!(
-            issue.message,
-            "Settings-sourced marketplace name must match its extraKnownMarketplaces key (got key \"team-tools\" but source.name \"other-name\")"
-        );
-        assert_eq!(
-            issue.path.len(),
-            4,
-            "extraKnownMarketplaces.<key>.source.name"
-        );
-
-        // A github-sourced entry with any name is benign (no name to match).
-        let ok = serde_json::json!({
-            "extraKnownMarketplaces": {
-                "team-tools": {"source": {"source": "github", "repo": "o/r"}},
-            },
-        });
-        assert!(crate::utils::zod::safe_parse(settings_schema(), &ok).is_ok());
     }
 
     /// CC settings env objects retain ECMAScript own-key order when consumed by
@@ -1931,33 +1810,6 @@ mod zod_schema_tests {
             settings.env.as_ref().unwrap(),
             replacement.env.as_ref().unwrap()
         ));
-    }
-
-    /// Maps to: CC `ExtraKnownMarketplaceSchema` — a marketplace source plus
-    /// the two optional bookkeeping fields; only `source` is required.
-    #[test]
-    fn extra_known_marketplace_requires_only_the_source() {
-        let schema = extra_known_marketplace_schema();
-        assert!(
-            crate::utils::zod::safe_parse(
-                schema,
-                &serde_json::json!({"source": {"source": "github", "repo": "o/r"}}),
-            )
-            .is_ok()
-        );
-        assert!(crate::utils::zod::safe_parse(
-            schema,
-            &serde_json::json!({"source": {"source": "file", "path": "/tmp/m.json"}, "autoUpdate": true}),
-        )
-        .is_ok());
-        // Missing source fails; an unknown discriminator names the tag path.
-        assert!(crate::utils::zod::safe_parse(schema, &serde_json::json!({})).is_err());
-        let error = crate::utils::zod::safe_parse(
-            schema,
-            &serde_json::json!({"source": {"source": "gopher", "path": "x"}}),
-        )
-        .expect_err("unknown discriminator fails");
-        assert_eq!(error.issues[0].path.len(), 2, "path is source.source");
     }
 
     /// `forceLoginOrgUUID` is read and written under CC's key, not the

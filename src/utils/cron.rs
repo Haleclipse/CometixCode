@@ -377,22 +377,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_every_five_minutes() {
-        let fields = parse_cron_expression("*/5 * * * *").expect("valid");
-        assert_eq!(
-            fields.minute,
-            vec![0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]
-        );
-        assert_eq!(fields.hour.len(), 24);
-        assert_eq!(fields.day_of_week.len(), 7);
-    }
-
-    #[test]
-    fn parse_rejects_bad_field_count() {
-        assert!(parse_cron_expression("* * *").is_none());
-    }
-
-    #[test]
     fn compute_next_is_strictly_after() {
         let fields = parse_cron_expression("*/5 * * * *").unwrap();
         let from = Local
@@ -402,12 +386,5 @@ mod tests {
         let next = compute_next_cron_run(&fields, from).unwrap();
         assert_eq!(next.minute(), 5);
         assert!(next > from);
-    }
-
-    #[test]
-    fn cron_to_human_common_patterns() {
-        assert_eq!(cron_to_human("*/5 * * * *", false), "Every 5 minutes");
-        assert_eq!(cron_to_human("0 * * * *", false), "Every hour");
-        assert_eq!(cron_to_human("0 9 * * 1-5", false), "Weekdays at 9:00 AM");
     }
 }

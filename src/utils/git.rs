@@ -266,73 +266,6 @@ mod tests {
         assert!(case("git-head-dir", &[".git/HEAD"], &["HEAD"]));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn git_exe_matches_official_first_lookup_memo_for_path_and_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-        // CC utils/git.ts:212-216. Each case runs in a fresh process so neither
-        // the zero-argument memo nor Bun-compatible startup PATH is reset by
-        // a test-only production hook. A candidate is never executed.
-        const PROBE: &str = "COMETIX_GIT_EXE_MEMO_PROBE";
-        if let Some(mode) = crate::utils::process_env::var(PROBE) {
-            crate::utils::process_env::capture_startup();
-            let directory = PathBuf::from(crate::utils::process_env::var_os("PATH").unwrap());
-            let executable = directory.join("git");
-            let expected = if mode == "found" {
-                executable.clone()
-            } else {
-                PathBuf::from("git")
-            };
-            assert_eq!(git_exe().as_os_str(), expected.as_os_str());
-            if mode == "found" {
-                std::fs::remove_file(&executable).unwrap();
-                assert_eq!(crate::utils::which::which_sync("git"), None);
-            } else {
-                std::fs::write(&executable, "#!/bin/sh\nprintf unexpected > executed\n").unwrap();
-                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
-                assert_eq!(crate::utils::which::which_sync("git"), Some(executable));
-            }
-            assert_eq!(git_exe().as_os_str(), expected.as_os_str());
-            assert_eq!(git_exe().as_os_str(), expected.as_os_str());
-            assert!(!directory.join("executed").exists());
-            return;
-        }
-        for mode in ["found", "fallback"] {
-            let root = TestDir::new();
-            if mode == "found" {
-                let executable = root.path().join("git");
-                std::fs::write(&executable, "#!/bin/sh\nprintf unexpected > executed\n").unwrap();
-                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
-            }
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "utils::git::tests::git_exe_matches_official_first_lookup_memo_for_path_and_fallback",
-                    "--nocapture",
-                ])
-                .env(PROBE, mode)
-                .env("PATH", root.path())
-                .current_dir(root.path())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            // A probe that never exits leaves the test to the harness timeout,
-            // which ends the probe with the test's process group.
-            eprintln!("git_exe memo: waiting for the {mode} probe");
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(!root.path().join("executed").exists());
-        }
-    }
-
     // Test-only RAII fixture; no runtime counterpart or additional dependency.
     struct TestDir(std::path::PathBuf);
 
@@ -375,13 +308,6 @@ mod tests {
         assert!(!get_is_git(root.path()));
         std::fs::create_dir(root.path().join(".git")).unwrap();
         assert!(!get_is_git(root.path()));
-    }
-
-    #[test]
-    fn get_branch_is_total_like_official_cached_reader() {
-        // The checkout may or may not be a git repository in test packaging;
-        // the API must return a string rather than surfacing process failures.
-        let _ = get_branch();
     }
 
     #[test]

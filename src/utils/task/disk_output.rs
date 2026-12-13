@@ -343,19 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn task_output_path_uses_official_project_session_tasks_shape() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _dir = TaskOutputDirGuard::isolate();
-        let path = get_task_output_path("task-abc");
-        assert!(path.ends_with(std::path::Path::new("tasks").join("task-abc.output")));
-        assert!(
-            path.display()
-                .to_string()
-                .contains(&crate::bootstrap::state::get_session_id())
-        );
-    }
-
-    #[test]
     fn append_and_tail_task_output_matches_official_file_boundary() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");

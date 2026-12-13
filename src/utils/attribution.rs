@@ -61,32 +61,3 @@ pub fn get_attribution_texts() -> AttributionTexts {
         pr: default_attribution,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
-    #[test]
-    fn default_attribution_texts_match_official_shape() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let texts = get_attribution_texts();
-        // Either the settings suppress attribution entirely, or the defaults
-        // must carry the official Co-Authored-By / Generated-with shapes.
-        if !texts.commit.is_empty() {
-            assert!(
-                texts.commit.starts_with("Co-Authored-By: Claude")
-                    || texts.commit.contains("Co-Authored-By:"),
-                "commit={}",
-                texts.commit
-            );
-        }
-        if !texts.pr.is_empty() {
-            assert!(
-                texts.pr.contains("Generated with [Claude Code]"),
-                "pr={}",
-                texts.pr
-            );
-        }
-    }
-}

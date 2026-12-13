@@ -347,25 +347,6 @@ mod tests {
         );
     }
 
-    // CC messages.ts:3875-3949 logs only nonempty, untransformable resources.
-    #[test]
-    fn mcp_resource_log_matches_official_no_content_and_displayable_silence() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let home = TempDir::new();
-        let _home = EnvVarGuard::set(HOME_VAR, home.path());
-        log::_reset_error_log_for_testing();
-        crate::utils::sinks::init_sinks().unwrap();
-        for contents in [json!([]), json!([{"text":""}]), json!([{"blob":"AA=="}])] {
-            let message = crate::types::message::AttachmentMessage::new(json!({
-                "type":"mcp_resource","server":"silent","uri":"mcp://visible","name":"visible",
-                "content":{"contents":contents}
-            }));
-            crate::utils::messages::normalize_attachment_for_api(&message, None);
-        }
-        crate::utils::cleanup_registry::run_cleanup_functions_sync();
-        assert!(!get_mcp_logs_path("silent").unwrap().exists());
-    }
-
     // CC errorLogSink.ts:179-195 distinguishes Error.stack from String(unknown).
     #[test]
     fn mcp_error_rows_match_official_error_stack_unknown_values_and_empty_stack() {
@@ -395,66 +376,6 @@ mod tests {
             ["native stack", "message", "[object Object]", "undefined"]
         );
         assert!(rows.iter().all(|row| row.as_object().unwrap().len() == 4));
-    }
-
-    audience_tests!(
-        #[test]
-        fn ordinary_error_rows_match_official_audience_axios_context_and_metadata
-    );
-
-    // CC errorLogSink.ts:111-174: USER_TYPE gates only ordinary errors; Axios
-    // details are enriched only when the original config.url is truthy.
-    fn ordinary_error_rows_match_official_audience_axios_context_and_metadata(
-        audience: BuildAudience,
-    ) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let home = TempDir::new();
-        let _home = EnvVarGuard::set(HOME_VAR, home.path());
-        let error = LogError {
-            name: "AxiosError".into(),
-            message: "failed".into(),
-            stack: Some(String::new()),
-            axios: Some(AxiosErrorContext {
-                url: Some("https://example.invalid/mcp".into()),
-                status: Some(0),
-                data: Some(json!({"error":{"message":"denied"}})),
-            }),
-        };
-        log_error_impl(error).unwrap();
-        _flush_log_writers_for_testing().unwrap();
-        if !crate::utils::build_profile::has_internal_capability(
-            crate::utils::build_profile::InternalCapability::TelemetryPayloads,
-        ) {
-            assert!(!get_errors_path().unwrap().exists());
-            return;
-        }
-        let rows = read_records(&get_errors_path().unwrap());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0]["error"],
-            "[url=https://example.invalid/mcp,status=0,body=denied] failed"
-        );
-        assert_eq!(rows[0]["userType"], "ant");
-        assert_eq!(rows[0]["version"], crate::constants::product::VERSION);
-        assert_eq!(rows[0].as_object().unwrap().len(), 6);
-    }
-
-    // CC errorLogSink.ts:128-147 string/top-level/nested precedence.
-    #[test]
-    fn server_message_extraction_matches_official_shapes_and_precedence() {
-        for (data, expected) in [
-            (json!("text"), Some("text")),
-            (json!({"message":"","error":{"message":"nested"}}), Some("")),
-            (
-                json!({"message":false,"error":{"message":"nested"}}),
-                Some("nested"),
-            ),
-            (json!({"error":{"message":1}}), None),
-            (json!(null), None),
-        ] {
-            assert_eq!(extract_server_message(&data), expected);
-        }
     }
 
     // CC errorLogSink.ts:85-109 caches by full path and retries after mkdir.

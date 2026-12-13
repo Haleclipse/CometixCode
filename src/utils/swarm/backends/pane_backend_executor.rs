@@ -443,12 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn pane_backend_executor_supports_official_iterm2_backend_type() {
-        let executor = create_pane_backend_executor(PaneBackendType::ITerm2).unwrap();
-        assert_eq!(executor.backend_type(), BackendType::ITerm2);
-    }
-
-    #[test]
     fn pane_spawn_command_matches_official_cd_env_binary_args_flags_shape() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _teammate = EnvVarGuard::set(

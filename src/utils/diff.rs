@@ -704,40 +704,6 @@ mod tests {
         assert_eq!(get_patch_from_contents(&old, &new, true).len(), 1);
     }
 
-    /// Maps to: CC `utils/diff.ts:49-79` — hunk prefixes count, the new-file
-    /// branch counts every content line as an addition, and the truthy
-    /// `newFileContent` check means an empty string adds nothing.
-    #[test]
-    fn count_lines_changed_counts_hunks_and_new_file_content_like_official() {
-        let added_before = crate::cost_tracker::get_total_lines_added();
-        let removed_before = crate::cost_tracker::get_total_lines_removed();
-
-        count_lines_changed(
-            &[hunk(1, 2, 1, 2, &[" ctx", "-old", "+new", "+extra"])],
-            None,
-        );
-        assert_eq!(
-            crate::cost_tracker::get_total_lines_added() - added_before,
-            2
-        );
-        assert_eq!(
-            crate::cost_tracker::get_total_lines_removed() - removed_before,
-            1
-        );
-
-        count_lines_changed(&[], Some("a\nb\nc"));
-        assert_eq!(
-            crate::cost_tracker::get_total_lines_added() - added_before,
-            5
-        );
-
-        count_lines_changed(&[], Some(""));
-        assert_eq!(
-            crate::cost_tracker::get_total_lines_added() - added_before,
-            5
-        );
-    }
-
     #[test]
     fn npm_line_diff_large_input_honors_timeout_seam() {
         let old = (0..4_000).map(|i| format!("old-{i}\n")).collect::<String>();

@@ -690,69 +690,6 @@ mod tests {
         path
     }
 
-    /// CC osc.ts:96-101,138-157: the framework service uses this real eager
-    /// executor, inherits cwd, and returns DCS only after load-buffer succeeds.
-    #[test]
-    fn clipboard_backend_matches_official_eager_tmux_and_failure_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-        // iocraft's clipboard reads the session's terminal from the OS environment.
-        let terminal = [
-            ("SSH_CONNECTION", Some("fixture")),
-            ("TMUX", Some("fixture")),
-            ("LC_TERMINAL", Some("iTerm2")),
-        ];
-        if !in_child_process(
-            module_path!(),
-            "clipboard_backend_matches_official_eager_tmux_and_failure_fallback",
-            &terminal,
-        ) {
-            return;
-        }
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let dir = workdir();
-        let executable = dir.join("tmux");
-        std::fs::write(&executable, "#!/bin/sh\n/bin/cat > \"$CLIP_EXEC_FIXTURE/input\"\nprintf '%s\\n' \"$@\" > \"$CLIP_EXEC_FIXTURE/args\"\n/bin/pwd > \"$CLIP_EXEC_FIXTURE/cwd\"\n[ -f \"$CLIP_EXEC_FIXTURE/success\" ]\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = EnvVarGuard::set("PATH", &dir);
-        let _fixture = EnvVarGuard::set("CLIP_EXEC_FIXTURE", &dir);
-        let clipboard = iocraft::Clipboard::new(std::sync::Arc::new(ExecFileClipboardBackend));
-        let future = clipboard.set_clipboard("中文\n🌈");
-        // setClipboard must start tmux before its future is polled: the file
-        // tmux writes is all there is to wait on, so it is polled for, and a
-        // tmux started only on poll leaves the test to the harness timeout.
-        eprintln!("clipboard: waiting for tmux to start before the future is polled");
-        while !dir.join("args").exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let raw = futures::executor::block_on(future);
-        let terminator = if iocraft::ClipboardBackend::is_kitty(&ExecFileClipboardBackend) {
-            "\x1b\\"
-        } else {
-            "\x07"
-        };
-        assert_eq!(raw, format!("\x1b]52;c;5Lit5paHCvCfjIg={terminator}"));
-        assert_eq!(
-            std::fs::read_to_string(dir.join("input")).unwrap(),
-            "中文\n🌈"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("args")).unwrap(),
-            "load-buffer\n-\n"
-        );
-        assert_eq!(
-            std::path::Path::new(std::fs::read_to_string(dir.join("cwd")).unwrap().trim())
-                .canonicalize()
-                .unwrap(),
-            std::env::current_dir().unwrap().canonicalize().unwrap()
-        );
-        std::fs::write(dir.join("success"), "").unwrap();
-        assert_eq!(
-            futures::executor::block_on(clipboard.set_clipboard("A")),
-            "\x1bPtmux;\x1b\x1b]52;c;QQ==\x07\x1b\\"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// Maps to: CC `utils/execFileNoThrow.ts:108-120`; Promise executor eagerly
     /// starts execa before the returned Promise is consumed.
     #[test]

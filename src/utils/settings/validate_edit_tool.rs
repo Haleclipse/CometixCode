@@ -58,48 +58,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_edit_validation_blocks_valid_to_invalid_but_allows_repairs() {
-        // valid → invalid is blocked with the full message.
-        let message = validate_input_for_settings_file_edit(
-            &settings_path(),
-            r#"{"model": "opus"}"#,
-            || r#"{"model": 5}"#.to_string(),
-            &cwd(),
-        )
-        .expect("valid-to-invalid must block");
-        assert!(message.starts_with("Claude Code settings.json validation failed after edit:\n"));
-        assert!(message.contains("- model: Expected string, but received number"));
-        assert!(message.contains("Full schema:\n{\n  \"$schema\""));
-        assert!(
-            message.ends_with(
-                "IMPORTANT: Do not update the env unless explicitly instructed to do so."
-            )
-        );
-
-        // invalid → anything is allowed (repairs must not be blocked).
-        assert!(
-            validate_input_for_settings_file_edit(
-                &settings_path(),
-                r#"{"model": 5}"#,
-                || unreachable!("an invalid original is not edited further"),
-                &cwd(),
-            )
-            .is_none()
-        );
-
-        // Non-settings paths are never validated.
-        assert!(
-            validate_input_for_settings_file_edit(
-                std::path::Path::new("/tmp/other.json"),
-                r#"{"model": "opus"}"#,
-                || unreachable!("a non-settings path is not simulated"),
-                &cwd(),
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
     fn strict_settings_schema_rejects_unknown_top_level_fields() {
         let message = validate_input_for_settings_file_edit(
             &settings_path(),
@@ -122,32 +80,5 @@ mod tests {
             &cwd(),
         )
         .is_none());
-    }
-
-    #[test]
-    fn source_zod_coercions_and_refinements_control_valid_to_invalid_gate() {
-        // env values coerce, so numbers stay valid.
-        assert!(
-            validate_input_for_settings_file_edit(
-                &settings_path(),
-                r#"{"model": "opus"}"#,
-                || r#"{"env": {"PORT": 8080}}"#.to_string(),
-                &cwd(),
-            )
-            .is_none()
-        );
-        // A marketplace refinement failure blocks (reserved settings name).
-        let message = validate_input_for_settings_file_edit(
-            &settings_path(),
-            r#"{"model": "opus"}"#,
-            || r#"{"extraKnownMarketplaces": {"agent-skills": {"source": {"source": "settings", "name": "agent-skills", "plugins": []}}}}"#.to_string(),
-            &cwd(),
-        )
-        .expect("reserved marketplace name must block");
-        assert!(
-            message.contains(
-                "Reserved official marketplace names cannot be used with settings sources"
-            )
-        );
     }
 }

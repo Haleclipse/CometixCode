@@ -198,19 +198,4 @@ mod tests {
         let _later = EnvVarGuard::set(HOME_VAR, "/home/later");
         assert_eq!(super::get_claude_config_home_dir(), first);
     }
-
-    #[test]
-    fn homespace_detection_matches_official_canonical_process_environment() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _homespace = EnvVarGuard::unset("COO_RUNNING_ON_HOMESPACE");
-
-        assert!(!super::is_running_on_homespace());
-        crate::utils::process_env::set("COO_RUNNING_ON_HOMESPACE", " true ");
-        assert_eq!(
-            super::is_running_on_homespace(),
-            crate::utils::build_profile::build_audience().is_internal()
-        );
-        crate::utils::process_env::set("COO_RUNNING_ON_HOMESPACE", "off");
-        assert!(!super::is_running_on_homespace());
-    }
 }

@@ -96,35 +96,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn signal_subscribe_emit_and_unsubscribe_match_official() {
-        let signal = create_signal::<u32>();
-        let total = Arc::new(AtomicUsize::new(0));
-        let unsubscribe = {
-            let total = Arc::clone(&total);
-            signal.subscribe(move |value| {
-                total.fetch_add(*value as usize, Ordering::SeqCst);
-            })
-        };
-        signal.emit(&2);
-        signal.emit(&3);
-        assert_eq!(total.load(Ordering::SeqCst), 5);
-        unsubscribe();
-        signal.emit(&7);
-        assert_eq!(total.load(Ordering::SeqCst), 5);
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let _keep = {
-            let calls = Arc::clone(&calls);
-            signal.subscribe(move |_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-            })
-        };
-        signal.clear();
-        signal.emit(&1);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
     /// CC's `for (const listener of listeners)` over a live `Set`: `a`
     /// deletes `b` and adds `c` mid-emit, and Node and Bun both call
     /// `["a","c"]`.

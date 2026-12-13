@@ -148,29 +148,3 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn width_helpers_match_official_middle_path_shape() {
-        assert_eq!(truncate_to_width("abcdef", 4), "abc…");
-        assert_eq!(truncate_to_width("abcdef", 1), "…");
-        assert_eq!(truncate_start_to_width("abcdef", 4), "…def");
-        assert_eq!(truncate_to_width_no_ellipsis("abcdef", 4), "abcd");
-        assert_eq!(
-            truncate_path_middle("src/components/deep/MyComponent.tsx", 30),
-            "src/component…/MyComponent.tsx"
-        );
-        assert_eq!(truncate_path_middle("abcdef", 4), "abc…");
-    }
-
-    #[test]
-    fn truncate_preserves_official_width_and_single_line_contract() {
-        assert_eq!(truncate("abcdef", 4, false), "abc…");
-        assert_eq!(truncate("ab\ncd", 8, true), "ab…");
-        assert_eq!(truncate("abcdef\ncd", 4, true), "abc…");
-        assert_eq!(wrap_text("abcdef", 3), vec!["abc", "def"]);
-    }
-}

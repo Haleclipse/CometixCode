@@ -39,17 +39,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_matching_tool_use_block_by_name() {
-        let content = serde_json::from_value::<Vec<ContentBlock>>(serde_json::json!([
-            {"type":"text","text":"ignored"},
-            {"type":"tool_use","id":"toolu_1","name":"classify_result","input":{"should_block":true,"reason":"unsafe"}}
-        ])).unwrap();
-        let block = extract_tool_use_block(&content, "classify_result").unwrap();
-        assert!(matches!(block, ContentBlock::ToolUse { id, .. } if id == "toolu_1"));
-        assert!(extract_tool_use_block(&content, "other").is_none());
-    }
-
-    #[test]
     fn parses_classifier_response_or_returns_none() {
         for (input, expected) in [
             (

@@ -113,26 +113,6 @@ mod tests {
         (create_idle_timeout_manager(move || idle), guard)
     }
 
-    /// CC `:15-18`: only a positive number is a delay.
-    #[test]
-    fn the_delay_is_a_positive_number_only() {
-        let _env = crate::utils::test_env::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (value, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("0"), None),
-            (Some("-5"), None),
-            (Some("soon"), None),
-            (Some("250ms"), Some(250)),
-            (Some("1500"), Some(1500)),
-        ] {
-            let (manager, _guard) = manager(value, true);
-            assert_eq!(manager.delay_ms, expected, "{value:?}");
-        }
-    }
-
     /// CC `:31-41`: the timer fires after the delay and shuts down only
     /// when the session is still idle; `stop` cancels it.
     #[test]

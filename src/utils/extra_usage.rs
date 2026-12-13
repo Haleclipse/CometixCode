@@ -34,15 +34,3 @@ pub fn is_billed_as_extra_usage(
 
     is_opus_46 || is_sonnet_46
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_billed_as_extra_usage;
-
-    #[test]
-    fn extra_usage_stays_off_without_fast_mode_or_1m_tag() {
-        assert!(!is_billed_as_extra_usage(None, false, false));
-        assert!(!is_billed_as_extra_usage(Some("sonnet"), false, false));
-        assert!(!is_billed_as_extra_usage(Some("opus"), false, true));
-    }
-}

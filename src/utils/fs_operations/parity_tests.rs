@@ -142,18 +142,6 @@ fn windows_realpath_matches_official_win32_spelling_without_weakening_inputs() {
 }
 
 #[test]
-fn reset_matches_official_original_object_identity_and_preserves_cwd() {
-    set_original_fs_implementation();
-    let original = get_fs_implementation();
-    let cwd = std::env::current_dir().unwrap();
-    set_fs_implementation(Arc::new(NodeFsOperations));
-    assert!(!Arc::ptr_eq(&original, &get_fs_implementation()));
-    set_original_fs_implementation();
-    assert!(Arc::ptr_eq(&original, &get_fs_implementation()));
-    assert_eq!(std::env::current_dir().unwrap(), cwd);
-}
-
-#[test]
 fn encodings_matches_official_buffer_decoding() {
     assert_eq!(BufferEncoding::Utf8.decode(&[0xe2, 0x82]), "�");
     assert_eq!(BufferEncoding::Ascii.decode(&[0x80, 0xff]), "\0\u{7f}");

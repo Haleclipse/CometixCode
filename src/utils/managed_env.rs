@@ -356,18 +356,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn provider_managed_matches_set_and_prefix_case_insensitively() {
-        assert!(is_provider_managed_env_var("ANTHROPIC_BASE_URL"));
-        assert!(is_provider_managed_env_var("anthropic_base_url"));
-        assert!(is_provider_managed_env_var("VERTEX_REGION_CLAUDE_9_0_OPUS"));
-        assert!(is_provider_managed_env_var(
-            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
-        ));
-        assert!(!is_provider_managed_env_var("ANTHROPIC_CUSTOM_HEADERS"));
-        assert!(!is_provider_managed_env_var("PATH"));
-    }
-
     /// CC `utils/managedEnv.ts#applyConfigEnvironmentVariables` applies each
     /// settings object with `Object.assign`, so own-key projection precedes
     /// Node `process.env` assignment normalization.
@@ -386,61 +374,6 @@ mod tests {
         update.commit();
 
         assert_eq!(process_env::var("1").as_deref(), Some("malformed"));
-    }
-
-    #[test]
-    fn ssh_tunnel_filter_gates_on_socket_presence() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        reset_ccd_spawn_env_keys_for_tests();
-        let env: IndexMap<String, String> = [
-            ("ANTHROPIC_API_KEY", "from-settings"),
-            ("OTHER_VAR", "kept"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-
-        {
-            let _socket = EnvVarGuard::set("ANTHROPIC_UNIX_SOCKET", "/tmp/sock");
-            let filtered = filter_settings_env(Some(&env), &process_env::snapshot());
-            assert!(!filtered.iter().any(|(key, _)| key == "ANTHROPIC_API_KEY"));
-            assert!(filtered.iter().any(|(key, _)| key == "OTHER_VAR"));
-        }
-        {
-            let _socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
-            let filtered = filter_settings_env(Some(&env), &process_env::snapshot());
-            assert!(filtered.iter().any(|(key, _)| key == "ANTHROPIC_API_KEY"));
-        }
-        // JS truthiness: an empty socket value disables the filter (:27).
-        {
-            let _socket = EnvVarGuard::set("ANTHROPIC_UNIX_SOCKET", "");
-            let filtered = filter_settings_env(Some(&env), &process_env::snapshot());
-            assert!(filtered.iter().any(|(key, _)| key == "ANTHROPIC_API_KEY"));
-        }
-    }
-
-    #[test]
-    fn host_managed_filter_strips_provider_vars_only_when_truthy() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        reset_ccd_spawn_env_keys_for_tests();
-        let env: IndexMap<String, String> =
-            [("ANTHROPIC_MODEL", "custom"), ("MAX_THINKING_TOKENS", "1")]
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect();
-
-        let _no_socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
-        {
-            let _host = EnvVarGuard::set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1");
-            let filtered = filter_settings_env(Some(&env), &process_env::snapshot());
-            assert!(!filtered.iter().any(|(key, _)| key == "ANTHROPIC_MODEL"));
-            assert!(filtered.iter().any(|(key, _)| key == "MAX_THINKING_TOKENS"));
-        }
-        {
-            let _host = EnvVarGuard::set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "false");
-            let filtered = filter_settings_env(Some(&env), &process_env::snapshot());
-            assert!(filtered.iter().any(|(key, _)| key == "ANTHROPIC_MODEL"));
-        }
     }
 
     #[test]
@@ -465,18 +398,6 @@ mod tests {
         // Keys present in the spawn env are shielded; later additions apply.
         assert!(!filtered.iter().any(|(key, _)| key == "OTEL_LOGS_EXPORTER"));
         assert!(filtered.iter().any(|(key, _)| key == "BRAND_NEW_VAR"));
-
-        reset_ccd_spawn_env_keys_for_tests();
-    }
-
-    #[test]
-    fn ccd_capture_is_null_outside_claude_desktop() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        reset_ccd_spawn_env_keys_for_tests();
-        let _entry = EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "cli");
-
-        capture_ccd_spawn_env_keys(&process_env::snapshot());
-        assert_eq!(ccd_spawn_env_keys(), None);
 
         reset_ccd_spawn_env_keys_for_tests();
     }

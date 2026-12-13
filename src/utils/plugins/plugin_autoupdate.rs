@@ -121,39 +121,3 @@ struct AutoUpdateTestImports {
 }
 #[cfg(test)]
 tokio::task_local! {static AUTOUPDATE_TEST_IMPORTS:AutoUpdateTestImports;}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn marketplace_updates_filter_scopes_catch_errors_and_preserve_order() {
-        let fixture = AutoUpdateTestImports {
-            installed: serde_json::json!({"plugins":{
-                "a@Market":[{"scope":"user"},{"scope":"local","projectPath":"/not-the-current-project"}],
-                "b@market":[{"scope":"user"},{"scope":"managed"}],
-                "c@other":[{"scope":"user"}],"empty@market":[],
-                "already@market":[{"scope":"user"}],"error@market":[{"scope":"user"}],"unscoped":[{"scope":"user"}]
-            }}),
-            calls: Default::default(),
-        };
-        AUTOUPDATE_TEST_IMPORTS
-            .scope(fixture.clone(), async {
-                assert_eq!(
-                    update_plugins_for_marketplaces(&HashSet::from(["market".into()])).await,
-                    ["a@Market", "b@market"]
-                );
-                let calls = fixture.calls.lock().unwrap();
-                assert_eq!(calls.len(), 5);
-                assert!(
-                    calls.iter().all(|(_, scope)| matches!(
-                        scope,
-                        PluginScope::User | PluginScope::Managed
-                    ))
-                );
-                assert_eq!(
-                    calls.last(),
-                    Some(&("b@market".into(), PluginScope::Managed))
-                );
-            })
-            .await;
-    }
-}

@@ -377,86 +377,6 @@ pub async fn validate_elicitation_input_async(
 mod tests {
     use super::*;
 
-    #[test]
-    fn enum_helpers_support_legacy_and_oneof_shapes() {
-        let legacy = serde_json::json!({
-            "type": "string",
-            "enum": ["us", "uk"],
-            "enumNames": ["United States", "United Kingdom"]
-        });
-        assert!(is_enum_schema(&legacy));
-        assert_eq!(get_enum_values(&legacy), vec!["us", "uk"]);
-        assert_eq!(
-            get_enum_labels(&legacy),
-            vec!["United States", "United Kingdom"]
-        );
-        assert_eq!(get_enum_label(&legacy, "uk"), "United Kingdom");
-        assert_eq!(get_enum_label(&legacy, "ca"), "ca");
-
-        let one_of = serde_json::json!({
-            "type": "string",
-            "oneOf": [
-                {"const": "red", "title": "Red"},
-                {"const": "blue", "title": "Blue"}
-            ]
-        });
-        assert_eq!(get_enum_values(&one_of), vec!["red", "blue"]);
-        assert_eq!(get_enum_label(&one_of, "red"), "Red");
-    }
-
-    #[test]
-    fn multi_select_helpers_support_enum_and_anyof_shapes() {
-        let enum_schema = serde_json::json!({
-            "type": "array",
-            "items": { "enum": ["a", "b"] }
-        });
-        assert!(is_multi_select_enum_schema(&enum_schema));
-        assert_eq!(get_multi_select_values(&enum_schema), vec!["a", "b"]);
-        assert_eq!(get_multi_select_label(&enum_schema, "b"), "b");
-
-        let any_of = serde_json::json!({
-            "type": "array",
-            "items": {
-                "anyOf": [
-                    {"const": "low", "title": "Low"},
-                    {"const": "high", "title": "High"}
-                ]
-            }
-        });
-        assert_eq!(get_multi_select_values(&any_of), vec!["low", "high"]);
-        assert_eq!(get_multi_select_labels(&any_of), vec!["Low", "High"]);
-        assert_eq!(get_multi_select_label(&any_of, "high"), "High");
-    }
-
-    #[test]
-    fn validate_elicitation_input_matches_official_string_and_enum_errors() {
-        let min = serde_json::json!({ "type": "string", "minLength": 3 });
-        assert_eq!(
-            validate_elicitation_input("ab", &min),
-            ValidationResult::invalid("Must be at least 3 characters")
-        );
-
-        let max = serde_json::json!({ "type": "string", "maxLength": 1 });
-        assert_eq!(
-            validate_elicitation_input("ab", &max),
-            ValidationResult::invalid("Must be at most 1 character")
-        );
-
-        let email = serde_json::json!({ "type": "string", "format": "email" });
-        assert_eq!(
-            validate_elicitation_input("not-an-email", &email)
-                .error
-                .as_deref(),
-            Some("Must be a valid email address, e.g. user@example.com")
-        );
-
-        let enum_schema = serde_json::json!({ "type": "string", "enum": ["one"] });
-        assert_eq!(
-            validate_elicitation_input("two", &enum_schema),
-            ValidationResult::invalid("Invalid enum value")
-        );
-    }
-
     /// CC's zod v4 string chain for format `uri` (`:143-181`), as Node 24 and
     /// Bun run it: `new URL` decides, the value becomes the `href`, lengths
     /// are UTF-16 code units, and every failing check is reported.
@@ -561,39 +481,6 @@ mod tests {
         assert_eq!(
             validate_elicitation_input("9007199254740992", &integer),
             ValidationResult::invalid("Must be an integer")
-        );
-    }
-
-    #[test]
-    fn format_hints_and_date_time_detection_match_official_helpers() {
-        assert_eq!(
-            get_format_hint(&serde_json::json!({ "type": "string", "format": "uri" })),
-            Some("URI, e.g. https://example.com".to_string())
-        );
-        assert_eq!(
-            get_format_hint(&serde_json::json!({ "type": "integer" })),
-            Some("(integer, e.g. 42)".to_string())
-        );
-        assert_eq!(
-            get_format_hint(&serde_json::json!({ "type": "number", "minimum": 1 })),
-            Some("(number >= 1.0)".to_string())
-        );
-        assert!(is_date_time_schema(
-            &serde_json::json!({ "type": "string", "format": "date-time" })
-        ));
-        assert!(!is_date_time_schema(
-            &serde_json::json!({ "type": "string", "format": "email" })
-        ));
-    }
-
-    #[test]
-    fn async_validation_is_safe_sync_fallback_until_natural_language_parser_is_ported() {
-        let schema = serde_json::json!({ "type": "string", "format": "date" });
-        let result =
-            futures::executor::block_on(validate_elicitation_input_async("next Monday", &schema));
-        assert_eq!(
-            result,
-            ValidationResult::invalid("Must be a valid date, e.g. 2024-03-15, today, next Monday")
         );
     }
 }

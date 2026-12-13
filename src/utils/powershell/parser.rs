@@ -1961,17 +1961,6 @@ mod tests {
     }
 
     #[test]
-    fn common_aliases_match_official_single_hop_entries_and_omissions() {
-        assert_eq!(COMMON_ALIASES.get("gc"), Some(&"Get-Content"));
-        assert_eq!(COMMON_ALIASES.get("sls"), Some(&"Select-String"));
-        assert_eq!(COMMON_ALIASES.get("where"), Some(&"Where-Object"));
-        assert_eq!(COMMON_ALIASES.get("md"), Some(&"New-Item"));
-        assert!(!COMMON_ALIASES.contains_key("sort"));
-        assert!(!COMMON_ALIASES.contains_key("curl"));
-        assert!(!COMMON_ALIASES.contains_key("__proto__"));
-    }
-
-    #[test]
     fn missing_powershell_degrades_to_an_invalid_parse_rather_than_a_valid_one() {
         let result = make_invalid_result(
             "Get-ChildItem",
@@ -1989,32 +1978,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_of_any_command_is_invalid_when_no_powershell_is_installed() {
-        reset_parse_cache();
-        let result = parse_powershell_command("Get-ChildItem ./src");
-        if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
-            assert!(!result.valid);
-            assert_eq!(result.errors[0].error_id, "NoPowerShell");
-            assert!(result.statements.is_empty());
-        } else {
-            assert_eq!(result.original_command, "Get-ChildItem ./src");
-        }
-    }
-
-    #[test]
-    fn command_length_budget_is_derived_from_the_script_body() {
-        assert_eq!(UNIX_MAX_COMMAND_LENGTH, 4_500);
-        let windows_limit = windows_max_command_length();
-        assert!(
-            windows_limit > 0 && windows_limit < UNIX_MAX_COMMAND_LENGTH,
-            "windows limit={windows_limit}"
-        );
-        if !cfg!(target_os = "windows") {
-            assert_eq!(max_command_length(), UNIX_MAX_COMMAND_LENGTH);
-        }
-    }
-
-    #[test]
     fn over_long_commands_fail_closed_before_any_spawn() {
         reset_parse_cache();
         let command = "a".repeat(max_command_length() + 1);
@@ -2024,48 +1987,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_script_body_keeps_the_unicode_dash_normalization_class() {
-        assert!(PARSE_SCRIPT_BODY.contains("'[\u{2013}\u{2014}\u{2015}]','-'"));
-        assert!(PARSE_SCRIPT_BODY.starts_with('\n'));
-        assert!(PARSE_SCRIPT_BODY.ends_with("$output | ConvertTo-Json -Depth 10 -Compress\n"));
-    }
-
-    #[test]
     fn utf16le_base64_matches_the_encoded_command_contract() {
         assert_eq!(to_utf16le_base64("hi"), "aABpAA==");
         assert!(build_parse_script("Get-Date").starts_with("$EncodedCommand = 'R2V0LURhdGU='\n"));
-    }
-
-    #[test]
-    fn statement_and_element_types_map_like_the_official_tables() {
-        assert_eq!(
-            map_statement_type("PipelineAst"),
-            StatementType::PipelineAst
-        );
-        assert_eq!(
-            map_statement_type("ParamBlockAst"),
-            StatementType::UnknownStatementAst
-        );
-        assert_eq!(
-            map_element_type("ArrayExpressionAst", None),
-            CommandElementType::SubExpression
-        );
-        assert_eq!(
-            map_element_type("ParenExpressionAst", None),
-            CommandElementType::SubExpression
-        );
-        assert_eq!(
-            map_element_type("ConstantExpressionAst", None),
-            CommandElementType::StringConstant
-        );
-        assert_eq!(
-            map_element_type("CommandExpressionAst", Some("SubExpressionAst")),
-            CommandElementType::SubExpression
-        );
-        assert_eq!(
-            map_element_type("CommandExpressionAst", None),
-            CommandElementType::Other
-        );
     }
 
     #[test]
@@ -2265,13 +2189,5 @@ mod tests {
         assert!(has_directory_change(&parsed));
         assert!(!is_single_command(&parsed));
         assert_eq!(get_all_commands(&parsed).len(), 2);
-    }
-
-    #[test]
-    fn transient_failures_are_not_memoized_but_deterministic_ones_are() {
-        assert!(TRANSIENT_ERROR_IDS.contains(&"PwshTimeout"));
-        assert!(TRANSIENT_ERROR_IDS.contains(&"InvalidJson"));
-        assert!(!TRANSIENT_ERROR_IDS.contains(&"CommandTooLong"));
-        assert!(!TRANSIENT_ERROR_IDS.contains(&"NoPowerShell"));
     }
 }

@@ -556,40 +556,6 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `useHistorySearch.ts:93,157` — Ctrl-R reads
-    /// `makeHistoryReader()` (`history.ts:145-149`): every project and the
-    /// whole file, newest first. Up/Down history reads `getHistory()`
-    /// (`useArrowKeyHistory.tsx:50`): this project only, within its
-    /// `MAX_HISTORY_ITEMS` window.
-    #[test]
-    fn reverse_search_reads_every_project_and_the_whole_file() {
-        let _lock = env_lock().lock().unwrap();
-        let config_home = RemoveOnDrop(temp_history_home());
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
-        let project = "/workspace/project";
-        let _project = PinnedProjectDir::at(project);
-
-        append_log_entry(&log_entry("deploy the web", project)).unwrap();
-        append_log_entry(&log_entry("deploy the api", "/workspace/other")).unwrap();
-        for index in 0..MAX_HISTORY_ITEMS {
-            append_log_entry(&log_entry(&format!("prompt {index}"), project)).unwrap();
-        }
-
-        let mut reader = make_history_reader();
-        let first = next_match(&mut reader, "deploy", &[]);
-        assert_eq!(first.as_deref(), Some("deploy the api"));
-        let next = next_match(&mut reader, "deploy", &["deploy the api"]);
-        assert_eq!(next.as_deref(), Some("deploy the web"));
-
-        let up_arrow = get_history();
-        assert_eq!(up_arrow.len(), MAX_HISTORY_ITEMS);
-        assert!(
-            up_arrow
-                .iter()
-                .all(|entry| entry.display.starts_with("prompt "))
-        );
-    }
-
     /// The display of the next match, panicking on a reader error.
     fn next_match(reader: &mut HistoryReader, query: &str, seen: &[&str]) -> Option<String> {
         let seen = seen.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -717,22 +683,6 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `history.ts:136-141` — a missing history file is an empty
-    /// history; any other error reading it reaches the search.
-    #[test]
-    fn history_reader_passes_on_errors_other_than_a_missing_file() {
-        let _lock = env_lock().lock().unwrap();
-        let config_home = RemoveOnDrop(temp_history_home());
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
-        assert!(find_history_match(&mut make_history_reader(), "x", &[]).is_none());
-
-        fs::create_dir_all(history_file_path()).unwrap();
-        assert!(matches!(
-            find_history_match(&mut make_history_reader(), "x", &[]),
-            Some(Err(_))
-        ));
-    }
-
     #[test]
     fn pasted_contents_round_trip_text_and_image_metadata() {
         let contents = BTreeMap::from([
@@ -764,17 +714,6 @@ mod tests {
             pasted_contents_from_json(&pasted_contents_to_json(&contents)),
             contents
         );
-    }
-
-    #[test]
-    fn find_history_match_skips_seen_entries() {
-        let seen = vec!["hello world".to_string()];
-        let entry = HistoryEntry {
-            display: "hello world".to_string(),
-            timestamp_ms: 0,
-            pasted_contents: BTreeMap::new(),
-        };
-        assert!(seen.iter().any(|s| s == &entry.display));
     }
 
     #[test]

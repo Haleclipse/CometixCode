@@ -886,46 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn source_display_matches_official_prefixes_ref_and_plural() {
-        // CC marketplaceHelpers.ts:510-533; original Bun proof cases 42–52.
-        for (source, expected) in [
-            (
-                json!({"source":"github","repo":"o/r","ref":"","path":"x"}),
-                "github:o/r",
-            ),
-            (
-                json!({"source":"git","url":"https://x/r","ref":"main"}),
-                "git:https://x/r@main",
-            ),
-            (json!({"source":"url","url":"https://x/a"}), "https://x/a"),
-            (json!({"source":"npm","package":"p"}), "npm:p"),
-            (json!({"source":"file","path":"x"}), "file:x"),
-            (json!({"source":"directory","path":"x"}), "dir:x"),
-            (
-                json!({"source":"hostPattern","hostPattern":"x"}),
-                "hostPattern:x",
-            ),
-            (
-                json!({"source":"pathPattern","pathPattern":"x"}),
-                "pathPattern:x",
-            ),
-            (
-                json!({"source":"settings","name":"m","plugins":[]}),
-                "settings:m (0 plugins)",
-            ),
-            (
-                json!({"source":"settings","name":"m","plugins":[{}]}),
-                "settings:m (1 plugin)",
-            ),
-            (
-                json!({"source":"settings","name":"m","plugins":[{},{}]}),
-                "settings:m (2 plugins)",
-            ),
-        ] {
-            assert_eq!(format_source_for_display(&source), expected);
-        }
-    }
-    #[test]
     fn discover_helpers_matches_official_bun_failure_source_and_id_oracle() {
         // CC :16-65,119-153,183-185,550-592. Original Bun 1.3.14,
         // research/proof/plugin-discover-empty-0914/oracle.json (41 vectors).

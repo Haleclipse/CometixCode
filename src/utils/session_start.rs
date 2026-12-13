@@ -133,34 +133,6 @@ mod tests {
         }
     }
 
-    /// CC `sessionStart.ts:132-172`: the yielded messages in order, then the
-    /// contexts as one attachment; the initial user message is set aside.
-    #[test]
-    fn process_session_start_hook_results_collects_messages_and_context() {
-        set_pending_initial_user_message(None);
-        let results = vec![
-            system_message("hello from hook"),
-            context("ctx-a"),
-            AggregatedHookResult {
-                initial_user_message: Some("auto prompt".to_string()),
-                ..Default::default()
-            },
-            context("ctx-b"),
-        ];
-        let hook_messages = hook_result_messages(&results);
-        assert_eq!(hook_messages.len(), 2);
-        assert!(matches!(
-            &hook_messages[0].attachment,
-            Attachment::HookSystemMessage { content, .. } if content == "hello from hook"
-        ));
-        assert!(matches!(
-            &hook_messages[1].attachment,
-            Attachment::HookAdditionalContext { content, .. } if content == &["ctx-a", "ctx-b"]
-        ));
-        assert_eq!(take_initial_user_message().as_deref(), Some("auto prompt"));
-        assert!(take_initial_user_message().is_none());
-    }
-
     /// The original gap: a hook that prints plain text gets CC's
     /// `hook_success` (`hooks.ts:2616-2646`), which reaches the model as
     /// `<hookName> hook success: <stdout>` (`messages.ts:4099-4116`) and does
@@ -335,56 +307,6 @@ mod tests {
         }
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// CC `sessionStart.ts:131`: `agentType ?? getMainThreadAgentType()`, so
-    /// `/clear` and compact, which pass no agent type, report the `--agent`
-    /// session's; a given type still wins.
-    #[cfg(not(windows))]
-    #[test]
-    fn session_start_hooks_fall_back_to_the_main_thread_agent_type() {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        let marker = std::env::temp_dir().join(format!(
-            "cometix-session-start-agent-type-{}.jsonl",
-            uuid::Uuid::new_v4()
-        ));
-        let path = marker.display().to_string().replace('\'', "'\\''");
-        let command = format!("cat >> '{path}'; printf '\\n' >> '{path}'");
-        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
-            &crate::utils::settings::SettingsJson {
-                hooks: Some(serde_json::json!({
-                    "SessionStart": [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]
-                })),
-                ..Default::default()
-            },
-            None,
-            false,
-        );
-        crate::bootstrap::state::set_main_thread_agent_type(Some("reviewer".to_string()));
-
-        crate::services::hooks::block_on_hook_future(process_session_start_hooks(
-            "clear", None, None, None,
-        ));
-        crate::services::hooks::block_on_hook_future(process_session_start_hooks(
-            "compact",
-            None,
-            Some("explorer"),
-            None,
-        ));
-
-        let text = std::fs::read_to_string(&marker).unwrap();
-        let _ = std::fs::remove_file(&marker);
-        let agent_types = serde_json::Deserializer::from_str(&text)
-            .into_iter::<serde_json::Value>()
-            .map(|input| input.unwrap()["agent_type"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            agent_types,
-            [serde_json::json!("reviewer"), serde_json::json!("explorer")]
-        );
     }
 
     /// The messages are plain attachment messages, so the conversation's

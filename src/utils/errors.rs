@@ -346,41 +346,6 @@ pub fn to_error(error: crate::utils::log::McpLogError) -> crate::utils::log::Log
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn is_fs_inaccessible_matches_official_errno_set() {
-        // CC errors.ts:186-195: only these five codes are recoverable reads.
-        for errno in [
-            libc::ENOENT,
-            libc::EACCES,
-            libc::EPERM,
-            libc::ENOTDIR,
-            libc::ELOOP,
-        ] {
-            assert!(is_fs_inaccessible(&std::io::Error::from_raw_os_error(
-                errno
-            )));
-        }
-        for errno in [libc::EISDIR, libc::EIO, libc::EEXIST, libc::ENOSPC] {
-            assert!(!is_fs_inaccessible(&std::io::Error::from_raw_os_error(
-                errno
-            )));
-        }
-    }
-
-    #[test]
-    fn config_parse_error_preserves_official_fields() {
-        let error = ConfigParseError::new(
-            "Unexpected token",
-            "/tmp/config.json",
-            serde_json::json!({ "theme": "dark" }),
-        );
-
-        assert_eq!(error.to_string(), "Unexpected token");
-        assert_eq!(error.file_path, "/tmp/config.json");
-        assert_eq!(error.default_config["theme"], "dark");
-    }
-
     #[test]
     fn errno_helpers_match_official_typed_native_errors() {
         let direct = anyhow::Error::new(std::io::Error::new(

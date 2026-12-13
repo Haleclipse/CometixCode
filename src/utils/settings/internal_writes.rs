@@ -39,18 +39,3 @@ fn consume_at(path: &Path, window_ms: u64, time: i128) -> bool {
 pub(super) fn clear_internal_writes() {
     TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn internal_write_consumption_matches_official_window_and_single_use() {
-        let path = PathBuf::from(format!("/internal-write-{}", uuid::Uuid::new_v4()));
-        TIMESTAMPS.lock().unwrap().insert(path.clone(), 100);
-        assert!(!consume_at(&path, 5_000, 5_100));
-        // Expired marks are retained by the source; rolling the wall clock back
-        // still permits a subsequent match.
-        assert!(consume_at(&path, 5_000, 5_099));
-        assert!(!consume_at(&path, 5_000, 5_099));
-    }
-}

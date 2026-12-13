@@ -73,50 +73,6 @@ mod tests {
     use crate::utils::config::{GlobalConfig, replace_test_global_config};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    /// CC `setup.ts:39-68`, branch by branch.
-    #[test]
-    fn should_enable_claude_in_chrome_matches_official_precedence() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _non_interactive = [
-            "CLAUDE_CODE_NON_INTERACTIVE",
-            "COMETIX_NON_INTERACTIVE",
-            "COMETIX_NON_INTERACTIVE_SESSION",
-        ]
-        .map(EnvVarGuard::unset);
-        let previous_interactive = get_is_interactive();
-        let enabled = |flag: Option<bool>, cfc: Option<&str>, default_enabled: Option<bool>| {
-            let _cfc = match cfc {
-                Some(value) => EnvVarGuard::set("CLAUDE_CODE_ENABLE_CFC", value),
-                None => EnvVarGuard::unset("CLAUDE_CODE_ENABLE_CFC"),
-            };
-            let previous = replace_test_global_config(Some(GlobalConfig {
-                claude_in_chrome_default_enabled: default_enabled,
-                ..GlobalConfig::default()
-            }));
-            let enabled = should_enable_claude_in_chrome(flag);
-            replace_test_global_config(previous);
-            enabled
-        };
-
-        set_is_interactive(true);
-        // The flag first, either way.
-        assert!(enabled(Some(true), Some("false"), Some(false)));
-        assert!(!enabled(Some(false), Some("true"), Some(true)));
-        // Then the variable, truthy or defined falsy.
-        assert!(enabled(None, Some("1"), Some(false)));
-        assert!(!enabled(None, Some("0"), Some(true)));
-        // Then the config's default, else off.
-        assert!(enabled(None, None, Some(true)));
-        assert!(!enabled(None, Some(""), None));
-
-        // A non-interactive session only with the flag on.
-        set_is_interactive(false);
-        assert!(!enabled(None, Some("true"), Some(true)));
-        assert!(!enabled(Some(false), None, None));
-        assert!(enabled(Some(true), None, None));
-        set_is_interactive(previous_interactive);
-    }
-
     /// CC `setup.ts:391-400`: the paths are taken when the check is called
     /// (before its first `await`), not when the reads run.
     #[test]

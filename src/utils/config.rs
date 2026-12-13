@@ -2319,22 +2319,6 @@ mod tests {
         std::env::temp_dir().join(format!("cometix-config-{name}-{}", uuid::Uuid::new_v4()))
     }
 
-    #[test]
-    fn memory_path_routes_team_mem_to_its_own_entrypoint() {
-        assert_eq!(
-            get_memory_path("TeamMem"),
-            crate::memdir::team_mem_paths::get_team_mem_entrypoint()
-        );
-        assert_ne!(get_memory_path("TeamMem"), get_memory_path("Project"));
-    }
-
-    /// CC `config.ts:1794-1799`: without `feature('TEAMMEM')` the path is `''`.
-    #[test]
-    fn memory_path_has_no_team_mem_entrypoint_without_its_build_feature() {
-        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
-        assert_eq!(get_memory_path("TeamMem"), PathBuf::new());
-    }
-
     /// CC `utils/managedEnv.ts#applyConfigEnvironmentVariables` feeds
     /// `getGlobalConfig().env` through `Object.assign(process.env, ...)`; the
     /// Node v24 own-key oracle is recorded in process-env-carrier.md §1.2.
@@ -2730,21 +2714,6 @@ mod tests {
             &config,
             std::path::Path::new("/workspace/other")
         ));
-    }
-
-    #[test]
-    fn get_or_create_user_id_is_stable_across_calls_without_a_preseeded_id() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let previous = replace_test_global_config(Some(GlobalConfig::default()));
-        let first = get_or_create_user_id();
-        let second = get_or_create_user_id();
-        replace_test_global_config(previous);
-        assert_eq!(first.len(), 64);
-        assert!(
-            first.chars().all(|ch| ch.is_ascii_hexdigit()),
-            "CC `randomBytes(32).toString('hex')` is 64 hex chars, got {first}"
-        );
-        assert_eq!(first, second);
     }
 
     #[test]

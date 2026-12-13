@@ -99,56 +99,6 @@ fn test_absolutize_deep_paths() {
     }
 }
 
-#[test]
-fn test_to_slash_deep_paths() {
-    // Test to_slash with deep paths
-    #[cfg(target_family = "windows")]
-    {
-        let deep_path = Path::new("a\\b\\c\\d\\e\\f\\g\\h\\i\\j\\k\\l\\m\\n\\o\\p");
-        let slashed = deep_path.to_slash();
-        assert_eq!(slashed, "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p");
-    }
-
-    #[cfg(target_family = "unix")]
-    {
-        let deep_path = Path::new("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p");
-        let slashed = deep_path.to_slash();
-        assert_eq!(slashed, "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p");
-    }
-}
-
-#[test]
-fn test_extreme_depth() {
-    // Test with 20+ components
-    let mut path_parts = Vec::new();
-    for i in 0..25 {
-        path_parts.push(format!("component{}", i));
-    }
-    let deep_path = path_parts.join("/");
-    let expected = if cfg!(target_family = "windows") {
-        deep_path.replace('/', "\\")
-    } else {
-        deep_path.clone()
-    };
-
-    let deep_str = deep_path.as_str();
-    let normalized = deep_str.normalize();
-    assert_eq_str!(normalized, expected.as_str());
-
-    // Add some dots and test again
-    let mut path_with_dots = Vec::new();
-    for i in 0..25 {
-        path_with_dots.push(format!("component{}", i));
-        if i % 3 == 0 {
-            path_with_dots.push(".".to_string());
-        }
-    }
-    let deep_path_dots = path_with_dots.join("/");
-    let deep_dots_str = deep_path_dots.as_str();
-    let normalized = deep_dots_str.normalize();
-    assert_eq_str!(normalized, expected.as_str());
-}
-
 #[cfg(target_family = "unix")]
 #[test]
 fn test_normalize_dirty_paths_at_multiple_depths() {

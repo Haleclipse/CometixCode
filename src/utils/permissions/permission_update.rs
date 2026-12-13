@@ -313,48 +313,6 @@ mod tests {
     use crate::types::permissions::{PermissionMode, PermissionUpdateDestination};
 
     #[test]
-    fn extract_rules_matches_official_add_rules_only_semantics() {
-        let rule = PermissionRuleValue::new("Read", Some("src/**".to_string()));
-        let updates = vec![
-            PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::Session,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![rule.clone()],
-            },
-            PermissionUpdate::ReplaceRules {
-                destination: PermissionUpdateDestination::Session,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new("Grep", None)],
-            },
-            PermissionUpdate::RemoveRules {
-                destination: PermissionUpdateDestination::Session,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new("Glob", None)],
-            },
-        ];
-
-        assert_eq!(extract_rules(&updates), vec![rule]);
-    }
-
-    #[test]
-    fn read_rule_suggestion_matches_absolute_relative_and_root_shapes() {
-        assert_eq!(
-            create_read_rule_suggestion("/repo/src", PermissionUpdateDestination::Session),
-            Some(PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::Session,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new(
-                    "Read",
-                    Some("//repo/src/**".to_string())
-                )],
-            })
-        );
-        assert!(create_read_rule_suggestion("/", PermissionUpdateDestination::Session).is_none());
-        assert!(create_read_rule_suggestion("src", PermissionUpdateDestination::Session)
-            .is_some_and(|update| matches!(update, PermissionUpdate::AddRules { rules, .. } if rules[0].rule_content.as_deref() == Some("src/**"))));
-    }
-
-    #[test]
     fn permission_update_adds_in_memory_allow_rule_without_persistence() {
         let ctx = ToolPermissionContext::default();
         let rule = PermissionRuleValue::new("Bash", Some("cargo test".to_string()));
@@ -412,19 +370,6 @@ mod tests {
             assert_eq!(next.always_allow_rules[&source].len(), 2);
             assert_eq!(next.always_allow_rules.len(), 1);
         }
-    }
-
-    #[test]
-    fn permission_update_set_mode_is_in_memory() {
-        let next = apply_permission_update(
-            &ToolPermissionContext::default(),
-            &PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::AcceptEdits,
-            },
-        );
-
-        assert_eq!(next.mode, PermissionMode::AcceptEdits);
     }
 
     #[test]

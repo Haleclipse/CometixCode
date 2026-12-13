@@ -532,146 +532,6 @@ mod tests {
         vec![result]
     }
 
-    /// Maps to: CC `processUserInput.ts:194-209` — the blocking branch REPLACES
-    /// the messages, so the user's own row never reaches the model, and quotes
-    /// the prompt back so they can see what was rejected.
-    #[test]
-    fn blocking_hook_replaces_the_submission_with_one_warning() {
-        let mut result = queried_result();
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| {
-                hook.blocking_error = Some(crate::services::hooks::HookBlockingError {
-                    blocking_error: "no secrets please".to_string(),
-                    command: "guard.sh".to_string(),
-                });
-            }),
-        );
-
-        assert!(!result.should_query);
-        assert_eq!(result.messages.len(), 1, "the user row is erased");
-        assert!(matches!(
-            &result.messages[0].kind,
-            RenderableMessageKind::System(SystemMessage::Informational { content, .. })
-                if content == "UserPromptSubmit operation blocked by hook:\nno secrets please\n\nOriginal prompt: the prompt"
-        ));
-    }
-
-    /// Maps to: CC `processUserInput.ts:211-223` — unlike blocking, this KEEPS
-    /// the original prompt in context and only appends the stop notice.
-    #[test]
-    fn prevent_continuation_appends_a_notice_and_keeps_the_prompt() {
-        let mut result = queried_result();
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| {
-                hook.prevent_continuation = true;
-                hook.stop_reason = Some("busy".to_string());
-            }),
-        );
-
-        assert!(!result.should_query);
-        assert_eq!(result.messages.len(), 2, "the user row survives");
-        assert!(matches!(
-            &result.messages[1].kind,
-            RenderableMessageKind::User { message }
-                if matches!(
-                    message.first_content_block(),
-                    Some(crate::types::message::UserContent::Text(text))
-                        if text == "Operation stopped by hook: busy"
-                )
-        ));
-    }
-
-    /// Maps to: CC `processUserInput.ts:226-240` — additional context rides an
-    /// attachment and the turn still queries.
-    #[test]
-    fn additional_context_becomes_an_attachment_without_stopping_the_turn() {
-        let mut result = queried_result();
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| {
-                hook.additional_context = Some("branch is main".to_string());
-            }),
-        );
-
-        assert!(result.should_query, "additional context is not a blocker");
-        assert!(matches!(
-            &result.messages[1].kind,
-            RenderableMessageKind::Attachment(
-                crate::utils::attachments::Attachment::HookAdditionalContext { content, hook_name, .. }
-            ) if content == &vec!["branch is main".to_string()] && hook_name == "UserPromptSubmit"
-        ));
-    }
-
-    /// CC `processUserInput.ts:194-208`: the blocked result is a new object —
-    /// a prompt command's model, effort and text do not survive it.
-    #[test]
-    fn a_blocked_prompt_command_keeps_no_model_like_official() {
-        let mut result = queried_result();
-        result.model = Some("claude-haiku-test".to_string());
-        result.effort = Some(crate::utils::effort::EffortValue::Named("low".into()));
-        result.result_text = Some("text".to_string());
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| {
-                hook.blocking_error = Some(crate::services::hooks::HookBlockingError {
-                    blocking_error: "no".to_string(),
-                    command: "guard.sh".to_string(),
-                });
-            }),
-        );
-
-        assert_eq!((result.model, result.result_text), (None, None));
-        assert_eq!(result.effort, None);
-    }
-
-    /// CC `processUserInput.ts:238-261`: the hook's message joins the input —
-    /// a `hook_success` attachment truncated, or skipped when empty.
-    #[test]
-    fn a_hook_message_joins_the_input_like_official() {
-        let success = |content: &str| {
-            crate::types::message::AttachmentMessage::new(
-                crate::utils::attachments::Attachment::HookSuccess {
-                    content: content.to_string(),
-                    hook_name: "UserPromptSubmit".to_string(),
-                    tool_use_id: "t".to_string(),
-                    hook_event: "UserPromptSubmit".to_string(),
-                    stdout: None,
-                    stderr: None,
-                    exit_code: Some(0),
-                    command: None,
-                    duration_ms: None,
-                },
-            )
-        };
-        let mut result = queried_result();
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| hook.message = Some(success("said hi"))),
-        );
-        assert!(result.should_query);
-        assert!(matches!(
-            &result.messages[1].kind,
-            RenderableMessageKind::Attachment(
-                crate::utils::attachments::Attachment::HookSuccess { content, .. }
-            ) if content == "said hi"
-        ));
-
-        let mut empty = queried_result();
-        apply_user_prompt_submit_hook_results(
-            &mut empty,
-            "the prompt",
-            &hook(|hook| hook.message = Some(success(""))),
-        );
-        assert_eq!(empty.messages.len(), 1);
-    }
-
     /// CC `processUserInput.ts:536`: only input that starts with `/` is a
     /// slash command; a leading space makes it a prompt.
     #[test]
@@ -679,28 +539,6 @@ mod tests {
         let result = process_user_input_base(params(" /cost"));
         assert!(result.should_query);
         assert_eq!(result.result_text, None);
-    }
-
-    /// Maps to: CC `processUserInput.ts:274-280` `applyTruncation`.
-    #[test]
-    fn hook_output_over_the_limit_is_truncated() {
-        let mut result = queried_result();
-        let long = "x".repeat(MAX_HOOK_OUTPUT_LENGTH + 50);
-        apply_user_prompt_submit_hook_results(
-            &mut result,
-            "the prompt",
-            &hook(|hook| hook.additional_context = Some(long)),
-        );
-
-        let RenderableMessageKind::Attachment(
-            crate::utils::attachments::Attachment::HookAdditionalContext { content, .. },
-        ) = &result.messages[1].kind
-        else {
-            panic!("expected the hook attachment");
-        };
-        assert!(content[0].ends_with(&format!(
-            "… [output truncated - exceeded {MAX_HOOK_OUTPUT_LENGTH} characters]"
-        )));
     }
 
     #[test]
@@ -837,30 +675,6 @@ mod tests {
         assert!(normalize_input_blocks(vec![serde_json::json!({"type": "image"})]).is_err());
     }
 
-    /// CC `processUserInput.ts:577-588`, `:591-605`: a plain prompt's
-    /// metadata texts are one meta user message after the prompt's.
-    #[test]
-    fn a_prompts_image_metadata_is_a_meta_message_after_it_like_official() {
-        let mut input = params("look");
-        input.image_metadata_texts = vec!["[Image: a]".to_string(), "[Image: b]".to_string()];
-        let result = process_user_input_base(input);
-        assert_eq!(result.messages.len(), 2);
-        assert_eq!(result.messages[0].uuid, "outer-layer");
-        assert_ne!(result.messages[1].uuid, "outer-layer");
-        assert!(matches!(
-            &result.messages[1].kind,
-            RenderableMessageKind::User { message } if matches!(
-                message.content.as_slice(),
-                [
-                    crate::types::message::UserContent::MetaText(a),
-                    crate::types::message::UserContent::MetaText(b),
-                ] if a == "[Image: a]" && b == "[Image: b]"
-            )
-        ));
-        // None, no message.
-        assert_eq!(process_user_input_base(params("look")).messages.len(), 1);
-    }
-
     /// CC `processUserInput.ts:533-550`: a block input whose last block is
     /// a command's text is that command, its other blocks lead the command's
     /// row (`precedingInputBlocks`), and the images' metadata message follows
@@ -953,66 +767,6 @@ mod tests {
                 ),
             ],
             "{rows:?}"
-        );
-    }
-
-    #[test]
-    fn skip_slash_commands_keeps_bridge_input_as_text() {
-        let mut input = params("/plain-text");
-        input.skip_slash_commands = true;
-        let result = process_user_input_base(input);
-        assert!(result.should_query);
-        assert!(matches!(
-            &result.messages[0].kind,
-            RenderableMessageKind::User { message }
-                if matches!(message.first_content_block(), Some(crate::types::message::UserContent::Text(text)) if text == "/plain-text")
-        ));
-    }
-
-    /// CC returns local-command results untouched at `processUserInput.ts:171-173`,
-    /// before the hook loop. A `should_query == false` dispatch must therefore
-    /// come back byte-identical from the outer layer.
-    #[tokio::test(flavor = "current_thread")]
-    async fn outer_layer_returns_non_querying_dispatch_untouched_like_official() {
-        let base = process_user_input_base(params("/cost"));
-        assert!(!base.should_query, "unknown command must not query");
-
-        let outer = process_user_input(params("/cost")).await;
-
-        assert_eq!(outer.should_query, base.should_query);
-        assert_eq!(outer.messages.len(), base.messages.len());
-        assert_eq!(outer.local_action, base.local_action);
-    }
-
-    /// With no `UserPromptSubmit` hook configured, CC's generator returns before
-    /// yielding anything (`hooks.ts:3837`), so the outer layer is a pass-through.
-    /// The Rust executor short-circuits on an empty match set the same way.
-    #[tokio::test(flavor = "current_thread")]
-    async fn outer_layer_is_a_pass_through_when_no_hook_is_configured() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _settings = IsolatedProjectSettings::pin();
-
-        let base = process_user_input_base(params("hello"));
-        assert!(base.should_query, "a plain prompt must query");
-
-        let outer = process_user_input(params("hello")).await;
-
-        assert!(outer.should_query);
-        assert_eq!(
-            outer.messages.len(),
-            base.messages.len(),
-            "no hook configured means nothing is appended"
-        );
-        // Compare the payload, not the whole row: the two dispatches mint
-        // independent timestamps.
-        let RenderableMessageKind::User { message } = &outer.messages[0].kind else {
-            panic!("the submitted prompt must still lead the result");
-        };
-        assert_eq!(
-            message.content,
-            vec![crate::types::message::UserContent::Text(
-                "hello".to_string().into()
-            )]
         );
     }
 

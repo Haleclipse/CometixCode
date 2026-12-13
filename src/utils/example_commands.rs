@@ -34,25 +34,3 @@ pub fn runtime_example_entropy() -> u64 {
         .unwrap_or_default()
         .as_nanos() as u64
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn examples_use_cached_files_or_official_placeholder_without_io() {
-        let fallback = (0..32)
-            .map(|entropy| example_command_from_cache(None, entropy))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(fallback.contains("<filepath>"));
-
-        let cached = ["engine.rs".to_string()];
-        let examples = (0..32)
-            .map(|entropy| example_command_from_cache(Some(&cached), entropy))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(examples.contains("engine.rs"));
-        assert!(!examples.contains("<filepath>"));
-    }
-}

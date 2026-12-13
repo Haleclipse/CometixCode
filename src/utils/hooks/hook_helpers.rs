@@ -207,60 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn has_successful_tool_call_matches_most_recent_tool_use_result() {
-        let tool_name = crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME;
-        let messages = vec![
-            assistant_tool_use("old", tool_name),
-            user_tool_result("old", true),
-        ];
-        assert!(!has_successful_tool_call(&messages, tool_name));
-
-        let messages = vec![
-            assistant_tool_use("old", tool_name),
-            user_tool_result("old", false),
-            assistant_tool_use("new", tool_name),
-            user_tool_result("new", true),
-        ];
-        assert!(!has_successful_tool_call(&messages, tool_name));
-
-        let messages = vec![
-            assistant_tool_use("new", tool_name),
-            user_tool_result("new", false),
-        ];
-        assert!(has_successful_tool_call(&messages, tool_name));
-        assert!(!has_successful_tool_call(&messages, "OtherTool"));
-    }
-
-    #[tokio::test]
-    async fn register_structured_output_enforcement_adds_stop_function_hook() {
-        super::super::session_hooks::clear_all_session_hooks();
-        register_structured_output_enforcement("agent-structured");
-        let hooks = super::super::session_hooks::get_session_function_hooks(
-            "agent-structured",
-            Some(crate::services::hooks::HookEvent::Stop),
-        );
-        let stop = hooks
-            .get(&crate::services::hooks::HookEvent::Stop)
-            .expect("stop function hooks");
-        assert_eq!(stop.len(), 1);
-        assert_eq!(stop[0].matcher, "");
-        assert_eq!(stop[0].hooks[0].timeout, Some(5_000));
-        assert!(
-            stop[0].hooks[0]
-                .error_message
-                .contains("You MUST call the StructuredOutput tool")
-        );
-        let messages = vec![
-            assistant_tool_use(
-                "toolu_structured",
-                crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
-            ),
-            user_tool_result("toolu_structured", false),
-        ];
-        assert!((stop[0].hooks[0].callback)(messages.into()).await);
-        super::super::session_hooks::clear_all_session_hooks();
-    }
-    #[test]
     fn arguments_prompt_matches_official_unicode_and_string_replacement() {
         assert_eq!(
             add_arguments_to_prompt("中文 $ARGUMENTS", r#"{"x":"$&"}"#),

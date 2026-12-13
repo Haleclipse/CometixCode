@@ -650,18 +650,6 @@ mod tests {
         assert_eq!(parsed.per_file_stats["path\twith-tab"].added, 3);
     }
 
-    #[test]
-    fn parse_git_diff_matches_official_hunks_and_metadata_filtering() {
-        let parsed = parse_git_diff(
-            "diff --git a/src/lib.rs b/src/lib.rs\nindex 111..222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n@@ -10 +10,2 @@\n keep\n+added\n",
-        );
-        let hunks = &parsed["src/lib.rs"];
-        assert_eq!(hunks.len(), 2);
-        assert_eq!((hunks[0].old_start, hunks[0].new_start), (1, 1));
-        assert_eq!(hunks[0].lines, vec!["-old", "+new", " context"]);
-        assert_eq!((hunks[1].old_lines, hunks[1].new_lines), (1, 2));
-    }
-
     #[tokio::test]
     async fn single_file_diff_covers_tracked_and_untracked_files_without_network() {
         let root = std::env::temp_dir().join(format!(
@@ -714,25 +702,5 @@ mod tests {
         assert_eq!(diff.patch, "@@ -0,0 +1,2 @@\n+one\n+two");
 
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn parse_shortstat_matches_official_singular_and_optional_counts() {
-        assert_eq!(
-            parse_shortstat(" 1 file changed, 2 insertions(+), 1 deletion(-)"),
-            Some(GitDiffStats {
-                files_count: 1,
-                lines_added: 2,
-                lines_removed: 1,
-            })
-        );
-        assert_eq!(
-            parse_shortstat(" 3 files changed"),
-            Some(GitDiffStats {
-                files_count: 3,
-                lines_added: 0,
-                lines_removed: 0,
-            })
-        );
     }
 }

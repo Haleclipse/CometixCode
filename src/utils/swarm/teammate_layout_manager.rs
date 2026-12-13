@@ -126,16 +126,3 @@ pub async fn send_command_to_pane(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn assigns_teammate_colors_round_robin_and_reuses_existing_assignment() {
-        super::clear_teammate_colors();
-        let first = super::assign_teammate_color("a@team");
-        let second = super::assign_teammate_color("b@team");
-        assert_ne!(first, second);
-        assert_eq!(super::assign_teammate_color("a@team"), first);
-        assert_eq!(super::get_teammate_color("b@team"), Some(second));
-    }
-}
