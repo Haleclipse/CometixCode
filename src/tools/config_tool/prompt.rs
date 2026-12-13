@@ -99,7 +99,12 @@ fn generate_model_section() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::supported_settings;
-    use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, IsolatedModelOptions, TEST_ENV_LOCK, audience_tests,
+    };
+
+    audience_tests!(#[test] fn model_prompt_and_options_render_the_official_picker_list);
 
     /// Maps to: CC `prompt.ts:79-88` and `supportedSettings.ts:95-99` — both
     /// read `getModelOptions()`, but the prompt keeps the `value: null` default
@@ -109,14 +114,12 @@ mod tests {
     /// build renders the PAYG first-party list; the internal build takes CC's
     /// ant branch (`modelOptions.ts:272-288`) regardless of credentials, its
     /// default named by `getPublicModelDisplayName` (`model.ts:353-354`).
-    #[test]
-    fn model_prompt_and_options_render_the_official_picker_list() {
+    fn model_prompt_and_options_render_the_official_picker_list(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
-        let (expected_section, expected_values): (&str, &[&str]) = if cfg!(
-            feature = "anthropic_internal"
-        ) {
+        let (expected_section, expected_values): (&str, &[&str]) = if audience.is_internal() {
             (
                 "## Model\n\
                      - model - Override the default model. Available options:\n  \

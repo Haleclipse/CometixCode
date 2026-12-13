@@ -54,6 +54,8 @@ fn get_prompt_for_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::AudienceOverrideGuard;
     use serde_json::Value;
 
     /// CC 2.1.88's internal-audience skills, from
@@ -99,9 +101,9 @@ mod tests {
     /// CC `:12-30` through `registerBundledSkill`: for the internal audience
     /// the skill registers, extracts its two example files on first use —
     /// the bytes CC extracts — and heads its prompt with their directory.
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn verify_extracts_its_examples_and_names_their_directory() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         register_verify_skill();
         let skills = crate::skills::bundled_skills::get_bundled_skills();

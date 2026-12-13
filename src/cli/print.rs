@@ -5847,8 +5847,10 @@ mod mcp_server_status_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions, TEST_ENV_LOCK,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions,
+        TEST_ENV_LOCK, audience_tests,
     };
 
     /// `print.ts:4917-4943`: the resumed session's mode is matched only under
@@ -8857,6 +8859,8 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn headless_resume_records_the_seeded_conversation_like_official);
+
     /// CC's first `ask` records the whole `mutableMessages`
     /// (`QueryEngine.ts:450-452`, `recordTranscript` skipping what the file
     /// has, `sessionStorage.ts:1408-1449`): a resumed session gets the
@@ -8864,8 +8868,8 @@ mod tests {
     /// sentinel written once, chained after its last row, then the new turn.
     /// External builds keep a hook's context only with
     /// `CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT` (`:4351-4367`).
-    #[test]
-    fn headless_resume_records_the_seeded_conversation_like_official() {
+    fn headless_resume_records_the_seeded_conversation_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = TEST_ENV_LOCK
             .lock()
@@ -9167,6 +9171,8 @@ mod tests {
         })
     }
 
+    audience_tests!(#[test] fn headless_compact_compacts_and_appends_like_official);
+
     /// CC's headless `/compact` compacts for real (`compact.ts:40-127`, a
     /// `local` command with `supportsNonInteractive`): the ask yields init,
     /// the boundary, the summary (not a replay, synthetic), the command's
@@ -9182,8 +9188,8 @@ mod tests {
     /// base URL, which the port does not (it follows ENABLE_TOOL_SEARCH
     /// alone). With it on, CC's external request also opens with the
     /// deferred-tool list (`claude.ts:1327-1344`).
-    #[test]
-    fn headless_compact_compacts_and_appends_like_official() {
+    fn headless_compact_compacts_and_appends_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = TEST_ENV_LOCK
             .lock()
@@ -9300,7 +9306,12 @@ mod tests {
                 )
             )
         });
-        assert_eq!(deferred_tools_delta, cfg!(feature = "anthropic_internal"));
+        assert_eq!(
+            deferred_tools_delta,
+            crate::utils::build_profile::has_internal_capability(
+                crate::utils::build_profile::InternalCapability::Prompts,
+            )
+        );
         assert_eq!(
             emitted[4]["num_turns"],
             if deferred_tools_delta { 7 } else { 6 },
@@ -16002,14 +16013,16 @@ mod tests {
         assert_eq!(init["fast_mode_state"], "off");
     }
 
+    audience_tests!(#[test] fn a_turn_ends_in_the_result_the_engine_builds_like_official);
+
     /// CC `QueryEngine.ts:1050-1155`: the ask ends with the result of its
     /// last assistant message — that message's last text block — carrying
     /// the stream's usage (a reply of two blocks counted once, from
     /// `message_start` and `message_delta`), the `message_delta` stop reason
     /// and `num_turns` 1 plus the user messages the query yielded, with the
     /// keys in CC's order and `EMPTY_USAGE`'s defaults.
-    #[test]
-    fn a_turn_ends_in_the_result_the_engine_builds_like_official() {
+    fn a_turn_ends_in_the_result_the_engine_builds_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = TEST_ENV_LOCK
             .lock()
@@ -16069,7 +16082,9 @@ mod tests {
         // under Node and Bun — Sonnet 4.6's `COST_TIER_3_15` externally (also
         // what CC's own `-p` run prints), Opus 4.6's `COST_TIER_5_25` for the
         // internal audience's default.
-        let (model, cost) = if cfg!(feature = "anthropic_internal") {
+        let (model, cost) = if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Models,
+        ) {
             ("claude-opus-4-6[1m]", "0.00009999999999999999")
         } else {
             ("claude-sonnet-4-6", "0.00006")
@@ -17758,13 +17773,15 @@ mod tests {
         }
     }
 
+    audience_tests!(#[test] fn sdk_model_infos_match_official_model_options);
+
     /// CC `print.ts:1194-1218` over `getModelOptions()` (logged out): the
     /// default entry is `'default'`; `supportsFastMode` reads the option's own
     /// value, `null` for the default; `supportsAutoMode` follows
     /// `modelSupportsAutoMode` (`betas.ts:160-193`: Opus 4.6 yes, Haiku 4.5
     /// no).
-    #[test]
-    fn sdk_model_infos_match_official_model_options() {
+    fn sdk_model_infos_match_official_model_options(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let (_isolated, _lock) = IsolatedModelOptions::locked();
         let internal = crate::utils::build_profile::has_internal_capability(
             crate::utils::build_profile::InternalCapability::Models,

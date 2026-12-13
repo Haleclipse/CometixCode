@@ -237,8 +237,14 @@ pub fn create_permission_request_message(
         );
     };
     match reason {
+        // CC `permissions.ts:143-147`: gated on the classifier build features,
+        // not on the audience.
         PermissionDecisionReason::Classifier { classifier, reason }
-            if cfg!(feature = "anthropic_internal") =>
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::BashClassifier,
+            ) || crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+            ) =>
         {
             format!(
                 "Classifier '{classifier}' requires approval for this {tool_name} command: {reason}"
@@ -1942,13 +1948,12 @@ fn auto_mode_pre_classifier_fast_path(
     let denial_state =
         load_denial_tracking(params.app_store, params.local_denial_tracking.as_ref());
 
-    // Maps to: CC `:572-591`. `feature('POWERSHELL_AUTO_MODE')` is CC's own
-    // "ant-only build flag" (`:561`), so in the external profile this port
-    // targets the guard is live. Porting the guard rather than its outcome
-    // keeps the internal profile.
+    // Maps to: CC `:572-591`. The guard is `!feature('POWERSHELL_AUTO_MODE')`,
+    // a build feature (CC calls it ant-only, `:561`) that SrcRef `build.ts:83`
+    // turns off, so the guard is live for both audiences.
     if params.tool_name == crate::tools::powershell_tool::tool_name::POWERSHELL_TOOL_NAME
-        && !crate::utils::build_profile::has_internal_capability(
-            crate::utils::build_profile::InternalCapability::Permissions,
+        && !crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::PowershellAutoMode,
         )
     {
         if params.context.should_avoid_permission_prompts {
@@ -2839,7 +2844,10 @@ pub fn sync_permission_rules_from_disk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     #[test]
     fn permission_decision_allow_once_has_no_rule_update() {
@@ -4063,13 +4071,60 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `utils/permissions/permissions.ts:572-591` — with the ant-only
-    /// `POWERSHELL_AUTO_MODE` build flag off (this port's external profile),
-    /// PowerShell returns the untouched `ask` instead of reaching the
-    /// acceptEdits fast-path or the classifier, and denies with an `asyncAgent`
-    /// reason when prompts are unavailable (`:576-586`).
+    audience_tests!(#[test] fn auto_mode_powershell_matches_official_explicit_permission_guard);
+
+    audience_tests!(#[test] fn classifier_approval_message_follows_the_classifier_features_like_official);
+
+    /// CC `permissions.ts:143-147`: the `classifier` reason gets its own
+    /// message when `BASH_CLASSIFIER` or `TRANSCRIPT_CLASSIFIER` is on — the
+    /// latter is in the official build (SrcRef `build.ts:79`) — whatever the
+    /// audience; with both off it falls through to the default message.
+    fn classifier_approval_message_follows_the_classifier_features_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
+        let reason = PermissionDecisionReason::Classifier {
+            classifier: "auto-mode".into(),
+            reason: "it writes outside the project".into(),
+        };
+        assert_eq!(
+            create_permission_request_message("Bash", Some(&reason)),
+            "Classifier 'auto-mode' requires approval for this Bash command: it writes outside the project"
+        );
+        let _transcript = FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+            false,
+        );
+        let _bash = FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::BashClassifier,
+            false,
+        );
+        assert!(
+            !create_permission_request_message("Bash", Some(&reason)).starts_with("Classifier '"),
+            "with both classifier features off the classifier branch is skipped"
+        );
+    }
+
+    /// The other side of the guard: with `POWERSHELL_AUTO_MODE` on, PowerShell
+    /// reaches the classifier (CC `permissions.ts:572-575` skipped).
     #[test]
-    fn auto_mode_powershell_matches_official_explicit_permission_guard() {
+    fn auto_mode_powershell_reaches_the_classifier_when_its_build_feature_is_on() {
+        let _feature = FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::PowershellAutoMode,
+            true,
+        );
+        auto_mode_powershell_matches_official_explicit_permission_guard(
+            BuildAudience::AnthropicInternal,
+        );
+    }
+
+    /// Maps to: CC `utils/permissions/permissions.ts:572-591` — with the
+    /// `POWERSHELL_AUTO_MODE` build feature off (SrcRef `build.ts:83`, both
+    /// audiences), PowerShell returns the untouched `ask` instead of reaching
+    /// the acceptEdits fast-path or the classifier, and denies with an
+    /// `asyncAgent` reason when prompts are unavailable (`:576-586`).
+    fn auto_mode_powershell_matches_official_explicit_permission_guard(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         crate::utils::process_env::set("COMETIX_AUTO_CLASSIFIER_FORCE", "allow");
@@ -4112,12 +4167,13 @@ mod tests {
         crate::utils::process_env::remove("COMETIX_TRANSCRIPT_CLASSIFIER");
         crate::utils::permissions::auto_mode_state::reset_for_testing();
 
-        if crate::utils::build_profile::has_internal_capability(
-            crate::utils::build_profile::InternalCapability::Permissions,
+        if crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::PowershellAutoMode,
         ) {
-            // CC permissions.ts:572-591,600-648,918-926: internal permits
-            // classification; an explicit content ask prevents the acceptEdits
-            // fast-path, so both interactive and headless use the classifier.
+            // CC permissions.ts:572-591,600-648,918-926: with the feature on,
+            // PowerShell is classified; an explicit content ask prevents the
+            // acceptEdits fast-path, so both interactive and headless use the
+            // classifier.
             for result in [interactive, headless] {
                 let HasPermissionsToUseToolResult::Allow {
                     updated_input,
@@ -4125,7 +4181,7 @@ mod tests {
                     ..
                 } = result
                 else {
-                    panic!("internal profile classifies PowerShell in auto mode, got {result:?}");
+                    panic!("with POWERSHELL_AUTO_MODE on, PowerShell is classified in auto mode, got {result:?}");
                 };
                 assert_eq!(updated_input, Some(input.clone()));
                 assert_eq!(
@@ -5171,9 +5227,9 @@ mod tests {
     /// External build only: internal builds parse with CC's parser first and
     /// take the AST path, where a too-complex parse is CC's `other` ask
     /// (`bashPermissions.ts:1740-1750`), not this gate.
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_legacy_gate_follows_official_across_permission_modes() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5331,9 +5387,9 @@ mod tests {
     /// harness's `cases_driver.mjs`.
     ///
     /// External build only: internal builds take the AST path first.
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_legacy_path_asks_match_official_across_permission_modes() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5574,9 +5630,9 @@ mod tests {
     /// auto-allowed. Expected values are CC 2.1.88's `hasPermissionsToUseTool`
     /// run under Bun with sandboxing on, and the reason texts are
     /// shell-quote's.
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_parse_failure_asks_before_sandbox_auto_allow_as_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let config = RemoveOnDrop(std::env::temp_dir().join(format!(
             "cometix-bash-parse-sandbox-{}",
@@ -5706,9 +5762,9 @@ mod tests {
     /// asks.
     ///
     /// Internal build only, where the AST parse runs.
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn bash_ast_path_asks_match_official_across_permission_modes() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5948,11 +6004,14 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn bash_rule_matching_stricter_than_official_across_permission_modes);
+
     /// Rows where Rust is stricter than CC, each a DEVIATION(SECURITY) in
     /// `filter_rules_by_contents_matching_input`, with CC 2.1.88's
     /// `hasPermissionsToUseTool` under Bun in the comments.
-    #[test]
-    fn bash_rule_matching_stricter_than_official_across_permission_modes() {
+    fn bash_rule_matching_stricter_than_official_across_permission_modes(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5984,30 +6043,32 @@ mod tests {
         // CC gives `allow:mode:bypassPermissions`, `allow:rule`, `allow:rule`.
         // Allow rules match only the original text when shell-quote's comment
         // runs past a newline, so the `curl` line is checked on its own.
-        #[cfg(feature = "anthropic_internal")]
-        for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
-            actual.extend(bash_decisions_in_modes(
-                command,
-                &bash_rules(&[("allow", allowed)]),
-            ));
-            expected.extend(bash_wanted(
-                command,
-                [BASH_BYPASS_ALLOW, "ask:subcommandResults", BASH_CLASSIFIER],
-            ));
+        if internal {
+            for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
+                actual.extend(bash_decisions_in_modes(
+                    command,
+                    &bash_rules(&[("allow", allowed)]),
+                ));
+                expected.extend(bash_wanted(
+                    command,
+                    [BASH_BYPASS_ALLOW, "ask:subcommandResults", BASH_CLASSIFIER],
+                ));
+            }
         }
         // On the legacy path the newline is no misparsing, so the gate lets it
         // through and the subcommand check asks with `other`, which
         // bypassPermissions allows.
-        #[cfg(not(feature = "anthropic_internal"))]
-        for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
-            actual.extend(bash_decisions_in_modes(
-                command,
-                &bash_rules(&[("allow", allowed)]),
-            ));
-            expected.extend(bash_wanted(
-                command,
-                [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
-            ));
+        if !internal {
+            for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
+                actual.extend(bash_decisions_in_modes(
+                    command,
+                    &bash_rules(&[("allow", allowed)]),
+                ));
+                expected.extend(bash_wanted(
+                    command,
+                    [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
+                ));
+            }
         }
         // A `#` that is no word start in bash is no comment there (bash:
         // `echo a''#b` prints `a#b`), but shell-quote reads it as one, so CC
@@ -6015,16 +6076,17 @@ mod tests {
         // while the `$(…)` after it runs: Bun gives
         // `allow:mode:bypassPermissions`, `allow:rule`, `allow:rule`. Allow
         // rules match only the original text then.
-        #[cfg(feature = "anthropic_internal")]
-        for command in COMMENT_NOT_AT_WORD_START {
-            actual.extend(bash_decisions_in_modes(
-                command,
-                &bash_rules(&[("allow", "git status:*")]),
-            ));
-            expected.extend(bash_wanted(
-                command,
-                [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
-            ));
+        if internal {
+            for command in COMMENT_NOT_AT_WORD_START {
+                actual.extend(bash_decisions_in_modes(
+                    command,
+                    &bash_rules(&[("allow", "git status:*")]),
+                ));
+                expected.extend(bash_wanted(
+                    command,
+                    [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
+                ));
+            }
         }
         crate::utils::permissions::auto_mode_state::reset_for_testing();
 
@@ -6419,6 +6481,11 @@ mod tests {
         ("allow", "cat:*"),
     ];
 
+    audience_tests!(
+        #[test]
+        fn bash_rows_wider_than_official_before_t10a4_match_official_across_permission_modes
+    );
+
     /// The 26 commands of the T10a-4 input fixture
     /// (`tests/fixtures/oracles/bash-commands-2.1.88/wider-than-official.json`
     /// as of T10a-3), each without rules and under [`CORPUS_RULES`], in
@@ -6439,10 +6506,12 @@ mod tests {
     /// Expected values are CC 2.1.88's `hasPermissionsToUseTool` under Bun,
     /// the external build, and with `--feature=TREE_SITTER_BASH` for the
     /// internal one.
-    #[test]
-    fn bash_rows_wider_than_official_before_t10a4_match_official_across_permission_modes() {
+    fn bash_rows_wider_than_official_before_t10a4_match_official_across_permission_modes(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let internal = cfg!(feature = "anthropic_internal");
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let plain = bash_rules(&[]);
         let corpus = bash_rules(&CORPUS_RULES);
         let modes = [
@@ -6630,6 +6699,8 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    audience_tests!(#[test] fn bash_ast_path_follows_official_parse_across_permission_modes);
+
     /// The internal AST path on CC's parser and walk (T10a-6b-1): no
     /// `has_error` gate (unclosed quotes and parentheses, a stray `;;`, a
     /// redirect without target), the anonymous `$`, whitespace-only strings,
@@ -6644,10 +6715,10 @@ mod tests {
     /// (`bash_permissions.rs#with_segment_rules`, DEVIATION(SECURITY)) deny
     /// the `rm` that CC asks about, as for the 15 and 20 nested subshells
     /// past the parser's depth bound.
-    #[test]
-    fn bash_ast_path_follows_official_parse_across_permission_modes() {
+    fn bash_ast_path_follows_official_parse_across_permission_modes(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let internal = cfg!(feature = "anthropic_internal");
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
             PermissionMode::BypassPermissions,
             PermissionMode::Default,
@@ -6797,6 +6868,8 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    audience_tests!(#[test] fn bash_pipe_segments_follow_officials_tree_across_permission_modes);
+
     /// The pipe re-check (`bashCommandHelpers.ts:176-268`) on the tree the AST
     /// path parsed (`astRoot`, `bashPermissions.ts:1981`), its segments
     /// trimmed with JS `trim()` (T10a-6b-2). Expected values are CC 2.1.88's
@@ -6818,10 +6891,10 @@ mod tests {
     /// - The text without redirections that the deny and ask rules are also
     ///   matched on (`build_segment_without_redirections`, DEVIATION(SECURITY))
     ///   keeps NEL as CC's `\s` does, and the redirects are CC's tree's.
-    #[test]
-    fn bash_pipe_segments_follow_officials_tree_across_permission_modes() {
+    fn bash_pipe_segments_follow_officials_tree_across_permission_modes(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let internal = cfg!(feature = "anthropic_internal");
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
             PermissionMode::BypassPermissions,
             PermissionMode::Default,
@@ -7181,6 +7254,8 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    audience_tests!(#[test] fn deep_commands_past_the_depth_bounds_keep_segment_rules);
+
     /// Commands just within and just past the two depth bounds: 77 and 78
     /// `true && ` before `rm -rf x` (`ast.rs` `MAX_WALK_DEPTH`), and
     /// `while true; do` nested 14, 15 and 160 deep around it
@@ -7199,10 +7274,10 @@ mod tests {
     /// for the `&&` lists and with `subcommandResults` for the `while`
     /// nests (`do rm -rf x` is no `rm` subcommand), and bypassPermissions
     /// allows both; the segment rules deny and ask there too.
-    #[test]
-    fn deep_commands_past_the_depth_bounds_keep_segment_rules() {
+    fn deep_commands_past_the_depth_bounds_keep_segment_rules(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let internal = cfg!(feature = "anthropic_internal");
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
             PermissionMode::BypassPermissions,
             PermissionMode::Default,
@@ -8441,14 +8516,16 @@ mod tests {
         )
     }
 
+    audience_tests!(#[test] fn agent_spawn_is_allowed_without_a_prompt_matches_official);
+
     /// Maps to: CC `permissions.ts:1299-1310` (step 3 rewrites ONLY `passthrough`
     /// into `ask`) + `permissions.ts:486-501` (the outer entry returns `allow`
     /// before the dontAsk transform and the auto-mode classifier).
     /// `AgentTool.tsx:1692-1708`: the auto-mode passthrough branch is behind
     /// `USER_TYPE === 'ant'`, so an external build's only live branch is
     /// `{behavior:'allow'}` — CC never prompts for a subagent spawn.
-    #[test]
-    fn agent_spawn_is_allowed_without_a_prompt_matches_official() {
+    fn agent_spawn_is_allowed_without_a_prompt_matches_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let input = serde_json::json!({
             "description": "audit permissions",
             "prompt": "Check the permission pipeline.",

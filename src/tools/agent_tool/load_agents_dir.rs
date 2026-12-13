@@ -995,8 +995,10 @@ fn inject_agent_memory_tools(tools: &mut Option<Vec<String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, HOME_VAR, TEST_ENV_LOCK, TestEnvGuard,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, HOME_VAR, TEST_ENV_LOCK,
+        TestEnvGuard, audience_tests,
     };
     use std::fs;
     use std::io::Write;
@@ -1263,8 +1265,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_agent_from_json_matches_official_schema_and_memory_tool_injection() {
+    audience_tests!(
+        #[test]
+        fn parse_agent_from_json_matches_official_schema_and_memory_tool_injection
+    );
+
+    fn parse_agent_from_json_matches_official_schema_and_memory_tool_injection(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _auto_memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
 

@@ -2149,8 +2149,11 @@ pub fn is_pro_subscriber() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+    };
 
     /// CC `auth.ts:1886-1903`, `:1615-1617`: the organization and the email
     /// come through `getOauthAccountInfo()`, so a `/login managed key` beside
@@ -2418,8 +2421,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn api_key_with_source_preserves_official_precedence_without_helper_execution() {
+    audience_tests!(
+        #[test]
+        fn api_key_with_source_preserves_official_precedence_without_helper_execution
+    );
+
+    fn api_key_with_source_preserves_official_precedence_without_helper_execution(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

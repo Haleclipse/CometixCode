@@ -841,8 +841,11 @@ fn should_use_global_cache_scope() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     // Test-only RAII fixture; no runtime counterpart or additional dependency.
     struct TestDir(std::path::PathBuf);
@@ -886,8 +889,10 @@ mod tests {
         assert!(get_simple_system_prompt_if_enabled().is_empty());
     }
 
-    #[test]
-    fn default_system_prompt_uses_official_section_order_and_environment() {
+    audience_tests!(#[test] fn default_system_prompt_uses_official_section_order_and_environment);
+
+    fn default_system_prompt_uses_official_section_order_and_environment(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
@@ -995,9 +1000,9 @@ mod tests {
         assert_eq!(section(&prompt), None);
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn default_system_prompt_includes_internal_static_guidance() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
@@ -1415,8 +1420,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_env_info_matches_official_xml_dirs_and_model_format() {
+    audience_tests!(#[test] fn compute_env_info_matches_official_xml_dirs_and_model_format);
+
+    fn compute_env_info_matches_official_xml_dirs_and_model_format(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _shell = EnvVarGuard::set("SHELL", "/custom/bin/zsh");
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
@@ -1456,8 +1463,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_env_info_matches_official_unknown_model_and_empty_shell() {
+    audience_tests!(#[test] fn compute_env_info_matches_official_unknown_model_and_empty_shell);
+
+    fn compute_env_info_matches_official_unknown_model_and_empty_shell(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _shell = EnvVarGuard::set("SHELL", "");
         let root = TestDir::new();
@@ -1478,8 +1487,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn compute_env_info_matches_official_foundry_marketing_name_omission() {
+    audience_tests!(#[test] fn compute_env_info_matches_official_foundry_marketing_name_omission);
+
+    fn compute_env_info_matches_official_foundry_marketing_name_omission(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _foundry = EnvVarGuard::set("CLAUDE_CODE_USE_FOUNDRY", "1");
         let root = TestDir::new();
@@ -1496,8 +1507,15 @@ mod tests {
         assert!(actual.ends_with("Assistant knowledge cutoff is May 2025."));
     }
 
-    #[test]
-    fn compute_simple_env_info_matches_official_marketing_name_and_undercover_omission() {
+    audience_tests!(
+        #[test]
+        fn compute_simple_env_info_matches_official_marketing_name_and_undercover_omission
+    );
+
+    fn compute_simple_env_info_matches_official_marketing_name_and_undercover_omission(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         let root = TestDir::new();

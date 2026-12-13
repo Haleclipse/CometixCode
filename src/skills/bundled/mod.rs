@@ -63,8 +63,10 @@ mod tests {
     use crate::commands::{Command, find_command, get_commands};
     use crate::skills::bundled_skills::{clear_bundled_skills, get_bundled_skills};
     use crate::types::message::UserContent;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, TempProjectDir,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, TempProjectDir,
+        audience_tests,
     };
     use serde_json::Value;
 
@@ -110,37 +112,46 @@ mod tests {
         row
     }
 
-    /// CC 2.1.88's debug command for this build's audience, the first record
+    /// CC 2.1.88's debug command for the external audience, the first record
     /// of `tests/fixtures/oracles/generators/bs4_debug_prompt_oracle.mjs`'s
     /// output; `debug.rs` tests the rest.
-    #[cfg(not(feature = "anthropic_internal"))]
-    const DEBUG_ORACLE: &str =
+    const DEBUG_ORACLE_EXTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/external.jsonl");
-    #[cfg(feature = "anthropic_internal")]
-    const DEBUG_ORACLE: &str =
+    /// The same for the internal audience.
+    const DEBUG_ORACLE_INTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/ant.jsonl");
 
-    fn debug_command() -> Value {
-        let first = DEBUG_ORACLE.lines().next().unwrap();
+    /// The debug command for `audience`.
+    fn debug_command(audience: BuildAudience) -> Value {
+        let oracle = if audience.is_internal() {
+            DEBUG_ORACLE_INTERNAL
+        } else {
+            DEBUG_ORACLE_EXTERNAL
+        };
+        let first = oracle.lines().next().unwrap();
         let row: Value = serde_json::from_str(first).unwrap();
         assert!(row.get("command").is_some());
         row
     }
 
-    /// CC 2.1.88's internal-audience skills for this build's audience — none
-    /// registered for the external one — from
+    /// CC 2.1.88's internal-audience skills for the external audience — none
+    /// registered for it — from
     /// `tests/fixtures/oracles/generators/bs5_ant_skills_oracle.mjs`; the
     /// first record lists the commands, each skill's file tests the rest.
-    #[cfg(not(feature = "anthropic_internal"))]
-    const ANT_SKILLS_ORACLE: &str =
+    const ANT_SKILLS_ORACLE_EXTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/ant-skills-2.1.88/external.jsonl");
-    #[cfg(feature = "anthropic_internal")]
-    const ANT_SKILLS_ORACLE: &str =
+    /// The same for the internal audience, which registers them all.
+    const ANT_SKILLS_ORACLE_INTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/ant-skills-2.1.88/ant.jsonl");
 
-    /// Those commands, each as a `{"command": …}` row.
-    fn ant_skill_commands() -> Vec<Value> {
-        let first: Value = serde_json::from_str(ANT_SKILLS_ORACLE.lines().next().unwrap()).unwrap();
+    /// Those commands for `audience`, each as a `{"command": …}` row.
+    fn ant_skill_commands(audience: BuildAudience) -> Vec<Value> {
+        let oracle = if audience.is_internal() {
+            ANT_SKILLS_ORACLE_INTERNAL
+        } else {
+            ANT_SKILLS_ORACLE_EXTERNAL
+        };
+        let first: Value = serde_json::from_str(oracle.lines().next().unwrap()).unwrap();
         first["commands"]
             .as_array()
             .expect("the commands record")
@@ -245,10 +256,12 @@ mod tests {
         (cases.len(), missed)
     }
 
+    audience_tests!(#[test] fn bundled_skills_register_in_cc_order_with_cc_fields);
+
     /// CC `index.ts:24-79`: the skills register in CC's order, each command
     /// with CC's fields.
-    #[test]
-    fn bundled_skills_register_in_cc_order_with_cc_fields() {
+    fn bundled_skills_register_in_cc_order_with_cc_fields(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         init_bundled_skills();
         let skills = get_bundled_skills();
@@ -266,10 +279,10 @@ mod tests {
                 .position(|row| row["command"]["name"] == name)
                 .unwrap_or_else(|| panic!("{name}"))
         };
-        oracle.insert(at(&oracle, "keybindings-help") + 1, debug_command());
+        oracle.insert(at(&oracle, "keybindings-help") + 1, debug_command(audience));
         // The internal-audience skills (`:27`, `:29-31`, `:34`), none for
         // the external audience.
-        let ant = ant_skill_commands();
+        let ant = ant_skill_commands(audience);
         let ant_skill = |name: &str| {
             ant.iter()
                 .find(|row| row["command"]["name"] == name)
@@ -447,12 +460,14 @@ mod tests {
         assert!(!registered());
     }
 
+    audience_tests!(#[test] fn the_internal_audience_skills_register_for_it_only);
+
     /// CC `verify.ts:13-15`, `loremIpsum.ts:235-237`, `skillify.ts:159-161`,
     /// `remember.ts:5-7`, `stuck.ts:62-64`: each of the five returns early
-    /// unless the audience is internal, so the external build registers none
-    /// and the internal one all five, in CC's order.
-    #[test]
-    fn the_internal_audience_skills_register_for_it_only() {
+    /// unless the audience is internal, so the external audience registers
+    /// none and the internal one all five, in CC's order.
+    fn the_internal_audience_skills_register_for_it_only(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         init_bundled_skills();
         const FIVE: [&str; 5] = ["verify", "lorem-ipsum", "skillify", "remember", "stuck"];
@@ -461,14 +476,16 @@ mod tests {
             .map(|command| command.name.to_string())
             .filter(|name| FIVE.contains(&name.as_str()))
             .collect();
-        let expected: Vec<String> = ant_skill_commands()
+        let expected: Vec<String> = ant_skill_commands(audience)
             .iter()
             .map(|row| row["command"]["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(registered, expected);
         assert_eq!(
             registered.len(),
-            if cfg!(feature = "anthropic_internal") {
+            if crate::utils::build_profile::has_internal_capability(
+                crate::utils::build_profile::InternalCapability::Commands,
+            ) {
                 5
             } else {
                 0
@@ -478,9 +495,9 @@ mod tests {
 
     /// CC `remember.ts:71`: /remember is enabled while auto-memory is,
     /// asked on every `getCommands`.
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn remember_is_enabled_while_auto_memory_is() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let project = TempProjectDir::with_files(&[]);
         let _env = ["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_REMOTE"].map(EnvVarGuard::unset);

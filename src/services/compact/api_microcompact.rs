@@ -129,13 +129,15 @@ pub fn get_api_context_management(
     }
 }
 
-#[cfg(all(test, feature = "anthropic_internal"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
     fn get_api_context_management_tool_clearing_matches_official_env_shape() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("USE_API_CLEAR_TOOL_RESULTS", "1");
         crate::utils::process_env::set("USE_API_CLEAR_TOOL_USES", "1");
@@ -182,6 +184,7 @@ mod tests {
     /// into the body as `null`, as `JSON.stringify` writes it.
     #[test]
     fn tool_clearing_thresholds_are_parse_int_without_radix() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _results = EnvVarGuard::set("USE_API_CLEAR_TOOL_RESULTS", "1");
         let _uses = EnvVarGuard::unset("USE_API_CLEAR_TOOL_USES");

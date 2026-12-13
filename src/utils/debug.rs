@@ -531,6 +531,8 @@ fn parse_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     /// CC `utils/debug.ts:230-236`: `--debug-file` comes before
     /// `CLAUDE_CODE_DEBUG_LOGS_DIR` (which comes before the session's file:
@@ -571,11 +573,13 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn enable_debug_logging_turns_debug_mode_on_and_says_whether_it_was);
+
     /// CC `utils/debug.ts:44-69`: a session launched without debug starts
     /// with it off; turning it on reports that it was off, leaves it on, and
     /// reports on from then on. The internal audience is always on already.
-    #[test]
-    fn enable_debug_logging_turns_debug_mode_on_and_says_whether_it_was() {
+    fn enable_debug_logging_turns_debug_mode_on_and_says_whether_it_was(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         let _env = ["DEBUG", "DEBUG_SDK", "CLAUDE_CODE_DEBUG"]
             .map(crate::utils::test_env::EnvVarGuard::unset);
@@ -593,8 +597,13 @@ mod tests {
         assert!(!debug_filter_matches_api());
     }
 
-    #[test]
-    fn log_ant_error_matches_official_audience_stack_and_error_level() {
+    audience_tests!(#[test] fn log_ant_error_matches_official_audience_stack_and_error_level);
+
+    /// The child runs the same generated test (`…::external` or
+    /// `…::internal`), whose first statement sets its own audience guard: the
+    /// parent's guard does not reach another process.
+    fn log_ant_error_matches_official_audience_stack_and_error_level(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         const CHILD: &str = "COMETIX_TEST_LOG_ANT_ERROR_CHILD";
         if crate::utils::process_env::var_os(CHILD).is_some() {
             init_from_parts(false, true, None, None);
@@ -609,19 +618,31 @@ mod tests {
 
         // Separate process keeps the production OnceLock and stderr sink real
         // without changing other tests' debug configuration.
+        let test_path = format!(
+            "utils::debug::tests::log_ant_error_matches_official_audience_stack_and_error_level::{}",
+            if audience.is_internal() {
+                "internal"
+            } else {
+                "external"
+            }
+        );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "utils::debug::tests::log_ant_error_matches_official_audience_stack_and_error_level",
-                "--nocapture",
-            ])
+            .args(["--exact", test_path.as_str(), "--nocapture"])
             .env(CHILD, "1")
             .env_remove("CLAUDE_CODE_DEBUG_LOG_LEVEL")
             .output()
             .unwrap();
-        assert!(output.status.success());
+        // libtest exits 0 when `--exact` matches nothing, which would let the
+        // external half pass on an empty stderr: the child must run one test.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test_path}: {stdout}"
+        );
         let stderr = String::from_utf8(output.stderr).unwrap();
-        if cfg!(feature = "anthropic_internal") {
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::TelemetryPayloads,
+        ) {
             assert!(stderr.contains("[ERROR]"), "{stderr}");
             assert!(stderr.contains("[ANT-ONLY] attachment stack trace:\\nError: unknown attachment\\n  native frame"), "{stderr}");
         } else {

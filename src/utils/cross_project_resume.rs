@@ -63,7 +63,8 @@ pub fn check_cross_project_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::PinnedProjectDir;
+    use crate::utils::build_profile::{BuildAudience, InternalCapability, has_internal_capability};
+    use crate::utils::test_env::{AudienceOverrideGuard, PinnedProjectDir, audience_tests};
 
     fn listed(project_path: &str) -> LogOption {
         LogOption {
@@ -73,13 +74,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_cross_project_resume_matches_official_worktree_gate_and_command() {
+    audience_tests!(
+        #[test]
+        fn check_cross_project_resume_matches_official_worktree_gate_and_command
+    );
+
+    fn check_cross_project_resume_matches_official_worktree_gate_and_command(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _project = PinnedProjectDir::at("/repo");
         let worktrees = ["/repo".to_string(), "/repo-wt".to_string()];
 
         let in_worktree = check_cross_project_resume(&listed("/repo-wt/subdir"), true, &worktrees);
-        if cfg!(feature = "anthropic_internal") {
+        if has_internal_capability(InternalCapability::Ui) {
             assert_eq!(
                 in_worktree,
                 CrossProjectResumeResult::SameRepoWorktree {

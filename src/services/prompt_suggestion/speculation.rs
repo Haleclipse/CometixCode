@@ -1078,7 +1078,10 @@ mod tests {
     use super::*;
     use crate::types::ids::ToolUseId;
     use crate::types::message::{AssistantMessage, StopReason, ToolResult, ToolUseBlock};
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+    };
 
     fn active_state(id: &str) -> ActiveSpeculationState {
         ActiveSpeculationState {
@@ -1213,13 +1216,20 @@ mod tests {
         ))
     }
 
+    audience_tests!(
+        #[tokio::test(flavor = "current_thread")]
+        async fn accepting_a_complete_speculation_injects_it_and_promotes_the_next_like_official
+    );
+
     /// CC `speculation.ts:849-958` for a speculation that completed with a
     /// pipelined suggestion: the suggestion is cleared, the user's message
     /// and the speculated reply are appended in that order, the read-file
     /// cache is replaced, the pipelined suggestion is promoted as shown, and
     /// no follow-up query is required.
-    #[tokio::test(flavor = "current_thread")]
-    async fn accepting_a_complete_speculation_injects_it_and_promotes_the_next_like_official() {
+    async fn accepting_a_complete_speculation_injects_it_and_promotes_the_next_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // Promoting starts a speculation on the pipelined suggestion; with
         // speculation off the start returns at once (`:409`).
@@ -1437,8 +1447,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ant_feedback_reports_tools_tokens_and_session_time() {
+    audience_tests!(#[test] fn ant_feedback_reports_tools_tokens_and_session_time);
+
+    fn ant_feedback_reports_tools_tokens_and_session_time(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -1483,14 +1495,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[derive(Clone, Debug)]
     struct SingleToolBoundaryDeps {
         name: &'static str,
         input: serde_json::Value,
     }
 
-    #[cfg(feature = "anthropic_internal")]
     impl crate::query::deps::QueryDeps for SingleToolBoundaryDeps {
         fn call_model(
             &self,
@@ -1523,14 +1533,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[derive(Clone, Debug)]
     struct CowThenBoundaryDeps {
         file_path: String,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[cfg(feature = "anthropic_internal")]
     impl crate::query::deps::QueryDeps for CowThenBoundaryDeps {
         fn call_model(
             &self,
@@ -1577,7 +1585,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "anthropic_internal")]
     async fn run_single_tool_boundary(
         name: &'static str,
         input: serde_json::Value,
@@ -1618,9 +1625,9 @@ mod tests {
         (boundary, context, store)
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn speculation_stops_at_edit_boundary_before_default_permission_prompt() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // Speculation runs on the main thread, whose cwd is the global state
         // (CC `speculation.ts:426` reads `getCwdState()`), not an agent
@@ -1674,9 +1681,9 @@ mod tests {
         assert!(matches!(store.get().speculation, SpeculationState::Idle));
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn speculation_stops_at_bash_and_unknown_tool_boundaries() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // Match main/print's process runtime before the forked query loads plugins.
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -1715,9 +1722,9 @@ mod tests {
         abort_speculation(&denied_context).await;
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn accept_edits_mode_writes_only_to_overlay_until_acceptance() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // Match main/print's process runtime before the forked query loads plugins.
         crate::utils::process_runtime::initialize_test_process_runtime();

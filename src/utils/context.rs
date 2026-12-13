@@ -128,7 +128,10 @@ pub fn get_context_window_for_model(model: &str, betas: &[String]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     #[test]
     fn model_max_output_tokens_matches_official_known_models() {
@@ -174,8 +177,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_window_honors_internal_override_and_1m_suffix() {
+    audience_tests!(#[test] fn context_window_honors_internal_override_and_1m_suffix);
+
+    fn context_window_honors_internal_override_and_1m_suffix(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _disable_1m = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_1M_CONTEXT");
         let _max = EnvVarGuard::set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", " 123456 tokens");

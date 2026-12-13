@@ -168,6 +168,8 @@ pub fn PromptInputHelpMenu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     #[test]
     fn prompt_help_menu_remains_shortcut_grid() {
@@ -190,10 +192,12 @@ mod tests {
         assert!(text.starts_with("  ! for bash mode"), "canvas=\n{text}");
     }
 
+    audience_tests!(#[test] fn help_menu_shows_configured_shortcuts_like_official);
+
     /// CC `PromptInputHelpMenu.tsx:11-56`: the shortcut rows read the
     /// configured binding through `useShortcutDisplay` and space its `+`.
-    #[test]
-    fn help_menu_shows_configured_shortcuts_like_official() {
+    fn help_menu_shows_configured_shortcuts_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::keybindings::parser::parse_chord;
         use crate::keybindings::types::ParsedBinding;
         let mut bindings = crate::keybindings::default_bindings::default_bindings();

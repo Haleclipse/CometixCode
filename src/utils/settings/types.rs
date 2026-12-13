@@ -1405,8 +1405,9 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
 #[cfg(test)]
 mod zod_schema_tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::FeatureOverrideGuard;
+    use crate::utils::test_env::{AudienceOverrideGuard, FeatureOverrideGuard, audience_tests};
 
     /// CC 2.1.88's `toJSONSchema(SettingsSchema(), params)` for this build's
     /// audience, written by `jsonStringify(…, null, 2)`: the output of
@@ -1433,9 +1434,11 @@ mod zod_schema_tests {
         }
     }
 
+    audience_tests!(#[test] fn settings_schema_projects_as_cc_s);
+
     /// `toJSONSchema(SettingsSchema())` — what `zodToJsonSchema` would give.
-    #[test]
-    fn settings_schema_projects_as_cc_s() {
+    fn settings_schema_projects_as_cc_s(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = crate::utils::test_env::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1446,10 +1449,12 @@ mod zod_schema_tests {
         );
     }
 
+    audience_tests!(#[test] fn settings_schema_projects_its_input_side_as_cc_s);
+
     /// `toJSONSchema(SettingsSchema(), { io: 'input' })`, the text
     /// update-config embeds (`skills/bundled/updateConfig.ts:10-13`).
-    #[test]
-    fn settings_schema_projects_its_input_side_as_cc_s() {
+    fn settings_schema_projects_its_input_side_as_cc_s(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::zod::{Io, ToJsonSchemaParams};
         let _lock = crate::utils::test_env::TEST_ENV_LOCK
             .lock()
@@ -1467,10 +1472,12 @@ mod zod_schema_tests {
         );
     }
 
+    audience_tests!(#[test] fn generated_settings_json_schema_is_cc_s);
+
     /// `generateSettingsJSONSchema()` (`schemaOutput.ts:5-8`), the text a
     /// failed settings edit shows the model: CC's bytes.
-    #[test]
-    fn generated_settings_json_schema_is_cc_s() {
+    fn generated_settings_json_schema_is_cc_s(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = crate::utils::test_env::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -448,24 +448,25 @@ test-doc:
 
 # --- Anthropic-internal build profile ---------------------------------------
 #
-# CC gates ~510 sites on `USER_TYPE === 'ant'`, which its bundler substitutes at
-# build time (`"external" === 'ant'` in the external source). Cometix models it
-# as a Cargo feature (utils/build_profile.rs). The recipes above only ever build
-# `external`, which leaves a hole in the gate that the env pinning above does
-# not cover: the audience is a THIRD axis, next to host state and process
+# CC gates ~480 sites on `USER_TYPE === 'ant'`, which its build folds to a
+# constant (SrcRef scripts/build.ts:149-153 defines it as 'external'). Cometix
+# models it as a Cargo feature (utils/build_profile.rs). The audience is a
+# THIRD axis of the test environment, next to host state and process
 # isolation.
 #
-# Measured when the feature was introduced:
-#   131  production gate sites
-#    50  `#[cfg(feature = "anthropic_internal")]`  — NOT COMPILED by `just check`
-#    13  `cfg!(feature = "anthropic_internal")`    — compiled, branch never taken
-#    29  tests that exist only under the feature   — invisible to `just test`
+# Every check goes through `build_audience()` / `has_internal_capability()`,
+# so both audiences' branches compile in every build, and in tests
+# `test_env::AudienceOverrideGuard` stands in for the other audience: the
+# default `just test` build runs the internal-audience tests too (tests that
+# assert one audience hold its guard; tests computing expectations from the
+# audience run once per audience through `audience_tests!`). The feature itself
+# only flips the constant production reads, plus the few internal-only values
+# defined under `cfg(any(test, feature = "anthropic_internal"))` that an
+# external release build leaves out.
 #
-# The 50 attribute-gated sites are the real hazard: a signature change in shared
-# code cannot break them visibly, because rustc never sees them. In phase
-# validation, run `just check-ant` when the phase holds a cross-cutting
-# refactor, and `just test-ant` (or `just test-all-audiences`) before calling
-# the phase validated for both audiences.
+# `check-ant` / `test-ant` / `test-all-audiences` build that internal binary.
+# They stay until a phase validation has compared `just test-ant` with the
+# guard-based `just test` (docs/PHASE_VALIDATION_CHECKLIST.md AU-1).
 [doc("Type/borrow check under the anthropic_internal build")]
 check-ant *args:
     {{timed}} check-ant cargo check --lib --tests --features anthropic_internal {{args}}

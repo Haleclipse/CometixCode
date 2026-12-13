@@ -84,6 +84,9 @@ pub enum FeatureFlag {
     /// (`utils/permissions/bashClassifier.ts:24-26`), which the external stub
     /// hardcodes to `false`: the build flag decides which code EXISTS.
     BashClassifier,
+    /// Maps to CC `feature('POWERSHELL_AUTO_MODE')` build feature
+    /// (`utils/permissions/yoloClassifier.ts:1402`, `:498`).
+    PowershellAutoMode,
     /// Maps to CC `feature('AGENT_MEMORY_SNAPSHOT')` build feature
     /// (`loadAgentsDir.ts:348`, `main.tsx:3279`).
     AgentMemorySnapshot,
@@ -476,6 +479,15 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // search"), so production CC evaluates `feature(...)` to false.
         enabled: false,
         note: "Build feature: SrcRef scripts/build.ts:76, off in the official 2.1.88 build. Where on, it selects which classifier code exists (rule-hint copy in buildYoloRejectionMessage, pendingClassifierCheck plumbing). The runtime half stays disabled separately: utils/permissions/bash_classifier.rs mirrors CC's external stub isClassifierPermissionsEnabled() -> false.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::PowershellAutoMode,
+        cc_growthbook_name: "POWERSHELL_AUTO_MODE",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:83`
+        // `POWERSHELL_AUTO_MODE: false`, so production CC evaluates
+        // `feature(...)` to false for both audiences.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:83, off in the official 2.1.88 build. Where on, buildYoloSystemPrompt adds POWERSHELL_DENY_GUIDANCE to the deny list when the internal permissions template is in use (yoloClassifier.ts:498-507).",
     },
     FeatureSwitch {
         flag: FeatureFlag::AgentMemorySnapshot,

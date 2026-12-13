@@ -124,6 +124,146 @@ impl Drop for FeatureOverrideGuard {
     }
 }
 
+/// Overrides of the compiled build audience, which
+/// `build_profile::build_audience` reads first in tests: `(guard id,
+/// audience)`, the latest set last.
+static AUDIENCE_OVERRIDES: std::sync::Mutex<
+    Vec<(u64, crate::utils::build_profile::BuildAudience)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// The audience the latest live [`AudienceOverrideGuard`] holds, if any.
+pub(crate) fn audience_override() -> Option<crate::utils::build_profile::BuildAudience> {
+    AUDIENCE_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last()
+        .map(|(_, audience)| *audience)
+}
+
+/// The audit list [`note_unguarded_audience_read`] appends to while it exists:
+/// create the file to turn the audit on, delete it to turn it off. A fixed
+/// absolute path, so tests that change directory still reach it, and a file
+/// rather than an environment variable, so the hook never reads the
+/// `process_env` carrier (whose global reads assert outside an open update).
+pub(crate) const AUDIENCE_AUDIT_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/target/audience-audit.txt");
+
+/// Finds the tests that still cover only the compiled audience. While
+/// [`AUDIENCE_AUDIT_FILE`] exists, the first time a test process reads the
+/// build audience without a live [`AudienceOverrideGuard`], it appends the
+/// test's name to that file. Such a test passes for either audience but drives
+/// code that branches on it, directly or through a production predicate (the
+/// Bash permission tables, the agent-swarms gate), so a single default build
+/// exercises one branch only; a phase validation collects the list and
+/// converts those tests (`docs/PHASE_VALIDATION_CHECKLIST.md` AU-1). Expected
+/// entries: `build_profile`'s own tests, which read it unguarded on purpose, and
+/// reads after a test's guard has dropped (runtime teardown).
+pub(crate) fn note_unguarded_audience_read() {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        if !std::path::Path::new(AUDIENCE_AUDIT_FILE).is_file() {
+            return;
+        }
+        // nextest runs one test per process as `<binary> --exact <name> ...`.
+        let args: Vec<String> = std::env::args().collect();
+        let name = args
+            .iter()
+            .position(|arg| arg == "--exact")
+            .and_then(|index| args.get(index + 1))
+            .or_else(|| args.iter().skip(1).find(|arg| !arg.starts_with('-')))
+            .cloned()
+            .unwrap_or_else(|| "<unknown test>".to_string());
+        use std::io::Write;
+        // One write per line, so concurrent test processes do not interleave.
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(AUDIENCE_AUDIT_FILE) {
+            let _ = file.write_all(format!("{name}\n").as_bytes());
+        }
+    });
+}
+
+/// Makes `build_audience` answer `audience` for the test holding it, so one
+/// test build covers both CC distributions (`USER_TYPE === 'ant'` branches and
+/// the external ones). Dropping it takes back its own override. Process-wide
+/// like [`FeatureOverrideGuard`], with the same two rules: set it before the
+/// first read of anything that memoizes the audience (a `LazyLock`/`OnceLock`
+/// such as `constants::tools::ALL_AGENT_DISALLOWED_TOOLS` keeps the audience
+/// of its first evaluation for the life of the process), and before mounting a
+/// component that reads it, keeping it until the component is gone.
+#[must_use = "the override lasts only while the guard is held"]
+pub struct AudienceOverrideGuard {
+    id: u64,
+}
+
+impl AudienceOverrideGuard {
+    pub fn set(audience: crate::utils::build_profile::BuildAudience) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        AUDIENCE_OVERRIDES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id, audience));
+        Self { id }
+    }
+}
+
+impl Drop for AudienceOverrideGuard {
+    fn drop(&mut self) {
+        AUDIENCE_OVERRIDES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Runs a test once per build audience. `name` is a plain function taking the
+/// audience, whose first statement holds
+/// `let _audience = AudienceOverrideGuard::set(audience);`; this defines the
+/// module `name` with the tests `external` and `internal` calling it, so each
+/// audience runs in its own nextest process and nothing the first one
+/// memoizes leaks into the second. Under `cargo test` both would share one
+/// process, its guard stack and its memoized values — one more reason only
+/// nextest (`just test`) is a valid runner here. The test attribute comes
+/// first and is copied onto both tests:
+///
+/// ```ignore
+/// audience_tests!(#[test] fn name);
+/// audience_tests!(#[tokio::test(flavor = "multi_thread")] async fn name);
+///
+/// fn name(audience: BuildAudience) {
+///     let _audience = AudienceOverrideGuard::set(audience);
+///     // expectations read build_audience() / has_internal_capability()
+/// }
+/// ```
+macro_rules! audience_tests {
+    ($(#[$attr:meta])+ fn $name:ident) => {
+        mod $name {
+            $(#[$attr])+
+            fn external() {
+                super::$name($crate::utils::build_profile::BuildAudience::External)
+            }
+
+            $(#[$attr])+
+            fn internal() {
+                super::$name($crate::utils::build_profile::BuildAudience::AnthropicInternal)
+            }
+        }
+    };
+    ($(#[$attr:meta])+ async fn $name:ident) => {
+        mod $name {
+            $(#[$attr])+
+            async fn external() {
+                super::$name($crate::utils::build_profile::BuildAudience::External).await
+            }
+
+            $(#[$attr])+
+            async fn internal() {
+                super::$name($crate::utils::build_profile::BuildAudience::AnthropicInternal).await
+            }
+        }
+    };
+}
+pub(crate) use audience_tests;
+
 /// The other half of `TEST_ENV_LOCK`'s bargain: the lock serialises the
 /// mutations, this undoes them.
 ///

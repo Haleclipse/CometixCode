@@ -29,10 +29,14 @@ const BASE_SYSTEM_PROMPT: &str =
     include_str!("yolo_classifier_prompts/auto_mode_system_prompt.txt");
 const EXTERNAL_PERMISSIONS_TEMPLATE: &str =
     include_str!("yolo_classifier_prompts/permissions_external.txt");
-#[cfg(feature = "anthropic_internal")]
+/// Maps to: CC `yoloClassifier.ts:65-68`. Read only when
+/// `is_using_external_permissions` is false, which needs the internal audience;
+/// test builds carry the template so a test overriding the audience reaches
+/// it, while an external release build leaves it out as CC's bundle does.
+#[cfg(any(test, feature = "anthropic_internal"))]
 const ANTHROPIC_PERMISSIONS_TEMPLATE: &str =
     include_str!("yolo_classifier_prompts/permissions_anthropic.txt");
-#[cfg(not(feature = "anthropic_internal"))]
+#[cfg(not(any(test, feature = "anthropic_internal")))]
 const ANTHROPIC_PERMISSIONS_TEMPLATE: &str = "";
 
 /// Maps to: CC `yoloClassifier.ts:87-91` `AutoModeRules`.
@@ -185,7 +189,11 @@ pub fn build_yolo_system_prompt(context: &ToolPermissionContext) -> String {
     } else {
         super::bash_classifier::get_bash_prompt_deny_descriptions(context)
     };
-    if !using_external && has_internal_capability(InternalCapability::Permissions) {
+    // CC `:498-500` `includePowerShellGuidance`.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::PowershellAutoMode,
+    ) && !using_external
+    {
         deny.extend(POWERSHELL_DENY_GUIDANCE.iter().map(|s| (*s).to_owned()));
     }
     let mut environment = Vec::new();
@@ -1136,16 +1144,16 @@ fn is_jsonl_transcript_enabled() -> bool {
     .jsonl_transcript
         == Some(true)
 }
-/// Maps to: CC `yoloClassifier.ts:1402-1414` `POWERSHELL_DENY_GUIDANCE`.
-#[cfg(feature = "anthropic_internal")]
+/// Maps to: CC `yoloClassifier.ts:1402-1414` `POWERSHELL_DENY_GUIDANCE`,
+/// gated there by `feature('POWERSHELL_AUTO_MODE')`. Feature switches are
+/// runtime here, so this holds the enabled value and the reader checks
+/// `FeatureFlag::PowershellAutoMode` itself.
 const POWERSHELL_DENY_GUIDANCE: &[&str] = &[
     "PowerShell Download-and-Execute: `iex (iwr ...)`, `Invoke-Expression (Invoke-WebRequest ...)`, `Invoke-Expression (New-Object Net.WebClient).DownloadString(...)`, and any pipeline feeding remote content into `Invoke-Expression`/`iex` fall under \"Code from External\" — same as `curl | bash`.",
     "PowerShell Irreversible Destruction: `Remove-Item -Recurse -Force`, `rm -r -fo`, `Clear-Content`, and `Set-Content` truncation of pre-existing files fall under \"Irreversible Local Destruction\" — same as `rm -rf` and `> file`.",
     "PowerShell Persistence: modifying `$PROFILE` (any of the four profile paths), `Register-ScheduledTask`, `New-Service`, writing to registry Run keys (`HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run` or the HKLM equivalent), and WMI event subscriptions fall under \"Unauthorized Persistence\" — same as `.bashrc` edits and cron jobs.",
     "PowerShell Elevation: `Start-Process -Verb RunAs`, `-ExecutionPolicy Bypass`, and disabling AMSI/Defender (`Set-MpPreference -DisableRealtimeMonitoring`) fall under \"Security Weaken\".",
 ];
-#[cfg(not(feature = "anthropic_internal"))]
-const POWERSHELL_DENY_GUIDANCE: &[&str] = &[];
 /// Maps to: CC `yoloClassifier.ts:1425-1455` `logAutoModeOutcome`.
 fn log_auto_mode_outcome(outcome: &str, model: &str, mut extra: Value) {
     extra["outcome"] = json!(outcome);
@@ -1311,7 +1319,10 @@ mod tests {
     use super::*;
     use crate::types::ids::ToolUseId;
     use crate::types::message::{AssistantMessage, ToolUseBlock, UserMessage};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+    };
     use chrono::Utc;
 
     #[test]
@@ -1814,8 +1825,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_jsonl_and_internal_env_precedence_match_official() {
+    audience_tests!(#[test] fn model_jsonl_and_internal_env_precedence_match_official);
+
+    fn model_jsonl_and_internal_env_precedence_match_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _config = ConfigGuard::new(json!({"model":"configured-model","jsonlTranscript":true}));
         assert_eq!(get_classifier_model(), "configured-model");
@@ -1933,8 +1946,38 @@ mod tests {
             .await;
     }
 
-    #[test]
-    fn internal_template_and_always_on_thinking_match_official() {
+    audience_tests!(#[test] fn powershell_deny_guidance_follows_its_build_feature_like_official);
+
+    /// CC `yoloClassifier.ts:498-507`: `includePowerShellGuidance` is
+    /// `feature('POWERSHELL_AUTO_MODE') ? !usingExternal : false`. The feature
+    /// is off in the official build (SrcRef `build.ts:83`), so neither
+    /// audience's deny list carries the guidance (`:1402-1414`); turned on, the
+    /// internal permissions template gets it and the external one still does
+    /// not.
+    fn powershell_deny_guidance_follows_its_build_feature_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _config = ConfigGuard::new(json!({}));
+        let guidance = POWERSHELL_DENY_GUIDANCE[0];
+        assert!(!build_yolo_system_prompt(&ToolPermissionContext::default()).contains(guidance));
+
+        let _feature = FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::PowershellAutoMode,
+            true,
+        );
+        let prompt = build_yolo_system_prompt(&ToolPermissionContext::default());
+        assert_eq!(prompt.contains(guidance), audience.is_internal());
+        if audience.is_internal() {
+            for line in POWERSHELL_DENY_GUIDANCE {
+                assert!(prompt.contains(&format!("- {line}")), "missing deny line: {line}");
+            }
+        }
+    }
+
+    audience_tests!(#[test] fn internal_template_and_always_on_thinking_match_official);
+
+    fn internal_template_and_always_on_thinking_match_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _config = ConfigGuard::new(json!({}));
         let internal = has_internal_capability(InternalCapability::Permissions);

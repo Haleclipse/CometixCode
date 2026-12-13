@@ -22,8 +22,11 @@ pub fn command_config(
     internal: bool,
 ) -> Option<(&'static str, usize, CommandConfig)> {
     // A caller may express its audience but cannot elevate an external binary:
-    // internal command maps remain compile-gated.
-    let internal = internal && cfg!(feature = "anthropic_internal");
+    // internal command maps remain gated on the build audience.
+    let internal = internal
+        && crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Tools,
+        );
     let first = words.first()?.as_str();
     match first {
         "git" => {
@@ -2092,13 +2095,17 @@ fn contains_vulnerable_unc_path_for_platform(path_or_command: &str, is_windows: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::{BuildAudience, InternalCapability, has_internal_capability};
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     fn words(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_string()).collect()
     }
 
-    #[test]
-    fn shared_command_inventory_matches_cc_2_1_88() {
+    audience_tests!(#[test] fn shared_command_inventory_matches_cc_2_1_88);
+
+    fn shared_command_inventory_matches_cc_2_1_88(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         assert_eq!(GIT_READ_ONLY_COMMAND_NAMES.len(), 24);
         assert_eq!(GH_READ_ONLY_COMMAND_NAMES.len(), 22);
         assert_eq!(DOCKER_READ_ONLY_COMMAND_NAMES.len(), 2);
@@ -2112,7 +2119,7 @@ mod tests {
             let command = words(&name.split(' ').collect::<Vec<_>>());
             assert_eq!(
                 command_config(&command, true).is_some(),
-                cfg!(feature = "anthropic_internal")
+                has_internal_capability(InternalCapability::Tools)
             );
             assert!(command_config(&command, false).is_none());
         }
@@ -2158,8 +2165,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn callbacks_block_git_mutations_and_gh_exfiltration() {
+    audience_tests!(#[test] fn callbacks_block_git_mutations_and_gh_exfiltration);
+
+    fn callbacks_block_git_mutations_and_gh_exfiltration(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         for command in [
             words(&["git", "branch", "new-branch"]),
             words(&["git", "branch", "--", "-l"]),
@@ -2191,7 +2200,7 @@ mod tests {
             &words(&["gh", "pr", "view", "1", "--repo", "owner/repo"]),
             true,
         );
-        if cfg!(feature = "anthropic_internal") {
+        if has_internal_capability(InternalCapability::Tools) {
             assert_eq!(unsafe_gh, Some(false));
             assert_eq!(safe_gh, Some(true));
         } else {

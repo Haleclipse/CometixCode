@@ -5227,8 +5227,8 @@ fn typed_message_entry(
 ///
 /// `getUserType() !== 'ant'` maps to the build audience here — the same
 /// projection `record_transcript`'s `user_type` field already uses. Note it
-/// is a compile-time feature rather than CC's runtime lookup, so the two
-/// audiences are covered by `just test-all-audiences`, not by one run.
+/// is a compile-time feature rather than CC's runtime lookup; the tests cover
+/// both audiences in one build through `test_env::AudienceOverrideGuard`.
 ///
 /// Hook output takes it like every other attachment: a hook result at CC
 /// runtime is an attachment message (`createAttachmentMessage`,
@@ -6373,7 +6373,10 @@ pub fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+    };
     use serde_json::{Value, json};
     use std::fs;
     use uuid::Uuid;
@@ -6747,14 +6750,16 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn transcript_entry_uuid_is_the_message_uuid_across_kinds);
+
     /// CC writes each message under its own uuid — `recordTranscript` dedups on
     /// `messageSet.has(m.uuid)` (sessionStorage.ts:1416-1428) and chains
     /// `parentUuid` from it. Minting a fresh uuid per write silently broke
     /// both: the dedup could never hit, so a message reachable from two record
     /// paths landed twice, and re-recording an existing prefix rewrote it under
     /// new ids and re-parented the chain.
-    #[test]
-    fn transcript_entry_uuid_is_the_message_uuid_across_kinds() {
+    fn transcript_entry_uuid_is_the_message_uuid_across_kinds(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::types::message::{
             Attachment, AttachmentMessage, Message, SystemBase, SystemMessage, UserContent,
             UserMessage,
@@ -9224,6 +9229,8 @@ mod tests {
         assert!(!free_exists);
     }
 
+    audience_tests!(#[test] fn sidechain_cursor_seeds_from_the_last_initial_message_like_official);
+
     /// CC's sidechain cursor is a caller-side local, assigned from the messages
     /// handed IN — never from what the write did with them:
     ///
@@ -9247,8 +9254,8 @@ mod tests {
     /// leaf-to-root reader (`getAgentTranscript` `:4210-4224`) is sensitive to,
     /// so "repairing" it would make the port reconstruct a different prefix
     /// than CC from the same run.
-    #[test]
-    fn sidechain_cursor_seeds_from_the_last_initial_message_like_official() {
+    fn sidechain_cursor_seeds_from_the_last_initial_message_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -11078,6 +11085,8 @@ mod tests {
         assert_eq!(uuids(&chain), vec!["a1", "a2", "a3", "r2", "r3", "next"]);
     }
 
+    audience_tests!(#[test] fn attachments_are_withheld_from_external_transcripts_like_official);
+
     /// Maps to: CC `isLoggableMessage` (sessionStorage.ts:4357-4366).
     ///
     /// Attachments are withheld from non-ant transcripts — the source's comment
@@ -11086,11 +11095,10 @@ mod tests {
     /// only behind `CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT`, because it is
     /// user-configured content worth having on resume.
     ///
-    /// `getUserType() !== 'ant'` is the build audience here, which is a
-    /// compile-time feature — so this asserts against the CURRENT build and
-    /// both sides are covered by `just test-all-audiences`.
-    #[test]
-    fn attachments_are_withheld_from_external_transcripts_like_official() {
+    /// `getUserType() !== 'ant'` is the build audience here; `audience_tests!`
+    /// runs this once per audience.
+    fn attachments_are_withheld_from_external_transcripts_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -11126,6 +11134,8 @@ mod tests {
         crate::utils::process_env::remove("CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT");
     }
 
+    audience_tests!(#[test] fn hook_results_take_the_attachment_withholding_like_official);
+
     /// Maps to: CC `isLoggableMessage` (sessionStorage.ts:4351-4367).
     ///
     /// A hook result at CC runtime is an attachment message
@@ -11133,10 +11143,9 @@ mod tests {
     /// filter keys on that wire type: an external build writes none of
     /// them, except `hook_additional_context` behind
     /// `CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT`; an internal build writes
-    /// everything. Asserted against the CURRENT build audience; both sides
-    /// run under `just test-all-audiences`.
-    #[test]
-    fn hook_results_take_the_attachment_withholding_like_official() {
+    /// everything. `audience_tests!` runs this once per audience.
+    fn hook_results_take_the_attachment_withholding_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -11193,8 +11202,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn typed_attachment_transcript_round_trip_preserves_open_payload() {
+    audience_tests!(#[test] fn typed_attachment_transcript_round_trip_preserves_open_payload);
+
+    fn typed_attachment_transcript_round_trip_preserves_open_payload(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let payload = serde_json::json!({
             "type": "task_status",
             "taskId": "agent-1",
@@ -11210,9 +11221,8 @@ mod tests {
         if !crate::utils::build_profile::build_audience().is_internal() {
             // CC `isLoggableMessage` (sessionStorage.ts:4357-4366) keeps
             // attachments out of non-ant transcripts entirely, so there is
-            // nothing to round-trip on this build. The payload fidelity this
-            // test covers is exercised by the internal-audience run
-            // (`just test-all-audiences`).
+            // nothing to round-trip on this audience. The payload fidelity
+            // this test covers is exercised by the internal-audience run.
             assert!(entries.is_empty());
             return;
         }

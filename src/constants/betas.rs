@@ -37,9 +37,13 @@ pub const ADVISOR_BETA_HEADER: &str = "advisor-tool-2026-03-01";
 /// runtime here, so this holds the enabled value and every reader checks
 /// `FeatureFlag::TranscriptClassifier` itself.
 pub const AFK_MODE_BETA_HEADER: &str = "afk-mode-2026-01-31";
-/// Maps to CC `constants/betas.ts` `CLI_INTERNAL_BETA_HEADER` value gate.
-#[cfg(feature = "anthropic_internal")]
+/// Maps to CC `constants/betas.ts:29-30` `CLI_INTERNAL_BETA_HEADER`
+/// (`USER_TYPE === 'ant' ? 'cli-internal-2026-02-09' : ''`). Readers check the
+/// internal-audience capability themselves; test builds carry the internal
+/// value so a test overriding the audience reaches it, while an external
+/// release build keeps CC's empty string.
+#[cfg(any(test, feature = "anthropic_internal"))]
 pub const CLI_INTERNAL_BETA_HEADER: &str = "cli-internal-2026-02-09";
 /// External CC bundles expose the same constant as the empty string.
-#[cfg(not(feature = "anthropic_internal"))]
+#[cfg(not(any(test, feature = "anthropic_internal")))]
 pub const CLI_INTERNAL_BETA_HEADER: &str = "";

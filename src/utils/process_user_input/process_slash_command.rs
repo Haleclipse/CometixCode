@@ -1903,7 +1903,10 @@ fn process_slash_command_inner(
 mod tests {
     use super::*;
     use crate::commands::declared_commands_for_tests;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+    };
 
     fn get_commands() -> &'static [Command] {
         static COMMANDS: std::sync::LazyLock<Vec<Command>> =
@@ -3082,9 +3085,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn process_slash_command_version_outputs_product_version_for_internal_registry() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let registry = declared_commands_for_tests();
         let result = process_slash_command("/version", Some("cmd-1".to_string()), &registry);
 
@@ -3126,11 +3129,18 @@ mod tests {
         crate::cost_tracker::reset_cost_state();
     }
 
+    audience_tests!(
+        #[test]
+        fn process_slash_command_cost_tells_a_subscriber_what_powers_the_session
+    );
+
     /// CC `commands/cost/cost.ts:6-21`: a Claude.ai subscriber (the harness's
     /// mock identity) is told the subscription powers the session; an ant
     /// also sees the cost.
-    #[test]
-    fn process_slash_command_cost_tells_a_subscriber_what_powers_the_session() {
+    fn process_slash_command_cost_tells_a_subscriber_what_powers_the_session(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         assert!(crate::utils::auth::is_claude_ai_subscriber());
         let result = process_slash_command("/cost", Some("cmd-1".to_string()), get_commands());

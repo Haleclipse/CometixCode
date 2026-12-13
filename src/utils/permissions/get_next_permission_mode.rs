@@ -104,12 +104,15 @@ pub fn cycle_permission_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::permissions::auto_mode_state;
     use crate::utils::permissions::permission_setup::transition_into_auto_mode;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
 
-    #[test]
-    fn next_permission_mode_default_cycle_without_auto_available() {
+    audience_tests!(#[test] fn next_permission_mode_default_cycle_without_auto_available);
+
+    fn next_permission_mode_default_cycle_without_auto_available(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let mut context = ToolPermissionContext::default();
         context.is_auto_mode_available = Some(false);
         assert_eq!(
@@ -191,8 +194,12 @@ mod tests {
         assert!(crate::bootstrap::state::needs_auto_mode_exit_attachment());
     }
 
-    #[test]
-    fn cycle_permission_mode_matches_official_caller_owned_mode_assignment() {
+    audience_tests!(#[test] fn cycle_permission_mode_matches_official_caller_owned_mode_assignment);
+
+    fn cycle_permission_mode_matches_official_caller_owned_mode_assignment(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let context = ToolPermissionContext::default();
         let (next_mode, next_context) = cycle_permission_mode(&context);
         assert_eq!(
@@ -207,8 +214,12 @@ mod tests {
         assert_eq!(context.mode, PermissionMode::Default);
     }
 
-    #[test]
-    fn next_permission_mode_matches_official_audience_and_default_priority() {
+    audience_tests!(#[test] fn next_permission_mode_matches_official_audience_and_default_priority);
+
+    fn next_permission_mode_matches_official_audience_and_default_priority(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let mut context = ToolPermissionContext::default();

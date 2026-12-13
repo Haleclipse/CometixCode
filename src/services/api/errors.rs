@@ -1344,7 +1344,8 @@ pub fn get_error_message_if_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
     use std::collections::HashMap;
 
     #[test]
@@ -1779,10 +1780,12 @@ mod tests {
         assert_eq!(msg.error, Some(SdkAssistantMessageError::InvalidRequest));
     }
 
+    audience_tests!(#[test] fn tool_use_mismatch_copy_follows_the_build_audience_like_official);
+
     /// CC `errors.ts:666-705`: the internal build shows the raw API text and
     /// the feedback channel.
-    #[test]
-    fn tool_use_mismatch_copy_follows_the_build_audience_like_official() {
+    fn tool_use_mismatch_copy_follows_the_build_audience_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let raw = "400 messages.3: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01";
         let msg = get_assistant_message_from_error(&http(400, raw), "claude-sonnet-4-6");
         let rewind = !get_is_non_interactive_session();
@@ -1811,10 +1814,14 @@ mod tests {
         assert_eq!(msg.error, Some(SdkAssistantMessageError::InvalidRequest));
     }
 
+    audience_tests!(#[test] fn invalid_model_name_branches_follow_auth_and_audience_like_official);
+
     /// CC `errors.ts:735-771`. CC has no generic invalid-model copy: neither
     /// branch matching gets the generic `API Error: …`.
-    #[test]
-    fn invalid_model_name_branches_follow_auth_and_audience_like_official() {
+    fn invalid_model_name_branches_follow_auth_and_audience_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::test_env::EnvVarGuard;
         let _lock = TEST_ENV_LOCK
             .lock()
@@ -2044,9 +2051,9 @@ mod tests {
         assert_eq!(text(&msg), "API Error: ");
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn unified_mock_429_uses_centralized_rate_limit_message() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         crate::services::mock_rate_limits::reset_for_test();
         crate::services::mock_rate_limits::set_mock_rate_limit_scenario(

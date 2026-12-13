@@ -738,7 +738,10 @@ pub fn default_items() -> Vec<SettingItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     /// CC `Config.tsx:2320-2355`: exact matches, the dimmed part apart, and
     /// any other value as it is (no trimming, no alternative spellings).
@@ -809,11 +812,13 @@ mod tests {
         assert_eq!(row.display_value(), "default");
     }
 
+    audience_tests!(#[test] fn gated_rows_follow_their_cc_predicates);
+
     /// CC `:462`, `:482`, `:554`, `:717`, `:791`, `:850`, `:1000`, `:1092`:
     /// each gated row follows its own predicate, pinned both ways where the
     /// environment can pin it.
-    #[test]
-    fn gated_rows_follow_their_cc_predicates() {
+    fn gated_rows_follow_their_cc_predicates(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // A set TMUX would have the fullscreen check probe tmux.
         let _tmux = EnvVarGuard::unset("TMUX");
@@ -960,14 +965,16 @@ mod tests {
         assert_eq!(row.display_value(), "disabled");
     }
 
+    audience_tests!(#[test] fn teammate_rows_follow_the_swarms_gate_and_cc_display_strings);
+
     /// CC `Config.tsx:1043`: the teammate rows exist only where agent swarms
     /// are enabled (always for internal builds, by opt-in for external ones).
     /// `:1082-1084` with `teammateModelDisplayString` (`:2302-2308`): unset
     /// shows the provider's fixed Opus fallback, `null` the leader's model,
     /// a model itself. `:1044-1048`: a CLI override names itself in the
     /// mode row's label.
-    #[test]
-    fn teammate_rows_follow_the_swarms_gate_and_cc_display_strings() {
+    fn teammate_rows_follow_the_swarms_gate_and_cc_display_strings(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::swarm::backends::teammate_mode_snapshot::{
             TeammateMode, get_cli_teammate_mode_override, set_cli_teammate_mode_override,
         };
@@ -1022,11 +1029,13 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn api_key_row_shows_with_the_key_and_names_it);
+
     /// CC `:1166-1178`: the apiKey row shows only with `ANTHROPIC_API_KEY`
     /// set off homespace, its label naming the normalized key in bold and
     /// its search going by `searchText`.
-    #[test]
-    fn api_key_row_shows_with_the_key_and_names_it() {
+    fn api_key_row_shows_with_the_key_and_names_it(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _homespace = EnvVarGuard::unset("COO_RUNNING_ON_HOMESPACE");
         let config = GlobalConfig::default();

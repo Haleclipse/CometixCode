@@ -204,11 +204,15 @@ pub fn is_default_mode(mode: PermissionMode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
+
+    audience_tests!(#[test] fn external_permission_mode_follows_the_build_audience);
 
     /// CC `PermissionMode.ts:97-105`: every mode outside an internal build;
     /// inside one, all but `auto` and `bubble`.
-    #[test]
-    fn external_permission_mode_follows_the_build_audience() {
+    fn external_permission_mode_follows_the_build_audience(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let internal = crate::utils::build_profile::build_audience().is_internal();
         assert!(is_external_permission_mode(PermissionMode::Plan));
         assert!(is_external_permission_mode(

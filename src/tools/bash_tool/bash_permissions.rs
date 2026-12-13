@@ -2528,7 +2528,8 @@ mod tests {
     use crate::types::permissions::{
         PermissionBehavior, PermissionRuleSource, PermissionRuleValue, PermissionUpdateDestination,
     };
-    use crate::utils::test_env::TempProjectDir;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, TempProjectDir};
 
     /// The DEVIATION(SECURITY) in `filter_rules_by_contents_matching_input`
     /// for a `#` inside `$'…'`: `\'` there does not end the quote, so bash
@@ -2699,9 +2700,9 @@ mod tests {
     /// and the path check's `safetyCheck` answers.
     ///
     /// External build only: internal builds take the AST path first.
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn legacy_gate_answers_misparsing_with_the_validator_message() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
@@ -2772,9 +2773,9 @@ mod tests {
     /// read-only command there, so it is a plain prompt). The asks are the
     /// legacy gate's, with `other`. External build only: internal builds take
     /// the AST path first.
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn untrimmed_input_reaches_security_checks_as_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
@@ -2844,9 +2845,9 @@ mod tests {
     /// runs; a trailing NEL is not trimmed, so it is a plain prompt. Expected
     /// values are CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
     /// path; internal builds take the AST path first).
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn exact_allow_rule_matches_js_trimmed_input_as_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let mut context = ToolPermissionContext::default();
         context.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
@@ -3192,9 +3193,9 @@ mod tests {
     /// `TREE_SITTER_BASH` under Bun allows `if true; then echo hi; fi`, asks
     /// for `cat "$P"` with the blocked path, and denies with `Bash(echo:*)`.
     /// Internal build only, where the AST parse runs.
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn ast_permission_path_checks_extracted_control_flow_without_legacy_resplit() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
@@ -3237,9 +3238,9 @@ mod tests {
     /// the escaped `;` of `-exec` is no ask: CC 2.1.88 with
     /// `TREE_SITTER_BASH` under Bun gives the plain passthrough, where the
     /// legacy path asks about the backslash. Internal build only.
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn ast_path_skips_the_legacy_security_recheck_as_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
@@ -3563,9 +3564,9 @@ mod tests {
     /// the result is a `passthrough` carrying `subcommandResults`. Expected
     /// value is CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
     /// path; internal builds take the AST path first).
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_tool_has_permission_shapes_compound_and_security_results() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let context = ToolPermissionContext::default();
         assert!(matches!(
             bash_tool_has_permission(

@@ -12052,9 +12052,11 @@ mod tests {
     use super::*;
     use crate::types::command::ResumeEntrypoint;
     use crate::types::message::UserContent;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions, IsolatedProjectSettings,
-        PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir, TestEnvLock, in_child_process,
+        AudienceOverrideGuard, CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions,
+        IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir, TestEnvLock,
+        audience_tests, in_child_process,
     };
     use crate::utils::test_render::{SCRIPT_EXIT_KEY, ScriptExit};
     use crate::utils::{conversation, conversation_recovery, theme};
@@ -15162,6 +15164,12 @@ mod tests {
         assert_eq!(started[0].input, "second prompt");
     }
 
+    #[cfg(not(windows))]
+    audience_tests!(
+        #[test]
+        fn launch_resume_hook_messages_are_written_once_the_conversation_grows_like_official
+    );
+
     /// CC `useLogMessages(messages, messages.length ===
     /// initialMessages?.length)` (`REPL.tsx:5107`, `useLogMessages.ts:34-57`):
     /// a resumed session's SessionStart('resume') messages are among the
@@ -15169,8 +15177,10 @@ mod tests {
     /// the whole array, deduplicated, and the hook message is chained between
     /// the loaded leaf and the new prompt.
     #[cfg(not(windows))]
-    #[test]
-    fn launch_resume_hook_messages_are_written_once_the_conversation_grows_like_official() {
+    fn launch_resume_hook_messages_are_written_once_the_conversation_grows_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -17791,8 +17801,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prompt_permissions_history_matches_official_attachment_and_audience() {
+    audience_tests!(#[test] fn prompt_permissions_history_matches_official_attachment_and_audience);
+
+    fn prompt_permissions_history_matches_official_attachment_and_audience(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC processSlashCommand.tsx:1247-1251 → REPL.tsx:3901 appends the
         // actual attachment to messages, not a UI-only projection.
         let attachment = crate::utils::attachments::Attachment::CommandPermissions {
@@ -22914,8 +22928,15 @@ mod tests {
         assert_eq!(observed, root.join("cdmarker42"));
     }
 
-    #[test]
-    fn model_command_selection_appends_local_command_output_and_restores_prompt() {
+    audience_tests!(
+        #[test]
+        fn model_command_selection_appends_local_command_output_and_restores_prompt
+    );
+
+    fn model_command_selection_appends_local_command_output_and_restores_prompt(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::build_profile::{InternalCapability, has_internal_capability};
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();

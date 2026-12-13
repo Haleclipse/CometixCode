@@ -432,6 +432,8 @@ pub fn file_suffix_for_oauth_config() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
     use std::collections::HashMap;
 
     fn env(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
@@ -523,8 +525,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn oauth_config_defaults_to_prod_like_official() {
+    audience_tests!(#[test] fn oauth_config_defaults_to_prod_like_official);
+
+    fn oauth_config_defaults_to_prod_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let config = get_oauth_config_for_audience(
             env(HashMap::new()),
             crate::utils::build_profile::build_audience(),
@@ -560,8 +564,10 @@ mod tests {
         assert_eq!(config.oauth_file_suffix, "-local-oauth");
     }
 
-    #[test]
-    fn custom_oauth_url_is_allowlisted_like_official() {
+    audience_tests!(#[test] fn custom_oauth_url_is_allowlisted_like_official);
+
+    fn custom_oauth_url_is_allowlisted_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         assert!(
             get_oauth_config_for_audience(
                 env(HashMap::from([(
@@ -606,8 +612,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn file_suffix_matches_official_selection_order() {
+    audience_tests!(#[test] fn file_suffix_matches_official_selection_order);
+
+    fn file_suffix_matches_official_selection_order(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         assert_eq!(
             file_suffix_for_oauth_config_for_audience(
                 env(HashMap::new()),

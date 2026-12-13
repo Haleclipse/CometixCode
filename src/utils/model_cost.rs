@@ -246,7 +246,8 @@ pub fn get_model_pricing_string(model: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
 
     /// Maps to: CC `utils/modelCost.ts:204-219`. The `$3`/`$0.80` split is what
     /// the model picker and ConfigTool prompt render, so pin the exact copy.
@@ -334,13 +335,15 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn an_unknown_model_takes_the_default_models_prices_like_official);
+
     /// CC `utils/modelCost.ts:144-173`: a model with no entry is priced as the
     /// default main-loop model and marks the session's costs unknown. Logged
     /// out, CC's default (`model.ts:178-200`) is Sonnet — or, for ants without
     /// an override config, Opus 4.6 with 1M. (Max and Team Premium get Opus in
     /// CC and Sonnet here: `BILLING_CHAIN_CENSUS` §4.)
-    #[test]
-    fn an_unknown_model_takes_the_default_models_prices_like_official() {
+    fn an_unknown_model_takes_the_default_models_prices_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
         crate::bootstrap::state::reset_cost_state();
         assert!(!crate::bootstrap::state::has_unknown_model_cost());

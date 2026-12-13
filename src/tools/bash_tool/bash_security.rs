@@ -1619,6 +1619,8 @@ fn passthrough(message: impl Into<String>) -> PermissionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     #[test]
     fn quoted_content_and_safe_redirection_helpers_match_official_shapes() {
@@ -2785,6 +2787,8 @@ mod tests {
         ));
     }
 
+    audience_tests!(#[test] fn legacy_security_matches_cc_2_1_88_oracle_corpus);
+
     /// Expected values are CC 2.1.88's `bashCommandIsSafe_DEPRECATED` and
     /// `bashCommandIsSafeAsync_DEPRECATED` (behavior, message and
     /// `isBashSecurityCheckForMisparsing`) under Node 24.12 and Bun 1.4.2,
@@ -2804,8 +2808,8 @@ mod tests {
     /// of each pair of answers, and 20 written for the continuation's edges
     /// (a tab or NEL before the backslash, mid-word, an escaped backslash,
     /// CR LF, a second newline, quotes).
-    #[test]
-    fn legacy_security_matches_cc_2_1_88_oracle_corpus() {
+    fn legacy_security_matches_cc_2_1_88_oracle_corpus(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let cell = |result: PermissionResult| match result {
             PermissionResult::Passthrough { message, .. } => {
                 serde_json::json!(["passthrough", message, false])
@@ -2846,8 +2850,10 @@ mod tests {
         assert_eq!(rows, 4934);
     }
 
-    #[test]
-    fn async_path_lets_tree_sitter_clear_regex_only_false_positives() {
+    audience_tests!(#[test] fn async_path_lets_tree_sitter_clear_regex_only_false_positives);
+
+    fn async_path_lets_tree_sitter_clear_regex_only_false_positives(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // Regex-only path asks on the escaped `;` of an `-exec` clause.
         assert!(matches!(
             bash_command_is_safe_deprecated("find . -name '*.rs' -exec cat {} \\;"),

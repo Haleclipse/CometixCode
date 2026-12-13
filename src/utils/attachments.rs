@@ -2941,8 +2941,10 @@ mod tests {
         get_pending_lsp_diagnostic_count, register_pending_lsp_diagnostic,
         reset_all_lsp_diagnostic_state,
     };
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+        TempProjectDir, audience_tests,
     };
 
     /// CC `attachments.ts:1446-1452` with ULTRATHINK on, as in the production
@@ -4978,8 +4980,10 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_lead_gets_its_mailbox_and_queued_inbox_as_one_attachment() {
+    audience_tests!(#[test] fn the_lead_gets_its_mailbox_and_queued_inbox_as_one_attachment);
+
+    fn the_lead_gets_its_mailbox_and_queued_inbox_as_one_attachment(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC attachments.ts:3532-3768: the file mailbox and the queued inbox
         // merged and deduplicated, one idle notification per agent, protocol
         // messages left unread, the rest marked read, the queued inbox marked
@@ -5070,8 +5074,10 @@ mod tests {
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
     }
 
-    #[tokio::test]
-    async fn the_session_memory_fork_does_not_read_the_lead_mailbox() {
+    audience_tests!(#[tokio::test] async fn the_session_memory_fork_does_not_read_the_lead_mailbox);
+
+    async fn the_session_memory_fork_does_not_read_the_lead_mailbox(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC attachments.ts:900-910: it shares the lead's teamContext and
         // would take the lead's messages.
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
@@ -5119,8 +5125,15 @@ mod tests {
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
     }
 
-    #[tokio::test]
-    async fn an_in_process_teammate_reads_its_own_mailbox_not_the_lead_inbox() {
+    audience_tests!(
+        #[tokio::test]
+        async fn an_in_process_teammate_reads_its_own_mailbox_not_the_lead_inbox
+    );
+
+    async fn an_in_process_teammate_reads_its_own_mailbox_not_the_lead_inbox(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC attachments.ts:3605-3608: an in-process teammate shares the
         // lead's AppState, whose queued inbox is the lead's.
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
@@ -5174,8 +5187,10 @@ mod tests {
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
     }
 
-    #[tokio::test]
-    async fn team_context_follows_the_swarm_gate_not_the_query_source() {
+    audience_tests!(#[tokio::test] async fn team_context_follows_the_swarm_gate_not_the_query_source);
+
+    async fn team_context_follows_the_swarm_gate_not_the_query_source(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC attachments.ts:898-914: `team_context` sits under
         // `isAgentSwarmsEnabled()` only; the session-memory exclusion is the
         // mailbox's.

@@ -549,15 +549,20 @@ pub fn get_marketing_name_for_model(model_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
-    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, audience_tests,
+    };
+
+    audience_tests!(#[test] fn model_display_names_match_official_exact_table);
 
     /// CC `model.ts:349-384` `getPublicModelDisplayName` matches the current
     /// provider's model strings exactly; `renderModelName` (`:395-415`) falls
     /// back to the ID (external) or `alias (resolved)` (internal), and
     /// `getPublicModelName` (`:425-431`) to `Claude (id)`.
-    #[test]
-    fn model_display_names_match_official_exact_table() {
+    fn model_display_names_match_official_exact_table(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let (_isolated, _lock) = IsolatedModelOptions::locked();
         let internal = crate::utils::build_profile::has_internal_capability(
             crate::utils::build_profile::InternalCapability::Models,
@@ -597,9 +602,11 @@ mod tests {
         assert_eq!(get_public_model_display_name("claude-opus-4-6"), None);
     }
 
+    audience_tests!(#[test] fn model_display_string_matches_official_branches);
+
     /// CC `model.ts:556-567` `modelDisplayString`.
-    #[test]
-    fn model_display_string_matches_official_branches() {
+    fn model_display_string_matches_official_branches(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let (isolated, _lock) = IsolatedModelOptions::locked();
         let internal = crate::utils::build_profile::has_internal_capability(
             crate::utils::build_profile::InternalCapability::Models,

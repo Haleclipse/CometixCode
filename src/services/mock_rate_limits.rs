@@ -721,10 +721,13 @@ pub fn reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
 
-    #[test]
-    fn mock_limit_activation_respects_compile_time_internal_capability() {
+    audience_tests!(#[test] fn mock_limit_activation_respects_compile_time_internal_capability);
+
+    fn mock_limit_activation_respects_compile_time_internal_capability(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         reset_for_test();
         set_mock_rate_limit_scenario(MockScenario::SessionLimitReached);
@@ -744,12 +747,19 @@ mod tests {
         reset_for_test();
     }
 
+    audience_tests!(
+        #[test]
+        fn mock_billing_access_is_set_and_cleared_through_billing_like_official
+    );
+
     /// CC `mockRateLimits.ts:833-840` and `:678-686`: the billing override
     /// lives in `utils/billing.ts`; `setMockBillingAccess` (ant-only) sets it
     /// and `clearMockHeaders` — `/mock-limits clear` and an expired fast-mode
     /// limit (`:864`) — clears it.
-    #[test]
-    fn mock_billing_access_is_set_and_cleared_through_billing_like_official() {
+    fn mock_billing_access_is_set_and_cleared_through_billing_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
         reset_for_test();
         set_mock_billing_access(Some(true));
@@ -773,9 +783,9 @@ mod tests {
         reset_for_test();
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn mock_header_overlay_and_opus_model_gate_match_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         reset_for_test();
         set_mock_rate_limit_scenario(MockScenario::OpusLimit);
@@ -793,9 +803,9 @@ mod tests {
         reset_for_test();
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn fast_mode_mock_starts_countdown_on_first_active_request() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         reset_for_test();
         set_mock_rate_limit_scenario(MockScenario::FastModeShortLimit);

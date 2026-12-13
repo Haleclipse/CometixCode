@@ -197,22 +197,29 @@ Remember that settings are in:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, TempProjectDir, audience_tests,
+    };
     use serde_json::Value;
 
-    /// CC 2.1.88's debug command and prompts for this build's audience, from
+    /// CC 2.1.88's debug command and prompts for the external audience, from
     /// `tests/fixtures/oracles/generators/bs4_debug_prompt_oracle.mjs`; its
     /// header gives the records and the runtimes that print the same bytes.
-    #[cfg(not(feature = "anthropic_internal"))]
-    const ORACLE: &str =
+    const ORACLE_EXTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/external.jsonl");
-    #[cfg(feature = "anthropic_internal")]
-    const ORACLE: &str =
+    /// The same for the internal audience.
+    const ORACLE_INTERNAL: &str =
         include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/ant.jsonl");
 
-    /// The oracle's records, the command first.
-    fn oracle() -> Vec<Value> {
-        ORACLE
+    /// The oracle's records for `audience`, the command first.
+    fn oracle(audience: BuildAudience) -> Vec<Value> {
+        let oracle = if audience.is_internal() {
+            ORACLE_INTERNAL
+        } else {
+            ORACLE_EXTERNAL
+        };
+        oracle
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -254,6 +261,8 @@ mod tests {
             .collect()
     }
 
+    audience_tests!(#[cfg(unix)] #[test] fn each_call_is_cc_s_prompt);
+
     /// CC `:25-101`, call after call in one session, as the generator runs
     /// them: the first turns logging on and, for the external audience,
     /// says so; then the log's tail — empty, short, long, CRLF, past 64KB,
@@ -265,8 +274,8 @@ mod tests {
     /// The oracle's paths are POSIX; on Windows CC joins with `\`
     /// (`docs/WINDOWS_TEST_CHECKLIST.md` W41).
     #[cfg(unix)]
-    #[test]
-    fn each_call_is_cc_s_prompt() {
+    fn each_call_is_cc_s_prompt(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use std::os::unix::fs::PermissionsExt as _;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _env = [
@@ -288,7 +297,7 @@ mod tests {
         register_debug_skill();
         let skills = crate::skills::bundled_skills::get_bundled_skills();
         let command = crate::commands::find_command("debug", &skills).expect("debug");
-        let oracle = oracle();
+        let oracle = oracle(audience);
         let mut missed = Vec::new();
         let mut cases = 0;
         let mut skipped = 0;

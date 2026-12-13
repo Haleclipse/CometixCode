@@ -9233,6 +9233,11 @@ mod tests {
         );
     }
 
+    crate::utils::test_env::audience_tests!(
+        #[test]
+        fn sdk_params_announce_deferred_tools_ahead_of_the_conversation_like_official
+    );
+
     /// CC `claude.ts:1327-1344`: with tool search on and no
     /// `deferred_tools_delta` attachments, the request opens with a meta user
     /// message of its own naming every deferred tool, sorted — discovered or
@@ -9240,8 +9245,10 @@ mod tests {
     /// attachments instead (`isDeferredToolsDeltaEnabled`); a model without
     /// tool search gets no list; and with MCP servers still connecting but
     /// nothing deferred yet, ToolSearch stays in the request with no list.
-    #[test]
-    fn sdk_params_announce_deferred_tools_ahead_of_the_conversation_like_official() {
+    fn sdk_params_announce_deferred_tools_ahead_of_the_conversation_like_official(
+        audience: crate::utils::build_profile::BuildAudience,
+    ) {
+        let _audience = crate::utils::test_env::AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
         let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");

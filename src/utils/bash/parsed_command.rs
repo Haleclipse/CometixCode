@@ -369,6 +369,8 @@ impl ParsedCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     #[test]
     fn regex_fallback_segments_and_removes_output_redirection() {
@@ -474,6 +476,8 @@ mod tests {
         }
     }
 
+    audience_tests!(#[test] fn parsed_command_matches_cc_2_1_88_oracle_corpus);
+
     /// Expected values are CC 2.1.88's, run under Node 24.12 and cross-checked
     /// under Bun 1.4.2 with `TREE_SITTER_BASH`: `ParsedCommand.parse` (`"pc"`,
     /// every method, `getTreeSitterAnalysis` included), `parseCommand` with
@@ -497,8 +501,8 @@ mod tests {
     /// implementation through [`build_parsed_command_from_root`]. They run on
     /// a large stack, so that a broken depth bound fails a row instead of
     /// overflowing.
-    #[test]
-    fn parsed_command_matches_cc_2_1_88_oracle_corpus() {
+    fn parsed_command_matches_cc_2_1_88_oracle_corpus(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let corpus = include_str!(
             "../../../tests/fixtures/oracles/bash-parsed-command-2.1.88/parsed-command.jsonl"
         );

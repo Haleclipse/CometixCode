@@ -5072,9 +5072,10 @@ mod tests {
     use crate::types::permissions::{
         PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
     };
 
     /// An ask the test answers through `answer` (or never, to leave it
@@ -5509,9 +5510,9 @@ mod tests {
         assert_eq!(texts[2], "tool result B");
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn prepare_call_model_messages_strips_signature_blocks_only_for_fallback_retry() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("NODE_ENV", "test");
         let messages = vec![crate::types::message::Message::Assistant(
@@ -6354,9 +6355,9 @@ mod tests {
         assert!(!tracking.chain_id.is_empty());
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn query_actor_retries_call_model_after_model_fallback_and_strips_signature_blocks() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("NODE_ENV", "test");
         crate::utils::process_env::set("ANTHROPIC_MODEL", "claude-primary-model");
@@ -6530,9 +6531,9 @@ mod tests {
         )));
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn query_actor_retries_after_streaming_non_streaming_model_fallback_signal() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("NODE_ENV", "test");
         crate::utils::process_env::set("ANTHROPIC_MODEL", "claude-primary-model");
@@ -6735,9 +6736,9 @@ mod tests {
         )));
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn query_actor_keeps_fallback_model_for_tool_result_continuation() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::set("NODE_ENV", "test");
         crate::utils::process_env::set("ANTHROPIC_MODEL", "claude-primary-model");

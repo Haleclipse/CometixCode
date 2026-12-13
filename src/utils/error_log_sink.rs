@@ -255,8 +255,11 @@ pub(crate) fn _clear_log_writers_for_testing() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::log::{self, AxiosErrorContext};
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, HOME_VAR, TEST_ENV_LOCK, audience_tests,
+    };
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -394,10 +397,17 @@ mod tests {
         assert!(rows.iter().all(|row| row.as_object().unwrap().len() == 4));
     }
 
+    audience_tests!(
+        #[test]
+        fn ordinary_error_rows_match_official_audience_axios_context_and_metadata
+    );
+
     // CC errorLogSink.ts:111-174: USER_TYPE gates only ordinary errors; Axios
     // details are enriched only when the original config.url is truthy.
-    #[test]
-    fn ordinary_error_rows_match_official_audience_axios_context_and_metadata() {
+    fn ordinary_error_rows_match_official_audience_axios_context_and_metadata(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let home = TempDir::new();
         let _home = EnvVarGuard::set(HOME_VAR, home.path());

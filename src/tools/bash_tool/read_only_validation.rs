@@ -1038,7 +1038,10 @@ fn private_command_config(
             },
         ));
     }
-    if cfg!(feature = "anthropic_internal") && words.get(0).map(String::as_str) == Some("aki") {
+    if crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Tools,
+    ) && words.get(0).map(String::as_str) == Some("aki")
+    {
         return Some((
             "aki",
             1,
@@ -1405,7 +1408,9 @@ fn is_command_safe_via_flag_parsing(command: &str) -> bool {
     let valid = match crate::utils::shell::read_only_command_validation::validate_shared_command(
         command,
         &tokens,
-        cfg!(feature = "anthropic_internal"),
+        crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Tools,
+        ),
     ) {
         Some(valid) => valid,
         None => {

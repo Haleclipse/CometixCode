@@ -2148,14 +2148,21 @@ mod tests {
         crate::utils::messages::get_content_text(&initial.message.content).unwrap()
     }
 
+    crate::utils::test_env::audience_tests!(
+        #[test]
+        fn exit_plan_mode_clear_context_leaves_the_plan_for_the_repl_and_rejects
+    );
+
     /// CC `:469-540`, `:219-253`: with the setting on, the clear-context
     /// option comes first, labelled with the context the asking message used
     /// (an all-zero usage, a mailbox row's, is 0%). Choosing it leaves the
     /// plan for the REPL — the implement-the-plan text with the transcript
     /// hint, the plan, `clearContext`, the mode and the requested prompts —
     /// sets only `hasExitedPlanMode`, and rejects.
-    #[test]
-    fn exit_plan_mode_clear_context_leaves_the_plan_for_the_repl_and_rejects() {
+    fn exit_plan_mode_clear_context_leaves_the_plan_for_the_repl_and_rejects(
+        audience: crate::utils::build_profile::BuildAudience,
+    ) {
+        let _audience = crate::utils::test_env::AudienceOverrideGuard::set(audience);
         let _home = plan_home(Some("Plan body"));
         clear_exit_state();
         let store = clear_context_store(|_| {});

@@ -274,6 +274,8 @@ pub fn BackgroundTaskStatus(
 mod tests {
     use super::*;
     use crate::tasks::types::TaskState;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
     use std::sync::Arc;
 
     fn render(
@@ -341,11 +343,13 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn other_tasks_show_one_summary_pill_like_official);
+
     /// CC `:191-212`: other tasks show as one summary pill with the pill
     /// label; nothing shows while the teammate tree is expanded and only
     /// teammates run, or when nothing runs.
-    #[test]
-    fn other_tasks_show_one_summary_pill_like_official() {
+    fn other_tasks_show_one_summary_pill_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let agent_of = |task_id: &str, agent_type: &str| {
             let mut task =
                 crate::tasks::local_agent_task::local_agent_task_state_for_test(task_id, "running");

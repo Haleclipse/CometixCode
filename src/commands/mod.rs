@@ -1523,8 +1523,11 @@ pub fn declared_commands_for_tests() -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     #[test]
     fn description_source_annotations_match_bun_prompt_and_plugin_gates() {
@@ -1703,8 +1706,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn commands_catalog_matches_official_direct_and_provider_shape() {
+    audience_tests!(#[test] fn commands_catalog_matches_official_direct_and_provider_shape);
+
+    fn commands_catalog_matches_official_direct_and_provider_shape(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _demo = EnvVarGuard::unset("IS_DEMO");
 

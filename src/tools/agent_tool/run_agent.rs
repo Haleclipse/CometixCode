@@ -1977,7 +1977,10 @@ mod tests {
     use crate::types::permissions::{
         PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+    };
     use std::io::Write;
 
     fn tool(name: &str) -> Tool {
@@ -3701,6 +3704,8 @@ mod tests {
         assert_eq!(entry["toolUseResult"]["filenames"][0], "src/lib.rs");
     }
 
+    audience_tests!(#[test] fn sidechain_write_set_matches_official_is_loggable_message);
+
     /// CC `recordSidechainTranscript` (sessionStorage.ts:1451-1462) filters
     /// through `cleanMessagesForLogging` → `isLoggableMessage` (:4351-4367)
     /// before writing, so the sidechain JSONL never receives progress, and on
@@ -3715,11 +3720,10 @@ mod tests {
     /// `SidechainTranscriptRecorder::start` (CC :735), so a writer that skips
     /// the filter puts raw hook output on disk with no env gate at all.
     ///
-    /// `getUserType() !== 'ant'` is a build audience here (compile-time), so
-    /// this asserts against the CURRENT build and both sides are covered by
-    /// `just test-all-audiences`.
-    #[test]
-    fn sidechain_write_set_matches_official_is_loggable_message() {
+    /// `getUserType() !== 'ant'` is the build audience here; `audience_tests!`
+    /// runs this once per audience.
+    fn sidechain_write_set_matches_official_is_loggable_message(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5005,6 +5009,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    audience_tests!(
+        #[test]
+        fn agent_transcript_records_only_the_official_recordable_message_types
+    );
+
     /// CC gates the query loop's yield/record on `isRecordableMessage`
     /// (`runAgent.ts:231-246`, applied at `:793`): assistant, user, progress,
     /// and system `compact_boundary` — nothing else. Attachments are handled
@@ -5021,11 +5030,13 @@ mod tests {
     /// different conversation than CC does from the same run.
     ///
     /// The assertions are audience-INDEPENDENT by design: the gate, not the
-    /// privacy filter, is what keeps these off disk, so `just test` and
-    /// `just test-ant` must produce the identical file. Before the gate the
-    /// two audiences disagreed.
-    #[test]
-    fn agent_transcript_records_only_the_official_recordable_message_types() {
+    /// privacy filter, is what keeps these off disk, so both audiences
+    /// (`audience_tests!`) must produce the identical file. Before the gate
+    /// the two audiences disagreed.
+    fn agent_transcript_records_only_the_official_recordable_message_types(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::session_storage::{
             SidechainTranscriptRecorder, clear_agent_transcript_subdir, get_agent_transcript_path,
             is_session_write_enabled, reset_session_file_pointer, set_test_projects_dir_override,

@@ -2284,9 +2284,13 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::config::GlobalConfig;
     use crate::utils::settings::types::SettingsJson;
-    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TestEnvLock};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TestEnvLock,
+        audience_tests,
+    };
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme::{self, ThemeName};
     use futures::StreamExt;
@@ -3529,8 +3533,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_picker_and_row_events_write_settings_where_cc_does() {
+    audience_tests!(#[test] fn config_picker_and_row_events_write_settings_where_cc_does);
+
+    fn config_picker_and_row_events_write_settings_where_cc_does(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         // Neutralize machine-level auto-update kill-switches so the
@@ -4064,8 +4070,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn config_model_picker_renders_official_modelpicker_shape() {
+    audience_tests!(#[test] fn config_model_picker_renders_official_modelpicker_shape);
+
+    fn config_model_picker_renders_official_modelpicker_shape(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::build_profile::{InternalCapability, has_internal_capability};
         let _isolated = IsolatedModelOptions::locked();
         let text = drive_model_submenu_text(Vec::new());
@@ -4123,8 +4131,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_model_selection_sets_the_main_loop_model_the_row_shows() {
+    audience_tests!(#[test] fn config_model_selection_sets_the_main_loop_model_the_row_shows);
+
+    fn config_model_selection_sets_the_main_loop_model_the_row_shows(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC `Config.tsx:309-334`: selecting sets AppState `mainLoopModel`
         // (which `onChangeAppState` persists); the row reads it back (`:949`).
         let _isolated = IsolatedModelOptions::locked();
@@ -6013,11 +6023,13 @@ mod tests {
             .is_some_and(test)
     }
 
+    audience_tests!(#[test] fn config_auto_mode_opt_in_shows_the_plan_row_and_the_auto_option);
+
     /// CC `:215-217`, `:594-611`, `:652`: the auto-mode opt-in in the user
     /// settings shows "Use auto mode during plan" and puts `auto` among the
     /// default permission modes, written as is; without it, neither.
-    #[test]
-    fn config_auto_mode_opt_in_shows_the_plan_row_and_the_auto_option() {
+    fn config_auto_mode_opt_in_shows_the_plan_row_and_the_auto_option(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = env_lock().lock().unwrap();
         let cycle_permission_mode = || {
             let mut events = text_events("default permission");

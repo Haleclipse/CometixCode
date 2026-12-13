@@ -284,7 +284,10 @@ pub fn get_prompt_for_command() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
+    };
     use sha2::{Digest, Sha256};
 
     struct EnvGuard {
@@ -323,8 +326,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn init_description_and_prompt_gate_match_official_runtime_cohort() {
+    audience_tests!(#[test] fn init_description_and_prompt_gate_match_official_runtime_cohort);
+
+    fn init_description_and_prompt_gate_match_official_runtime_cohort(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::clear();
         let registry = crate::commands::declared_commands_for_tests();
@@ -357,8 +362,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn init_prompt_callback_matches_official_prompt_command_transport() {
+    audience_tests!(#[test] fn init_prompt_callback_matches_official_prompt_command_transport);
+
+    fn init_prompt_callback_matches_official_prompt_command_transport(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::clear();
         let registry = crate::commands::declared_commands_for_tests();

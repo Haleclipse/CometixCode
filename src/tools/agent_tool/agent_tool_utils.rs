@@ -544,8 +544,11 @@ mod tests {
     use super::*;
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
     use crate::types::message::StopReason;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     fn tool(name: &str) -> Tool {
         Tool {
@@ -683,11 +686,18 @@ mod tests {
         (outside, inside)
     }
 
+    audience_tests!(
+        #[tokio::test]
+        async fn filter_allows_in_process_teammate_task_tools_when_async
+    );
+
     /// CC `constants/tools.ts:77-88` with `AGENT_TRIGGERS` on, as in the
     /// production build (SrcRef `scripts/build.ts:81`): an in-process teammate
     /// keeps the task, messaging and cron tools the async whitelist rejects.
-    #[tokio::test]
-    async fn filter_allows_in_process_teammate_task_tools_when_async() {
+    /// `ALL_AGENT_DISALLOWED_TOOLS` memoizes the audience on first read, so
+    /// the guard comes first.
+    async fn filter_allows_in_process_teammate_task_tools_when_async(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env = TEST_ENV_LOCK.lock().unwrap();
         let (outside, inside) = async_filter_outside_and_inside_a_teammate().await;
         // Outside the teammate scope the async whitelist rejects them all.

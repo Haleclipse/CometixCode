@@ -184,7 +184,8 @@ pub fn reset_growth_book() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK};
     use std::collections::HashMap;
 
     fn reset_test_state() {
@@ -273,9 +274,9 @@ mod tests {
         reset_test_state();
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn statsig_migration_overrides_and_env_reset_lifecycle_match_official() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

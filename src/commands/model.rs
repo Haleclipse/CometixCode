@@ -392,7 +392,8 @@ pub fn ModelPickerWrapper<'a>(
 mod tests {
     use super::*;
     use crate::components::model_picker::{cycle_effort, model_picker_options};
-    use crate::utils::test_env::IsolatedModelOptions;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, IsolatedModelOptions, audience_tests};
     use crate::utils::theme;
     use futures::StreamExt;
 
@@ -609,13 +610,15 @@ mod tests {
         );
     }
 
+    audience_tests!(#[test] fn render_model_label_matches_official_default_suffix);
+
     /// CC `model.tsx:332-337` `renderModelLabel`: the default setting with
     /// ` (default)` when no model is set. The external default is Sonnet (the
     /// subscriber branches of `getDefaultMainLoopModelSetting` are not
     /// ported); the internal default `claude-opus-4-6[1m]` renders through
     /// `getPublicModelDisplayName` (`model.ts:353-354`).
-    #[test]
-    fn render_model_label_matches_official_default_suffix() {
+    fn render_model_label_matches_official_default_suffix(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::build_profile::{InternalCapability, has_internal_capability};
         let _isolated = IsolatedModelOptions::locked();
         let default = if has_internal_capability(InternalCapability::Models) {

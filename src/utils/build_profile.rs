@@ -1,13 +1,21 @@
 //! Compile-time distribution profile and internal-capability projection.
 //!
-//! Maps to CC runtime checks of `process.env.USER_TYPE`, transformed for Rust
-//! into a Cargo build feature. External is the safe/default distribution;
-//! `--features anthropic_internal` produces the Anthropic-internal build.
+//! Maps to CC checks of `process.env.USER_TYPE`, which CC's build folds to a
+//! constant (`scripts/build.ts:149-153` defines it as `'external'`), transformed
+//! for Rust into a Cargo build feature. External is the safe/default
+//! distribution; `--features anthropic_internal` produces the
+//! Anthropic-internal build.
 //!
 //! L1 contract: production code must not infer distribution identity from the
 //! process environment. Consumers ask for a semantic capability so future
 //! internal capabilities can be separated without another repository-wide
-//! audience-check migration.
+//! audience-check migration, and every check goes through [`build_audience`]
+//! (directly or via [`has_internal_capability`]) rather than `cfg!` or
+//! `#[cfg]` on the feature. That keeps both audiences' branches compiled in
+//! every build, and lets a test stand in for the other audience with
+//! `test_env::AudienceOverrideGuard`, the way `FeatureOverrideGuard` covers
+//! build features, so one test build covers both. Production builds still
+//! read only the compile-time constant.
 
 /// Compile-time distribution audience.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,8 +59,16 @@ pub enum InternalCapability {
     Ui,
 }
 
-/// The immutable audience for this binary.
-pub const fn build_audience() -> BuildAudience {
+/// The audience this binary was built for. Constant in production; in tests
+/// the latest live `test_env::AudienceOverrideGuard` takes precedence.
+#[inline]
+pub fn build_audience() -> BuildAudience {
+    #[cfg(test)]
+    if let Some(audience) = crate::utils::test_env::audience_override() {
+        return audience;
+    }
+    #[cfg(test)]
+    crate::utils::test_env::note_unguarded_audience_read();
     if cfg!(feature = "anthropic_internal") {
         BuildAudience::AnthropicInternal
     } else {
@@ -69,7 +85,8 @@ pub const fn audience_has_internal_capability(
 }
 
 /// Returns whether this binary includes the requested internal capability.
-pub const fn has_internal_capability(capability: InternalCapability) -> bool {
+#[inline]
+pub fn has_internal_capability(capability: InternalCapability) -> bool {
     audience_has_internal_capability(build_audience(), capability)
 }
 
@@ -87,6 +104,24 @@ mod tests {
                 BuildAudience::External
             }
         );
+    }
+
+    #[test]
+    fn an_audience_override_lasts_while_its_guard_is_held() {
+        use crate::utils::test_env::AudienceOverrideGuard;
+        let compiled = build_audience();
+        {
+            let _internal = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+            assert_eq!(build_audience(), BuildAudience::AnthropicInternal);
+            assert!(has_internal_capability(InternalCapability::Tools));
+            {
+                let _external = AudienceOverrideGuard::set(BuildAudience::External);
+                assert_eq!(build_audience(), BuildAudience::External);
+                assert!(!has_internal_capability(InternalCapability::Tools));
+            }
+            assert_eq!(build_audience(), BuildAudience::AnthropicInternal);
+        }
+        assert_eq!(build_audience(), compiled);
     }
 
     #[test]

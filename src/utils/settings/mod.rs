@@ -701,8 +701,11 @@ fn collect_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvLock};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, TestEnvLock, audience_tests,
+    };
     use std::fs;
 
     /// CC `settings.ts:255-282`: the user settings file is
@@ -774,8 +777,10 @@ mod tests {
         assert_eq!(root, expected);
     }
 
-    #[test]
-    fn auto_mode_config_matches_official_trusted_source_order_and_alias() {
+    audience_tests!(#[test] fn auto_mode_config_matches_official_trusted_source_order_and_alias);
+
+    fn auto_mode_config_matches_official_trusted_source_order_and_alias(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = env_lock().lock().unwrap();
         settings_cache::reset_settings_cache();
         struct ResetCache;

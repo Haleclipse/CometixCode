@@ -76,9 +76,13 @@ pub fn resolve_ant_model(model: Option<&str>) -> Option<AntModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
-    #[test]
-    fn external_model_override_gate_matches_official() {
+    audience_tests!(#[test] fn external_model_override_gate_matches_official);
+
+    fn external_model_override_gate_matches_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         if !has_internal_capability(InternalCapability::Models) {
             assert_eq!(get_ant_model_override_config(), None);
             assert!(get_ant_models().is_empty());

@@ -2928,8 +2928,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn direct_agent_suggestions_take_teammates_then_the_name_registry() {
+    crate::utils::test_env::audience_tests!(
+        #[test]
+        fn direct_agent_suggestions_take_teammates_then_the_name_registry
+    );
+
+    fn direct_agent_suggestions_take_teammates_then_the_name_registry(
+        audience: crate::utils::build_profile::BuildAudience,
+    ) {
+        let _audience = crate::utils::test_env::AudienceOverrideGuard::set(audience);
         // CC useTypeahead.tsx:762-784 — the teammates behind the swarm gate,
         // then every registered name not already listed, in registration
         // order, with its task's status; the registry is not gated, and only

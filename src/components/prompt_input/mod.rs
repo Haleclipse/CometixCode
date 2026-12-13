@@ -4110,10 +4110,12 @@ pub fn PromptInput<'a>(
 mod tests {
     use super::*;
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::cursor::Cursor;
     use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions, TEST_ENV_LOCK,
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions,
+        TEST_ENV_LOCK, audience_tests,
     };
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
@@ -4950,12 +4952,19 @@ mod tests {
         });
     }
 
+    audience_tests!(
+        #[test]
+        fn prompt_input_model_picker_selection_matches_official_handle_model_select
+    );
+
     /// CC `PromptInput.tsx:2610-2649` `handleModelSelect` over the picker's
     /// `(model, effort)`: PromptInput writes the model and clears the session
     /// override, turns fast mode off for a model without it, and notifies
     /// `Model set to ${modelDisplayString(model)}` for 3000 ms.
-    #[test]
-    fn prompt_input_model_picker_selection_matches_official_handle_model_select() {
+    fn prompt_input_model_picker_selection_matches_official_handle_model_select(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::utils::build_profile::{InternalCapability, has_internal_capability};
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _isolated = IsolatedModelOptions::locked();
@@ -6571,14 +6580,21 @@ mod tests {
         crate::state::store::AppStore::new(initial, None)
     }
 
+    audience_tests!(
+        #[tokio::test(flavor = "current_thread")]
+        async fn coordinator_panel_lists_agents_and_footer_keys_steer_them_like_official
+    );
+
     /// CC `PromptInputFooter.tsx:227` with `CoordinatorAgentStatus.tsx` and
     /// the footer keys at `PromptInput.tsx:2257-2338`: on ant builds the
     /// panel lists `main` and the background agents under the footer, the
     /// tasks pill starts on `main` when no other background task shows a
     /// pill, down moves into the rows, Enter views the selected agent and,
     /// back on `main`, the leader. External builds have no panel.
-    #[tokio::test(flavor = "current_thread")]
-    async fn coordinator_panel_lists_agents_and_footer_keys_steer_them_like_official() {
+    async fn coordinator_panel_lists_agents_and_footer_keys_steer_them_like_official(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         use crate::constants::figures::{BLACK_CIRCLE, PAUSE_ICON, PLAY_ICON};
         let is_internal = crate::utils::build_profile::build_audience().is_internal();
         let figures = crate::constants::figures::get();
@@ -6701,12 +6717,11 @@ mod tests {
     /// CC `PromptInput.tsx:2369-2391` `footer:close`, bound by the user: on
     /// the row being viewed it types `x` through `onChange`, which deselects
     /// the footer; on a finished row it dismisses it and steps the index
-    /// back; on a running row it stops the agent.
+    /// back; on a running row it stops the agent. The coordinator panel is
+    /// internal-audience only, so the test holds that audience.
     #[tokio::test(flavor = "current_thread")]
     async fn footer_close_types_dismisses_or_stops_like_official() {
-        if !crate::utils::build_profile::build_audience().is_internal() {
-            return;
-        }
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let store = coordinator_store(
             vec![
                 crate::tasks::types::TaskState::LocalAgent(panel_agent(
@@ -6830,12 +6845,11 @@ mod tests {
     /// 124-132`: with another background task showing a pill, the index
     /// starts on the pill (-1) and the pill is highlighted; with only
     /// finished panel agents the tasks footer item stays, held by the panel's
-    /// rows.
+    /// rows. The coordinator panel is internal-audience only, so the test
+    /// holds that audience.
     #[tokio::test(flavor = "current_thread")]
     async fn the_pill_and_the_panel_share_the_tasks_selection_like_official() {
-        if !crate::utils::build_profile::build_audience().is_internal() {
-            return;
-        }
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let shell = crate::tasks::local_shell_task::guards::LocalShellTaskState {
             id: "bshell".into(),
             task_type: "local_bash".into(),

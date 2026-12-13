@@ -1503,7 +1503,10 @@ impl crate::tool::ToolCall for BashTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
 
     /// CC `BashTool.tsx:730-737`: the activity a teammate's tree line and a
     /// background agent's progress show. The trait default was None, so a
@@ -1694,9 +1697,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn internal_permission_path_uses_ast_and_preserves_deny_precedence() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
 
         let tool = BashTool;
@@ -1741,9 +1744,9 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn sandbox_permission_precedence_resists_control_flow_dynamic_names_and_override_bypass() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
         use crate::utils::permissions::permission_result::{
             PermissionDecisionReason, PermissionResult,

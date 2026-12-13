@@ -386,7 +386,8 @@ pub fn clear_betas_caches() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests};
 
     #[test]
     fn auto_mode_model_gate_matches_official_provider_audience_and_allowlist_order() {
@@ -472,9 +473,19 @@ mod tests {
         assert_eq!(config.allow_models, ["internal-a", "internal-b"]);
     }
 
-    #[test]
-    fn public_auto_mode_gate_ignores_cached_config_and_matches_provider_rules() {
+    audience_tests!(
+        #[test]
+        fn public_auto_mode_gate_ignores_cached_config_and_matches_provider_rules
+    );
+
+    fn public_auto_mode_gate_ignores_cached_config_and_matches_provider_rules(
+        audience: BuildAudience,
+    ) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Permissions,
+        );
         let provider_vars = [
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
@@ -491,13 +502,13 @@ mod tests {
         assert!(model_supports_auto_mode("claude-sonnet-4-6"));
         // The cached allowModels entry is inert: eligibility now comes from the
         // ported family rules alone.
-        if cfg!(feature = "anthropic_internal") {
+        if internal {
             assert!(model_supports_auto_mode("internal-cached-model"));
         } else {
             assert!(!model_supports_auto_mode("internal-cached-model"));
         }
         crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        if cfg!(feature = "anthropic_internal") {
+        if internal {
             assert!(model_supports_auto_mode("internal-cached-model"));
         } else {
             assert!(!model_supports_auto_mode("internal-cached-model"));
@@ -762,9 +773,9 @@ mod tests {
         clear_betas_caches();
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn foundry_config_override_no_longer_reaches_strict_tools_gate() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

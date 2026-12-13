@@ -601,7 +601,10 @@ pub fn normalize_tool_input_for_api(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     /// Maps to: CC `api.ts:581-621`: the Bash input as it comes back from
     /// the API is parsed (a string timeout becomes a number), loses one
@@ -888,11 +891,13 @@ mod tests {
         crate::utils::tool_schema_cache::clear_tool_schema_cache();
     }
 
+    audience_tests!(#[test] fn tool_to_api_schema_strips_swarm_fields_when_agent_swarms_are_off);
+
     /// CC `agentSwarmsEnabled.ts:24-28` turns swarms on unconditionally in
     /// the ant build, so "swarms off" only exists in the external build; the
     /// internal build keeps the fields without the env opt-in.
-    #[test]
-    fn tool_to_api_schema_strips_swarm_fields_when_agent_swarms_are_off() {
+    fn tool_to_api_schema_strips_swarm_fields_when_agent_swarms_are_off(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _teams = EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
         crate::utils::tool_schema_cache::clear_tool_schema_cache();

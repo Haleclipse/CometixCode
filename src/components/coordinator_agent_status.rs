@@ -356,6 +356,8 @@ fn agent_line_height(task: &LocalAgentTaskState, name: Option<&str>) -> usize {
 mod tests {
     use super::*;
     use crate::tasks::local_agent_task::local_agent_task_state_for_test;
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     fn tasks_of(tasks: Vec<LocalAgentTaskState>) -> Arc<BTreeMap<String, Arc<TaskState>>> {
         Arc::new(
@@ -373,8 +375,10 @@ mod tests {
         task
     }
 
-    #[test]
-    fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start() {
+    audience_tests!(#[test] fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start);
+
+    fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // CC CoordinatorAgentStatus.tsx:40-49 with LocalAgentTask.tsx:216-218.
         let mut dismissed = task("ahidden", 30, "completed");
         dismissed.evict_after = Some(0);
@@ -410,8 +414,10 @@ mod tests {
         assert_eq!(coordinator_task_count(&tasks_of(Vec::new())), 0);
     }
 
-    #[test]
-    fn panel_height_counts_line_breaks_in_names_and_descriptions() {
+    audience_tests!(#[test] fn panel_height_counts_line_breaks_in_names_and_descriptions);
+
+    fn panel_height_counts_line_breaks_in_names_and_descriptions(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         // A model-written description or name with a line break draws more
         // than one line; the budget follows what is drawn.
         let mut multi = task("amulti", 10, "running");
@@ -601,13 +607,12 @@ mod tests {
     }
 
     /// CC `:63-87`: the panel's 1s tick evicts a finished, notified task past
-    /// its `evictAfter` deadline, and the panel stops listing it.
+    /// its `evictAfter` deadline, and the panel stops listing it. The panel is
+    /// internal-audience only, so the test holds that audience.
     #[tokio::test(flavor = "current_thread")]
     async fn the_tick_evicts_tasks_past_their_deadline() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         use futures::StreamExt;
-        if !crate::utils::build_profile::build_audience().is_internal() {
-            return;
-        }
         let mut expired = task("aexpired", 10, "completed");
         expired.end_time_ms = Some(20);
         expired.notified = true;

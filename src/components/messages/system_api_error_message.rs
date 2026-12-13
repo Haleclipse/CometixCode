@@ -106,7 +106,10 @@ pub fn SystemApiErrorMessage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
+    };
 
     fn render(error: &str, retry_attempt: u32, verbose: bool) -> String {
         element! {
@@ -124,9 +127,11 @@ mod tests {
         .to_string()
     }
 
+    audience_tests!(#[test] fn early_retries_are_hidden_on_external_builds_like_official);
+
     /// CC `:23`, `:32-34`: external builds hide the first three retries.
-    #[test]
-    fn early_retries_are_hidden_on_external_builds_like_official() {
+    fn early_retries_are_hidden_on_external_builds_like_official(audience: BuildAudience) {
+        let _audience = AudienceOverrideGuard::set(audience);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _timeout = EnvVarGuard::unset("API_TIMEOUT_MS");
         let early = render("Overloaded", 3, false);

@@ -1396,8 +1396,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK,
+    };
 
     // -- BASE_DELAY_MS --
 
@@ -2090,9 +2093,9 @@ mod tests {
         assert!(should_retry(&revoked));
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn internal_mock_429_short_circuits_network_and_normal_retry() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::services::mock_rate_limits::reset_for_test();
         crate::services::claude_ai_limits::reset_for_test();

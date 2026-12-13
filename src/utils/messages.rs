@@ -6963,7 +6963,8 @@ mod attachment_tests {
 #[cfg(test)]
 mod plan_instruction_tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::build_profile::BuildAudience;
+    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
     use sha2::{Digest, Sha256};
 
     fn reminder_text(messages: &[UserMessage]) -> &str {
@@ -7023,9 +7024,9 @@ mod plan_instruction_tests {
         );
     }
 
-    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn plan_five_phase_templates_match_source_agent_count_and_newline_branches() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::External);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _interview = EnvVarGuard::set("CLAUDE_CODE_PLAN_MODE_INTERVIEW_PHASE", "false");
         let _explore = EnvVarGuard::set("CLAUDE_CODE_PLAN_V2_EXPLORE_AGENT_COUNT", "4");

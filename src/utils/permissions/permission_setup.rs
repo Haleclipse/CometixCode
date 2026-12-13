@@ -1872,8 +1872,9 @@ mod directory_tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+    use crate::utils::build_profile::BuildAudience;
     use crate::utils::settings::{settings_cache, validation::SettingsWithErrors};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
 
     fn settings(value: serde_json::Value) {
         settings_cache::set_session_settings_cache(SettingsWithErrors {
@@ -2011,9 +2012,9 @@ mod gate_tests {
         crate::utils::config::set_test_global_config(None);
     }
 
-    #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn auto_gate_matches_official_opt_in_carousel_and_runtime_fast_breaker() {
+        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
         // permissionSetup.ts:1091-1141: opt-in allows explicit entry, but not carousel without consent.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _overrides = EnvVarGuard::set(
