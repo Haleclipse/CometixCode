@@ -276,14 +276,12 @@ impl crate::tool::ToolCall for GlobTool {
             Err(message) => return crate::tool::ValidationResult::Fatal { message },
         };
         let absolute_text = absolute_path.display().to_string();
-        // DEVIATION(SAFETY): also inspect the raw input so POSIX cannot turn a
-        // Windows UNC spelling into a cwd-relative path before the intended CC
-        // no-I/O credential-leak guard runs.
-        if path.starts_with("\\\\")
-            || path.starts_with("//")
-            || absolute_text.starts_with("\\\\")
-            || absolute_text.starts_with("//")
-        {
+        // CC `GlobTool.ts:100-103`: no filesystem access for a UNC path, which
+        // would leak NTLM credentials on Windows. CC tests the `expandPath`
+        // result, so on POSIX `//server/share` has already become
+        // `/server/share` and `\\server\share` a cwd-relative path; both reach
+        // the stat below, as they do in CC.
+        if absolute_text.starts_with("\\\\") || absolute_text.starts_with("//") {
             return crate::tool::ValidationResult::Ok;
         }
         match futures::executor::block_on(
@@ -595,7 +593,10 @@ mod tests {
         let suggested_name = format!("suggested-dir-{}", uuid::Uuid::new_v4().simple());
         std::fs::create_dir_all(cwd.join(&suggested_name)).unwrap();
         std::fs::write(cwd.join("file.txt"), "x").unwrap();
-        let cwd = cwd.canonicalize().unwrap();
+        // Node's realpath, as CC's `getCwd()` holds it: `canonicalize` would
+        // give `\\?\C:\…` on Windows, which every UNC guard below takes for a
+        // device path.
+        let cwd = crate::utils::fs_operations::native::realpath(&cwd).unwrap();
         let context = crate::tool::ToolUseContext::default();
 
         // Validated inside an agent whose cwd override is `cwd`.
@@ -639,10 +640,25 @@ mod tests {
                 error_code: 1,
             }
         );
-        assert_eq!(
-            validate(serde_json::json!({"pattern": "*", "path": "//server/share"})),
-            crate::tool::ValidationResult::Ok
-        );
+        // CC `GlobTool.ts:98-103` tests the `expandPath` result. Windows keeps
+        // the UNC prefix and the guard skips the stat; on POSIX `//server/share`
+        // normalizes to `/server/share` and `\\server\share` is cwd-relative,
+        // so both are stat'ed and reported missing.
+        for unc in ["//server/share", "\\\\server\\share"] {
+            let result = validate(serde_json::json!({"pattern": "*", "path": unc}));
+            if cfg!(windows) {
+                assert_eq!(result, crate::tool::ValidationResult::Ok, "{unc}");
+            } else {
+                assert!(
+                    matches!(
+                        &result,
+                        crate::tool::ValidationResult::Error { message, error_code: 1 }
+                            if message.starts_with(&format!("Directory does not exist: {unc}. "))
+                    ),
+                    "{unc}: {result:?}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(cwd);
     }
 

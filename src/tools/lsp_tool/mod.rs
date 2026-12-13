@@ -362,11 +362,11 @@ impl crate::tool::ToolCall for LspTool {
                 return crate::tool::ValidationResult::error(format!("Invalid input: {error}"), 3);
             }
         };
-        if is_unc_path_for_lsp(&parsed.file_path) {
-            return crate::tool::ValidationResult::ok();
-        }
         // CC `LSPTool.ts:168` `expandPath(input.filePath)`, against `getCwd()`.
         let absolute_path = expand_lsp_file_path(&parsed.file_path, &crate::utils::cwd::get_cwd());
+        // CC `:170-173` tests the expanded path only: on POSIX `//server/…`
+        // has already become `/server/…` and `\\server\…` a cwd-relative
+        // path, so both reach the stat below, as they do in CC.
         if is_unc_path_for_lsp(&absolute_path) {
             return crate::tool::ValidationResult::ok();
         }
@@ -515,7 +515,8 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("main.rs");
         std::fs::write(&file_path, "fn main() {}\n").unwrap();
-        // Absolute paths throughout, so the working directory plays no part.
+        // Absolute paths, so the working directory plays no part — except the
+        // UNC cases at the end, where POSIX reads `\\server\…` as relative.
         let context = crate::tool::ToolUseContext::default();
         let tool = super::LspTool;
         let valid = serde_json::json!({
@@ -565,16 +566,24 @@ mod tests {
                 if message.contains("Invalid input")
         ));
 
-        let unc = serde_json::json!({
-            "operation": "hover",
-            "filePath": "//server/share/file.rs",
-            "line": 1,
-            "character": 1,
-        });
-        assert_eq!(
-            tool.validate_input(&unc, &context),
-            crate::tool::ValidationResult::Ok
-        );
+        // CC `LSPTool.ts:168-173` tests the `expandPath` result. Windows keeps
+        // the UNC prefix and the guard skips the stat; on POSIX `//server/…`
+        // normalizes to `/server/…` and `\\server\…` is cwd-relative, so both
+        // are stat'ed and reported missing.
+        for unc in ["//server/share/file.rs", "\\\\server\\share\\file.rs"] {
+            let input = serde_json::json!({
+                "operation": "hover",
+                "filePath": unc,
+                "line": 1,
+                "character": 1,
+            });
+            let expected = if cfg!(windows) {
+                crate::tool::ValidationResult::Ok
+            } else {
+                crate::tool::ValidationResult::error(format!("File does not exist: {unc}"), 1)
+            };
+            assert_eq!(tool.validate_input(&input, &context), expected, "{unc}");
+        }
         let _ = std::fs::remove_dir_all(
             valid["filePath"]
                 .as_str()

@@ -1,0 +1,455 @@
+{
+  "source": "SrcRef scripts/build.ts FEATURE_FLAGS, isDev false",
+  "features": [
+    {
+      "name": "BRIDGE_MODE",
+      "production": true,
+      "line": 42
+    },
+    {
+      "name": "BG_SESSIONS",
+      "production": false,
+      "line": 43
+    },
+    {
+      "name": "TEMPLATES",
+      "production": false,
+      "line": 44
+    },
+    {
+      "name": "BUILTIN_EXPLORE_PLAN_AGENTS",
+      "production": true,
+      "line": 45
+    },
+    {
+      "name": "FORK_SUBAGENT",
+      "production": false,
+      "line": 46
+    },
+    {
+      "name": "SLOW_OPERATION_LOGGING",
+      "production": false,
+      "line": 47
+    },
+    {
+      "name": "COMPACTION_REMINDERS",
+      "production": false,
+      "line": 48
+    },
+    {
+      "name": "EXTRACT_MEMORIES",
+      "production": true,
+      "line": 49
+    },
+    {
+      "name": "HISTORY_PICKER",
+      "production": false,
+      "line": 50
+    },
+    {
+      "name": "HISTORY_SNIP",
+      "production": false,
+      "line": 51
+    },
+    {
+      "name": "CONTEXT_COLLAPSE",
+      "production": false,
+      "line": 52
+    },
+    {
+      "name": "AUTO_THEME",
+      "production": false,
+      "line": 53
+    },
+    {
+      "name": "REACTIVE_COMPACT",
+      "production": false,
+      "line": 54
+    },
+    {
+      "name": "CACHED_MICROCOMPACT",
+      "production": false,
+      "line": 55
+    },
+    {
+      "name": "TOKEN_BUDGET",
+      "production": false,
+      "line": 56
+    },
+    {
+      "name": "STREAMLINED_OUTPUT",
+      "production": false,
+      "line": 57
+    },
+    {
+      "name": "FILE_PERSISTENCE",
+      "production": false,
+      "line": 58
+    },
+    {
+      "name": "CONNECTOR_TEXT",
+      "production": false,
+      "line": 59
+    },
+    {
+      "name": "MCP_RICH_OUTPUT",
+      "production": false,
+      "line": 60
+    },
+    {
+      "name": "MCP_SKILLS",
+      "production": false,
+      "line": 61
+    },
+    {
+      "name": "HOOK_PROMPTS",
+      "production": false,
+      "line": 62
+    },
+    {
+      "name": "PROACTIVE",
+      "production": false,
+      "line": 63
+    },
+    {
+      "name": "BUILDING_CLAUDE_APPS",
+      "production": true,
+      "line": 64
+    },
+    {
+      "name": "UNATTENDED_RETRY",
+      "production": false,
+      "line": 65
+    },
+    {
+      "name": "COMMIT_ATTRIBUTION",
+      "production": false,
+      "line": 66
+    },
+    {
+      "name": "PROMPT_CACHE_BREAK_DETECTION",
+      "production": false,
+      "line": 67
+    },
+    {
+      "name": "DOWNLOAD_USER_SETTINGS",
+      "production": false,
+      "line": 68
+    },
+    {
+      "name": "UPLOAD_USER_SETTINGS",
+      "production": false,
+      "line": 69
+    },
+    {
+      "name": "SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED",
+      "production": false,
+      "line": 70
+    },
+    {
+      "name": "QUICK_SEARCH",
+      "production": false,
+      "line": 71
+    },
+    {
+      "name": "MESSAGE_ACTIONS",
+      "production": false,
+      "line": 72
+    },
+    {
+      "name": "SKILL_IMPROVEMENT",
+      "production": false,
+      "line": 73
+    },
+    {
+      "name": "EXPERIMENTAL_SKILL_SEARCH",
+      "production": false,
+      "line": 74
+    },
+    {
+      "name": "RUN_SKILL_GENERATOR",
+      "production": false,
+      "line": 75
+    },
+    {
+      "name": "BASH_CLASSIFIER",
+      "production": false,
+      "line": 76
+    },
+    {
+      "name": "TRANSCRIPT_CLASSIFIER",
+      "production": true,
+      "line": 77
+    },
+    {
+      "name": "WORKFLOW_SCRIPTS",
+      "production": false,
+      "line": 78
+    },
+    {
+      "name": "AGENT_MEMORY_SNAPSHOT",
+      "production": false,
+      "line": 79
+    },
+    {
+      "name": "AWAY_SUMMARY",
+      "production": false,
+      "line": 80
+    },
+    {
+      "name": "AGENT_TRIGGERS",
+      "production": true,
+      "line": 81
+    },
+    {
+      "name": "AGENT_TRIGGERS_REMOTE",
+      "production": true,
+      "line": 82
+    },
+    {
+      "name": "POWERSHELL_AUTO_MODE",
+      "production": false,
+      "line": 83
+    },
+    {
+      "name": "TEAMMEM",
+      "production": true,
+      "line": 84
+    },
+    {
+      "name": "REVIEW_ARTIFACT",
+      "production": false,
+      "line": 85
+    },
+    {
+      "name": "ULTRAPLAN",
+      "production": false,
+      "line": 86
+    },
+    {
+      "name": "ULTRATHINK",
+      "production": true,
+      "line": 87
+    },
+    {
+      "name": "TORCH",
+      "production": false,
+      "line": 88
+    },
+    {
+      "name": "VERIFICATION_AGENT",
+      "production": false,
+      "line": 89
+    },
+    {
+      "name": "NEW_INIT",
+      "production": true,
+      "line": 90
+    },
+    {
+      "name": "HARD_FAIL",
+      "production": false,
+      "line": 91
+    },
+    {
+      "name": "IS_LIBC_GLIBC",
+      "production": null,
+      "line": 94
+    },
+    {
+      "name": "IS_LIBC_MUSL",
+      "production": false,
+      "line": 95
+    },
+    {
+      "name": "ABLATION_BASELINE",
+      "production": false,
+      "line": 98
+    },
+    {
+      "name": "DUMP_SYSTEM_PROMPT",
+      "production": false,
+      "line": 99
+    },
+    {
+      "name": "DAEMON",
+      "production": false,
+      "line": 100
+    },
+    {
+      "name": "SELF_HOSTED_RUNNER",
+      "production": false,
+      "line": 101
+    },
+    {
+      "name": "BYOC_ENVIRONMENT_RUNNER",
+      "production": false,
+      "line": 102
+    },
+    {
+      "name": "CHICAGO_MCP",
+      "production": true,
+      "line": 103
+    },
+    {
+      "name": "WEB_BROWSER_TOOL",
+      "production": false,
+      "line": 104
+    },
+    {
+      "name": "VOICE_MODE",
+      "production": true,
+      "line": 105
+    },
+    {
+      "name": "BUDDY",
+      "production": false,
+      "line": 106
+    },
+    {
+      "name": "KAIROS",
+      "production": false,
+      "line": 107
+    },
+    {
+      "name": "KAIROS_BRIEF",
+      "production": true,
+      "line": 108
+    },
+    {
+      "name": "KAIROS_CHANNELS",
+      "production": true,
+      "line": 109
+    },
+    {
+      "name": "KAIROS_DREAM",
+      "production": false,
+      "line": 110
+    },
+    {
+      "name": "KAIROS_GITHUB_WEBHOOKS",
+      "production": false,
+      "line": 111
+    },
+    {
+      "name": "KAIROS_PUSH_NOTIFICATION",
+      "production": false,
+      "line": 112
+    },
+    {
+      "name": "LODESTONE",
+      "production": true,
+      "line": 113
+    },
+    {
+      "name": "MONITOR_TOOL",
+      "production": false,
+      "line": 114
+    },
+    {
+      "name": "COORDINATOR_MODE",
+      "production": false,
+      "line": 115
+    },
+    {
+      "name": "SSH_REMOTE",
+      "production": false,
+      "line": 116
+    },
+    {
+      "name": "DIRECT_CONNECT",
+      "production": false,
+      "line": 117
+    },
+    {
+      "name": "NATIVE_CLIENT_ATTESTATION",
+      "production": true,
+      "line": 118
+    },
+    {
+      "name": "NATIVE_CLIPBOARD_IMAGE",
+      "production": true,
+      "line": 119
+    },
+    {
+      "name": "UDS_INBOX",
+      "production": false,
+      "line": 120
+    },
+    {
+      "name": "TERMINAL_PANEL",
+      "production": false,
+      "line": 121
+    },
+    {
+      "name": "SHOT_STATS",
+      "production": false,
+      "line": 122
+    },
+    {
+      "name": "CCR_AUTO_CONNECT",
+      "production": false,
+      "line": 123
+    },
+    {
+      "name": "CCR_MIRROR",
+      "production": false,
+      "line": 124
+    },
+    {
+      "name": "CCR_REMOTE_SETUP",
+      "production": true,
+      "line": 125
+    },
+    {
+      "name": "ENHANCED_TELEMETRY_BETA",
+      "production": true,
+      "line": 126
+    },
+    {
+      "name": "COWORKER_TYPE_TELEMETRY",
+      "production": false,
+      "line": 127
+    },
+    {
+      "name": "MEMORY_SHAPE_TELEMETRY",
+      "production": false,
+      "line": 128
+    },
+    {
+      "name": "PERFETTO_TRACING",
+      "production": false,
+      "line": 129
+    },
+    {
+      "name": "ANTI_DISTILLATION_CC",
+      "production": false,
+      "line": 130
+    },
+    {
+      "name": "ALLOW_TEST_VERSIONS",
+      "production": false,
+      "line": 131
+    },
+    {
+      "name": "BREAK_CACHE_COMMAND",
+      "production": false,
+      "line": 132
+    },
+    {
+      "name": "OVERFLOW_TEST_TOOL",
+      "production": false,
+      "line": 133
+    },
+    {
+      "name": "TREE_SITTER_BASH",
+      "production": false,
+      "line": 134
+    },
+    {
+      "name": "TREE_SITTER_BASH_SHADOW",
+      "production": true,
+      "line": 135
+    }
+  ]
+}

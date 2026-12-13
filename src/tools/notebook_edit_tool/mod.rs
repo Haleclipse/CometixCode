@@ -488,19 +488,29 @@ fn validate_notebook_input(
         .get("notebook_path")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // Check the raw input as well as the platform-resolved path. On POSIX,
-    // PathBuf would otherwise reinterpret a Windows UNC path as cwd-relative
-    // before this credential-leak guard can run.
-    if notebook_path.starts_with("\\\\") || notebook_path.starts_with("//") {
-        return crate::tool::ValidationResult::ok();
-    }
-    // CC `NotebookEditTool.ts:182` `resolve(getCwd(), notebook_path)`.
+    // CC `NotebookEditTool.ts:180-182` is `isAbsolute(notebook_path) ?
+    // notebook_path : resolve(getCwd(), notebook_path)`. `resolve_notebook_path`
+    // differs on absolute inputs: it decides absoluteness with std (on Windows
+    // `\foo` and `/foo` count as relative) and normalizes them too (registered
+    // as B1 in docs/research/test-pruning/README.md).
     let full_path = resolve_notebook_path(notebook_path, &crate::utils::cwd::get_cwd());
     let full_path_text = full_path.to_string_lossy().to_string();
 
-    // Maps to the official UNC guard: do not touch the filesystem because a
-    // metadata lookup can leak Windows credentials.
-    if full_path_text.starts_with("\\\\") || full_path_text.starts_with("//") {
+    // CC `:184-187`: no filesystem access for a UNC path, which would leak
+    // NTLM credentials on Windows. CC tests its `fullPath`, which keeps an
+    // absolute input as written: `//server/…` is caught on every platform,
+    // while on POSIX `\\server\…` is relative and resolves under the cwd.
+    // Because of B1 (on POSIX `//server` would normalize to `/server`), the
+    // guard builds CC's `fullPath` itself: the input on the absolute branch,
+    // with Node's `isAbsolute`.
+    let unc_probe = if crate::utils::fs_operations::native::is_absolute(std::path::Path::new(
+        notebook_path,
+    )) {
+        notebook_path
+    } else {
+        full_path_text.as_str()
+    };
+    if unc_probe.starts_with("\\\\") || unc_probe.starts_with("//") {
         return crate::tool::ValidationResult::ok();
     }
     if full_path
@@ -1360,16 +1370,34 @@ mod tests {
     fn notebook_edit_validation_messages_and_codes_match_official_branches() {
         use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
 
-        let unc = serde_json::json!({
-            "notebook_path": r"\\server\share\not-a-notebook.txt",
-            "cell_id": "cell-a",
-            "new_source": "new"
-        });
-        assert!(
-            NotebookEditTool
-                .validate_input(&unc, &crate::tool::ToolUseContext::default())
-                .is_ok()
-        );
+        // CC `NotebookEditTool.ts:180-187` tests `isAbsolute(p) ? p :
+        // resolve(getCwd(), p)`: an absolute `//server/…` is caught as written
+        // on every platform (the `.txt` check never runs), while on POSIX
+        // `\\server\…` is relative, resolves under the cwd and fails the
+        // extension check.
+        let validate_unc = |notebook_path: &str| {
+            NotebookEditTool.validate_input(
+                &serde_json::json!({
+                    "notebook_path": notebook_path,
+                    "cell_id": "cell-a",
+                    "new_source": "new"
+                }),
+                &crate::tool::ToolUseContext::default(),
+            )
+        };
+        assert!(validate_unc("//server/share/not-a-notebook.txt").is_ok());
+        let backslash = validate_unc(r"\\server\share\not-a-notebook.txt");
+        if cfg!(windows) {
+            assert!(backslash.is_ok());
+        } else {
+            assert!(
+                matches!(
+                    backslash,
+                    crate::tool::ValidationResult::Error { error_code: 2, .. }
+                ),
+                "{backslash:?}"
+            );
+        }
 
         let path = temp_notebook_path("validation-codes");
         std::fs::write(&path, "not json").unwrap();

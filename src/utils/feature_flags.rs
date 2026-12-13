@@ -1037,4 +1037,92 @@ mod tests {
         assert_eq!(switch.flag, FeatureFlag::IronGateClosed);
         assert!(feature_enabled(FeatureFlag::IronGateClosed));
     }
+
+    /// Every switch named after a build feature (an upper-case `build.ts`
+    /// key, not a `tengu_*` gate) carries the official production value.
+    /// The expected values are generated from SrcRef `scripts/build.ts`
+    /// `FEATURE_FLAGS` with `isDev` false by
+    /// `tests/fixtures/oracles/generators/build_features_oracle.mjs`; an entry
+    /// that differs must be a registered deviation listed here, and a name
+    /// `build.ts` does not have is a typo. Build features decided outside
+    /// this table are not covered: the `voice_mode` Cargo feature,
+    /// `NATIVE_CLIENT_ATTESTATION` (on in `build.ts:118`; Cometix sends no
+    /// `cch=` placeholder, `constants/system.rs`), `TREE_SITTER_BASH`
+    /// (`build.ts:134`), whose readers decide it by the build audience, and
+    /// module-local constants.
+    #[test]
+    fn build_feature_switches_match_the_official_production_build() {
+        const REGISTERED_DEVIATIONS: &[(&str, &str)] = &[(
+            "KAIROS_CHANNELS",
+            "on in the official build; off until the channels feature is ported",
+        )];
+        let oracle: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/oracles/build-features-2.1.88/production.json"
+        ))
+        .expect("build feature oracle is JSON");
+        let production = oracle["features"]
+            .as_array()
+            .expect("oracle lists its features")
+            .iter()
+            .map(|feature| {
+                (
+                    feature["name"].as_str().expect("feature name"),
+                    (
+                        feature["production"].as_bool(),
+                        feature["line"].as_u64().expect("feature line"),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+
+        let is_build_feature_name = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        };
+        let mut checked = 0usize;
+        let mut mismatches = Vec::new();
+        for switch in FEATURE_SWITCHES
+            .iter()
+            .filter(|switch| is_build_feature_name(switch.cc_growthbook_name))
+        {
+            checked += 1;
+            let name = switch.cc_growthbook_name;
+            let Some(&(official, line)) = production.get(name) else {
+                mismatches.push(format!("{name} is not a scripts/build.ts feature"));
+                continue;
+            };
+            let Some(official) = official else {
+                mismatches.push(format!(
+                    "{name} (build.ts:{line}) depends on the build platform"
+                ));
+                continue;
+            };
+            let registered = REGISTERED_DEVIATIONS
+                .iter()
+                .any(|(deviation, _)| *deviation == name);
+            match (switch.enabled == official, registered) {
+                (true, false) | (false, true) => {}
+                (false, false) => mismatches.push(format!(
+                    "{name} is {} here, {official} in build.ts:{line}",
+                    switch.enabled
+                )),
+                (true, true) => mismatches.push(format!(
+                    "{name} is listed as a deviation but matches build.ts:{line}"
+                )),
+            }
+        }
+        for (name, reason) in REGISTERED_DEVIATIONS {
+            assert!(
+                FEATURE_SWITCHES
+                    .iter()
+                    .any(|switch| switch.cc_growthbook_name == *name),
+                "deviation {name} names no switch"
+            );
+            assert!(!reason.is_empty(), "deviation {name} records no reason");
+        }
+        assert!(checked > 0, "no build-feature switch was compared");
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
 }
