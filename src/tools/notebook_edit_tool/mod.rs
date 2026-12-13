@@ -503,13 +503,12 @@ fn validate_notebook_input(
     // Because of B1 (on POSIX `//server` would normalize to `/server`), the
     // guard builds CC's `fullPath` itself: the input on the absolute branch,
     // with Node's `isAbsolute`.
-    let unc_probe = if crate::utils::fs_operations::native::is_absolute(std::path::Path::new(
-        notebook_path,
-    )) {
-        notebook_path
-    } else {
-        full_path_text.as_str()
-    };
+    let unc_probe =
+        if crate::utils::fs_operations::native::is_absolute(std::path::Path::new(notebook_path)) {
+            notebook_path
+        } else {
+            full_path_text.as_str()
+        };
     if unc_probe.starts_with("\\\\") || unc_probe.starts_with("//") {
         return crate::tool::ValidationResult::ok();
     }
