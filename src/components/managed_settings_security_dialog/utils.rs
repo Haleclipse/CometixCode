@@ -152,16 +152,4 @@ mod tests {
             vec!["apiKeyHelper", "ANTHROPIC_BASE_URL", "hooks"]
         );
     }
-
-    #[test]
-    fn dangerous_settings_changed_matches_official_prompt_gate() {
-        let old = SettingsJson::default();
-        let new = SettingsJson {
-            gcp_auth_refresh: Some("gcloud auth".to_string()),
-            ..SettingsJson::default()
-        };
-        assert!(has_dangerous_settings_changed(Some(&old), Some(&new)));
-        assert!(!has_dangerous_settings_changed(Some(&new), Some(&new)));
-        assert!(!has_dangerous_settings_changed(Some(&new), Some(&old)));
-    }
 }

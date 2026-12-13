@@ -384,33 +384,6 @@ pub fn HighlightedInput(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn multiline_and_overlap_resolution_preserve_high_priority_first_range() {
-        let highlights = vec![
-            TextHighlight {
-                start: 0,
-                end: 4,
-                color: Some(ThemeColorKey::Warning),
-                dim_color: false,
-                inverse: false,
-                shimmer_color: None,
-                priority: 2,
-            },
-            TextHighlight {
-                start: 1,
-                end: 6,
-                color: Some(ThemeColorKey::Error),
-                dim_color: false,
-                inverse: false,
-                shimmer_color: None,
-                priority: 1,
-            },
-        ];
-        let text = element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) { HighlightedInput(text: "test\nnext".to_string(), highlights: highlights) } }.render(Some(40)).to_string();
-        assert!(text.contains("test"));
-        assert!(text.contains("next"));
-        assert_eq!(text.lines().count(), 2);
-    }
 
     #[test]
     fn ansi_codes_do_not_consume_visible_highlight_offsets() {

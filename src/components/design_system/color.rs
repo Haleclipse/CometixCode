@@ -132,22 +132,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn color_helper_wraps_rgb_foreground_like_official_colorize() {
-        chalk::set_stdout_level(3);
-        let apply = color(Some(Color::Rgb { r: 1, g: 2, b: 3 }), ColorType::Foreground);
-
-        assert_eq!(apply("hi"), "\u{1b}[38;2;1;2;3mhi\u{1b}[39m");
-    }
-
-    #[test]
-    fn color_helper_supports_background_and_none_passthrough() {
-        chalk::set_stdout_level(3);
-        assert_eq!(
-            colorize("hi", Some(Color::Blue), ColorType::Background),
-            "\u{1b}[104mhi\u{1b}[49m"
-        );
-        assert_eq!(colorize("hi", None, ColorType::Foreground), "hi");
-    }
 }

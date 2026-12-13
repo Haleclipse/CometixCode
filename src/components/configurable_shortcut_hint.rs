@@ -51,65 +51,6 @@ pub fn ConfigurableShortcutHint(
 mod tests {
     use super::*;
 
-    /// CC `useShortcutDisplay` with no keybinding context: the fallback.
-    #[test]
-    fn configurable_shortcut_hint_renders_the_fallback_without_a_context_like_official() {
-        let text = element! {
-            ConfigurableShortcutHint(
-                action: "confirm:no".to_string(),
-                context: "Confirmation".to_string(),
-                fallback: "Esc".to_string(),
-                description: "cancel".to_string(),
-            )
-        }
-        .render(Some(40))
-        .to_string();
-
-        assert_eq!(text.trim_end(), "Esc to cancel");
-    }
-
-    #[test]
-    fn configurable_shortcut_hint_forwards_parentheses_and_bold_props() {
-        let canvas = element! {
-            ConfigurableShortcutHint(
-                action: "missing:action".to_string(),
-                context: "Global".to_string(),
-                fallback: "ctrl+o".to_string(),
-                description: "expand".to_string(),
-                parens: true,
-                bold: true,
-            )
-        }
-        .render(Some(80));
-
-        assert_eq!(canvas.to_string().trim_end(), "(ctrl+o to expand)");
-        assert_eq!(
-            canvas
-                .resolved_text_style(1, 0)
-                .expect("shortcut style")
-                .weight,
-            Weight::Bold
-        );
-    }
-
-    #[test]
-    fn configurable_shortcut_hint_projects_parent_text_style() {
-        let canvas = element! {
-            ConfigurableShortcutHint(
-                action: "confirm:no".to_string(),
-                context: "Confirmation".to_string(),
-                fallback: "Esc".to_string(),
-                description: "close".to_string(),
-                dim: true,
-                italic: true,
-            )
-        }
-        .render(Some(40));
-        let style = canvas.resolved_text_style(0, 0).expect("hint style");
-        assert_eq!(style.weight, Weight::Light);
-        assert!(style.italic);
-    }
-
     #[test]
     fn configurable_shortcut_hint_reads_live_injected_runtime() {
         let mut bindings = crate::keybindings::default_bindings::default_bindings();

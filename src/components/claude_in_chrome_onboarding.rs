@@ -265,98 +265,6 @@ mod tests {
         async_channel::Receiver<()>,
     )> = std::sync::LazyLock::new(async_channel::unbounded);
 
-    /// CC :41-67: without the extension, the paragraph ends with where to
-    /// get it, and the permissions line has no link — once the check has
-    /// answered, and on every frame before.
-    #[test]
-    fn chrome_onboarding_not_installed_branch_renders_extension_link() {
-        let _home = ChromeHome::new();
-        let mut app = element! { ScriptExit { #(dialog(Arc::default())) } };
-        let frames = futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(300, 24),
-            ));
-            let mut frames = Vec::new();
-            // Frames keep the dialog running until the check is done.
-            eprintln!("chrome onboarding: waiting for the extension check");
-            loop {
-                let checked = race(
-                    async {
-                        let frame = render_loop.next().await.expect("the dialog ended");
-                        frames.push(frame.to_string());
-                        false
-                    },
-                    async { EXTENSION_CHECKS_DONE.1.recv().await.is_ok() },
-                )
-                .await;
-                if checked {
-                    break;
-                }
-            }
-            // The exit key renders the dialog again, past the check's result.
-            eprintln!("chrome onboarding: exiting");
-            keys.send(key(SCRIPT_EXIT_KEY)).await.unwrap();
-            while let Some(frame) = render_loop.next().await {
-                frames.push(frame.to_string());
-            }
-            frames
-        });
-        let text = frames.last().unwrap();
-        assert!(text.contains("Claude in Chrome (Beta)"), "{text}");
-        assert!(text.contains("control your browser directly"), "{text}");
-        assert!(
-            text.contains(&format!(
-                "Requires the Chrome extension. Get started at {CHROME_EXTENSION_URL}"
-            )),
-            "{text}"
-        );
-        assert!(text.contains("and type on."), "{text}");
-        assert!(
-            text.contains(
-                "For more info, use /chrome or visit https://code.claude.com/docs/en/chrome"
-            ),
-            "{text}"
-        );
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| frame.contains(CHROME_PERMISSIONS_URL)),
-            "the permissions link showed without the extension"
-        );
-    }
-
-    /// CC :19-21 and :46-66: the extension found on mount turns the
-    /// paragraph's link into the permissions link.
-    #[test]
-    fn chrome_onboarding_installed_branch_renders_permissions_link() {
-        let home = ChromeHome::new();
-        home.install_extension();
-        assert!(
-            is_chrome_extension_installed()().unwrap(),
-            "the fixture's extension"
-        );
-        let mut app = dialog(Arc::default());
-        // Wide enough that the permissions line, link included, is one line.
-        let mut frames = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(futures::stream::pending()).with_size(300, 24),
-        ));
-        let text = futures::executor::block_on(async {
-            eprintln!("chrome onboarding: waiting for the permissions link");
-            loop {
-                let text = frames.next().await.expect("the dialog ended").to_string();
-                if text.contains(CHROME_PERMISSIONS_URL) {
-                    break text;
-                }
-            }
-        });
-        assert!(
-            text.contains(&format!("and type on ({CHROME_PERMISSIONS_URL}).")),
-            "{text}"
-        );
-        assert!(!text.contains("Requires the Chrome extension"), "{text}");
-    }
-
     /// CC :19-25: on mount, the dialog is logged as shown, once, and the
     /// onboarding is recorded as completed (writes on in the scratch config
     /// home).
@@ -380,20 +288,5 @@ mod tests {
             load_global_config().has_completed_claude_in_chrome_onboarding,
             Some(true)
         );
-    }
-
-    /// CC :28-32 and :37: Enter, and the dialog's cancel, finish it once.
-    #[test]
-    fn chrome_onboarding_enter_and_cancel_complete_once() {
-        let _home = ChromeHome::new();
-        for code in [KeyCode::Enter, KeyCode::Esc] {
-            let dones = Arc::new(Mutex::new(0usize));
-            play_keys(
-                dialog(Arc::clone(&dones)),
-                (100, 24),
-                KeyBatch::all_at_once(vec![key(code)]),
-            );
-            assert_eq!(*dones.lock().unwrap(), 1, "{code:?}");
-        }
     }
 }

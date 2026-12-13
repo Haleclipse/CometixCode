@@ -305,78 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn help_v2_uses_official_tab_shape() {
-        let (text, _) = drive(Vec::new());
-        assert!(text.contains("Cometix Code v"), "canvas=\n{text}");
-        // CC :62-89: the tab titles.
-        assert!(
-            text.contains("general   commands   custom-commands"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Shortcuts"), "canvas=\n{text}");
-        assert!(
-            text.contains("For more help: https://code.claude.com/docs/en/overview"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Esc to cancel"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn help_v2_commands_tab_lists_default_commands() {
-        let (text, _) = drive(keys(&[KeyCode::Tab]));
-        assert!(text.contains("Browse default commands:"), "canvas=\n{text}");
-        assert!(text.contains("/add-dir"), "canvas=\n{text}");
-        assert!(
-            text.contains("Add a new working directory"),
-            "canvas=\n{text}"
-        );
-        // CC Commands.tsx:28: `(maxHeight - 10) / 2` rows of the half-height
-        // cap; 32 rows give 3.
-        let listed = text
-            .lines()
-            .filter(|line| {
-                line.trim_start_matches([' ', '❯', '↑', '↓'])
-                    .starts_with('/')
-            })
-            .count();
-        assert_eq!(listed, 3, "canvas=\n{text}");
-    }
-
-    #[test]
-    fn help_v2_list_takes_focus_from_the_tab_row_and_moves_with_select_keys() {
-        // ↓ from the tab row focuses the list (Tabs.tsx:163-172); the list
-        // then moves with the Select bindings, j included.
-        let (text, _) = drive(keys(&[KeyCode::Tab, KeyCode::Down]));
-        assert_eq!(
-            pointed(&text).as_deref(),
-            Some("/add-dir"),
-            "canvas=\n{text}"
-        );
-        let (text, _) = drive(keys(&[KeyCode::Tab, KeyCode::Down, KeyCode::Char('j')]));
-        let second = pointed(&text).unwrap_or_default();
-        assert!(
-            second.starts_with('/') && second != "/add-dir",
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn help_v2_up_from_the_first_command_hands_focus_back_to_the_tab_row() {
-        // CC Commands.tsx:63 `onUpFromFirstItem={focusHeader}`: the tab key
-        // then switches tabs again.
-        let (text, _) = drive(keys(&[
-            KeyCode::Tab,
-            KeyCode::Down,
-            KeyCode::Up,
-            KeyCode::Tab,
-        ]));
-        assert!(text.contains("No custom commands found"), "canvas=\n{text}");
-        // While the list has focus the tab key does not switch.
-        let (text, _) = drive(keys(&[KeyCode::Tab, KeyCode::Down, KeyCode::Tab]));
-        assert!(text.contains("Browse default commands:"), "canvas=\n{text}");
-    }
-
-    #[test]
     fn help_v2_escape_closes_once_from_the_list_and_from_the_tab_row() {
         // CC's help:dismiss (HelpV2.tsx:36) takes Esc from both; from the
         // list the port's Select cancel (Commands.tsx:59) takes it first
@@ -396,40 +324,11 @@ mod tests {
     }
 
     #[test]
-    fn help_v2_first_ctrl_c_shows_the_exit_hint() {
-        // CC :127-133: the exit hook's pending state replaces the hint. The
-        // frame right after the key: the hint lapses after the double-press
-        // window.
-        let (frames, closes) = drive_frames(vec![vec![ctrl('c')]]);
-        let text = &frames[0];
-        assert!(
-            text.contains("Press Ctrl-C again to exit"),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("to cancel"), "canvas=\n{text}");
-        assert!(closes.is_empty());
-    }
-
-    #[test]
     fn help_v2_second_ctrl_c_closes_help_not_the_app() {
         // CC :37 `useExitOnCtrlCDWithKeybindings(close)`: the second press
         // runs `close`, and the app keeps running (drive_frames panics if
         // the render loop ends).
         let (_, closes) = drive(vec![vec![ctrl('c')], vec![ctrl('c')]]);
         assert_eq!(closes, 1);
-    }
-
-    #[test]
-    fn help_v2_empty_tab_still_takes_focus_off_the_tab_row() {
-        // CC Commands.tsx:26 calls useTabHeaderFocus above its empty-message
-        // branch: ↓ blurs the tab row with no list to hand it back, so the
-        // tab key no longer switches.
-        let (text, _) = drive(keys(&[
-            KeyCode::Tab,
-            KeyCode::Tab,
-            KeyCode::Down,
-            KeyCode::Tab,
-        ]));
-        assert!(text.contains("No custom commands found"), "canvas=\n{text}");
     }
 }

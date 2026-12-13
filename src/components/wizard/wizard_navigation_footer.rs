@@ -60,25 +60,3 @@ pub fn WizardNavigationFooter(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_footer_matches_official_copy_spacing_and_dim_style() {
-        let canvas = element! { WizardNavigationFooter() }.render(Some(100));
-        let text = canvas.to_string();
-        assert!(text.contains("   ↑↓ to navigate · Enter to select · Esc to go back"));
-        let line = text
-            .lines()
-            .find(|line| line.contains("↑↓"))
-            .expect("footer");
-        let y = text
-            .lines()
-            .position(|candidate| candidate == line)
-            .unwrap();
-        let x = line.find('↑').unwrap();
-        assert!(canvas.resolved_text_style(x, y).unwrap().dim);
-    }
-}

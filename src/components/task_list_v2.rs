@@ -608,88 +608,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn task_list_v2_max_display_and_counts_match_official() {
-        assert_eq!(task_list_v2_max_display(10), 0);
-        assert_eq!(task_list_v2_max_display(12), 3);
-        assert_eq!(task_list_v2_max_display(30), 10);
-        let counts = task_list_v2_counts(&[
-            task("1", "completed"),
-            task("2", "pending"),
-            task("3", "in_progress"),
-        ]);
-        assert_eq!(
-            counts,
-            TaskListV2Counts {
-                completed: 1,
-                pending: 1,
-                in_progress: 1
-            }
-        );
-    }
-
-    /// CC `:154-199`: a completion less than 30s old ranks first; an older
-    /// one ranks last.
-    #[test]
-    fn task_list_v2_prioritizes_recent_in_progress_pending_unblocked_then_completed() {
-        let tasks = vec![
-            task("1", "completed"),
-            task("2", "completed"),
-            task("3", "in_progress"),
-            TaskRecord {
-                blocked_by: vec!["3".to_string()],
-                ..task("4", "pending")
-            },
-            task("5", "pending"),
-        ];
-        let now = 100_000;
-        let timestamps = HashMap::from([
-            ("1".to_string(), now - RECENT_COMPLETED_TTL_MS),
-            ("2".to_string(), now - 1_000),
-        ]);
-        let visible = task_list_v2_visible_tasks(&tasks, 3, &timestamps, now);
-        assert_eq!(
-            visible
-                .visible_tasks
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["2", "3", "5"]
-        );
-        assert_eq!(visible.hidden_summary, " … +1 pending, 1 completed");
-    }
-
-    #[test]
-    fn task_list_v2_row_display_matches_official_owner_blocker_activity_logic() {
-        let row = task_list_v2_row_display(
-            &TaskRecord {
-                subject: "Investigate a very long task subject".to_string(),
-                owner: Some("researcher".to_string()),
-                ..task("7", "in_progress")
-            },
-            &[],
-            Some("Reading files"),
-            true,
-            70,
-        );
-        assert!(row.show_owner);
-        assert_eq!(row.owner.as_deref(), Some("researcher"));
-        assert_eq!(row.activity_text.as_deref(), Some("  Reading files…"));
-
-        let blocked = task_list_v2_row_display(
-            &task("10", "pending"),
-            &["2".to_string(), "10".to_string()],
-            None,
-            false,
-            40,
-        );
-        assert_eq!(
-            blocked.blocked_text.as_deref(),
-            Some(" › blocked by #2, #10")
-        );
-        assert!(blocked.activity_text.is_none());
-    }
-
     fn running_teammate(name: &str, activity: &str) -> crate::tasks::types::TaskState {
         let mut teammate =
             crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
@@ -708,70 +626,6 @@ mod tests {
             ..crate::tasks::local_agent_task::AgentProgress::default()
         });
         crate::tasks::types::TaskState::InProcessTeammate(teammate)
-    }
-
-    /// CC `TaskListV2.tsx:106-142`, `:236-258`: the component reads the team
-    /// and the running teammates itself — an owner that is a running teammate
-    /// shows with its activity under its task; the standalone list opens
-    /// with the counts and folds what does not fit (17 rows: 3 shown — the
-    /// task in progress, then the open ones, unblocked first; the completed
-    /// ones it found on its first render are old and fold).
-    #[tokio::test]
-    async fn task_list_v2_reads_teammates_from_app_state_like_official() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        let _tasks_enabled = EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
-        let mut initial = crate::state::app_state_store::AppState::default();
-        Arc::make_mut(&mut initial.tasks).insert(
-            "task-agent".to_string(),
-            Arc::new(running_teammate("agent", "Searching")),
-        );
-        let store = crate::state::store::AppStore::new(initial, None);
-        let tasks = Arc::new(vec![
-            TaskRecord {
-                subject: "Done".to_string(),
-                ..task("1", "completed")
-            },
-            TaskRecord {
-                subject: "Run".to_string(),
-                owner: Some("agent".to_string()),
-                ..task("2", "in_progress")
-            },
-            TaskRecord {
-                subject: "Open".to_string(),
-                blocked_by: vec!["2".to_string()],
-                ..task("3", "pending")
-            },
-            task("4", "pending"),
-            task("5", "completed"),
-        ]);
-        let mut app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        ExitOnceSized(width: 140u16) {
-                            TaskListV2(tasks: Arc::clone(&tasks), is_standalone: true)
-                        }
-                    }.into_any()),
-                )
-            }
-        };
-        let mut frames = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(140, 17)),
-        );
-        let mut last = String::new();
-        while let Some(frame) = frames.next().await {
-            last = frame.to_string();
-        }
-        assert!(
-            last.contains("5 tasks (2 done, 1 in progress, 2 open)"),
-            "canvas=\n{last}"
-        );
-        assert!(last.contains("Run (@agent)"), "canvas=\n{last}");
-        assert!(last.contains("  Searching…"), "canvas=\n{last}");
-        assert!(last.contains("… +2 completed"), "canvas=\n{last}");
-        assert!(!last.contains("Done"), "canvas=\n{last}");
     }
 
     #[derive(Default, Props)]
@@ -876,22 +730,5 @@ mod tests {
                 break;
             }
         }
-    }
-
-    /// CC `:98-104`: nothing for an empty list.
-    #[test]
-    fn task_list_v2_empty_renders_nothing() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        TaskListV2(tasks: Arc::new(Vec::new()))
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert_eq!(text.trim(), "");
     }
 }

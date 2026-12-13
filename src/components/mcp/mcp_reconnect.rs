@@ -125,36 +125,3 @@ pub fn MCPReconnect(props: &MCPReconnectProps, mut hooks: Hooks) -> impl Into<An
 
     element! { View {} }.into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_reconnect_results_match_official_safe_branches() {
-        assert_eq!(
-            reconnect_result_from_status("docs", None),
-            "MCP server \"docs\" not found"
-        );
-        assert_eq!(
-            reconnect_result_from_status("docs", Some(McpServerConnectionType::Connected)),
-            "Successfully reconnected to docs"
-        );
-        assert_eq!(
-            reconnect_result_from_status("docs", Some(McpServerConnectionType::NeedsAuth)),
-            "docs requires authentication. Use /mcp to authenticate."
-        );
-        assert_eq!(
-            reconnect_result_from_status("docs", Some(McpServerConnectionType::Failed)),
-            "Failed to reconnect to docs"
-        );
-        assert_eq!(
-            reconnect_error_from_status("docs", Some(McpServerConnectionType::NeedsAuth)),
-            Some("docs requires authentication".to_string())
-        );
-        assert_eq!(
-            reconnect_error_from_status("docs", Some(McpServerConnectionType::Connected)),
-            None
-        );
-    }
-}

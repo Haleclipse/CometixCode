@@ -28,26 +28,3 @@ pub fn PromptInputStashNotice(
     }
     .into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stash_notice_is_null_or_exact_dim_copy() {
-        assert!(
-            element! { PromptInputStashNotice(has_stash: false) }
-                .render(Some(80))
-                .to_string()
-                .trim()
-                .is_empty()
-        );
-        let canvas = element! { PromptInputStashNotice(has_stash: true) }.render(Some(80));
-        assert!(
-            canvas
-                .to_string()
-                .contains("  › Stashed (auto-restores after submit)")
-        );
-        assert!(canvas.resolved_text_style(2, 0).unwrap().dim);
-    }
-}

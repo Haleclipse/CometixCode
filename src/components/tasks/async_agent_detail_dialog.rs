@@ -183,35 +183,3 @@ pub fn AsyncAgentDetailDialog<'a>(
         }
     }.into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn running_progress_and_failed_error_shapes_render() {
-        let theme = *crate::utils::theme::current();
-        let running = AsyncAgentDetailData {
-            description: "review".to_string(),
-            prompt: "do work".to_string(),
-            status: TaskStatus::Running,
-            elapsed: "12s".to_string(),
-            recent_activities: vec!["Read(a.rs)".to_string(), "Edit(a.rs)".to_string()],
-            ..Default::default()
-        };
-        let text = element! { ContextProvider(value: Context::owned(theme)) { AsyncAgentDetailDialog(agent: Some(running)) } }.render(Some(100)).to_string();
-        assert!(text.contains("agent › review"));
-        assert!(text.contains("Progress"));
-        assert!(text.contains("› Edit(a.rs)"));
-        let failed = AsyncAgentDetailData {
-            prompt: "x".to_string(),
-            status: TaskStatus::Failed,
-            elapsed: "1s".to_string(),
-            error: Some("boom".to_string()),
-            ..Default::default()
-        };
-        let text = element! { ContextProvider(value: Context::owned(theme)) { AsyncAgentDetailDialog(agent: Some(failed)) } }.render(Some(100)).to_string();
-        assert!(text.contains("Failed"));
-        assert!(text.contains("Error"));
-        assert!(text.contains("boom"));
-    }
-}

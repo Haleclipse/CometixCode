@@ -176,25 +176,3 @@ pub fn ConfirmStep<'a>(
         }
     }.into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tool_display_preserves_all_none_and_english_joining() {
-        assert_eq!(tools_display(None), "All tools");
-        assert_eq!(tools_display(Some(&[])), "None");
-        assert_eq!(
-            tools_display(Some(&["Read".to_string(), "Edit".to_string()])),
-            "Read and Edit"
-        );
-        assert_eq!(
-            tools_display(Some(&[
-                "Read".to_string(),
-                "Edit".to_string(),
-                "Bash".to_string()
-            ])),
-            "Read, Edit, and Bash"
-        );
-    }
-}

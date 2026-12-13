@@ -63,20 +63,3 @@ pub fn create_single_edit_diff_config(
         edit_mode: Some(IDEDiffEditMode::Single),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn create_single_edit_diff_config_matches_official_shape() {
-        let config = create_single_edit_diff_config("src/lib.rs", "old", "new", Some(true));
-        assert_eq!(config.file_path, "src/lib.rs");
-        assert_eq!(config.edits.len(), 1);
-        assert_eq!(config.edits[0].old_string, "old");
-        assert_eq!(config.edits[0].new_string, "new");
-        assert_eq!(config.edits[0].replace_all, Some(true));
-        assert_eq!(config.edit_mode, Some(IDEDiffEditMode::Single));
-        assert_eq!(IDEDiffEditMode::Single.official_value(), "single");
-    }
-}

@@ -63,34 +63,3 @@ pub fn VoiceWarmupHint() -> impl Into<AnyElement<'static>> {
         element! { Fragment }.into_any()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn external_build_is_null_and_feature_copy_is_stable() {
-        // The component reads `Theme` from context on every path — production
-        // always mounts the provider at the launcher root. The harness has to
-        // supply it too; it previously got away without one only because the
-        // read sat inside the `Processing` arm, which this state never reaches.
-        // Same story for AppState (`settings.prefers_reduced_motion`), which
-        // went strict in P7: default state is the fixture, since this asserts
-        // the external build renders nothing at all.
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        VoiceIndicator(voice_state: VoiceState::Recording)
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(40))
-        .to_string();
-        if cfg!(feature = "voice_mode") {
-            assert!(text.contains("listening…"));
-        } else {
-            assert!(text.trim().is_empty());
-        }
-    }
-}

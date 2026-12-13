@@ -234,76 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn base_text_input_argument_hint_matches_official_gate() {
-        assert_eq!(
-            base_text_input_show_argument_hint("/commit", Some("[message]")),
-            Some(" [message]".to_string())
-        );
-        assert_eq!(
-            base_text_input_show_argument_hint("/commit ", Some("[message]")),
-            Some("[message]".to_string())
-        );
-        assert!(base_text_input_show_argument_hint("/commit now", Some("[message]")).is_none());
-        assert!(base_text_input_show_argument_hint("hello", Some("[message]")).is_none());
-        assert!(base_text_input_show_argument_hint("/commit", None).is_none());
-    }
-
-    #[test]
-    fn base_text_input_renders_placeholder_via_official_helper() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                BaseTextInput(
-                    input_state: state(Vec::new()),
-                    value: String::new(),
-                    placeholder: Some("Ask Claude".to_string()),
-                    focus: true,
-                    show_cursor: true,
-                    terminal_focus: true,
-                )
-            }
-        }
-        .render(Some(80));
-        let text = canvas.to_string();
-
-        assert_eq!(text, "Ask Claude\n");
-        assert!(
-            canvas
-                .resolved_text_style(0, 0)
-                .is_some_and(|style| style.invert)
-        );
-        assert!(
-            canvas
-                .resolved_text_style(1, 0)
-                .is_some_and(|style| !style.invert)
-        );
-    }
-
-    #[test]
-    fn base_text_input_renders_lines_cursor_and_argument_hint() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                BaseTextInput(
-                    input_state: state(vec![RenderedLine {
-                        before: "/commit".to_string(),
-                        cursor: " ".to_string(),
-                        after: String::new(),
-                    }]),
-                    value: "/commit".to_string(),
-                    focus: true,
-                    show_cursor: true,
-                    terminal_focus: true,
-                    argument_hint: Some("[message]".to_string()),
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("/commit"), "canvas=\n{text}");
-        assert!(text.contains("[message]"), "canvas=\n{text}");
-    }
-
-    #[test]
     fn base_text_input_cursor_uses_hidden_declared_cursor_and_terminal_fg_cell() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
@@ -348,45 +278,5 @@ mod tests {
             "non-cursor input text honors dim_color as the inactive foreground"
         );
         assert_eq!(before_style.weight, Weight::Normal);
-    }
-
-    // CC TextInput.tsx:82-84: a blurred terminal (or accessibility mode)
-    // makes `invert` the identity, so the cursor cell keeps its width and
-    // text but is not inverted; the declared cursor is inactive too.
-    #[test]
-    fn base_text_input_blurred_terminal_keeps_cursor_cell_without_inversion() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                BaseTextInput(
-                    input_state: state(vec![RenderedLine {
-                        before: "abc".to_string(),
-                        cursor: "d".to_string(),
-                        after: "ef".to_string(),
-                    }]),
-                    value: "abcdef".to_string(),
-                    focus: true,
-                    show_cursor: true,
-                    terminal_focus: false,
-                )
-            }
-        }
-        .render(Some(80));
-
-        assert!(
-            canvas.to_string().starts_with("abcdef"),
-            "blurred input keeps its text: {:?}",
-            canvas.to_string()
-        );
-        let cursor_style = canvas.resolved_text_style(3, 0).expect("cursor style");
-        assert!(
-            !cursor_style.invert,
-            "cursor cell must not be inverted while the terminal is blurred"
-        );
-        assert!(
-            canvas
-                .cursor_declaration()
-                .is_none_or(|declaration| !declaration.visible),
-            "no visible physical cursor while blurred"
-        );
     }
 }

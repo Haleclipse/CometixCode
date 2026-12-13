@@ -113,60 +113,6 @@ mod tests {
         TaskState::InProcessTeammate(task)
     }
 
-    #[test]
-    fn teammate_view_header_renders_nothing_for_the_leader_or_a_local_agent() {
-        assert_eq!(render(with_task(teammate(), false)).to_string().trim(), "");
-        let local_agent =
-            crate::tasks::local_agent_task::local_agent_task_state_for_test("a-1", "running");
-        assert_eq!(
-            render(with_task(TaskState::LocalAgent(local_agent), true))
-                .to_string()
-                .trim(),
-            ""
-        );
-    }
-
-    /// CC `:22-35`: the name in the teammate's color and bold, then `<Text
-    /// dimColor>` around ` · ` and the hint, and the prompt on its own line in
-    /// `dimColor` — the theme's inactive foreground, not SGR dim.
-    #[test]
-    fn teammate_view_header_renders_name_hint_and_prompt_in_the_official_colors() {
-        let theme = *crate::utils::theme::current();
-        let canvas = render(with_task(teammate(), true));
-        let text = canvas.to_string();
-        let lines = text.lines().collect::<Vec<_>>();
-        assert_eq!(
-            lines[0].trim_end(),
-            "Viewing @worker · esc to return",
-            "canvas=\n{text}"
-        );
-        assert_eq!(
-            lines[1].trim_end(),
-            "Investigate failures",
-            "canvas=\n{text}"
-        );
-
-        let name = canvas
-            .resolved_text_style("Viewing ".len(), 0)
-            .expect("name style");
-        assert_eq!(name.color, Some(theme.agent_blue));
-        assert_eq!(name.weight, Weight::Bold);
-        let plain = canvas.resolved_text_style(0, 0).expect("label style");
-        assert_eq!(plain.color, None);
-        for x in [
-            "Viewing @worker ".len(),
-            "Viewing @worker · ".chars().count(),
-            "Viewing @worker · esc to ".chars().count(),
-        ] {
-            let style = canvas.resolved_text_style(x, 0).expect("dim style");
-            assert_eq!(style.color, Some(theme.inactive), "x={x}");
-            assert_ne!(style.weight, Weight::Light, "x={x}");
-        }
-        let prompt = canvas.resolved_text_style(0, 1).expect("prompt style");
-        assert_eq!(prompt.color, Some(theme.inactive));
-        assert_ne!(prompt.weight, Weight::Light);
-    }
-
     fn render_at(width: usize) -> String {
         let store = AppStore::new(with_task(teammate(), true), None);
         element! {

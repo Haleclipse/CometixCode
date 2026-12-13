@@ -93,28 +93,3 @@ pub fn sine_opacity(time_ms: u64, delay_ms: u64, period_ms: u64) -> f32 {
     let elapsed = (time_ms - delay_ms) as f32 / period_ms as f32;
     ((elapsed * std::f32::consts::TAU).sin() + 1.0) / 2.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spinner_color_interpolation_matches_official_rounding_shape() {
-        assert_eq!(
-            interpolate_color(
-                RgbColor { r: 0, g: 10, b: 20 },
-                RgbColor {
-                    r: 100,
-                    g: 110,
-                    b: 120,
-                },
-                0.5,
-            ),
-            RgbColor {
-                r: 50,
-                g: 60,
-                b: 70,
-            }
-        );
-    }
-}

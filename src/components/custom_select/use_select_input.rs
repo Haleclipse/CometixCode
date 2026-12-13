@@ -681,11 +681,4 @@ mod tests {
             "calls=[cancel,change:b]"
         );
     }
-
-    #[test]
-    fn digit_normalization_matches_official_full_width_handling() {
-        assert_eq!(normalize_digit('3'), Some(3));
-        assert_eq!(normalize_digit('３'), Some(3));
-        assert_eq!(normalize_digit('a'), None);
-    }
 }

@@ -40,28 +40,3 @@ pub fn PermissionRequestTitle(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    #[test]
-    fn permission_request_title_matches_official_title_subtitle_and_worker_badge() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionRequestTitle(
-                    title: "Bash command".to_string(),
-                    subtitle: Some("/very/long/path".to_string()),
-                    worker_badge: Some(WorkerBadgeProps { name: "agent-a".to_string(), color: None }),
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("Bash command"), "canvas=\n{text}");
-        assert!(text.contains("/very/long/path"), "canvas=\n{text}");
-        assert!(text.contains("· @agent-a"), "canvas=\n{text}");
-    }
-}

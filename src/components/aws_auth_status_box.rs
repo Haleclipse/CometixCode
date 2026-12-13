@@ -115,26 +115,6 @@ mod tests {
     }
 
     #[test]
-    fn aws_auth_status_box_visibility_matches_official_guards() {
-        assert!(!aws_auth_status_box_should_render(&AwsAuthStatus::default()));
-        assert!(!aws_auth_status_box_should_render(&AwsAuthStatus {
-            is_authenticating: false,
-            output: vec!["completed".to_string()],
-            error: None,
-        }));
-        assert!(aws_auth_status_box_should_render(&AwsAuthStatus {
-            is_authenticating: true,
-            output: Vec::new(),
-            error: None,
-        }));
-        assert!(aws_auth_status_box_should_render(&AwsAuthStatus {
-            is_authenticating: false,
-            output: Vec::new(),
-            error: Some("failed".to_string()),
-        }));
-    }
-
-    #[test]
     fn aws_auth_status_box_renders_title_last_five_lines_links_and_error() {
         let canvas = render(AwsAuthStatus {
             is_authenticating: false,

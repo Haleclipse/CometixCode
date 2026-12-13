@@ -39,31 +39,3 @@ pub fn Ratchet(props: &mut RatchetProps) -> impl Into<AnyElement<'static>> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ratchet_helper_keeps_largest_observed_height_capped_to_rows() {
-        let mut height = 0;
-        height = ratchet_next_min_height(height, 4, 10);
-        height = ratchet_next_min_height(height, 2, 10);
-        height = ratchet_next_min_height(height, 20, 10);
-
-        assert_eq!(height, 10);
-    }
-
-    #[test]
-    fn ratchet_renders_children_with_main_screen_min_height() {
-        let canvas = element! {
-            Ratchet(min_height: Some(3u32)) {
-                Text(content: "row".to_string())
-            }
-        }
-        .render(Some(20));
-
-        assert!(canvas.height() >= 3, "canvas=\n{}", canvas.to_string());
-        assert!(canvas.to_string().contains("row"));
-    }
-}

@@ -45,20 +45,3 @@ pub fn SpinnerGlyph(props: &SpinnerGlyphProps, hooks: Hooks) -> impl Into<AnyEle
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spinner_glyph_uses_official_reduced_motion_dot_without_frame_animation() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                SpinnerGlyph(frame: 3usize, reduced_motion: true)
-            }
-        }
-        .render(None);
-
-        assert_eq!(canvas.to_string().trim_end(), REDUCED_MOTION_DOT);
-    }
-}

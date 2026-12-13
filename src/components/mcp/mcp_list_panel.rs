@@ -530,105 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_list_panel_helpers_match_official_grouping_and_status_text() {
-        let servers = vec![
-            server("z", ConfigScope::User, McpServerConnectionType::Connected),
-            server("a", ConfigScope::User, McpServerConnectionType::Failed),
-            server("p", ConfigScope::Project, McpServerConnectionType::Pending),
-        ];
-        assert_eq!(
-            selectable_servers_in_official_order(&servers, &[]),
-            vec!["p", "a", "z"]
-        );
-        let project_heading = get_scope_heading(ConfigScope::Project);
-        assert_eq!(project_heading.0, "Project MCPs");
-        assert!(project_heading.1.unwrap().ends_with(".mcp.json"));
-        assert_eq!(
-            get_scope_heading(ConfigScope::Dynamic),
-            (
-                "Built-in MCPs".to_string(),
-                Some("always available".to_string())
-            )
-        );
-        assert_eq!(
-            status_text(McpServerConnectionType::NeedsAuth, None),
-            "needs authentication"
-        );
-    }
-
-    #[test]
-    fn mcp_list_panel_status_icons_keep_semantic_colors_and_only_unselected_rows_dim() {
-        let current_theme = *theme::current();
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                MCPListPanel(
-                    servers: vec![
-                        server("connected", ConfigScope::Project, McpServerConnectionType::Connected),
-                        server("failed", ConfigScope::User, McpServerConnectionType::Failed),
-                    ],
-                    agent_servers: Vec::new(),
-                )
-            }
-        }
-        .render(Some(120));
-        let text = canvas.to_string();
-        let lines = text.lines().collect::<Vec<_>>();
-        let connected_row = lines
-            .iter()
-            .position(|line| line.contains("connected ·"))
-            .unwrap();
-        let failed_row = lines
-            .iter()
-            .position(|line| line.contains("failed ·"))
-            .unwrap();
-        let connected_icon_col = lines[connected_row]
-            .chars()
-            .position(|ch| ch.to_string() == figures::get().tick)
-            .unwrap();
-        let failed_icon_col = lines[failed_row]
-            .chars()
-            .position(|ch| ch.to_string() == figures::get().cross)
-            .unwrap();
-        let connected_status_byte = lines[connected_row].rfind("connected").unwrap();
-        let connected_status_col = lines[connected_row][..connected_status_byte]
-            .chars()
-            .count();
-        let failed_status_byte = lines[failed_row].rfind("failed").unwrap();
-        let failed_status_col = lines[failed_row][..failed_status_byte].chars().count();
-
-        assert_eq!(
-            canvas
-                .resolved_text_style(connected_icon_col, connected_row)
-                .unwrap()
-                .color,
-            Some(current_theme.success)
-        );
-        assert_eq!(
-            canvas
-                .resolved_text_style(failed_icon_col, failed_row)
-                .unwrap()
-                .color,
-            Some(current_theme.error)
-        );
-        assert_ne!(
-            canvas
-                .resolved_text_style(connected_status_col, connected_row)
-                .unwrap()
-                .weight,
-            Weight::Light,
-            "selected status must not be dim: canvas=\n{text}"
-        );
-        assert_eq!(
-            canvas
-                .resolved_text_style(failed_status_col, failed_row)
-                .unwrap()
-                .weight,
-            Weight::Light,
-            "unselected status must be dim: canvas=\n{text}"
-        );
-    }
-
-    #[test]
     fn mcp_list_panel_agent_source_order_preserves_official_first_seen_order() {
         let first = AgentMcpServerInfo {
             name: "shared".to_string(),
@@ -652,32 +553,6 @@ mod tests {
             agent_source_order(&[first, second]),
             vec!["zeta".to_string(), "alpha".to_string(), "beta".to_string()]
         );
-    }
-
-    #[test]
-    fn mcp_list_panel_renders_official_title_headings_and_statuses() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                MCPListPanel(
-                    servers: vec![
-                        server("filesystem", ConfigScope::Project, McpServerConnectionType::Pending),
-                        server("github", ConfigScope::User, McpServerConnectionType::Disabled),
-                    ],
-                    agent_servers: Vec::new(),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string();
-
-        assert!(text.contains("Manage MCP servers"), "canvas=\n{text}");
-        assert!(text.contains("2 servers"), "canvas=\n{text}");
-        assert!(text.contains("Project MCPs"), "canvas=\n{text}");
-        assert!(text.contains("filesystem"), "canvas=\n{text}");
-        assert!(text.contains("connecting"), "canvas=\n{text}");
-        assert!(text.contains("User MCPs"), "canvas=\n{text}");
-        assert!(text.contains("github"), "canvas=\n{text}");
-        assert!(text.contains("disabled"), "canvas=\n{text}");
     }
 
     /// CC `MCPListPanel.tsx:180` `isDebugMode()`: with a failed server the

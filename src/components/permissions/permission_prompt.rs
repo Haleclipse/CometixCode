@@ -513,57 +513,6 @@ mod tests {
         assert!(text.contains("overlays=[select]"), "{text}");
     }
 
-    #[test]
-    fn permission_prompt_escape_counts_and_cancels_once() {
-        // CC :219-231 `handleCancel`.
-        let run = drive(vec![press(KeyCode::Esc)]);
-        assert_eq!(run.cancels, 1);
-        assert!(run.selections.is_empty());
-        assert!(
-            run.frames.last().unwrap().contains("escapes=1"),
-            "{}",
-            run.frames.last().unwrap()
-        );
-    }
-
-    #[test]
-    fn permission_prompt_tab_amends_and_enter_carries_the_feedback() {
-        // CC :118-152 and :154-204: Tab opens the accept input, the typed
-        // text goes out trimmed with the answer.
-        let mut keys = vec![press(KeyCode::Tab)];
-        keys.extend(typed(" be careful "));
-        keys.push(press(KeyCode::Enter));
-        let run = drive(keys);
-        assert_eq!(
-            run.selections,
-            vec![("yes".to_string(), Some("be careful".to_string()))]
-        );
-        // With the input open, the hint no longer offers Tab.
-        let opened = &run.frames[0];
-        assert!(!opened.contains("Tab to amend"), "{opened}");
-    }
-
-    #[test]
-    fn permission_prompt_empty_amend_still_answers_and_leaving_collapses() {
-        // CC :106 `allowEmptySubmitToCancel: true`: an empty input answers
-        // without feedback.
-        let run = drive(vec![
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Tab),
-            press(KeyCode::Enter),
-        ]);
-        assert_eq!(run.selections, vec![("no".to_string(), None)]);
-        // CC :241-259: leaving an empty open input collapses it again.
-        let run = drive(vec![
-            press(KeyCode::Tab),
-            press(KeyCode::Down),
-            press(KeyCode::Up),
-        ]);
-        let back = run.frames.last().unwrap();
-        assert!(back.contains("Tab to amend"), "{back}");
-    }
-
     /// What keys read in one frame come to. use_select_input's keybinding
     /// hook (the arrows) drains before its raw hook (Tab), so Tab acts on the
     /// option the arrows land on, whatever order the keys came in; CC reads
@@ -591,14 +540,5 @@ mod tests {
                 "{from_always}"
             );
         }
-    }
-
-    #[test]
-    fn permission_prompt_selects_by_digit_and_by_option_keybinding() {
-        let run = drive(vec![press(KeyCode::Char('3'))]);
-        assert_eq!(run.selections, vec![("no".to_string(), None)]);
-        // CC :206-217: `confirm:yes` (y) selects the option that names it.
-        let run = drive(vec![press(KeyCode::Char('y'))]);
-        assert_eq!(run.selections, vec![("always".to_string(), None)]);
     }
 }

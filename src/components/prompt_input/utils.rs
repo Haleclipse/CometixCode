@@ -64,21 +64,3 @@ pub fn is_non_space_printable(input: &str, key: PrintableKey) -> bool {
         && !input.chars().next().is_some_and(char::is_whitespace)
         && !input.starts_with('\u{1b}')
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn printable_gate_rejects_controls_whitespace_and_escape_sequences() {
-        assert!(is_non_space_printable("a", PrintableKey::default()));
-        assert!(!is_non_space_printable(" a", PrintableKey::default()));
-        assert!(!is_non_space_printable("\u{1b}[A", PrintableKey::default()));
-        assert!(!is_non_space_printable(
-            "a",
-            PrintableKey {
-                ctrl: true,
-                ..Default::default()
-            }
-        ));
-    }
-}

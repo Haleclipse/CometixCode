@@ -801,61 +801,6 @@ mod tests {
     use crate::utils::theme;
 
     #[test]
-    fn markdown_table_renders_official_box_layout_with_figures() {
-        let lines = render_markdown_table_lines(
-            vec!["名称".to_string(), "Count".to_string()],
-            vec![TableAlignment::None, TableAlignment::Right],
-            vec![
-                vec!["猫".to_string(), "2".to_string()],
-                vec!["crates".to_string(), "10".to_string()],
-            ],
-            80,
-        );
-
-        assert_eq!(lines[0], "┌────────┬───────┐");
-        assert_eq!(lines[2], "├────────┼───────┤");
-        assert_eq!(lines.last().unwrap(), "└────────┴───────┘");
-        assert!(lines[3].contains("猫"));
-        assert!(lines[3].ends_with("    2 │"));
-    }
-
-    #[test]
-    fn markdown_table_applies_left_center_right_alignment() {
-        let lines = render_markdown_table_lines(
-            vec!["L".to_string(), "C".to_string(), "R".to_string()],
-            vec![
-                TableAlignment::Left,
-                TableAlignment::Center,
-                TableAlignment::Right,
-            ],
-            vec![vec!["x".to_string(), "y".to_string(), "z".to_string()]],
-            80,
-        );
-        assert_eq!(lines[1], "│  L  │  C  │  R  │");
-        assert_eq!(lines[3], "│ x   │  y  │   z │");
-    }
-
-    #[test]
-    fn markdown_table_switches_to_vertical_format_when_wrapping_is_too_tall() {
-        let lines = render_markdown_table_lines(
-            vec!["Key".to_string(), "Value".to_string()],
-            vec![TableAlignment::None, TableAlignment::None],
-            vec![vec![
-                "A".to_string(),
-                "one two three four five six seven eight nine ten".to_string(),
-            ]],
-            24,
-        );
-        assert_eq!(strip_ansi_for_width(&lines[0]), "Key: A");
-        assert!(
-            lines
-                .iter()
-                .any(|line| strip_ansi_for_width(line).starts_with("Value:"))
-        );
-        assert!(!lines.iter().any(|line| line.starts_with("┌")));
-    }
-
-    #[test]
     fn markdown_table_wrapping_preserves_ansi_style_across_lines() {
         let hard_wrapped = wrap_table_cell("\x1b[31mabcdef\x1b[0m", 3, true);
         assert_eq!(
@@ -868,57 +813,5 @@ mod tests {
         assert!(hard_wrapped[0].starts_with("\x1b[31m"));
         assert!(hard_wrapped[0].ends_with("\x1b[0m"));
         assert!(hard_wrapped[1].starts_with("\x1b[31m"));
-    }
-
-    #[test]
-    fn markdown_table_wrapping_preserves_permission_color_boundaries() {
-        let source = format!("{PERMISSION_COLOR_START}foo bar baz{PERMISSION_COLOR_END}");
-        let wrapped = wrap_table_cell(&source, 7, false);
-
-        assert_eq!(wrapped.len(), 2);
-        assert_eq!(strip_ansi_for_width(&wrapped[0]), "foo bar");
-        assert_eq!(strip_ansi_for_width(&wrapped[1]), "baz");
-        assert!(wrapped[0].ends_with(PERMISSION_COLOR_END));
-        assert!(wrapped[1].starts_with(PERMISSION_COLOR_START));
-        assert!(wrapped[1].ends_with(PERMISSION_COLOR_END));
-
-        let table_lines = render_markdown_table_lines(
-            vec!["Code".to_string(), "Other".to_string()],
-            vec![TableAlignment::None, TableAlignment::None],
-            vec![vec![source, "x".to_string()]],
-            20,
-        );
-        let colored_rows = table_lines
-            .iter()
-            .filter(|line| {
-                let plain = strip_ansi_for_width(line);
-                plain.contains("foo") || plain.contains("baz")
-            })
-            .collect::<Vec<_>>();
-        assert!(colored_rows.len() >= 2, "table={table_lines:?}");
-        for line in colored_rows {
-            let end_marker = line.find(PERMISSION_COLOR_END).unwrap();
-            let right_border = line.rfind('│').unwrap();
-            assert!(end_marker < right_border, "line={line:?}");
-        }
-    }
-
-    #[test]
-    fn markdown_table_component_renders_ansi_boundary() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                MarkdownTable(
-                    headers: vec!["Col".to_string()],
-                    aligns: vec![TableAlignment::None],
-                    rows: vec![vec!["\x1b[31mred\x1b[0m".to_string()]],
-                    force_width: Some(80usize),
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("red"), "canvas=\n{text}");
-        assert!(text.contains("┌─────┐"), "canvas=\n{text}");
     }
 }

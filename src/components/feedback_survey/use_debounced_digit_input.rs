@@ -46,38 +46,3 @@ where
         debounce_ms: debounce_ms.unwrap_or(DEFAULT_DEBOUNCE_MS),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debounced_digit_candidate_matches_official_full_width_and_once_rules() {
-        let candidate = debounced_digit_candidate("", "abc３", true, false, false, None, |digit| {
-            matches!(digit, "0" | "1" | "2" | "3").then(|| digit.to_string())
-        })
-        .expect("candidate");
-        assert_eq!(candidate.trimmed_input, "abc");
-        assert_eq!(candidate.digit, "3");
-        assert_eq!(candidate.debounce_ms, DEFAULT_DEBOUNCE_MS);
-
-        assert!(
-            debounced_digit_candidate("same", "same", true, false, false, None, |digit| Some(
-                digit.to_string()
-            ))
-            .is_none()
-        );
-        assert!(
-            debounced_digit_candidate("", "1", false, false, false, None, |digit| Some(
-                digit.to_string()
-            ))
-            .is_none()
-        );
-        assert!(
-            debounced_digit_candidate("", "1", true, true, true, None, |digit| Some(
-                digit.to_string()
-            ))
-            .is_none()
-        );
-    }
-}

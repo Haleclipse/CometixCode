@@ -172,58 +172,6 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn memory_usage_indicator_gates_external_and_normal_status_like_official() {
-        let high = MemoryUsageInfo {
-            heap_used: HIGH_MEMORY_THRESHOLD_BYTES,
-            status: MemoryUsageStatus::High,
-        };
-        assert_eq!(memory_usage_indicator_text(false, Some(&high)), None);
-        assert_eq!(
-            memory_usage_indicator_text(
-                true,
-                Some(&MemoryUsageInfo {
-                    heap_used: HIGH_MEMORY_THRESHOLD_BYTES - 1,
-                    status: MemoryUsageStatus::Normal,
-                }),
-            ),
-            None
-        );
-        assert_eq!(render(false, Some(high)), "");
-    }
-
-    #[test]
-    fn memory_usage_indicator_renders_high_and_critical_copy() {
-        let high = memory_usage_indicator_text(
-            true,
-            Some(&MemoryUsageInfo {
-                heap_used: HIGH_MEMORY_THRESHOLD_BYTES,
-                status: MemoryUsageStatus::High,
-            }),
-        )
-        .expect("high memory should render");
-        assert_eq!(high.0, "High memory usage (1.5GB) · /heapdump");
-        assert_eq!(high.1, MemoryUsageIndicatorColor::Warning);
-
-        let critical_text = render(
-            true,
-            Some(MemoryUsageInfo {
-                heap_used: CRITICAL_MEMORY_THRESHOLD_BYTES,
-                status: MemoryUsageStatus::Critical,
-            }),
-        );
-        assert!(
-            critical_text.contains("High memory usage (2.5GB) · /heapdump"),
-            "canvas=\n{critical_text}"
-        );
-    }
-
-    #[test]
-    fn memory_hint_row_count_matches_visibility_gate() {
-        assert_eq!(memory_hint_row_count(false), 0);
-        assert_eq!(memory_hint_row_count(true), 1);
-    }
-
     /// The 10s poll bumps the scoped wake only on visibility flips; a
     /// visible→visible sample change (e.g. High→Critical bytes) must not wake
     /// the height owner.

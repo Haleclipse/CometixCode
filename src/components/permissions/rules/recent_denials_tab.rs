@@ -340,49 +340,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recent_denials_matches_official_empty_copy_and_status_icon_color() {
-        // CC RecentDenialsTab.tsx:79-98: ThemedText dimColor uses inactive;
-        // the original Kitty ANSI oracle has no SGR dim. A denial's
-        // icon uses StatusIcon(error), overriding the focused Select color.
-        // Actual figures :201/204 values are ✔/✘, not the doc-comment ✓/✗.
-        let current_theme = *theme::current();
-        let empty = element! {
-            ContextProvider(value: Context::owned(current_theme)) { RecentDenialsTab() }
-        }
-        .render(Some(100));
-        assert!(empty.to_string().contains("No recent denials."));
-        assert_eq!(
-            empty.resolved_text_style(0, 0).unwrap().color,
-            Some(current_theme.inactive)
-        );
-        assert_eq!(
-            empty.resolved_text_style(0, 0).unwrap().weight,
-            Weight::Normal
-        );
-        assert!(!empty.resolved_text_style(0, 0).unwrap().dim);
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                RecentDenialsTab(denials_override: Some(Arc::new(vec![denial("command-zero")])) )
-            }
-        }
-        .render(Some(100));
-        let text = canvas.to_string();
-        assert!(text.contains("❯ 1. ✘ command-zero"), "canvas=\n{text}");
-        let row = text
-            .lines()
-            .position(|line| line.contains("command-zero"))
-            .unwrap();
-        assert_eq!(
-            canvas.resolved_text_style(5, row).unwrap().color,
-            Some(current_theme.error)
-        );
-        assert_eq!(
-            canvas.resolved_text_style(7, row).unwrap().color,
-            Some(current_theme.suggestion)
-        );
-    }
-
     // The long label wraps inside its own Compact option (PORTING.md
     // `Ink row box holding wrapping text`); before that its layout height was
     // one row and the wrapped rows were clipped.

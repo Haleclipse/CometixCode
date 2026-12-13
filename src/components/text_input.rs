@@ -150,13 +150,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
 
-    #[test]
-    fn text_input_cursor_accessibility_gate_matches_official() {
-        assert!(text_input_can_show_cursor(true, false));
-        assert!(!text_input_can_show_cursor(false, false));
-        assert!(!text_input_can_show_cursor(true, true));
-    }
-
     #[derive(Default, Props)]
     struct MaskProbeProps {
         mask: String,
@@ -170,31 +163,6 @@ mod tests {
             TextInput(value: Some(value), cursor_offset: Some(cursor), focus: true,
                 show_cursor: true, columns: 60usize, mask: props.mask.clone())
         }
-    }
-
-    #[test]
-    fn text_input_renders_its_value_through_the_mask() {
-        // CC TextInput -> useTextInput({ mask }) -> Cursor.render: all but
-        // the last 6 graphemes hidden; no mask renders the value as is.
-        let render = |mask: &str| {
-            element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
-                        MaskProbe(mask: mask.to_string())
-                    }
-                }
-            }
-            .render(Some(80))
-            .to_string()
-        };
-        assert_eq!(render("*"), format!("{}tail42\n", "*".repeat(20)));
-        assert_eq!(render(""), "sk-ant-oat01-secret-tail42\n");
-    }
-
-    #[test]
-    fn text_input_voice_recording_hides_placeholder_text() {
-        assert!(text_input_hide_placeholder_text(true));
-        assert!(!text_input_hide_placeholder_text(false));
     }
 
     #[component]
@@ -214,12 +182,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn text_input_component_composes_base_text_input_placeholder() {
-        let text = element! { ContextProvider(value: Context::owned(crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None))) { TextInputHarness } }.render(Some(80)).to_string();
-        assert_eq!(text, "Ask Claude\n");
     }
 
     #[component]

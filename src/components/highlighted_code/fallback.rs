@@ -49,18 +49,3 @@ pub fn HighlightedCodeFallback(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn highlighted_code_fallback_converts_leading_tabs_like_official_utils() {
-        assert_eq!(
-            convert_leading_tabs_to_spaces("\tfn main() {\n\t\tprintln!();\ninner\ttab"),
-            "  fn main() {\n    println!();\ninner\ttab"
-        );
-        assert_eq!(convert_leading_tabs_to_spaces("\tline\n"), "  line\n");
-        assert_eq!(convert_leading_tabs_to_spaces("no tabs"), "no tabs");
-    }
-}

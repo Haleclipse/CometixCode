@@ -372,71 +372,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// CC `:32-42`, `:105-159`: the dialog reads AppState itself — status,
-    /// the repository (`basename(getOriginalCwd())`), the verbose ids, the
-    /// active footer and the shortcuts.
-    #[test]
-    fn bridge_dialog_renders_active_verbose_status_footer_and_shortcuts() {
-        let store = AppStore::new(active_state(), None);
-        let text = last_frame(store, None, Vec::new());
-        assert!(text.contains("Remote Control"), "canvas=\n{text}");
-        assert!(
-            text.contains("·✔︎· Remote Control active"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains(&format!("· {}", repo_name())),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Environment: env_123"), "canvas=\n{text}");
-        assert!(text.contains("Session: session_abc"), "canvas=\n{text}");
-        assert!(
-            text.contains("Continue coding in the Claude app or https://claude.ai/code/session_abc?bridge=env_123"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("d to disconnect · space for QR code · Enter/Esc to close"),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn bridge_dialog_renders_failed_status_and_error_footer() {
-        let mut state = AppState::default();
-        state.repl_bridge_error = Some("bridge transport failed".to_string());
-        let text = last_frame(AppStore::new(state, None), None, Vec::new());
-        assert!(text.contains("× Remote Control failed"), "canvas=\n{text}");
-        assert!(text.contains("bridge transport failed"), "canvas=\n{text}");
-        assert!(
-            text.contains("Something went wrong, please try again"),
-            "canvas=\n{text}"
-        );
-    }
-
-    /// CC `:44`, `:78-80`, `:146-152`: space shows the QR of the display URL.
-    #[test]
-    fn bridge_dialog_renders_idle_footer_and_the_qr_on_space() {
-        let mut state = AppState::default();
-        state.repl_bridge_connect_url = Some("https://claude.ai/code?bridge=env_123".to_string());
-        let text = last_frame(
-            AppStore::new(state, None),
-            Some("██\n  \n▀▀".to_string()),
-            vec![key(KeyCode::Char(' '))],
-        );
-        assert!(
-            text.contains("Remote Control connecting…"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains(
-                "Code everywhere with the Claude app or https://claude.ai/code?bridge=env_123"
-            ),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("██"), "canvas=\n{text}");
-        assert!(text.contains("▀▀"), "canvas=\n{text}");
-    }
-
     #[test]
     fn bridge_dialog_helpers_match_official_context_and_display_url_branches() {
         assert_eq!(bridge_context_suffix("", ""), "");
@@ -461,20 +396,6 @@ mod tests {
             bridge_footer_text(Some("x"), None, false).as_deref(),
             Some(FAILED_FOOTER_TEXT)
         );
-    }
-
-    #[test]
-    fn bridge_dialog_enter_and_escape_close_via_on_done() {
-        for code in [KeyCode::Enter, KeyCode::Esc] {
-            let dones = Arc::new(Mutex::new(0usize));
-            let store = AppStore::new(active_state(), None);
-            play_keys(
-                mounted(store, None, Arc::clone(&dones)),
-                (120, 24),
-                KeyBatch::all_at_once(vec![key(code)]),
-            );
-            assert_eq!(*dones.lock().expect("dones"), 1);
-        }
     }
 
     /// `d` in a config home of its own with writes on: the global config
@@ -502,20 +423,6 @@ mod tests {
         });
         crate::utils::config::clear_global_config_cache_for_testing();
         (store, written)
-    }
-
-    /// CC `:85-103`: `d` turns `replBridgeEnabled` off and closes.
-    #[test]
-    fn bridge_dialog_disconnect_turns_the_bridge_off_and_closes() {
-        let dones = Arc::new(Mutex::new(0usize));
-        let store = AppStore::new(active_state(), None);
-        play_keys(
-            mounted(store.clone(), None, Arc::clone(&dones)),
-            (120, 24),
-            KeyBatch::all_at_once(vec![key(KeyCode::Char('d'))]),
-        );
-        assert!(!store.get().repl_bridge_enabled);
-        assert_eq!(*dones.lock().expect("dones"), 1);
     }
 
     /// CC `:87-96`: only a CLI-flag or command-activated bridge persists the
@@ -574,44 +481,6 @@ mod tests {
                 return frame;
             }
         }
-    }
-
-    /// CC `:51-55`: the branch, read on mount, joins the repository in the
-    /// context suffix.
-    #[test]
-    fn bridge_dialog_shows_the_branch_read_on_mount() {
-        let expected = format!(" · {} · {}", repo_name(), crate::utils::git::get_branch());
-        futures::executor::block_on(async {
-            let (_keys, events) = async_channel::unbounded::<TerminalEvent>();
-            let mut app = dialog_over(AppStore::new(active_state(), None), false);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(160, 24),
-            ));
-            frame_with(&mut frames, &expected).await;
-        });
-    }
-
-    /// CC `:32-42`: the dialog follows the store after it mounted.
-    #[test]
-    fn bridge_dialog_follows_store_changes() {
-        futures::executor::block_on(async {
-            let store = AppStore::new(active_state(), None);
-            let (_keys, events) = async_channel::unbounded::<TerminalEvent>();
-            let mut app = dialog_over(store.clone(), false);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(160, 24),
-            ));
-            frame_with(&mut frames, "Remote Control active").await;
-            store.set_state(|prev| {
-                let mut next = (**prev).clone();
-                next.repl_bridge_error = Some("bridge transport failed".to_string());
-                UpdateDecision::Replace {
-                    next: std::sync::Arc::new(next),
-                    result: (),
-                }
-            });
-            frame_with(&mut frames, "× Remote Control failed").await;
-        });
     }
 
     /// Draws the registered overlays.

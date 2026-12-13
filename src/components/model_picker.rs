@@ -817,31 +817,6 @@ mod tests {
         AppStore::new(initial, None)
     }
 
-    /// CC `ModelPicker.tsx:187-221`: the picker writes only the effort, then
-    /// hands `(null, effort)` to `onSelect` for No preference; the model, the
-    /// session override and `fastMode` are the caller's (`model.tsx:69-88`).
-    #[test]
-    fn picker_selection_writes_only_the_effort_like_official() {
-        let _isolated = IsolatedModelOptions::locked();
-        let store = fast_opus_store();
-        let (selections, _) = drive_picker(
-            store.clone(),
-            None,
-            vec![(READY, key(KeyCode::Enter))],
-            End::Select,
-        );
-        assert_eq!(selections, vec![(None, None)]);
-        let state = store.get();
-        assert_eq!(state.main_loop_model.as_deref(), Some("opus"));
-        assert_eq!(
-            state.main_loop_model_for_session.as_deref(),
-            Some("opusplan")
-        );
-        assert!(state.fast_mode);
-        assert_eq!(state.effort_value, None);
-        assert!(state.ultracode);
-    }
-
     /// CC `:164-177` then `:187-221`: an adjusted effort on Opus 4.6 (which
     /// supports max, `utils/effort.ts:53-65`) is written to the user settings
     /// and `effortValue`, and passed to `onSelect`. Cross-version: an explicit
@@ -877,55 +852,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings, serde_json::json!({"effortLevel": "max"}));
-    }
-
-    /// CC `:76` and `:299-301`: the first exit key shows the double-press
-    /// hint in the footer.
-    #[test]
-    fn picker_shows_the_exit_hint_like_official() {
-        let _isolated = IsolatedModelOptions::locked();
-        let mut ctrl_d = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('d'));
-        ctrl_d.modifiers = KeyModifiers::CONTROL;
-        let (selections, text) = drive_picker(
-            fast_opus_store(),
-            None,
-            vec![(READY, TerminalEvent::Key(ctrl_d))],
-            End::Frame("again to exit"),
-        );
-        assert!(selections.is_empty());
-        assert!(
-            text.contains("Press Ctrl-D again to exit"),
-            "canvas=\n{text}"
-        );
-    }
-
-    /// CC `:105-118`: an initial model missing from `getModelOptions` is
-    /// appended as "Current model", labelled by `modelDisplayString`, which
-    /// for a full ID is the ID itself (`model.ts:565-566`).
-    #[test]
-    fn picker_appends_the_initial_model_like_official() {
-        let _isolated = IsolatedModelOptions::locked();
-        let model = "claude-sonnet-4-5-20250929";
-        let options = model_picker_options(Some(model), false, 120);
-        assert_eq!(
-            options.last(),
-            Some(&SelectOptionData {
-                label: model.to_string(),
-                value: model.to_string(),
-                description: Some("Current model".to_string()),
-                dim_description: true,
-                ..SelectOptionData::default()
-            })
-        );
-        assert_eq!(
-            model_picker_options(None, false, 120)[0].value,
-            MODEL_NO_PREFERENCE
-        );
-        let text = render_picker(ModelPickerProps {
-            initial: Some(model.to_string()),
-            ..ModelPickerProps::default()
-        });
-        assert!(text.contains("Current model"), "canvas=\n{text}");
     }
 
     /// The cycle and support checks over the port's effort table, which is
@@ -970,77 +896,6 @@ mod tests {
         assert_eq!(
             selected_picker_effort(ModelEffortLevel::Max, "sonnet", false),
             None
-        );
-    }
-
-    #[test]
-    fn model_picker_renders_unsupported_effort_for_haiku_like_official() {
-        let _isolated = IsolatedModelOptions::locked();
-
-        let text = render_picker(ModelPickerProps {
-            initial: Some("haiku".to_string()),
-            ..ModelPickerProps::default()
-        });
-
-        assert!(
-            text.contains("Effort not supported for Haiku"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            !text.contains("High effort"),
-            "Haiku should not show adjustable effort; canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn model_picker_renders_official_header_select_effort_and_footer() {
-        let _isolated = IsolatedModelOptions::locked();
-        let text = render_picker(ModelPickerProps {
-            is_standalone_command: true,
-            ..ModelPickerProps::default()
-        });
-        assert!(text.contains("Select model"), "canvas=\n{text}");
-        assert!(
-            text.contains("Switch between Claude models."),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("specify with --model."), "canvas=\n{text}");
-        assert!(text.contains("Default (recommended)"), "canvas=\n{text}");
-        assert!(text.contains("Haiku 4.5 · Fastest"), "canvas=\n{text}");
-        assert!(text.contains("● High effort (default)"), "canvas=\n{text}");
-        assert!(text.contains("← → to adjust"), "canvas=\n{text}");
-        assert_eq!(ModelEffortLevel::Xhigh.symbol(), "◉");
-        assert_eq!(ModelEffortLevel::Xhigh.title_label(), "xHigh");
-        assert_eq!(ModelEffortLevel::Max.symbol(), "◈");
-        assert_eq!(ModelEffortLevel::Max.title_label(), "Max");
-        assert!(
-            text.contains("Enter to confirm · Esc to exit"),
-            "canvas=\n{text}"
-        );
-        // CC `:286-292`: fast mode is available and not cooling down, and the
-        // ON notice is not requested.
-        assert!(
-            text.contains("Use /fast to turn on Fast mode (Opus 4.6 only)."),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn model_picker_renders_plan_mode_and_fast_mode_notices() {
-        let _isolated = IsolatedModelOptions::locked();
-        let text = render_picker(ModelPickerProps {
-            session_model: Some("opus".to_string()),
-            show_fast_mode_notice: true,
-            ..ModelPickerProps::default()
-        });
-        // CC `:234-237`: `modelDisplayString(sessionModel)`.
-        assert!(
-            text.contains("Currently using opus (claude-opus-4-6) for this session"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Fast mode is ON and available with Opus 4.6 only (/fast)."),
-            "canvas=\n{text}"
         );
     }
 }

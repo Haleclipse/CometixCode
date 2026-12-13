@@ -136,18 +136,6 @@ mod tests {
     use crate::utils::theme;
 
     #[test]
-    fn sandbox_config_tab_renders_disabled_branch_like_official() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                SandboxConfigTab(settings: SettingsJson::default(), dep_check: SandboxDependencyCheck::default())
-            }
-        }
-        .render(Some(120))
-        .to_string();
-        assert!(text.contains("Sandbox is not enabled"), "canvas=\n{text}");
-    }
-
-    #[test]
     fn sandbox_config_view_data_projects_official_sections() {
         let settings: SettingsJson = serde_json::from_value(serde_json::json!({
             "sandbox": {

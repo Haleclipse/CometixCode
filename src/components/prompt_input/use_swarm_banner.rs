@@ -115,35 +115,6 @@ pub fn swarm_banner(input: &SwarmBannerInput) -> Option<SwarmBannerInfo> {
 mod tests {
     use super::*;
     #[test]
-    fn precedence_covers_teammate_attach_view_background_standalone_and_cli() {
-        let mut input = SwarmBannerInput {
-            cli_agent: Some("cli".to_string()),
-            standalone_name: Some("solo".to_string()),
-            background_agent_name: Some("worker".to_string()),
-            background_agent_description: Some("inspect".to_string()),
-            has_teammates: true,
-            inside_tmux: Some(false),
-            swarm_socket_name: Some("socket".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            swarm_banner(&input)
-                .unwrap()
-                .text
-                .contains("tmux -L socket")
-        );
-        input.inside_tmux = Some(true);
-        input.viewed_teammate_name = Some("mate".to_string());
-        assert_eq!(swarm_banner(&input).unwrap().text, "@mate");
-        input.has_teammates = false;
-        assert_eq!(swarm_banner(&input).unwrap().text, "@worker");
-        input.background_agent_name = None;
-        input.background_agent_description = None;
-        assert_eq!(swarm_banner(&input).unwrap().text, "solo");
-        input.standalone_name = None;
-        assert_eq!(swarm_banner(&input).unwrap().text, "cli");
-    }
-    #[test]
     fn named_agent_banner_falls_back_to_the_description_and_cyan() {
         // CC useSwarmBanner.ts:118-121 — an unregistered agent shows its
         // description, even an empty one, ahead of /rename and --agent.

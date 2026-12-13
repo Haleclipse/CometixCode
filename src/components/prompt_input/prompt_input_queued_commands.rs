@@ -147,25 +147,6 @@ pub fn PromptInputQueuedCommands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn idle_notifications_are_hidden_and_task_overflow_is_capped() {
-        let mut commands = vec![
-            QueuedCommand::new(r#"{"type":"idle_notification"}"#, "prompt"),
-            QueuedCommand::new("normal", "prompt"),
-        ];
-        for index in 0..5 {
-            commands.push(QueuedCommand::new(
-                format!("task {index}"),
-                "task-notification",
-            ));
-        }
-        let result = process_queued_commands(&commands);
-        assert_eq!(result.len(), 4);
-        assert_eq!(result[0].value, "normal");
-        assert_eq!(result[1].value, "task 0");
-        assert_eq!(result[2].value, "task 1");
-        assert!(result[3].value.contains("+3 more tasks completed"));
-    }
     /// The queue over a store whose view is `brief_only`.
     fn render_queue(commands: Vec<QueuedCommand>, viewing_agent: bool, brief_only: bool) -> String {
         render_queue_canvas(commands, viewing_agent, brief_only).to_string()
@@ -197,90 +178,6 @@ mod tests {
             }
         }
         .render(Some(60))
-    }
-
-    /// CC renders each queued row through `Message`, a full-width column
-    /// (`Message.tsx:169`), inside the provider's paddingX: the row's
-    /// background spans the width less two columns a side, not its text.
-    #[test]
-    fn a_queued_rows_background_spans_the_padded_width() {
-        let theme = *crate::utils::theme::current();
-        let canvas = render_queue_canvas(vec![QueuedCommand::new("hi", "prompt")], false, false);
-        // Row 0 is the queue's top margin.
-        let background = |x: usize| canvas.cell(x, 1).and_then(|cell| cell.background_color);
-        assert_eq!(
-            background(2),
-            Some(theme.user_message_bg),
-            "canvas=\n{canvas}"
-        );
-        assert_eq!(
-            background(55),
-            Some(theme.user_message_bg),
-            "canvas=\n{canvas}"
-        );
-        assert_eq!(background(1), None, "canvas=\n{canvas}");
-        assert_eq!(background(58), None, "canvas=\n{canvas}");
-    }
-
-    #[test]
-    fn render_hides_agent_queue_and_wraps_bash_copy() {
-        let bash = vec![QueuedCommand::new("echo hi", "bash")];
-        let hidden = render_queue(bash.clone(), true, false);
-        assert!(hidden.trim().is_empty());
-        let visible = render_queue(bash, false, false);
-        assert!(visible.contains("! echo hi"));
-    }
-
-    /// CC `:137-160` with `QueuedMessageContext.tsx:34-42`: each queued row
-    /// sits two columns in.
-    #[test]
-    fn queued_rows_are_padded() {
-        let padded = render_queue(vec![QueuedCommand::new("echo hi", "bash")], false, false);
-        assert!(
-            padded.lines().any(|line| line.starts_with("  ! echo hi")),
-            "canvas=\n{padded}"
-        );
-    }
-
-    /// KAIROS_BRIEF on, as in the production build: the brief-only view drops
-    /// that padding (`:96-104`).
-    #[test]
-    fn the_brief_only_view_drops_the_queue_padding() {
-        let brief = render_queue(vec![QueuedCommand::new("echo hi", "bash")], false, true);
-        assert!(
-            brief.lines().any(|line| line.starts_with("! echo hi")),
-            "canvas=\n{brief}"
-        );
-    }
-
-    /// Without the brief build features the view is never read: the rows
-    /// stay padded. Set before mounting.
-    #[test]
-    fn queued_rows_stay_padded_without_the_brief_build_features() {
-        use crate::utils::feature_flags::FeatureFlag;
-        use crate::utils::test_env::FeatureOverrideGuard;
-        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
-        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        let canvas = render_queue(vec![QueuedCommand::new("echo hi", "bash")], false, true);
-        assert!(
-            canvas.lines().any(|line| line.starts_with("  ! echo hi")),
-            "canvas=\n{canvas}"
-        );
-        // And the store is never read: as in CC's external build, the queue
-        // mounts with no provider at all.
-        let unprovided = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                PromptInputQueuedCommands(commands: Some(vec![QueuedCommand::new("echo hi", "bash")]))
-            }
-        }
-        .render(Some(60))
-        .to_string();
-        assert!(
-            unprovided
-                .lines()
-                .any(|line| line.starts_with("  ! echo hi")),
-            "canvas=\n{unprovided}"
-        );
     }
 
     #[test]

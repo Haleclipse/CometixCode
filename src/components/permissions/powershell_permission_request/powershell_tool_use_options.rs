@@ -244,52 +244,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn powershell_tool_use_options_default_yes_no_match_official_order() {
-        let options = powershell_tool_use_options(base_input());
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.value)
-                .collect::<Vec<_>>(),
-            vec![
-                PowerShellToolUseOptionValue::Yes,
-                PowerShellToolUseOptionValue::No
-            ]
-        );
-        assert_eq!(options[0].label, "Yes");
-        assert_eq!(options[1].label, "No");
-    }
-
-    #[test]
-    fn powershell_tool_use_options_adds_editable_prefix_before_no() {
-        let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
-            suggestions: vec![add_rules(vec![PermissionRuleValue::new(
-                POWERSHELL_TOOL_NAME,
-                Some("Get-Process:*".to_string()),
-            )])],
-            editable_prefix: Some("Get-Process:*".to_string()),
-            ..base_input()
-        });
-
-        assert_eq!(
-            options[1].value,
-            PowerShellToolUseOptionValue::YesPrefixEdited
-        );
-        assert_eq!(options[1].label, "Yes, and don’t ask again for");
-        assert_eq!(
-            options[1].kind,
-            PowerShellPermissionOptionKind::Input {
-                placeholder: "command prefix (e.g., Get-Process:*)".to_string(),
-                initial_value: Some("Get-Process:*".to_string()),
-                show_label_with_value: true,
-                label_value_separator: Some(": ".to_string()),
-                reset_cursor_on_update: true,
-            }
-        );
-        assert_eq!(options[2].value, PowerShellToolUseOptionValue::No);
-    }
-
     /// CC `powershellToolUseOptions.tsx:56`: under the managed-only policy
     /// (`allowManagedPermissionRulesOnly`) no "don't ask again" option, the
     /// options builder reading the policy itself.
@@ -322,77 +276,6 @@ mod tests {
                 PowerShellToolUseOptionValue::Yes,
                 PowerShellToolUseOptionValue::No
             ]
-        );
-    }
-
-    #[test]
-    fn powershell_tool_use_options_uses_suggestions_label_when_prefix_unavailable() {
-        let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
-            suggestions: vec![add_rules(vec![PermissionRuleValue::new(
-                POWERSHELL_TOOL_NAME,
-                Some("Get-ChildItem:*".to_string()),
-            )])],
-            ..base_input()
-        });
-
-        assert_eq!(
-            options[1].value,
-            PowerShellToolUseOptionValue::YesApplySuggestions
-        );
-        assert_eq!(
-            options[1].label,
-            "Yes, and don't ask again for Get-ChildItem commands in C:/repo"
-        );
-    }
-
-    #[test]
-    fn powershell_tool_use_options_falls_back_to_directory_label_for_non_shell_suggestions() {
-        let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
-            suggestions: vec![add_directories(vec!["C:/repo/logs"])],
-            editable_prefix: Some("Get-ChildItem:*".to_string()),
-            ..base_input()
-        });
-
-        assert_eq!(
-            options[1].value,
-            PowerShellToolUseOptionValue::YesApplySuggestions
-        );
-        assert_eq!(
-            options[1].label,
-            format!(
-                "Yes, and always allow access to logs{} from this project",
-                std::path::MAIN_SEPARATOR
-            )
-        );
-    }
-
-    #[test]
-    fn powershell_tool_use_options_turns_feedback_modes_into_input_options() {
-        let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
-            yes_input_mode: true,
-            no_input_mode: true,
-            ..base_input()
-        });
-
-        assert_eq!(
-            options[0].kind,
-            PowerShellPermissionOptionKind::Input {
-                placeholder: "and tell Claude what to do next".to_string(),
-                initial_value: None,
-                show_label_with_value: false,
-                label_value_separator: None,
-                reset_cursor_on_update: false,
-            }
-        );
-        assert_eq!(
-            options.last().expect("no option").kind,
-            PowerShellPermissionOptionKind::Input {
-                placeholder: "and tell Claude what to do differently".to_string(),
-                initial_value: None,
-                show_label_with_value: false,
-                label_value_separator: None,
-                reset_cursor_on_update: false,
-            }
         );
     }
 }

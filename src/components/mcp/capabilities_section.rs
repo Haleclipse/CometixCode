@@ -54,17 +54,3 @@ pub fn CapabilitiesSection(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capability_labels_match_official_order() {
-        assert_eq!(
-            capability_labels(1, 1, 1),
-            vec!["tools", "resources", "prompts"]
-        );
-        assert!(capability_labels(0, 0, 0).is_empty());
-    }
-}

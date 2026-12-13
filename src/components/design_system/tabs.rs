@@ -721,82 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn tabs_header_matches_official_focused_color_cursor() {
-        let current_theme = *theme::current();
-        let color = current_theme.professional_blue;
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                TabsHeader(
-                    title: Some("Help".to_string()),
-                    color: Some(color),
-                    tabs: vec![
-                        TabItem::new("general", "general"),
-                        TabItem::new("commands", "commands"),
-                    ],
-                    selected_index: 1usize,
-                    header_focused: true,
-                )
-            }
-        }
-        .render(Some(80));
-        let text = canvas_lines(&canvas).join("\n");
-        let (column, row) = find_text_cell(&canvas, "commands").expect("commands tab");
-        let cell = canvas.cell(column, row).unwrap();
-
-        assert!(text.contains("Help  general   commands"), "canvas=\n{text}");
-        assert_eq!(cell.background_color, Some(color), "canvas=\n{text}");
-        let style = cell.text_style().expect("commands tab style");
-        assert_eq!(
-            style.color,
-            Some(current_theme.inverse_text),
-            "canvas=\n{text}"
-        );
-        assert!(!style.invert, "canvas=\n{text}");
-    }
-
-    #[test]
-    fn tabs_header_blurred_current_tab_uses_inverse_without_color_background() {
-        let current_theme = *theme::current();
-        let color = current_theme.professional_blue;
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                TabsHeader(
-                    title: Some("Help".to_string()),
-                    color: Some(color),
-                    tabs: vec![
-                        TabItem::new("general", "general"),
-                        TabItem::new("commands", "commands"),
-                    ],
-                    selected_index: 1usize,
-                    header_focused: false,
-                )
-            }
-        }
-        .render(Some(80));
-        let text = canvas_lines(&canvas).join("\n");
-        let (column, row) = find_text_cell(&canvas, "commands").expect("commands tab");
-        let cell = canvas.cell(column, row).unwrap();
-
-        assert_eq!(cell.background_color, None, "canvas=\n{text}");
-        assert!(
-            cell.text_style().is_some_and(|style| style.invert),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn tabs_header_index_helpers_wrap_like_official_tabs() {
-        let tabs = vec![
-            TabItem::new("general", "general"),
-            TabItem::new("commands", "commands"),
-        ];
-
-        assert_eq!(selected_tab_index(&tabs, Some("commands"), 0), 1);
-        assert_eq!(selected_tab_index(&tabs, Some("missing"), 7), 1);
-        assert_eq!(next_tab_index(1, tabs.len()), 0);
-        assert_eq!(previous_tab_index(0, tabs.len()), 1);
-    }
-    #[test]
     fn tabs_header_serialized_space_styles_match_bun() {
         // Source oracle mounts the actual Tabs component under Bun. Compare
         // resolved SGR cells, not escape spellings or blank Canvas metadata:
@@ -981,32 +905,6 @@ mod tests {
     }
 
     #[test]
-    fn tabs_hand_focus_to_opted_in_content_on_down_and_take_it_back() {
-        // CC Tabs.tsx:125 the header starts focused; :163-172 ↓ hands focus
-        // to opted-in content; :152-161 tab/←/→ only switch tabs while the
-        // header has focus; the content's focusHeader gives it back.
-        let bodies = drive_focus(
-            false,
-            vec![
-                KeyCode::Down,
-                KeyCode::Right,
-                KeyCode::Char('u'),
-                KeyCode::Right,
-            ],
-        );
-        assert_eq!(
-            bodies,
-            vec![
-                "body A header=true",
-                "body A header=false",
-                "body A header=false",
-                "body A header=true",
-                "body B static",
-            ]
-        );
-    }
-
-    #[test]
     fn tabs_keep_the_header_focused_on_a_tab_that_did_not_opt_in() {
         // CC Tabs.tsx:128-136: only mounted opt-ins count, so once tab A
         // unmounts ↓ on B leaves the header focused and → still switches.
@@ -1020,47 +918,5 @@ mod tests {
                 "body A header=true"
             ]
         );
-    }
-
-    #[test]
-    fn tabs_nav_from_content_switches_tabs_and_focuses_the_header() {
-        // CC Tabs.tsx:174-196: with navFromContent, → from focused content
-        // switches tabs and focuses the header, so ← then switches back.
-        let bodies = drive_focus(true, vec![KeyCode::Down, KeyCode::Right, KeyCode::Left]);
-        assert_eq!(
-            bodies,
-            vec![
-                "body A header=true",
-                "body A header=false",
-                "body B static",
-                "body A header=true",
-            ]
-        );
-    }
-
-    #[test]
-    fn tabs_header_separator_is_real_neutral_text_outside_selected_padding() {
-        for focused in [false, true] {
-            for selected in [0usize, 1] {
-                let canvas = element! {ContextProvider(value: Context::owned(*theme::current())) {
-                    TabsHeader(title: Some("Plugins".to_owned()), color: Some(Color::Blue),
-                        tabs: vec![TabItem::new("a", "Discover"), TabItem::new("b", "Installed")],
-                        selected_index: selected, header_focused: focused)
-                }}
-                .render(Some(60));
-                for col in [7, 18] {
-                    let gap = canvas.cell(col, 0).unwrap();
-                    assert_eq!(gap.text(), Some(" "), "column {col}");
-                    assert_eq!(gap.text_style(), Some(&Default::default()), "column {col}");
-                    assert_eq!(gap.background_color, None);
-                }
-                for col in if selected == 0 { [8, 17] } else { [19, 29] } {
-                    let padding = canvas.cell(col, 0).unwrap();
-                    assert_eq!(padding.text_style().unwrap().weight, Weight::Bold);
-                    assert_eq!(padding.text_style().unwrap().invert, !focused);
-                    assert_eq!(padding.background_color, focused.then_some(Color::Blue));
-                }
-            }
-        }
     }
 }

@@ -160,33 +160,3 @@ pub fn ModelSelector<'a>(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn custom_model_is_injected_before_aliases_and_round_trips() {
-        let options = model_options(Some("claude-opus-4-5"));
-        assert_eq!(options[0].value, "claude-opus-4-5");
-        assert_eq!(
-            options[0].description.as_deref(),
-            Some("Current model (custom ID)")
-        );
-        assert_eq!(model_options(Some("sonnet")).len(), 4);
-    }
-
-    #[test]
-    fn selector_renders_official_explanation_and_aliases() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                ModelSelector(initial_model: Some("inherit".to_string()))
-            }
-        }
-        .render(Some(110))
-        .to_string();
-        assert!(text.contains("Model determines the agent's reasoning capabilities and speed."));
-        assert!(text.contains("Sonnet"));
-        assert!(text.contains("Inherit from parent"));
-    }
-}

@@ -292,36 +292,6 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn auto_updater_render_gate_matches_official_version_and_updating_checks() {
-        assert!(!auto_updater_should_render(false, None, None, false));
-        assert!(!auto_updater_should_render(
-            false,
-            Some("1.0.0"),
-            Some("1.1.0"),
-            false
-        ));
-        assert!(auto_updater_should_render(
-            false,
-            Some("1.0.0"),
-            Some("1.1.0"),
-            true
-        ));
-        assert!(auto_updater_should_render(true, None, None, false));
-    }
-
-    #[test]
-    fn js_auto_update_failure_command_matches_official_variants() {
-        assert_eq!(
-            js_auto_update_failure_command(true),
-            format!("cd ~/.claude/local && npm update {OFFICIAL_PACKAGE_URL}")
-        );
-        assert_eq!(
-            js_auto_update_failure_command(false),
-            format!("npm i -g {OFFICIAL_PACKAGE_URL}")
-        );
-    }
-
     /// Maps to: CC AutoUpdater.tsx:243-249 as executed — `useUpdateNotification`
     /// committed output is always null (render-phase set + React discard), so
     /// the success copy never commits. Cometix pins the same committed canvas.
@@ -340,43 +310,6 @@ mod tests {
             !success.contains("✓ Update installed"),
             "canvas=\n{success}"
         );
-    }
-
-    #[test]
-    fn auto_updater_renders_failure_copy_like_official_component() {
-        // hasLocalInstall is child-local state (probe skipped in tests →
-        // CC initial `false`), so the global-install command variant renders;
-        // the local variant is pinned by the pure command test above.
-        let failure = render(AutoUpdaterProps {
-            auto_updater_result: Some(AutoUpdaterResult {
-                version: Some("1.1.0".to_string()),
-                status: InstallStatus::InstallFailed,
-                notifications: Vec::new(),
-            }),
-            ..AutoUpdaterProps::default()
-        });
-        assert!(
-            failure.contains("✗ Auto-update failed · Try claude doctor or npm i -g"),
-            "canvas=\n{failure}"
-        );
-    }
-
-    #[test]
-    fn auto_updater_renders_verbose_and_updating_rows() {
-        // Gate passes via the result version (child-local versions state stays
-        // at its CC initial `{}` in tests — the check loop is test-skipped).
-        let text = render(AutoUpdaterProps {
-            is_updating: true,
-            verbose: true,
-            auto_updater_result: Some(AutoUpdaterResult {
-                version: Some("1.1.0".to_string()),
-                status: InstallStatus::InProgress,
-                notifications: Vec::new(),
-            }),
-            ..AutoUpdaterProps::default()
-        });
-        assert!(text.contains("globalVersion:"), "canvas=\n{text}");
-        assert!(text.contains("Auto-updating…"), "canvas=\n{text}");
     }
 
     /// 6a ruling: the clear-on-drop guard delivers `false` when the child

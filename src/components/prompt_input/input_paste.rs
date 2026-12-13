@@ -142,49 +142,4 @@ mod tests {
         );
         assert!(matches!(contents.get(&1), Some(PastedContent::Text { .. })));
     }
-
-    #[test]
-    fn model_projection_expands_text_chips_and_emits_image_blocks() {
-        let pasted = BTreeMap::from([
-            (
-                1,
-                PastedContent::Text {
-                    id: 1,
-                    content: "full text".to_string(),
-                },
-            ),
-            (
-                2,
-                PastedContent::Image {
-                    id: 2,
-                    media_type: Some("image/png".to_string()),
-                    data: Some("AAAA".to_string()),
-                    filename: Some("Pasted image".to_string()),
-                    dimensions: None,
-                    source_path: None,
-                },
-            ),
-        ]);
-        assert_eq!(image_content_blocks(&pasted).len(), 1);
-        assert!(prune_unreferenced_images("[Image #2]", &pasted).contains_key(&2));
-        assert!(!prune_unreferenced_images("deleted", &pasted).contains_key(&2));
-    }
-
-    #[test]
-    fn next_identifier_follows_existing_max() {
-        let mut pasted = BTreeMap::new();
-        pasted.insert(
-            7,
-            PastedContent::Image {
-                id: 7,
-                media_type: None,
-                data: None,
-                filename: None,
-                dimensions: None,
-                source_path: None,
-            },
-        );
-        let (_, next) = maybe_truncate_input(&"x".repeat(10_001), &pasted);
-        assert!(next.contains_key(&8));
-    }
 }

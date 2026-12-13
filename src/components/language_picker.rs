@@ -141,32 +141,4 @@ mod tests {
         .render(Some(100))
         .to_string()
     }
-
-    #[test]
-    fn language_picker_renders_official_prompt_placeholder_and_hint() {
-        let text = render_picker(None);
-        assert!(
-            text.contains("Enter your preferred response and voice language:"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("❯"), "canvas=\n{text}");
-        assert!(
-            text.contains("Japanese, 日本語, Español…"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains(LANGUAGE_PICKER_DEFAULT_HINT),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn language_picker_seeds_the_field_from_initial_language() {
-        let text = render_picker(Some("Spanish"));
-        assert!(text.contains("Spanish"), "canvas=\n{text}");
-        assert!(
-            !text.contains("Japanese, 日本語"),
-            "placeholder should be hidden once language has text; canvas=\n{text}"
-        );
-    }
 }

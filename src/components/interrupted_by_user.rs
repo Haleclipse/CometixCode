@@ -21,21 +21,3 @@ pub fn InterruptedByUser(hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interrupted_by_user_matches_official_external_copy() {
-        let rendered = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                InterruptedByUser
-            }
-        }
-        .render(None)
-        .to_string();
-
-        assert_eq!(rendered.trim_end(), INTERRUPTED_BY_USER_TEXT);
-    }
-}

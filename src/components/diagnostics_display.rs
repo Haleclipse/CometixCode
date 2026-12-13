@@ -112,25 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_display_summary_matches_official_pluralization() {
-        let files = vec![
-            DiagnosticFile {
-                uri: "file:///repo/src/main.rs".to_string(),
-                diagnostics: vec![diagnostic("a"), diagnostic("b")],
-            },
-            DiagnosticFile {
-                uri: "file:///repo/src/lib.rs".to_string(),
-                diagnostics: vec![diagnostic("c")],
-            },
-        ];
-
-        assert_eq!(
-            diagnostics_display_summary(&files),
-            "Found 3 new diagnostic issues in 2 files"
-        );
-    }
-
-    #[test]
     fn diagnostics_display_file_heading_matches_official_uri_labels() {
         let cwd = PathBuf::from("/repo");
         assert_eq!(

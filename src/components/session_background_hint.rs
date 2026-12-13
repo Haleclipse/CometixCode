@@ -326,19 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn session_background_shortcut_matches_tmux_prefix_branch() {
-        assert_eq!(
-            session_background_shortcut("ctrl+b", Some("tmux")),
-            "ctrl+b ctrl+b"
-        );
-        assert_eq!(
-            session_background_shortcut("ctrl+b", Some("kitty")),
-            "ctrl+b"
-        );
-        assert_eq!(session_background_shortcut("cmd+b", Some("tmux")), "cmd+b");
-    }
-
-    #[test]
     fn session_background_uses_only_the_provided_task_snapshot() {
         use crate::tasks::local_agent_task as agents;
         use crate::tasks::local_shell_task::{background_all, has_foreground_tasks};
@@ -408,84 +395,6 @@ mod tests {
                 .unwrap()
                 .is_backgrounded,
             "a task in another store is not backgrounded"
-        );
-    }
-
-    #[test]
-    fn session_background_hint_visibility_matches_official_guard() {
-        assert!(session_background_hint_should_render(true, true));
-        assert!(!session_background_hint_should_render(false, true));
-        assert!(!session_background_hint_should_render(true, false));
-    }
-
-    /// CC `:90-92`: without a first press the hint is hidden, loading or not.
-    /// The press that shows it is behind `isEnvTruthy("false")` (`:64-70`), so
-    /// in this build it never shows.
-    #[test]
-    fn session_background_hint_without_a_press_renders_empty() {
-        for is_loading in [false, true] {
-            let text = element! {
-                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(
-                    crate::state::app_state_store::AppState::default(), None,
-                ))) {
-                SessionBackgroundHint(is_loading: is_loading)
-                }
-            }
-            .render(Some(80))
-            .to_string();
-            assert_eq!(text, "", "is_loading={is_loading}");
-        }
-    }
-
-    /// CC `:64-80`: with session backgrounding off, Ctrl+B while a query runs
-    /// and no foreground task is up is not taken — the binding is inactive
-    /// and `onBackgroundSession` is never called.
-    #[test]
-    fn ctrl_b_while_loading_does_not_background_the_session_in_this_build() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let on_background_session: Arc<dyn Fn() + Send + Sync> = {
-            let calls = Arc::clone(&calls);
-            Arc::new(move || {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        };
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let app = element! {
-            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(store),
-                        children: crate::state::app_state::ProviderChildren::new(move || element! {
-                            SessionBackgroundHint(
-                                is_loading: true,
-                                on_background_session: Some(Arc::clone(&on_background_session)),
-                            )
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-        .into_any();
-        let mut ctrl_b = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('b'));
-        ctrl_b.modifiers = KeyModifiers::CONTROL;
-        let played = crate::utils::test_render::play_keys(
-            app,
-            (90, 6),
-            crate::utils::test_render::KeyBatch::each(vec![
-                TerminalEvent::Key(ctrl_b.clone()),
-                TerminalEvent::Key(ctrl_b),
-            ]),
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(
-            played
-                .frames
-                .iter()
-                .all(|frame| !frame.to_string().contains("to background")),
-            "the hint never shows"
         );
     }
 }

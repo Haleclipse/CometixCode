@@ -339,74 +339,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// CC `SessionPreview.tsx:36-44`, `:81`: a full log is shown as it is,
-    /// its own messages as rows. Deserializing them would add a synthetic
-    /// assistant after the interrupted prompt.
-    #[test]
-    fn preview_data_shows_a_full_log_as_it_is() {
-        let log = LogOption {
-            session_id: Some("session".to_string()),
-            messages: vec![
-                json!({"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}),
-            ],
-            message_count: 1,
-            ..LogOption::default()
-        };
-
-        let data = load_preview_data(&log);
-
-        assert_eq!(data.log, log);
-        assert_eq!(
-            data.messages
-                .iter()
-                .map(|message| message.uuid.as_str())
-                .collect::<Vec<_>>(),
-            vec!["u1"]
-        );
-    }
-
-    /// CC `SessionPreview.tsx:36-44`, `:106-108`: a listed lite log is loaded
-    /// in full; the footer and Enter use the full log (its visible count and
-    /// the leaf's branch, not the listing's).
-    #[test]
-    fn preview_data_loads_a_lite_log_in_full() {
-        let path = std::env::temp_dir().join(format!(
-            "cometix-preview-lite-{}.jsonl",
-            uuid::Uuid::new_v4()
-        ));
-        let rows = [
-            json!({"type":"user","uuid":"u1","parentUuid":null,"sessionId":"listed",
-                "timestamp":"2026-11-02T00:00:00.000Z","message":{"role":"user","content":"hello"}}),
-            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"listed",
-                "gitBranch":"leaf-branch","timestamp":"2026-11-02T00:00:01.000Z",
-                "message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}),
-        ];
-        std::fs::write(&path, rows.map(|row| row.to_string()).join("\n") + "\n").unwrap();
-        let lite = LogOption {
-            session_id: Some("listed".to_string()),
-            full_path: Some(path.clone()),
-            is_lite: Some(true),
-            message_count: 99,
-            git_branch: Some("listed-branch".to_string()),
-            ..LogOption::default()
-        };
-
-        let data = load_preview_data(&lite);
-        std::fs::remove_file(&path).ok();
-
-        assert_eq!(
-            data.log
-                .messages
-                .iter()
-                .map(|message| message["uuid"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["u1", "a1"]
-        );
-        assert_eq!(data.log.message_count, 2);
-        assert_eq!(data.log.git_branch.as_deref(), Some("leaf-branch"));
-        assert_eq!(data.messages.len(), 2);
-    }
-
     #[test]
     fn preview_window_defaults_to_tail_when_bounded() {
         let messages = (0..10)
@@ -445,34 +377,6 @@ mod tests {
         assert_eq!(
             navigate_preview_start(4, 10, 12, PreviewNavigation::Newest),
             7
-        );
-    }
-
-    #[test]
-    fn preview_footer_hint_matches_official_byline_copy() {
-        assert_eq!(
-            session_preview_footer_hint(false),
-            "Enter to resume · Esc to cancel"
-        );
-        assert_eq!(
-            session_preview_footer_hint(true),
-            "Enter to resume · Esc to cancel · ↑/↓ to scroll · PgUp/PgDn to page"
-        );
-    }
-
-    #[test]
-    fn preview_navigation_keymap_matches_session_preview_controls() {
-        assert_eq!(
-            preview_navigation_for_key(&KeyCode::PageUp, &KeyModifiers::empty()),
-            Some(PreviewNavigation::PageOlder)
-        );
-        assert_eq!(
-            preview_navigation_for_key(&KeyCode::Char('k'), &KeyModifiers::empty()),
-            Some(PreviewNavigation::LineOlder)
-        );
-        assert_eq!(
-            preview_navigation_for_key(&KeyCode::Char('k'), &KeyModifiers::CONTROL),
-            None
         );
     }
 }

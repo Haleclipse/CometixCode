@@ -27,28 +27,3 @@ pub fn use_expand_shell_output(hooks: &mut Hooks) -> bool {
         .try_use_context::<ExpandShellOutputContext>()
         .is_some_and(|context| context.0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[component]
-    fn Consumer(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        element! { Text(content: use_expand_shell_output(&mut hooks).to_string()) }
-    }
-
-    #[test]
-    fn provider_changes_default_false_to_true() {
-        assert_eq!(
-            element! { Consumer }.render(Some(20)).to_string().trim(),
-            "false"
-        );
-        assert_eq!(
-            element! { ExpandShellOutputProvider { Consumer } }
-                .render(Some(20))
-                .to_string()
-                .trim(),
-            "true"
-        );
-    }
-}

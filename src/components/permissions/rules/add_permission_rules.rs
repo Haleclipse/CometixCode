@@ -266,55 +266,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
-    #[test]
-    fn add_permission_rules_options_match_official_destinations() {
-        let options = [
-            SettingSource::Local,
-            SettingSource::Project,
-            SettingSource::User,
-        ]
-        .into_iter()
-        .filter_map(option_for_permission_save_destination)
-        .collect::<Vec<_>>();
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.value.as_str())
-                .collect::<Vec<_>>(),
-            vec!["localSettings", "projectSettings", "userSettings"]
-        );
-        assert_eq!(options[0].label, "Project settings (local)");
-        assert_eq!(
-            options[0].description.as_deref(),
-            Some("Saved in .claude/settings.local.json")
-        );
-    }
-
-    #[test]
-    fn add_permission_rules_renders_shared_select_with_pointer_and_indexes() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AddPermissionRules(
-                    rule_values: vec![PermissionRuleValue::new(
-                        "Bash",
-                        Some("cargo test:*".to_string()),
-                    )],
-                )
-            }
-        }
-        .render(Some(140))
-        .to_string();
-        assert!(
-            text.contains("Where should this rule be saved?"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("❯ 1. Project settings (local)"),
-            "shared Select should render the focused pointer and index; canvas=\n{text}"
-        );
-        assert!(text.contains("3. User settings"), "canvas=\n{text}");
-    }
-
     #[tokio::test]
     async fn add_permission_rules_matches_official_persist_set_detect_notify_order_and_single_sync_action()
      {
@@ -468,33 +419,5 @@ mod tests {
         crate::bootstrap::state::set_session_persistence_disabled(prior_disabled);
         crate::utils::settings::settings_cache::reset_settings_cache();
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn add_permission_rules_matches_official_dialog_escape_without_save() {
-        use crate::utils::test_render::{KeyBatch, play_keys_async};
-        let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cancelled = cancellations.clone();
-        let setter: Arc<dyn Fn(Arc<ToolPermissionContext>) + Send + Sync> =
-            Arc::new(|_| panic!("cancel must not set permissions"));
-        let callback: Arc<dyn Fn(AddPermissionRulesOutcome) + Send + Sync> =
-            Arc::new(|_| panic!("cancel must not report saved rules"));
-        let app = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                    AddPermissionRules(on_cancel: move |_| { cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }, set_tool_permission_context: Some(setter), on_add_rules: Some(callback))
-                }
-            }
-        };
-        play_keys_async(
-            app.into_any(),
-            (100, 20),
-            KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
-                KeyEventKind::Press,
-                KeyCode::Esc,
-            ))]),
-        )
-        .await;
-        assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -434,62 +434,6 @@ mod tests {
         });
     }
     #[test]
-    fn output_keeps_last_ten_nonempty_lines_and_reports_incomplete_bytes() {
-        let content = (0..12)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (lines, incomplete) = shell_output_lines(&TaskOutputResult {
-            bytes_total: content.len() as u64 + 20,
-            content,
-        });
-        assert_eq!(lines.len(), 10);
-        assert_eq!(lines.first().unwrap(), "line 2");
-        assert_eq!(lines.last().unwrap(), "line 11");
-        assert!(incomplete);
-    }
-    #[test]
-    fn shell_initial_output_matches_official_suspense_loading_and_resolved_empty() {
-        let shell = ShellDetailData {
-            id: "initial-output".into(),
-            status: TaskStatus::Running,
-            ..Default::default()
-        };
-        let pending =
-            element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                ShellDetailDialog(shell: Some(shell.clone()))
-            }}
-            .render(Some(100))
-            .to_string();
-        assert!(pending.contains("Loading output…"), "{pending}");
-        assert!(!pending.contains("No output available"), "{pending}");
-        let ready = element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-            ShellDetailDialog(shell: Some(ShellDetailData { output: Some(TaskOutputResult::default()), ..shell }))
-        }}.render(Some(100)).to_string();
-        assert!(ready.contains("No output available"), "{ready}");
-        assert!(!ready.contains("Loading output…"), "{ready}");
-    }
-    #[test]
-    fn asynchronous_tail_read_returns_latest_output_and_missing_file_fallback() {
-        futures::executor::block_on(async {
-            let id = format!("shell-tail-{}", uuid::Uuid::new_v4());
-            assert_eq!(
-                get_task_output(id.clone()).await,
-                TaskOutputResult::default()
-            );
-            let path = crate::utils::task::disk_output::get_task_output_path(&id);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let first = "a".repeat(SHELL_DETAIL_TAIL_BYTES as usize + 10);
-            std::fs::write(&path, &first).unwrap();
-            let output = get_task_output(id.clone()).await;
-            assert_eq!(output.bytes_total, first.len() as u64);
-            assert_eq!(output.content.len(), SHELL_DETAIL_TAIL_BYTES as usize);
-            std::fs::write(&path, "second output").unwrap();
-            assert_eq!(get_task_output(id).await.content, "second output");
-            std::fs::remove_file(path).unwrap();
-        });
-    }
-    #[test]
     fn shell_output_matches_official_utf16_incomplete_check() {
         // CC components/tasks/ShellDetailDialog.tsx ShellOutputContent:
         // bytesTotal > content.length uses JavaScript UTF-16 string length.

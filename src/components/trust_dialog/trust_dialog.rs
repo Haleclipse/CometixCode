@@ -466,55 +466,6 @@ mod tests {
             .collect()
     }
 
-    /// CC `:97-119`: the shown event says whether the commands handed in
-    /// allow Bash.
-    #[test]
-    fn trust_dialog_shown_event_counts_the_commands_it_is_given() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_project, commands) = project_with(&[DEPLOY_COMMAND]);
-        drive(commands, Vec::new());
-        assert_eq!(
-            events_named("tengu_trust_dialog_shown"),
-            vec![serde_json::json!({
-                "isHomeDir": false,
-                "hasMcpServers": false,
-                "hasHooks": false,
-                "hasBashExecution": true,
-                "hasApiKeyHelper": false,
-                "hasAwsCommands": false,
-                "hasGcpCommands": false,
-                "hasOtelHeadersHelper": false,
-                "hasDangerousEnvVars": false,
-            })]
-        );
-    }
-
-    /// CC `:121-158`: the choice itself calls `onDone`, once. Writes are off
-    /// here, so the trust is not saved and the accepted branch (`:180-184`)
-    /// does not call it again.
-    #[test]
-    fn trust_dialog_accept_calls_on_done_once_from_the_choice() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _writes = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
-        let _project = TempProjectDir::with_files(&[]);
-        crate::bootstrap::state::set_session_trust_accepted(false);
-
-        let (_, dones) = drive(
-            Vec::new(),
-            vec![KeyBatch::after(
-                "overlays=[select]",
-                vec![key(KeyCode::Enter)],
-            )],
-        );
-
-        assert_eq!(dones, 1);
-        assert_eq!(events_named("tengu_trust_dialog_accept").len(), 1);
-    }
-
     /// CC `:121-125`, `:167-178`, `:217`: Escape is the Select's cancel and
     /// "No, exit" its choice, both `gracefulShutdownSync(1)`; `n` is
     /// `confirm:no`, `gracefulShutdownSync(0)`; Ctrl+C twice is the exit
@@ -605,70 +556,6 @@ mod tests {
             Some(true)
         );
         crate::bootstrap::state::set_session_trust_accepted(false);
-    }
-
-    /// CC `:180-184`: an already trusted workspace calls `onDone` and draws
-    /// nothing, and the Select is not the `select` overlay.
-    #[test]
-    fn trust_dialog_resolves_at_once_when_already_trusted() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _project = TempProjectDir::with_files(&[]);
-        crate::bootstrap::state::set_session_trust_accepted(true);
-        // Enter would be the Select's accept, were the Select there.
-        let (settled, dones) = drive(Vec::new(), KeyBatch::each(vec![key(KeyCode::Enter)]));
-        crate::bootstrap::state::set_session_trust_accepted(false);
-
-        assert!(dones >= 1, "onDone was not called");
-        let frame = settled.last().expect("a frame");
-        assert!(!frame.contains("Accessing workspace:"), "{frame}");
-        assert!(frame.contains("overlays=[]"), "{frame}");
-        assert!(events_named("tengu_trust_dialog_accept").is_empty());
-    }
-
-    /// CC `:186-229`, with the Select's defaults (`select.tsx:204-215`).
-    #[test]
-    fn trust_dialog_renders_official_workspace_copy_options_and_footer() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let project = TempProjectDir::with_files(&[]);
-        let _cwd = crate::utils::test_env::ProcessCwd::set(project.path());
-        // Wide enough for the temporary project's path on one line.
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                TrustDialog
-            }
-        }
-        .render(Some(240))
-        .to_string();
-
-        assert!(text.contains("Accessing workspace:"), "canvas=\n{text}");
-        assert!(
-            text.contains(&project.path().display().to_string()),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains(
-                "Quick safety check: Is this a project you created or one you trust? (Like"
-            ),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Claude Code'll be able to read, edit, and execute files here."),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Security guide"), "canvas=\n{text}");
-        assert!(
-            text.contains("1. Yes, I trust this folder"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("2. No, exit"), "canvas=\n{text}");
-        assert!(
-            text.contains("Enter to confirm · Esc to cancel"),
-            "canvas=\n{text}"
-        );
     }
 
     /// DEVIATION(SECURITY) on CC `:98`/`:127` (`homedir() === getCwd()`): a

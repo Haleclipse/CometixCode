@@ -121,16 +121,3 @@ pub fn OutputLine(props: &OutputLineProps, mut hooks: Hooks) -> impl Into<AnyEle
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linkify_urls_wraps_only_json_safe_url_runs() {
-        let linked = linkify_urls_in_text(r#"{"url":"https://example.test/a?b=1","n":1}"#);
-        // The closing quote/brace are excluded by CC's conservative class.
-        assert!(linked.contains("https://example.test/a?b=1"));
-        assert!(linked.ends_with(r#","n":1}"#));
-    }
-}

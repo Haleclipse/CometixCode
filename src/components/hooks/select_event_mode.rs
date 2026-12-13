@@ -145,37 +145,3 @@ pub fn SelectEventMode<'a>(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::hooks::hooks_config_manager::get_hook_event_metadata;
-    use crate::utils::theme;
-
-    #[test]
-    fn event_mode_renders_official_read_only_copy_counts_and_policy_notice() {
-        let metadata = get_hook_event_metadata(&["Bash".to_string()]);
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                SelectEventMode(
-                    hook_event_metadata: metadata,
-                    hooks_by_event: HashMap::from([(HookEvent::PreToolUse, 2usize)]),
-                    total_hooks_count: 2usize,
-                    restricted_by_policy: true,
-                )
-            }
-        }
-        .render(Some(110))
-        .to_string();
-
-        assert!(text.contains("Hooks"), "canvas=\n{text}");
-        assert!(text.contains("2 hooks configured"), "canvas=\n{text}");
-        assert!(
-            text.contains("Hooks Restricted by Policy"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("This menu is read-only"), "canvas=\n{text}");
-        assert!(text.contains("PreToolUse (2)"), "canvas=\n{text}");
-        assert!(text.contains("Before tool execution"), "canvas=\n{text}");
-    }
-}

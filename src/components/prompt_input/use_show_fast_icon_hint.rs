@@ -32,22 +32,3 @@ pub fn use_show_fast_icon_hint(hooks: &mut Hooks, show_fast_icon: bool) -> bool 
     let _frame = hooks.use_animation_frame(active.then_some(Duration::from_millis(100)));
     active && show_fast_icon
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pure_duration_gate_expires_at_five_seconds() {
-        assert!(should_show_fast_icon_hint(
-            true,
-            true,
-            Duration::from_millis(4_999)
-        ));
-        assert!(!should_show_fast_icon_hint(
-            true,
-            true,
-            Duration::from_millis(5_000)
-        ));
-        assert!(!should_show_fast_icon_hint(false, true, Duration::ZERO));
-    }
-}

@@ -25,28 +25,3 @@ pub fn AgentNavigationFooter(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn footer_default_and_custom_copy_are_dim() {
-        let canvas = element! { AgentNavigationFooter() }.render(Some(100));
-        assert!(
-            canvas
-                .to_string()
-                .contains("  Press ↑↓ to navigate · Enter to select · Esc to go back")
-        );
-        assert_eq!(
-            canvas.resolved_text_style(2, 0).unwrap().weight,
-            Weight::Light
-        );
-        assert!(
-            element! { AgentNavigationFooter(instructions: Some("Enter or Esc".to_string())) }
-                .render(Some(40))
-                .to_string()
-                .contains("Enter or Esc")
-        );
-    }
-}

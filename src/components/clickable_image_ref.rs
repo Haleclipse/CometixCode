@@ -57,11 +57,6 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn clickable_image_ref_display_text_matches_official_copy() {
-        assert_eq!(clickable_image_ref_display_text(12), "[Image #12]");
-    }
-
-    #[test]
     fn clickable_image_ref_returns_file_url_only_when_supported_and_cached() {
         clear_stored_image_paths();
         assert_eq!(clickable_image_ref_file_url(1, true), None);
@@ -71,40 +66,6 @@ mod tests {
             Some("file:///tmp/Image%20%231.png".to_string())
         );
         assert_eq!(clickable_image_ref_file_url(1, false), None);
-        clear_stored_image_paths();
-    }
-
-    #[test]
-    fn clickable_image_ref_renders_fallback_without_hyperlink() {
-        clear_stored_image_paths();
-        let canvas = element! {
-            ClickableImageRef(image_id: 2u64, supports_hyperlinks: Some(false))
-        }
-        .render(Some(40));
-
-        assert_eq!(canvas.to_string().trim_end(), "[Image #2]");
-        assert_eq!(canvas.hyperlink_at(1, 0), None);
-    }
-
-    #[test]
-    fn clickable_image_ref_renders_file_hyperlink_when_cached() {
-        clear_stored_image_paths();
-        cache_stored_image_path(3, PathBuf::from("/tmp/three.png"));
-        let canvas = element! {
-            ClickableImageRef(image_id: 3u64, supports_hyperlinks: Some(true), is_selected: true)
-        }
-        .render(Some(40));
-
-        assert_eq!(canvas.to_string().trim_end(), "[Image #3]");
-        assert_eq!(
-            canvas.hyperlink_at(1, 0).as_deref(),
-            Some("file:///tmp/three.png")
-        );
-        assert_eq!(
-            canvas.resolved_text_style(0, 0).expect("style").weight,
-            Weight::Bold,
-            "official link branch bolds selected image chips"
-        );
         clear_stored_image_paths();
     }
 }

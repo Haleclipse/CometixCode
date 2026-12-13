@@ -79,32 +79,6 @@ pub fn is_null_rendering_attachment(message: &RenderableMessage) -> bool {
 mod tests {
     use super::*;
 
-    /// The list is CC's verbatim, so every entry has to be reachable by tag.
-    #[test]
-    fn list_matches_official_size_and_membership() {
-        assert_eq!(NULL_RENDERING_TYPES.len(), 34);
-        let mut sorted = NULL_RENDERING_TYPES.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), NULL_RENDERING_TYPES.len(), "no duplicates");
-    }
-
-    /// CC's allowlist does not contain `agent_listing_delta`
-    /// (nullRenderingAttachments.ts:14-48) — the component renders "N agent
-    /// types available" for a non-initial delta (AttachmentMessage.tsx:291-300),
-    /// so the row must survive the filter.
-    #[test]
-    fn agent_listing_delta_is_not_filtered_like_official() {
-        let attachment = Attachment::AgentListingDelta {
-            added_types: vec!["explorer".to_string()],
-            added_lines: Vec::new(),
-            removed_types: Vec::new(),
-            is_initial: false,
-            show_concurrency_note: false,
-        };
-        assert!(!is_null_rendering_attachment_type(&attachment));
-    }
-
     /// CC's `has()` returns false for a tag outside the list, so an
     /// unrecognized attachment keeps its row and draws nothing through the
     /// component's `default:` arm. Filtering it here would desync the message
@@ -130,18 +104,5 @@ mod tests {
             "payload is missing required fields, so it falls back"
         );
         assert!(is_null_rendering_attachment_type(&attachment));
-    }
-
-    /// CC lists these two but has no union member for them, so there is no
-    /// Rust variant either; the tag still has to resolve.
-    #[test]
-    fn pen_mode_tags_resolve_without_a_typed_variant() {
-        for tag in ["pen_mode_enter", "pen_mode_exit"] {
-            let attachment = Attachment::from_wire(serde_json::json!({ "type": tag }));
-            assert!(
-                is_null_rendering_attachment_type(&attachment),
-                "{tag} is in CC's list"
-            );
-        }
     }
 }

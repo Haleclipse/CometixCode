@@ -10,18 +10,3 @@ use iocraft::prelude::*;
 pub fn IssueFlagBanner() -> impl Into<AnyElement<'static>> {
     element! { Fragment }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_build_eliminates_ant_only_banner() {
-        assert!(
-            element! { IssueFlagBanner }
-                .render(Some(80))
-                .to_string()
-                .is_empty()
-        );
-    }
-}

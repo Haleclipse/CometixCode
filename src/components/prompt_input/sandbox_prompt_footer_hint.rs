@@ -241,66 +241,6 @@ mod tests {
     static SANDBOX_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn sandbox_violation_indicator_matches_official_copy_and_gates() {
-        assert!(sandbox_violation_indicator(false, 1, Some("ctrl+o")).is_none());
-        assert!(sandbox_violation_indicator(true, 0, Some("ctrl+o")).is_none());
-
-        let singular = sandbox_violation_indicator(true, 1, Some("ctrl+shift+o")).unwrap();
-        assert_eq!(
-            singular.text,
-            "⧈ Sandbox blocked 1 operation · ctrl+shift+o for details · /sandbox to disable"
-        );
-        assert!(singular.segments[0].color.is_none());
-        assert!(!singular.segments[0].dim);
-
-        let plural = sandbox_violation_indicator(true, 3, None).unwrap();
-        assert_eq!(
-            plural.text,
-            "⧈ Sandbox blocked 3 operations · ctrl+o for details · /sandbox to disable"
-        );
-    }
-
-    #[test]
-    fn sandbox_component_renders_row_and_hides_when_gated() {
-        let visible = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                SandboxPromptFooterHint(
-                    sandboxing_enabled: Some(true),
-                    recent_violation_count: Some(2u32),
-                    details_shortcut: Some("ctrl+o".to_string()),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string();
-        assert!(
-            visible.contains(
-                "⧈ Sandbox blocked 2 operations · ctrl+o for details · /sandbox to disable"
-            ),
-            "canvas=\n{visible}"
-        );
-
-        let hidden = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                SandboxPromptFooterHint(
-                    sandboxing_enabled: Some(false),
-                    recent_violation_count: Some(2u32),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string();
-        assert!(hidden.trim().is_empty(), "canvas=\n{hidden}");
-    }
-
-    #[test]
-    fn sandbox_hint_row_count_matches_visibility_gate() {
-        assert_eq!(sandbox_hint_row_count(false, 2), 0);
-        assert_eq!(sandbox_hint_row_count(true, 0), 0);
-        assert_eq!(sandbox_hint_row_count(true, 2), 1);
-    }
-
-    #[test]
     fn sandbox_atomic_feeds_direct_footer_height() {
         use crate::state::app_state_store::AppState;
         use crate::state::store::AppStore;

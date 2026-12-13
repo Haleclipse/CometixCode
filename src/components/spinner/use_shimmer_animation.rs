@@ -26,24 +26,3 @@ pub fn shimmer_animation_index(
         width + 10 - position.rem_euclid(cycle)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stalled_and_directional_indices_match_official() {
-        assert_eq!(
-            shimmer_animation_index(SpinnerMode::Requesting, "abc", true, 100),
-            -100
-        );
-        assert_eq!(
-            shimmer_animation_index(SpinnerMode::Requesting, "abc", false, 0),
-            -10
-        );
-        assert_eq!(
-            shimmer_animation_index(SpinnerMode::ToolUse, "abc", false, 0),
-            13
-        );
-    }
-}

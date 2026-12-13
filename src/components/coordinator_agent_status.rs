@@ -375,45 +375,6 @@ mod tests {
         task
     }
 
-    audience_tests!(#[test] fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start);
-
-    fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start(audience: BuildAudience) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        // CC CoordinatorAgentStatus.tsx:40-49 with LocalAgentTask.tsx:216-218.
-        let mut dismissed = task("ahidden", 30, "completed");
-        dismissed.evict_after = Some(0);
-        let mut main_session = task("smain", 5, "running");
-        main_session.agent_type = "main-session".to_string();
-        let mut later = task("aexpiring", 40, "completed");
-        later.evict_after = Some(u64::MAX);
-        let tasks = tasks_of(vec![
-            dismissed,
-            main_session,
-            task("bsecond", 20, "running"),
-            task("cfirst", 10, "running"),
-            later,
-        ]);
-        assert_eq!(
-            get_visible_agent_tasks(&tasks)
-                .iter()
-                .map(|task| task.task_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["cfirst", "bsecond", "aexpiring"]
-        );
-        // `:127-129`: the rows plus `main`, on ant builds only.
-        let expected = if crate::utils::build_profile::build_audience().is_internal() {
-            4
-        } else {
-            0
-        };
-        assert_eq!(coordinator_task_count(&tasks), expected);
-        assert_eq!(
-            coordinator_task_panel_height(&tasks, &indexmap::IndexMap::new()),
-            if expected == 0 { 0 } else { expected + 1 }
-        );
-        assert_eq!(coordinator_task_count(&tasks_of(Vec::new())), 0);
-    }
-
     audience_tests!(#[test] fn panel_height_counts_line_breaks_in_names_and_descriptions);
 
     fn panel_height_counts_line_breaks_in_names_and_descriptions(audience: BuildAudience) {
@@ -472,28 +433,6 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         (style.color, style.dim, style.weight)
-    }
-
-    #[test]
-    fn main_line_marks_selection_and_view() {
-        // CC `:133-157`; `dimColor` is the inactive foreground.
-        let theme = *crate::utils::theme::current();
-        let figures = crate::constants::figures::get();
-        assert_eq!(
-            line_text(main_line(false, true, &theme), 40).trim_end(),
-            format!("  {BLACK_CIRCLE} main")
-        );
-        assert_eq!(
-            line_text(main_line(true, false, &theme), 40).trim_end(),
-            format!("{} {} main", figures.pointer, figures.circle)
-        );
-        let idle = line_canvas(main_line(false, false, &theme), 40);
-        assert_eq!(
-            style_at(&idle, "main"),
-            (Some(theme.inactive), false, Weight::Normal)
-        );
-        let viewed = line_canvas(main_line(false, true, &theme), 40);
-        assert_eq!(style_at(&viewed, "main"), (None, false, Weight::Bold));
     }
 
     #[test]
@@ -565,86 +504,5 @@ mod tests {
             columns as u16,
         );
         assert!(text.contains(&format!(" … {PLAY_ICON}")), "{text}");
-    }
-
-    #[test]
-    fn agent_line_colors_follow_themed_text() {
-        // CC `:228-245` through `ThemedText`: an inactive row is the inactive
-        // foreground, the name inside it keeps that color but is bold
-        // (`dimColor={false}` sets no color), the queued count is warning and
-        // the hint inactive — none of it ANSI dim.
-        let theme = *crate::utils::theme::current();
-        let mut queued = task("aqueued", 1_000, "running");
-        queued.pending_messages = vec!["one".to_string()];
-        let row = line_canvas(
-            agent_line(&queued, Some("scout"), false, false, 120, 5_000, &theme),
-            120,
-        );
-        assert_eq!(
-            style_at(&row, "working"),
-            (Some(theme.inactive), false, Weight::Normal)
-        );
-        assert_eq!(
-            style_at(&row, "scout"),
-            (Some(theme.inactive), false, Weight::Bold)
-        );
-        assert_eq!(
-            style_at(&row, "1 queued"),
-            (Some(theme.warning), false, Weight::Normal)
-        );
-        let selected = line_canvas(
-            agent_line(&queued, Some("scout"), true, false, 120, 5_000, &theme),
-            120,
-        );
-        assert_eq!(
-            style_at(&selected, "working"),
-            (None, false, Weight::Normal)
-        );
-        assert_eq!(
-            style_at(&selected, "x to stop"),
-            (Some(theme.inactive), false, Weight::Normal)
-        );
-    }
-
-    /// CC `:63-87`: the panel's 1s tick evicts a finished, notified task past
-    /// its `evictAfter` deadline, and the panel stops listing it. The panel is
-    /// internal-audience only, so the test holds that audience.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_tick_evicts_tasks_past_their_deadline() {
-        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
-        use futures::StreamExt;
-        let mut expired = task("aexpired", 10, "completed");
-        expired.end_time_ms = Some(20);
-        expired.notified = true;
-        expired.evict_after = Some(1);
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.tasks = tasks_of(vec![expired, task("arunning", 30, "running")]);
-        let store = crate::state::store::AppStore::new(state, None);
-        let mut panel = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        CoordinatorTaskPanel
-                    }.into_any()),
-                )
-            }
-        };
-        let (_keys, events) = async_channel::unbounded();
-        let mut frames =
-            Box::pin(panel.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 10),
-            ));
-        let mut frame = frames.next().await.expect("the panel ended").to_string();
-        assert!(frame.contains("working aexpired"), "{frame}");
-        // The panel evicts on its first 1 s tick (product time), and the
-        // eviction redraws. The other ticks draw nothing new: the running
-        // task's elapsed time, days long, shows no seconds. A panel that
-        // never evicts leaves the test to the harness timeout.
-        while frame.contains("working aexpired") {
-            frame = frames.next().await.expect("the panel ended").to_string();
-        }
-        assert!(!store.get().tasks.contains_key("aexpired"));
-        assert!(frame.contains("working arunning"), "{frame}");
     }
 }

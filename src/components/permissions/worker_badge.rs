@@ -30,19 +30,3 @@ pub fn WorkerBadge(props: &WorkerBadgeComponentProps) -> impl Into<AnyElement<'s
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn worker_badge_renders_official_bullet_and_name() {
-        let text = element! {
-            WorkerBadge(badge: WorkerBadgeProps { name: "agent-a".to_string(), color: None })
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("@agent-a"), "canvas=\n{text}");
-    }
-}

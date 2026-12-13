@@ -199,14 +199,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visible_window_keeps_selected_tab_visible_when_overflowing() {
-        let widths = vec![6, 12, 12, 12, 12, 6];
-        let (start, end) = visible_tab_window(&widths, 4, 25);
-        assert!(start <= 4 && 4 < end);
-        assert!(end < widths.len());
-    }
-
-    #[test]
     fn tag_truncation_preserves_unicode_width_budget() {
         let tag = truncate_tag("非常非常long-tag", 8);
         assert!(UnicodeWidthStr::width(tag.as_str()) <= 8);

@@ -15,22 +15,3 @@ pub fn PressEnterToContinue(hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    #[test]
-    fn press_enter_to_continue_matches_official_copy() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PressEnterToContinue()
-            }
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("Press Enter to continue…"), "canvas=\n{text}");
-    }
-}

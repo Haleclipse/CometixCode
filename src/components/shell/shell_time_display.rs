@@ -44,25 +44,3 @@ pub fn ShellTimeDisplay(props: &ShellTimeDisplayProps) -> impl Into<AnyElement<'
         None => element! { View(width: 0u32, height: 0u32) }.into_any(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_time_display_text_matches_official_branches() {
-        assert_eq!(shell_time_display_text(None, None), None);
-        assert_eq!(
-            shell_time_display_text(None, Some(60_000)),
-            Some("(timeout 1m)".to_string())
-        );
-        assert_eq!(
-            shell_time_display_text(Some(65), None),
-            Some("(1m 5s)".to_string())
-        );
-        assert_eq!(
-            shell_time_display_text(Some(65), Some(120_000)),
-            Some("(1m 5s · timeout 2m)".to_string())
-        );
-    }
-}

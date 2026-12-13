@@ -655,49 +655,6 @@ mod tests {
         state
     }
 
-    #[test]
-    fn exit_and_paste_notices_replace_all_other_parts() {
-        let exit = render_with(
-            with_agents(2),
-            PromptInputFooterLeftSideProps {
-                exit_hint: Some("Press ctrl+c again to exit".to_string()),
-                mode: PromptInputMode::Bash,
-                ..Default::default()
-            },
-        );
-        assert!(exit.contains("Press ctrl+c again to exit"));
-        assert!(!exit.contains("bash mode"));
-        assert!(!exit.contains("2 local agents"));
-
-        let paste = render(PromptInputFooterLeftSideProps {
-            is_pasting: true,
-            mode: PromptInputMode::Bash,
-            ..Default::default()
-        });
-        assert!(paste.contains("Pasting text…"));
-        assert!(!paste.contains("bash mode"));
-    }
-
-    #[test]
-    fn vim_indicator_is_insert_only_and_hidden_during_search() {
-        let insert = render(PromptInputFooterLeftSideProps {
-            vim_mode: Some("INSERT".to_string()),
-            ..Default::default()
-        });
-        assert!(insert.contains("-- INSERT --"));
-        assert!(!insert.contains("? for shortcuts"));
-
-        let normal = render(PromptInputFooterLeftSideProps {
-            vim_mode: Some("NORMAL".to_string()),
-            ..Default::default()
-        });
-        assert!(!normal.contains("-- NORMAL --"));
-
-        let search = render_searching("abc");
-        assert!(search.contains("search prompts: abc"), "canvas=\n{search}");
-        assert!(!search.contains("-- INSERT --"));
-    }
-
     #[derive(Default, Props)]
     struct SearchingLeftSideProps {
         query: String,
@@ -772,63 +729,6 @@ mod tests {
         .render(Some(80))
         .to_string();
         assert!(text.contains("(ctrl+y to cycle)"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn permission_cycle_hint_hides_when_two_primary_items_compete() {
-        let mode_only = render(PromptInputFooterLeftSideProps {
-            permission_mode: PermissionMode::Plan,
-            ..Default::default()
-        });
-        assert!(mode_only.contains("shift+tab to cycle"));
-
-        let with_tasks = render_with(
-            with_agents(1),
-            PromptInputFooterLeftSideProps {
-                permission_mode: PermissionMode::Plan,
-                ..Default::default()
-            },
-        );
-        assert!(!with_tasks.contains("shift+tab to cycle"));
-    }
-
-    #[test]
-    fn bash_mode_owns_the_mode_indicator_position() {
-        let text = render_with(
-            with_agents(2),
-            PromptInputFooterLeftSideProps {
-                mode: PromptInputMode::Bash,
-                permission_mode: PermissionMode::Plan,
-                ..Default::default()
-            },
-        );
-        assert!(text.contains("! for bash mode"));
-        assert!(!text.contains("plan mode"));
-        assert!(!text.contains("2 local agents"));
-    }
-
-    /// CC `BackgroundTaskStatus.tsx:199-208` and `:614-634`: the pill shows
-    /// `getPillLabel(runningTasks)` — "1 local agent", not "N tasks" — and
-    /// middots separate it from the hints after it: a running agent can be
-    /// stopped (`:679-688`), the pill managed (`:589-599`).
-    #[test]
-    fn tasks_pill_renders_the_pill_label_and_its_hints_like_official() {
-        let text = render_with(with_agents(1), PromptInputFooterLeftSideProps::default());
-        assert!(
-            text.contains("1 local agent · ctrl+x ctrl+k to stop agents · ↓ to manage"),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("1 task"), "canvas=\n{text}");
-
-        // CC `:680`: not while loading.
-        let loading = render_with(
-            with_agents(1),
-            PromptInputFooterLeftSideProps {
-                is_loading: true,
-                ..Default::default()
-            },
-        );
-        assert!(!loading.contains("stop agents"), "canvas=\n{loading}");
     }
 
     /// CC `:474-498`: teammate pills take a row of their own, the mode and

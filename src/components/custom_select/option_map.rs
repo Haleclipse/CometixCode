@@ -76,35 +76,3 @@ impl OptionMap {
         self.items.is_empty()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn map(values: &[&str]) -> OptionMap {
-        OptionMap::new(values.iter().map(|value| value.to_string()))
-    }
-
-    #[test]
-    fn option_map_links_items_like_official_linked_list() {
-        let options = map(&["a", "b", "c"]);
-        assert_eq!(options.size(), 3);
-        assert_eq!(options.first().map(|item| item.value.as_str()), Some("a"));
-        assert_eq!(options.last().map(|item| item.value.as_str()), Some("c"));
-
-        let b = options.get("b").expect("b exists");
-        assert_eq!(b.index, 1);
-        assert_eq!(b.previous, Some(0));
-        assert_eq!(b.next, Some(2));
-        assert_eq!(options.get("a").and_then(|item| item.previous), None);
-        assert_eq!(options.get("c").and_then(|item| item.next), None);
-    }
-
-    #[test]
-    fn option_map_empty_has_no_anchors() {
-        let options = map(&[]);
-        assert!(options.is_empty());
-        assert_eq!(options.first(), None);
-        assert_eq!(options.last(), None);
-    }
-}

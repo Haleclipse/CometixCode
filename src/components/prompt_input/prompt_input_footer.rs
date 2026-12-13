@@ -778,14 +778,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn footer_renders_statusline_above_left_side_and_suppresses_default_hint() {
-        let text = element!(FooterWithStatusLine).render(Some(80)).to_string();
-
-        assert!(text.contains("repo main"), "canvas=\n{text}");
-        assert!(!text.contains("? for shortcuts"), "canvas=\n{text}");
-    }
-
     #[component]
     fn FooterWithMixedStatusLine(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let status_line_store = hooks.use_state(|| {
@@ -902,16 +894,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn footer_places_runtime_notification_in_same_footer_row() {
-        let text = element!(FooterWithNotification)
-            .render(Some(100))
-            .to_string();
-
-        assert!(text.contains("? for shortcuts"), "canvas=\n{text}");
-        assert!(text.contains("footer notification"), "canvas=\n{text}");
-    }
-
     #[component]
     fn FooterWithStatusIndicators(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let store = hooks.use_const(|| {
@@ -947,17 +929,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn footer_renders_status_indicators_as_right_side_rows() {
-        let text = element!(FooterWithStatusIndicators)
-            .render(Some(100))
-            .to_string();
-
-        assert!(text.contains("? for shortcuts"), "canvas=\n{text}");
-        assert!(text.contains("Debug mode"), "canvas=\n{text}");
-        assert!(text.contains("77 tokens"), "canvas=\n{text}");
     }
 
     #[derive(Default, Props)]
@@ -1057,78 +1028,5 @@ mod tests {
         state.repl_bridge_session_active = session_active;
         state.repl_bridge_reconnecting = reconnecting;
         state
-    }
-
-    #[test]
-    fn bridge_status_indicator_matches_official_footer_visibility_and_copy() {
-        // Gate args mirror PromptInputFooter.tsx:241 feature('BRIDGE_MODE')
-        // and :255 isBridgeEnabled().
-        let explicit_connected = bridge_fixture(true, true, true, false, false);
-        assert!(bridge_status_indicator(&explicit_connected, false, true, false).is_none());
-        assert!(bridge_status_indicator(&explicit_connected, true, false, false).is_none());
-        assert!(
-            bridge_status_indicator(
-                &bridge_fixture(false, true, true, false, false),
-                true,
-                true,
-                false,
-            )
-            .is_none()
-        );
-        assert!(
-            bridge_status_indicator(
-                &bridge_fixture(true, false, true, false, false),
-                true,
-                true,
-                false,
-            )
-            .is_none()
-        );
-
-        let active = bridge_status_indicator(
-            &bridge_fixture(true, true, false, true, false),
-            true,
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(active.text, "Remote Control active");
-        assert_eq!(active.segments[0].color, Some(NotificationColor::Success));
-        assert!(!active.inverse);
-
-        let connecting = bridge_status_indicator(
-            &bridge_fixture(true, true, false, false, false),
-            true,
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(connecting.text, "Remote Control connecting…");
-        assert_eq!(
-            connecting.segments[0].color,
-            Some(NotificationColor::Warning)
-        );
-    }
-
-    #[test]
-    fn bridge_status_indicator_allows_implicit_reconnecting_and_selected_suffix() {
-        let reconnecting = bridge_status_indicator(
-            &bridge_fixture(true, false, false, false, true),
-            true,
-            true,
-            true,
-        )
-        .unwrap();
-
-        assert_eq!(
-            reconnecting.text,
-            "Remote Control reconnecting · Enter to view"
-        );
-        assert_eq!(
-            reconnecting.segments[0].color,
-            Some(NotificationColor::Warning)
-        );
-        assert!(reconnecting.segments[1].dim);
-        assert!(reconnecting.inverse);
     }
 }

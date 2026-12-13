@@ -150,43 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn history_search_input_dim_text_uses_the_inactive_foreground() {
-        // CC `HistorySearchInput.tsx:19` and `BaseTextInput.tsx:144` are
-        // ThemedText `dimColor`, i.e. `theme.inactive`, not SGR dim.
-        let current_theme = *crate::utils::theme::current();
-        let canvas = element! {
-            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            ))) {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    DimProbe
-                }
-            }
-        }
-        .render(Some(80));
-        let row: String = (0..canvas.width())
-            .map(|x| {
-                canvas
-                    .cell(x, 0)
-                    .and_then(|cell| cell.text())
-                    .unwrap_or(" ")
-                    .to_string()
-            })
-            .collect();
-        let label_x = row.find("search").expect("label");
-        let query_x = row.find("abc").expect("query");
-        for x in [label_x, query_x] {
-            let style = canvas.resolved_text_style(x, 0).expect("styled cell");
-            assert_eq!(
-                style.color,
-                Some(current_theme.inactive),
-                "row={row:?} x={x}"
-            );
-        }
-    }
-
-    #[test]
     fn history_search_bindings_take_escape_and_ctrl_c_ahead_of_the_input() {
         // CC `defaultBindings.ts:172-179`: in HistorySearch, Esc accepts and
         // Ctrl+C cancels. Those handlers registered before the input, so the

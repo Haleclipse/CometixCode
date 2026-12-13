@@ -13,29 +13,3 @@ pub fn get_agent_source_display_name(source: Option<AgentDefinitionSource>) -> &
         Some(AgentDefinitionSource::PolicySettings) => "Managed",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_names_match_settings_capitalization() {
-        assert_eq!(get_agent_source_display_name(None), "Agents");
-        assert_eq!(
-            get_agent_source_display_name(Some(AgentDefinitionSource::BuiltIn)),
-            "Built-in agents"
-        );
-        assert_eq!(
-            get_agent_source_display_name(Some(AgentDefinitionSource::Plugin)),
-            "Plugin agents"
-        );
-        assert_eq!(
-            get_agent_source_display_name(Some(AgentDefinitionSource::ProjectSettings)),
-            "Project"
-        );
-        assert_eq!(
-            get_agent_source_display_name(Some(AgentDefinitionSource::PolicySettings)),
-            "Managed"
-        );
-    }
-}

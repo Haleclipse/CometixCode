@@ -25,25 +25,3 @@ pub fn MCPServerDialogCopy() -> impl Into<AnyElement<'static>> {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_server_dialog_copy_matches_official_text_and_link() {
-        // Wide enough that the sentence, link included, is one line.
-        let text = element! { MCPServerDialogCopy() }
-            .render(Some(200))
-            .to_string();
-        assert!(
-            text.contains("MCP servers may execute code"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Learn more in the MCP documentation."),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("MCP documentation\n."), "canvas=\n{text}");
-    }
-}

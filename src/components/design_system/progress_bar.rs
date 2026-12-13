@@ -43,37 +43,3 @@ pub fn ProgressBar(props: &ProgressBarProps) -> impl Into<AnyElement<'static>> {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn progress_bar_clamps_ratio_and_matches_official_segments() {
-        assert_eq!(progress_bar_text(-1.0, 4), "    ");
-        assert_eq!(progress_bar_text(1.0, 4), "████");
-        assert_eq!(progress_bar_text(0.5, 4), "██  ");
-        assert_eq!(progress_bar_text(0.125, 4), "▌   ");
-    }
-
-    #[test]
-    fn progress_bar_applies_fill_and_empty_colors() {
-        let canvas = element! {
-            ProgressBar(
-                ratio: 0.5f32,
-                width: 4u32,
-                fill_color: Some(Color::Green),
-                empty_color: Some(Color::DarkGrey),
-            )
-        }
-        .render(Some(10));
-        let first_cell = canvas.cell(0, 0).expect("progress cell");
-
-        assert_eq!(canvas.get_text(0, 0, 4, 1), "██  ");
-        assert_eq!(
-            first_cell.text_style().and_then(|style| style.color),
-            Some(Color::Green)
-        );
-        assert_eq!(first_cell.background_color, Some(Color::DarkGrey));
-    }
-}

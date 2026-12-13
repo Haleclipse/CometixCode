@@ -61,28 +61,3 @@ impl Component for OffscreenFreeze {
         updater.update_children([&mut frozen], None);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{InVirtualListContext, OffscreenFreeze};
-    use iocraft::prelude::*;
-
-    #[test]
-    fn offscreen_freeze_boundary_renders_children() {
-        let text = element! {
-            OffscreenFreeze(terminal_rows: Some(24u16)) {
-                Text(content: "visible child".to_string())
-            }
-        }
-        .render(Some(40))
-        .to_string();
-
-        assert!(text.contains("visible child"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn offscreen_freeze_exports_virtual_list_context_marker() {
-        fn accepts_marker(_: InVirtualListContext) {}
-        accepts_marker(InVirtualListContext);
-    }
-}

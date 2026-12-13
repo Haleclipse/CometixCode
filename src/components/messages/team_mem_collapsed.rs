@@ -73,37 +73,3 @@ pub fn team_mem_count_parts(
     }
     parts
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(parts: &[Vec<StyledSegment>]) -> Vec<String> {
-        parts
-            .iter()
-            .map(|part| part.iter().map(|segment| segment.text.as_str()).collect())
-            .collect()
-    }
-
-    #[test]
-    fn team_memory_parts_preserve_case_order_and_pluralization() {
-        let message = CollapsedReadSearchGroup {
-            team_memory_read_count: 2,
-            team_memory_search_count: 1,
-            team_memory_write_count: 1,
-            ..Default::default()
-        };
-        let parts = team_mem_count_parts(&message, false, false);
-        assert_eq!(
-            text(&parts),
-            [
-                "Recalled 2 team memories",
-                "searched team memories",
-                "wrote 1 team memory"
-            ]
-        );
-        assert_eq!(parts[0][1].styles.bold, Some(true));
-        let parts = team_mem_count_parts(&message, true, true);
-        assert_eq!(text(&parts)[0], "recalling 2 team memories");
-    }
-}

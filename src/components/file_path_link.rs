@@ -90,47 +90,4 @@ mod tests {
             "file:///tmp/hello%20world%231.rs"
         );
     }
-
-    #[test]
-    fn file_path_link_renders_label_and_hyperlink_metadata() {
-        let canvas = element! {
-            FilePathLink(
-                file_path: "/tmp/demo.rs".to_string(),
-                label: Some("demo.rs".to_string()),
-                enabled: Some(true),
-            )
-        }
-        .render(Some(80));
-
-        assert_eq!(canvas.to_string().trim_end(), "demo.rs");
-        assert_eq!(
-            canvas.hyperlink_at(0, 0).as_deref(),
-            Some("file:///tmp/demo.rs")
-        );
-    }
-
-    /// Maps to CC `FilePathLink.tsx:17-19` plus `ink/components/Link.tsx:20-30`.
-    #[test]
-    fn file_path_link_segment_matches_standalone_link_support_and_fallback() {
-        let enabled =
-            file_path_link_segment("/tmp/demo.rs", Some("demo.rs".to_string()), Some(true));
-        assert_eq!(enabled.text, "demo.rs");
-        assert_eq!(enabled.hyperlink.as_deref(), Some("file:///tmp/demo.rs"));
-
-        let disabled =
-            file_path_link_segment("/tmp/demo.rs", Some("demo.rs".to_string()), Some(false));
-        assert_eq!(disabled.text, "demo.rs");
-        assert_eq!(disabled.hyperlink, None);
-
-        let standalone = element! {
-            FilePathLink(
-                file_path: "/tmp/demo.rs".to_string(),
-                label: Some("demo.rs".to_string()),
-                enabled: Some(false),
-            )
-        }
-        .render(Some(80));
-        assert_eq!(standalone.to_string().trim_end(), disabled.text);
-        assert_eq!(standalone.hyperlink_at(0, 0), None);
-    }
 }

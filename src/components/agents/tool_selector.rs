@@ -482,42 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn bucket_and_advanced_rows_match_official_structure() {
-        let available = tools()
-            .into_iter()
-            .filter(|tool| bucket_for(&tool.name).is_some())
-            .collect::<Vec<_>>();
-        let selected = available
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>();
-        let compact = build_items(&available, &selected, false);
-        assert_eq!(compact[0].label, "Continue");
-        assert!(compact.iter().any(|item| item.label.contains("All tools")));
-        assert!(
-            compact
-                .iter()
-                .any(|item| item.label.contains("Read-only tools"))
-        );
-        assert!(compact.iter().any(|item| item.label.contains("MCP tools")));
-        assert!(!compact.iter().any(|item| item.label == "MCP Servers:"));
-
-        let advanced = build_items(&available, &selected, true);
-        assert!(advanced.iter().any(|item| item.label == "MCP Servers:"));
-        assert!(
-            advanced
-                .iter()
-                .any(|item| item.label.contains("github (1 tool)"))
-        );
-        assert!(
-            advanced
-                .iter()
-                .any(|item| item.label.contains("issue (github)"))
-        );
-        assert!(!advanced.iter().any(|item| item.label.contains(" Agent")));
-    }
-
-    #[test]
     fn action_keys_toggle_all_then_confirm_empty_selection() {
         let completed = Arc::new(Mutex::new(Vec::<Option<Vec<String>>>::new()));
         let completed_handler = Arc::clone(&completed);

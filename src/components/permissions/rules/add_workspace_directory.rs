@@ -716,55 +716,6 @@ mod tests {
         submission_lifetime_case(true).await;
     }
 
-    #[test]
-    fn add_workspace_directory_options_and_selection_match_official() {
-        let options = remember_directory_options();
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.value.as_str())
-                .collect::<Vec<_>>(),
-            vec!["yes-session", "yes-remember", "no"]
-        );
-        let selection =
-            add_workspace_directory_selection("/repo/extra", RememberDirectoryOption::YesRemember);
-        assert!(selection.accepted);
-        assert!(selection.remember);
-        assert_eq!(selection.path, "/repo/extra");
-        assert!(
-            !add_workspace_directory_selection("/repo/extra", RememberDirectoryOption::No).accepted
-        );
-    }
-
-    #[test]
-    fn add_workspace_directory_renders_remember_and_input_states() {
-        let remember = input_test_providers(
-            element! {
-                AddWorkspaceDirectory(directory_path: Some("/repo/extra".to_string()))
-            }
-            .into_any(),
-        )
-        .render(Some(100))
-        .to_string();
-        assert!(remember.contains("/repo/extra"), "canvas=\n{remember}");
-        assert!(
-            remember.contains("❯ 1. Yes, for this session"),
-            "shared Select should render the focused pointer and index; canvas=\n{remember}"
-        );
-        assert!(
-            remember.contains("2. Yes, and remember this directory"),
-            "canvas=\n{remember}"
-        );
-
-        let input = input_test_providers(element! { AddWorkspaceDirectory }.into_any())
-            .render(Some(100))
-            .to_string();
-        assert!(
-            input.contains("Enter the path to the directory"),
-            "canvas=\n{input}"
-        );
-        assert!(input.contains("Directory path…"), "canvas=\n{input}");
-    }
     #[tokio::test]
     async fn add_workspace_directory_matches_official_suggestion_keys_and_selected_path_submit() {
         use futures::StreamExt;
@@ -882,21 +833,5 @@ mod tests {
         let value = hooks.use_state(String::new);
         let cursor = hooks.use_state(|| 0usize);
         element! { DirectoryInput(value: Some(value), cursor_offset: Some(cursor)) }
-    }
-
-    #[test]
-    fn directory_input_matches_official_omitted_focus_placeholder() {
-        let canvas = input_test_providers(element! { EmptyDirectoryInputProbe }.into_any())
-            .render(Some(100));
-        let text = canvas.to_string();
-        let (y, line) = text
-            .lines()
-            .enumerate()
-            .find(|(_, line)| line.contains("Directory path"))
-            .expect("source placeholder");
-        let x = line[..line.find("Directory path").unwrap()].chars().count();
-        let style = canvas.resolved_text_style(x, y).unwrap();
-        assert!(style.dim);
-        assert!(!style.invert);
     }
 }

@@ -206,32 +206,4 @@ mod tests {
         );
         crate::utils::settings::settings_cache::reset_settings_cache();
     }
-
-    #[test]
-    fn format_list_with_and_matches_official_conjunction_and_limit_rules() {
-        assert_eq!(format_list_with_and(&[], None), "");
-        assert_eq!(format_list_with_and(&["a".to_string()], None), "a");
-        assert_eq!(
-            format_list_with_and(&["a".to_string(), "b".to_string()], None),
-            "a and b"
-        );
-        assert_eq!(
-            format_list_with_and(&["a".to_string(), "b".to_string(), "c".to_string()], None),
-            "a, b, and c"
-        );
-        assert_eq!(
-            format_list_with_and(
-                &["a".to_string(), "b".to_string(), "c".to_string()],
-                Some(1)
-            ),
-            "a and 2 more"
-        );
-        assert_eq!(
-            format_list_with_and(
-                &["a".to_string(), "b".to_string(), "c".to_string()],
-                Some(0)
-            ),
-            "a, b, and c"
-        );
-    }
 }

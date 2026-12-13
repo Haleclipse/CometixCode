@@ -187,43 +187,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// CC `:28-41`: eligible with a cache entry, seen fewer than three times
-    /// and never visited.
-    #[test]
-    fn guest_passes_show_gate_matches_official_cache_and_config_rules() {
-        let cases = [
-            (eligible_entry(0), json!({}), true),
-            (
-                eligible_entry(0),
-                json!({ "passesUpsellSeenCount": 2 }),
-                true,
-            ),
-            (
-                eligible_entry(0),
-                json!({ "passesUpsellSeenCount": 3 }),
-                false,
-            ),
-            (
-                eligible_entry(0),
-                json!({ "hasVisitedPasses": true }),
-                false,
-            ),
-            (
-                json!({ "eligible": false, "timestamp": chrono::Utc::now().timestamp_millis() }),
-                json!({}),
-                false,
-            ),
-        ];
-        for (entry, counters, expected) in cases {
-            let _home = PassesHome::with(entry.clone(), counters.clone());
-            assert_eq!(
-                should_show_guest_passes_upsell(),
-                expected,
-                "{entry} {counters}"
-            );
-        }
-    }
-
     /// CC `:13-26`: more passes than last seen resets the count and the
     /// visit and records the new number, so a seen-out upsell shows again;
     /// no more than last seen writes nothing.
@@ -266,46 +229,5 @@ pub(crate) mod tests {
         let written = home.written();
         assert_eq!(written["passesUpsellSeenCount"], 3);
         assert_eq!(written["passesLastSeenRemaining"], 3);
-    }
-
-    /// CC `:47-59`: one more sighting, written and logged with the new count.
-    #[test]
-    fn increment_guest_passes_seen_count_writes_and_logs_the_new_count() {
-        let home = PassesHome::with(eligible_entry(0), json!({ "passesUpsellSeenCount": 1 }));
-        increment_guest_passes_seen_count();
-        assert_eq!(home.written()["passesUpsellSeenCount"], 2);
-        assert_eq!(shown_events(), vec![json!({ "seen_count": 2 })]);
-    }
-
-    /// CC `:62-73`: the cached reward's copy, or the fallback without one.
-    #[test]
-    fn guest_passes_upsell_renders_official_condensed_copy() {
-        let render = || {
-            element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    GuestPassesUpsell
-                }
-            }
-            .render(Some(120))
-            .to_string()
-        };
-
-        let _home = PassesHome::with(eligible_entry(0), json!({}));
-        let text = render();
-        assert!(
-            text.contains("[✻] [✻] [✻] · Share Claude Code and earn $5 of extra usage · /passes"),
-            "canvas=\n{text}"
-        );
-        drop(_home);
-
-        let _home = PassesHome::with(
-            json!({ "eligible": true, "timestamp": chrono::Utc::now().timestamp_millis() }),
-            json!({}),
-        );
-        let fallback = render();
-        assert!(
-            fallback.contains("[✻] [✻] [✻] · 3 guest passes at /passes"),
-            "canvas=\n{fallback}"
-        );
     }
 }

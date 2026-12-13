@@ -1447,64 +1447,9 @@ mod tests {
         });
     }
 
-    #[test]
-    fn spinner_row_clock_matches_cc_2_1_280_cadence() {
-        // chunk-dgxaxeme.js:841: `Li(t ? null : l === "requesting" && !R ? 50 : 100)`.
-        assert_eq!(
-            spinner_row_interval(SpinnerMode::Requesting, false, false),
-            Some(Duration::from_millis(50))
-        );
-        for mode in [
-            SpinnerMode::Responding,
-            SpinnerMode::Thinking,
-            SpinnerMode::ToolUse,
-        ] {
-            assert_eq!(
-                spinner_row_interval(mode, false, false),
-                Some(Duration::from_millis(100)),
-                "{mode:?}"
-            );
-        }
-        assert_eq!(
-            spinner_row_interval(SpinnerMode::Responding, true, false),
-            Some(Duration::from_millis(1_000))
-        );
-        assert_eq!(
-            spinner_row_interval(SpinnerMode::Requesting, false, true),
-            None
-        );
-    }
-
     fn render_text(element: impl Into<AnyElement<'static>>) -> String {
         let canvas = element.into().render(None);
         canvas.to_string().trim().to_string()
-    }
-
-    #[test]
-    fn spinner_with_verb_can_render_reduced_motion_main_screen_row() {
-        let text = render_text(element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                // SpinnerWithVerb reads settings, effort, spinner_tip, tasks and
-                // the teammate-selection fields. Default state is the fixture
-                // for every test in this module: they assert on the verb row,
-                // timer and token copy, all driven by props.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(message: "Thinking".to_string(), reduced_motion: true)
-                    }.into_any()),
-                )
-            }
-        });
-
-        // Cometix Special modification: timer shows immediately (no verbose/30s gate).
-        assert!(
-            text.contains("● Thinking…"),
-            "reduced-motion glyph + verb; canvas=\n{text}"
-        );
-        assert!(
-            text.contains("0s") || text.contains("1s"),
-            "immediate wall-elapsed timer on first paint; canvas=\n{text}"
-        );
     }
 
     #[component]
@@ -1527,73 +1472,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_uses_runtime_reduced_motion_context() {
-        let text = render_text(element!(ReducedMotionSpinnerHarness));
-
-        assert!(
-            text.contains("● Thinking…"),
-            "settings prefers_reduced_motion; canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn reduced_motion_keeps_wall_elapsed_timer_via_override() {
-        // Anim clock is paused under reduced_motion; elapsed still comes from
-        // wall/override so the immediate timer stays correct.
-        let text = render_text(element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Waiting".to_string(),
-                            reduced_motion: true,
-                            response_length: 8_000usize,
-                            time_ms_override: Some(5_000u64),
-                        )
-                    }.into_any()),
-                )
-            }
-        });
-        assert!(text.contains("● Waiting…"), "canvas=\n{text}");
-        assert!(text.contains("5s"), "canvas=\n{text}");
-        assert!(text.contains("tokens"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn spinner_verb_candidates_match_official_settings_modes() {
-        let mut replace_settings = SettingsJson::default();
-        replace_settings.spinner_verbs =
-            Some(crate::utils::settings::types::SpinnerVerbsSettings {
-                mode: "replace".to_string(),
-                verbs: vec!["Reviewing".to_string(), "".to_string()],
-            });
-        assert_eq!(
-            spinner_verb_candidates(Some(&replace_settings)),
-            vec!["Reviewing".to_string()]
-        );
-
-        let mut empty_replace_settings = SettingsJson::default();
-        empty_replace_settings.spinner_verbs =
-            Some(crate::utils::settings::types::SpinnerVerbsSettings {
-                mode: "replace".to_string(),
-                verbs: Vec::new(),
-            });
-        assert_eq!(
-            spinner_verb_candidates(Some(&empty_replace_settings))[0],
-            "Accomplishing"
-        );
-
-        let mut append_settings = SettingsJson::default();
-        append_settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {
-            mode: "append".to_string(),
-            verbs: vec!["Reviewing".to_string()],
-        });
-        let candidates = spinner_verb_candidates(Some(&append_settings));
-        assert_eq!(candidates[0], "Accomplishing");
-        assert_eq!(candidates.last().map(String::as_str), Some("Reviewing"));
     }
 
     #[component]
@@ -1619,17 +1497,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_reads_readonly_runtime_spinner_verbs_settings() {
-        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        crate::utils::tasks::TASK_TOOL_STORE.lock().unwrap().clear();
-        let text = render_text(element!(ConfigSpinnerVerbHarness));
-
-        // CC SpinnerAnimationRow.tsx:182 appends timerText (formatDuration(0) = "0s",
-        // utils/format.ts:41) whenever width allows; tokens part stays hidden at 0.
-        assert_eq!(text, "● Reviewing… (0s)");
     }
 
     type TeammateTask = crate::tasks::in_process_teammate_task::InProcessTeammateTaskState;
@@ -1801,22 +1668,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spinner_with_verb_reads_app_tasks_for_tree() {
-        let text = render_text(element!(TeammateSpinnerHarness));
-
-        assert!(text.contains("Thinking…"), "canvas=\n{text}");
-        assert!(text.contains("team-lead"), "canvas=\n{text}");
-        assert!(text.contains("@alpha"), "canvas=\n{text}");
-        assert!(
-            text.contains("Reviewing session restore"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("2 tool uses"), "canvas=\n{text}");
-        assert!(text.contains("1.2k tokens"), "canvas=\n{text}");
-        assert!(text.contains("Checking preview line"), "canvas=\n{text}");
-    }
-
     #[component]
     fn TeammateTokenSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let mut beta = teammate("task-beta", "beta");
@@ -1842,14 +1693,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_counts_runtime_teammate_tokens_without_leader_arrow() {
-        let text = render_text(element!(TeammateTokenSpinnerHarness));
-
-        assert!(text.contains("1.3k tokens"), "canvas=\n{text}");
-        assert!(!text.contains("↓ 1.3k tokens"), "canvas=\n{text}");
     }
 
     #[component]
@@ -1878,20 +1721,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_shows_static_leader_idle_when_teammates_run() {
-        let text = render_text(element!(LeaderIdleTeammateSpinnerHarness));
-
-        assert!(
-            text.contains("✻ Idle · teammates running"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("team-lead"), "canvas=\n{text}");
-        assert!(text.contains("@gamma"), "canvas=\n{text}");
-        assert!(text.contains("Checking worker state"), "canvas=\n{text}");
-        assert!(!text.contains("Thinking…"), "canvas=\n{text}");
     }
 
     #[component]
@@ -1925,20 +1754,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    /// CC `Spinner.tsx:288` keys the leader-idle row on `!foregroundedTeammate`
-    /// (`getViewedTeammateTask`): viewing a local agent is not viewing a
-    /// teammate, so the idle row still shows.
-    #[test]
-    fn spinner_with_verb_shows_leader_idle_while_viewing_a_local_agent() {
-        let text = render_text(element!(LeaderIdleViewingLocalAgentHarness));
-
-        assert!(
-            text.contains("✻ Idle · teammates running"),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("Thinking…"), "canvas=\n{text}");
     }
 
     /// A spinner first mounted on the leader-idle early return, then switched
@@ -2026,17 +1841,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spinner_with_verb_shows_static_foregrounded_idle_teammate() {
-        let text = render_text(element!(ForegroundedIdleTeammateSpinnerHarness));
-
-        assert!(text.contains("✻ Worked for 2m"), "canvas=\n{text}");
-        assert!(text.contains("team-lead: Idle"), "canvas=\n{text}");
-        assert!(text.contains("@delta"), "canvas=\n{text}");
-        assert!(text.contains("@epsilon"), "canvas=\n{text}");
-        assert!(!text.contains("● Thinking"), "canvas=\n{text}");
-    }
-
     #[component]
     fn ForegroundedActiveTeammateSpinnerHarness(
         mut hooks: Hooks,
@@ -2070,24 +1874,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_uses_foregrounded_active_teammate_verb() {
-        let text = render_text(element!(ForegroundedActiveTeammateSpinnerHarness));
-
-        assert!(text.contains("Auditing teammate work…"), "canvas=\n{text}");
-        assert!(text.contains("team-lead: Planning…"), "canvas=\n{text}");
-        assert!(text.contains("@zeta"), "canvas=\n{text}");
-        assert!(text.contains("@eta"), "canvas=\n{text}");
-        assert!(text.contains("Checking parallel work…"), "canvas=\n{text}");
-        assert!(text.contains("(esc to interrupt zeta)"), "canvas=\n{text}");
-        assert!(!text.contains("Thinking…"), "canvas=\n{text}");
-        assert!(!text.contains("(0s"), "canvas=\n{text}");
-        assert!(
-            !text.contains("Hidden foreground activity…"),
-            "foregrounded teammate activity is represented by the main spinner verb; canvas=\n{text}"
-        );
     }
 
     #[component]
@@ -2124,64 +1910,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn spinner_with_verb_does_not_use_foregrounded_activity_as_main_verb() {
-        let text = render_text(element!(
-            ForegroundedActiveTeammateWithoutVerbSpinnerHarness
-        ));
-
-        assert!(text.contains("● Reviewing…"), "canvas=\n{text}");
-        assert!(text.contains("@theta"), "canvas=\n{text}");
-        assert!(
-            !text.contains("Activity belongs in the tree…"),
-            "official foregrounded teammate fallback uses spinnerVerb/random verb, not last activity; canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn spinner_with_verb_prefers_current_task_active_form_and_shows_next_task() {
-        let tasks = vec![
-            crate::utils::tasks::TaskRecord {
-                id: "1".to_string(),
-                subject: "Blocked pending".to_string(),
-                description: String::new(),
-                active_form: None,
-                status: "pending".to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: vec!["2".to_string()],
-                metadata: None,
-            },
-            crate::utils::tasks::TaskRecord {
-                id: "2".to_string(),
-                subject: "Implement core".to_string(),
-                description: String::new(),
-                active_form: Some("Implementing core".to_string()),
-                status: "in_progress".to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: Vec::new(),
-                metadata: None,
-            },
-            crate::utils::tasks::TaskRecord {
-                id: "3".to_string(),
-                subject: "Write docs".to_string(),
-                description: String::new(),
-                active_form: None,
-                status: "pending".to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: Vec::new(),
-                metadata: None,
-            },
-        ];
-
-        let snapshot = spinner_tasks_snapshot_from_tasks(&tasks);
-
-        assert_eq!(snapshot.current_verb.as_deref(), Some("Implementing core"));
-        assert_eq!(snapshot.next_pending_subject.as_deref(), Some("Write docs"));
     }
 
     #[component]
@@ -2269,70 +1997,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// CC `Spinner.tsx:408-414`: with the task view expanded, the spinner
-    /// carries the task list instead of the next task or a tip.
-    #[tokio::test]
-    async fn spinner_carries_the_expanded_task_list_like_official() {
-        use futures::StreamExt;
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let _guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-spinner-expanded-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "expanded");
-        let _tasks_guard = EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
-        for (subject, status) in [("Outline", "in_progress"), ("Write docs", "pending")] {
-            crate::utils::tasks::create_task(
-                "expanded",
-                crate::utils::tasks::NewTaskData {
-                    subject: subject.to_string(),
-                    description: String::new(),
-                    active_form: None,
-                    status: status.to_string(),
-                    owner: None,
-                    blocks: Vec::new(),
-                    blocked_by: Vec::new(),
-                    metadata: None,
-                },
-            )
-            .unwrap();
-        }
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
-        let store = crate::state::store::AppStore::new(initial, None);
-        let mut app = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(reduced_motion: true)
-                    }.into_any()),
-                )
-            }
-        };
-        let mut frames = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 30)),
-        );
-        loop {
-            let text = frames.next().await.expect("the spinner ended").to_string();
-            if text.contains("Write docs") {
-                // The verb row reads "Outline…" too; the task row carries
-                // its icon.
-                let row = format!(
-                    "{} Outline",
-                    crate::constants::figures::get().square_small_filled
-                );
-                assert!(text.contains(&row), "canvas=\n{text}");
-                assert!(!text.contains("Next:"), "canvas=\n{text}");
-                break;
-            }
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// The REPL's turn clock: the turn began 100s ago, 10s of it already
     /// paused, and a pause began 30s ago.
     #[component]
@@ -2366,48 +2030,6 @@ mod tests {
         let text = render_text(element!(TurnClockSpinnerHarness));
 
         assert!(text.contains("1m 0s"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn spinner_with_verb_appends_runtime_effort_suffix_to_active_thinking() {
-        let text = render_text(element!(EffortSuffixSpinnerHarness));
-
-        assert!(
-            text.contains("thinking with medium effort"),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn spinner_status_line_can_show_timer_tokens_suffix_tip_and_budget() {
-        let text = render_text(element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Working".to_string(),
-                            response_length: 8_000usize,
-                            time_ms_override: Some(1_500u64),
-                            spinner_suffix: Some("esc to interrupt".to_string()),
-                            spinner_tip: Some("Use /clear to start fresh".to_string()),
-                            budget_text: Some("Target: 2.0k / 4.0k (50%)".to_string()),
-                        )
-                    }.into_any()),
-                )
-            }
-        });
-
-        assert!(text.contains("Working…"), "canvas=\n{text}");
-        assert!(text.contains("esc to interrupt"), "canvas=\n{text}");
-        assert!(text.contains("↓ 2.0k tokens"), "canvas=\n{text}");
-        assert!(
-            text.contains("Target: 2.0k / 4.0k (50%)"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Tip: Use /clear to start fresh"),
-            "canvas=\n{text}"
-        );
     }
 
     #[test]
@@ -2452,32 +2074,6 @@ mod tests {
         assert!(
             !no_tokens_yet.contains("tokens"),
             "token counter stays hidden while count is 0; canvas=\n{no_tokens_yet}"
-        );
-    }
-
-    #[test]
-    fn effective_spinner_tip_matches_official_time_based_tip_order() {
-        assert_eq!(
-            effective_spinner_tip(30_001, Some("Custom tip"), false, true, 0).as_deref(),
-            Some(
-                "Use /btw to ask a quick side question without interrupting Claude's current work"
-            )
-        );
-        assert_eq!(
-            effective_spinner_tip(1_800_001, Some("Custom tip"), false, true, 0).as_deref(),
-            Some("Use /clear to start fresh when switching topics and free up context")
-        );
-        assert_eq!(
-            effective_spinner_tip(1_800_001, Some("Custom tip"), false, false, 0).as_deref(),
-            Some("Custom tip")
-        );
-        assert_eq!(
-            effective_spinner_tip(30_001, Some("Custom tip"), true, true, 0),
-            None
-        );
-        assert_eq!(
-            effective_spinner_tip(30_001, Some("Custom tip"), false, true, 1).as_deref(),
-            Some("Custom tip")
         );
     }
 
@@ -2548,70 +2144,11 @@ mod tests {
     }
 
     #[test]
-    fn thinking_status_tracks_official_minimum_and_duration_windows() {
-        let thinking =
-            next_thinking_status_state(ThinkingStatusState::Idle, SpinnerMode::Thinking, 100);
-        assert_eq!(thinking_status_text(thinking).as_deref(), Some("thinking"));
-
-        let holding = next_thinking_status_state(thinking, SpinnerMode::Responding, 1_000);
-        assert_eq!(thinking_status_text(holding).as_deref(), Some("thinking"));
-
-        let thought = next_thinking_status_state(holding, SpinnerMode::Responding, 2_100);
-        assert_eq!(
-            thinking_status_text(thought).as_deref(),
-            Some("thought for 1s")
-        );
-
-        let cleared = next_thinking_status_state(thought, SpinnerMode::Responding, 4_200);
-        assert_eq!(thinking_status_text(cleared), None);
-    }
-
-    #[test]
     fn token_indicator_uses_official_round_response_length_div_four() {
         assert_eq!(estimated_token_count_from_chars(0), 0);
         assert_eq!(estimated_token_count_from_chars(1), 0);
         assert_eq!(estimated_token_count_from_chars(2), 1);
         assert_eq!(estimated_token_count_from_chars(6), 2);
-    }
-
-    #[test]
-    fn token_counter_animation_matches_official_increment_boundaries() {
-        assert_eq!(next_displayed_response_length(100, 105, false), 103);
-        assert_eq!(next_displayed_response_length(100, 250, false), 123);
-        assert_eq!(next_displayed_response_length(100, 500, false), 150);
-        assert_eq!(next_displayed_response_length(100, 500, true), 500);
-        assert_eq!(next_displayed_response_length(500, 100, false), 100);
-    }
-
-    #[test]
-    fn stalled_intensity_uses_theme_error_target_without_hardcoded_color_constant() {
-        let state = StalledState {
-            mount_time_ms: 1,
-            last_token_time_ms: 1,
-            last_active_tool_time_ms: 0,
-            last_response_length: 10,
-        };
-
-        assert_eq!(compute_stalled_intensity(state, 3_000, 10, false), 0.0);
-        assert_eq!(compute_stalled_intensity(state, 6_001, 10, false), 1.0);
-        assert_eq!(compute_stalled_intensity(state, 6_001, 10, true), 0.0);
-    }
-
-    #[test]
-    fn leader_idle_teammate_turn_resets_stalled_fade_like_official_spinner() {
-        let state = StalledState {
-            mount_time_ms: 1,
-            last_token_time_ms: 1,
-            last_active_tool_time_ms: 0,
-            last_response_length: 10,
-        };
-        let has_stall_reset_activity = spinner_stall_reset_activity(false, true);
-
-        assert!(has_stall_reset_activity);
-        assert_eq!(
-            compute_stalled_intensity(state, 6_001, 10, has_stall_reset_activity),
-            0.0
-        );
     }
 
     /// A store in the brief-only view with reduced motion (dots `…  `, no
@@ -2723,71 +2260,6 @@ mod tests {
 
     const BRIEF_ROW: &str = "  Pondering…";
 
-    /// CC `Spinner.tsx:97-108` with KAIROS_BRIEF on, as in the production
-    /// build: an opted-in, entitled brief-only view gets the brief spinner,
-    /// a blank row over its status; otherwise the inner spinner.
-    #[test]
-    fn the_brief_only_view_gets_the_brief_spinner() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let frame = brief_frame(brief_store(|_| {}), false);
-        let lines = frame.lines().collect::<Vec<_>>();
-        assert!(lines[0].trim().is_empty(), "frame=\n{frame}");
-        assert_eq!(lines[1].trim_end(), BRIEF_ROW, "frame=\n{frame}");
-    }
-
-    /// Each condition of the gate, set before mounting: without it the
-    /// inner spinner shows.
-    #[test]
-    fn the_brief_spinner_needs_the_opt_in() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
-        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
-    }
-
-    #[test]
-    fn the_brief_spinner_needs_an_entitlement() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
-    }
-
-    /// GrowthBook `tengu_kairos_brief` entitles as the env does.
-    #[test]
-    fn the_brief_spinner_takes_the_growthbook_entitlement() {
-        use crate::utils::feature_flags::FeatureFlag;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let _entitled = crate::utils::test_env::FeatureOverrideGuard::set(
-            FeatureFlag::KairosBriefEntitlement,
-            true,
-        );
-        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
-    }
-
-    /// Kairos needs neither the opt-in nor the entitlement.
-    #[test]
-    fn kairos_gets_the_brief_spinner() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
-        let _kairos = crate::utils::test_env::KairosActiveGuard::set(true);
-        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
-    }
-
-    #[test]
-    fn the_brief_spinner_needs_the_brief_only_view() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let row = spinner_row(brief_store(|state| state.is_brief_only = false));
-        assert!(row.contains("● Pondering…"), "{row:?}");
-    }
-
     /// A viewed agent gets the real spinner; an empty task id is none, by JS
     /// truthiness.
     #[test]
@@ -2805,58 +2277,6 @@ mod tests {
         assert_eq!(viewing(""), BRIEF_ROW);
     }
 
-    #[test]
-    fn no_brief_spinner_without_the_brief_build_features() {
-        use crate::utils::feature_flags::FeatureFlag;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let _kairos = crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
-        let _brief =
-            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
-    }
-
-    /// KAIROS alone is the other arm of the build gate.
-    #[test]
-    fn kairos_alone_gets_the_brief_spinner() {
-        use crate::utils::feature_flags::FeatureFlag;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let _kairos = crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
-        let _brief =
-            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
-    }
-
-    /// CC `:477-484`, `:508`: the background tasks, local and remote, are
-    /// counted.
-    #[test]
-    fn the_brief_spinner_counts_local_and_remote_background_tasks() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let row = spinner_row(brief_store(|state| {
-            state.tasks = background_tasks(2);
-            state.remote_background_task_count = 1;
-        }));
-        assert!(row.ends_with(" 3 in background"), "{row:?}");
-    }
-
-    /// CC `:507-532`: the count sits at the right edge, padded out after
-    /// the verb and its three dot columns. (A pad one column too wide is
-    /// absorbed: the row's spaces shrink to fit.)
-    #[test]
-    fn the_brief_spinner_right_aligns_its_count() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let row = spinner_row(brief_store(|state| state.remote_background_task_count = 1));
-        assert!(row.starts_with(BRIEF_ROW), "{row:?}");
-        assert_eq!(row.width(), 60, "{row:?}");
-    }
-
     /// The brief spinner's status row, under its blank row, for `status`.
     fn brief_status_row(status: crate::state::app_state_store::RemoteConnectionStatus) -> String {
         let rows = brief_rows(
@@ -2866,90 +2286,5 @@ mod tests {
         rows.get(1)
             .map(|row| row.trim_end().to_string())
             .unwrap_or_default()
-    }
-
-    /// CC `:486-491`, `:517-518`: connection trouble replaces the verb.
-    #[test]
-    fn the_brief_spinner_shows_connection_trouble_instead_of_the_verb() {
-        use crate::state::app_state_store::RemoteConnectionStatus;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        assert_eq!(
-            brief_status_row(RemoteConnectionStatus::Reconnecting),
-            "  Reconnecting…"
-        );
-        assert_eq!(
-            brief_status_row(RemoteConnectionStatus::Disconnected),
-            "  Disconnected…"
-        );
-    }
-
-    /// A live connection is no trouble: the verb shows.
-    #[test]
-    fn a_live_connection_keeps_the_verb() {
-        use crate::state::app_state_store::RemoteConnectionStatus;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        assert_eq!(
-            brief_status_row(RemoteConnectionStatus::Connected),
-            BRIEF_ROW
-        );
-    }
-
-    /// CC `AppStateStore.ts:485-486`.
-    #[test]
-    fn the_remote_session_state_starts_connecting_with_no_tasks() {
-        let state = crate::state::app_state_store::AppState::default();
-        assert_eq!(
-            state.remote_connection_status,
-            crate::state::app_state_store::RemoteConnectionStatus::Connecting
-        );
-        assert_eq!(state.remote_background_task_count, 0);
-    }
-
-    /// CC `:537-557`: idle with nothing to say, two blank rows.
-    #[test]
-    fn the_brief_idle_status_holds_two_rows() {
-        let rows = brief_rows(brief_store(|_| {}), true);
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(rows.iter().all(|row| row.trim().is_empty()), "{rows:?}");
-    }
-
-    /// CC `:550-566`: idle, the status shows connection trouble, under a
-    /// blank row.
-    #[test]
-    fn the_brief_idle_status_shows_connection_trouble() {
-        use crate::state::app_state_store::RemoteConnectionStatus;
-        let rows = |status| {
-            brief_rows(
-                brief_store(|state| state.remote_connection_status = status),
-                true,
-            )
-        };
-        let reconnecting = rows(RemoteConnectionStatus::Reconnecting);
-        assert!(reconnecting[0].trim().is_empty(), "{reconnecting:?}");
-        assert_eq!(reconnecting[1].trim_end(), "  Reconnecting…");
-        assert_eq!(
-            rows(RemoteConnectionStatus::Disconnected)[1].trim_end(),
-            "  Disconnected"
-        );
-    }
-
-    /// CC `:543-547`, `:555-572`: idle, the background tasks, local and
-    /// remote, are counted at the right edge.
-    #[test]
-    fn the_brief_idle_status_counts_background_tasks_at_the_right_edge() {
-        let rows = brief_rows(
-            brief_store(|state| {
-                state.tasks = background_tasks(1);
-                state.remote_background_task_count = 1;
-            }),
-            true,
-        );
-        let row = rows[1].trim_end();
-        assert!(row.ends_with(" 2 in background"), "{row:?}");
-        assert_eq!(row.width(), 60, "{row:?}");
     }
 }

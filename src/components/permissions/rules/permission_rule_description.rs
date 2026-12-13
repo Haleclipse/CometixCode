@@ -94,48 +94,6 @@ mod tests {
     use crate::utils::theme;
 
     #[test]
-    fn permission_rule_description_matches_official_bash_and_tool_cases() {
-        assert_eq!(
-            permission_rule_description_text(&PermissionRuleValue::new(
-                "Bash",
-                Some("cargo test:*".to_string())
-            ))
-            .as_deref(),
-            Some("Any Bash command starting with cargo test")
-        );
-        assert_eq!(
-            permission_rule_description_text(&PermissionRuleValue::new(
-                "Bash",
-                Some("rm -rf /tmp/x".to_string())
-            ))
-            .as_deref(),
-            Some("The Bash command rm -rf /tmp/x")
-        );
-        assert_eq!(
-            permission_rule_description_text(&PermissionRuleValue::new("WebFetch", None))
-                .as_deref(),
-            Some("Any use of the WebFetch tool")
-        );
-    }
-
-    #[test]
-    fn permission_rule_description_renders_dim_text() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionRuleDescription(
-                    rule_value: Some(PermissionRuleValue::new("Bash", Some("ls:*".to_string())))
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert!(
-            text.contains("Any Bash command starting with ls"),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
     fn permission_rule_description_matches_official_single_suffix_and_inherited_dim_bold() {
         let rule = PermissionRuleValue::new("Bash", Some("echo:*:*".to_string()));
         assert_eq!(

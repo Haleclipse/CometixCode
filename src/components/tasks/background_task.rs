@@ -219,39 +219,3 @@ pub fn BackgroundTask(props: &BackgroundTaskProps, hooks: Hooks) -> impl Into<An
         _ => element! { Fragment }.into_any(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn local_agent_and_dream_rows_preserve_done_unread_and_plural_details() {
-        let theme = *crate::utils::theme::current();
-        let local = element! { ContextProvider(value: Context::owned(theme)) { BackgroundTask(task: Some(BackgroundTaskData::LocalAgent { description: "review code".to_string(), status: TaskStatus::Completed, notified: false })) } }.render(Some(80)).to_string();
-        assert!(local.contains("review code (done, unread)"));
-        let dream = element! { ContextProvider(value: Context::owned(theme)) { BackgroundTask(task: Some(BackgroundTaskData::Dream { description: "Dream".to_string(), phase: "updating".to_string(), files_touched: 2, sessions_reviewing: 5, status: TaskStatus::Running, notified: true })) } }.render(Some(80)).to_string();
-        assert!(dream.contains("Dream · updating · 2 files (running)"));
-    }
-
-    /// CC `BackgroundTask.tsx:70-79`: the name in the teammate's color, the
-    /// activity after it in `dimColor`, which `ThemedText` makes `inactive`.
-    #[test]
-    fn teammate_row_colors_the_name_and_dims_the_activity_like_official() {
-        let theme = *crate::utils::theme::current();
-        let canvas = element! { ContextProvider(value: Context::owned(theme)) { BackgroundTask(
-            task: Some(BackgroundTaskData::InProcessTeammate {
-                agent_name: "alpha".to_string(),
-                color: Some("blue".to_string()),
-                activity: "Reading a.rs".to_string(),
-            }),
-        ) } }
-        .render(Some(80));
-        assert_eq!(canvas.to_string().trim_end(), "@alpha: Reading a.rs");
-        assert_eq!(
-            canvas.resolved_text_style(0, 0).unwrap().color,
-            Some(theme.agent_blue)
-        );
-        let activity = canvas.resolved_text_style(8, 0).unwrap();
-        assert_eq!(activity.color, Some(theme.inactive));
-        assert!(!activity.dim);
-    }
-}

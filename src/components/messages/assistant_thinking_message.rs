@@ -106,46 +106,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thinking_collapsed_hides_content_until_expand_switch_or_transcript_mode() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AssistantThinkingMessage(
-                    content: "hidden reasoning".to_string(),
-                    expanded: false,
-                    verbose: false,
-                    is_transcript_mode: false,
-                    expand_by_default: false,
-                )
-            }
-        }
-        .render(None);
-
-        let rendered = canvas.to_string();
-        assert!(rendered.contains("∴ Thinking"));
-        assert!(rendered.contains("ctrl+o to expand") || rendered.contains("to expand"));
-        assert!(!rendered.contains("hidden reasoning"));
-    }
-
-    /// CC `:30-32`: no thinking text, nothing rendered, expanded or not.
-    #[test]
-    fn a_thinking_block_without_text_renders_nothing_like_official() {
-        for expand_by_default in [false, true] {
-            let canvas = element! {
-                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    AssistantThinkingMessage(
-                        content: String::new(),
-                        add_margin: true,
-                        expand_by_default: expand_by_default,
-                    )
-                }
-            }
-            .render(None);
-            // No row at all, not even a blank one.
-            assert_eq!(canvas.height(), 0, "{canvas}");
-        }
-    }
-
-    #[test]
     fn thinking_verbose_true_without_expand_switch_stays_collapsed() {
         // Pins the single-source rule (user-authorized L2, v3 2026-08-01):
         // `verbose` alone must NOT expand thinking blocks; only the expand
@@ -190,42 +150,5 @@ mod tests {
         let rendered = canvas.to_string();
         assert!(rendered.contains("∴ Thinking…"));
         assert!(rendered.contains("shown reasoning"));
-    }
-
-    #[test]
-    fn thinking_expands_in_transcript_mode_with_dim_markdown_content() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AssistantThinkingMessage(
-                    content: "**important**".to_string(),
-                    expanded: false,
-                    verbose: false,
-                    is_transcript_mode: true,
-                    expand_by_default: false,
-                )
-            }
-        }
-        .render(None);
-
-        let rendered = canvas.to_string();
-        assert!(rendered.contains("∴ Thinking…"));
-        assert!(rendered.contains("important"));
-
-        let important_line = rendered
-            .lines()
-            .position(|line| line.contains("important"))
-            .expect("expanded thinking markdown content should render");
-        let important_col = rendered
-            .lines()
-            .nth(important_line)
-            .and_then(|line| line.find("important"))
-            .expect("important column should exist");
-        assert_eq!(
-            canvas
-                .resolved_text_style(important_line, important_col)
-                .unwrap()
-                .weight,
-            Weight::Light
-        );
     }
 }

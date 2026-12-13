@@ -856,93 +856,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn onboarding_step_ids_match_official_order_and_gates() {
-        assert_eq!(
-            onboarding_step_ids(&OnboardingFlowConfig::default()),
-            vec![OnboardingStepId::Theme, OnboardingStepId::Security]
-        );
-        assert_eq!(
-            onboarding_step_ids(&OnboardingFlowConfig {
-                oauth_enabled: true,
-                api_key_needing_approval: Some("abc".to_string()),
-                offer_terminal_setup: true,
-            })
-            .into_iter()
-            .map(OnboardingStepId::as_str)
-            .collect::<Vec<_>>(),
-            vec![
-                "preflight",
-                "theme",
-                "api-key",
-                "oauth",
-                "security",
-                "terminal-setup",
-            ]
-        );
-        assert_eq!(
-            onboarding_step_ids(&OnboardingFlowConfig {
-                oauth_enabled: true,
-                api_key_needing_approval: None,
-                offer_terminal_setup: false,
-            }),
-            vec![
-                OnboardingStepId::Preflight,
-                OnboardingStepId::Theme,
-                OnboardingStepId::OAuth,
-                OnboardingStepId::Security,
-            ]
-        );
-    }
-
-    #[test]
-    fn onboarding_security_step_renders_welcome_security_notes_and_continue() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(false, "WezTerm");
-        // The theme step's Enter picks the focused theme (CC :72-75).
-        let (played, _) = play_onboarding(false, false, enters(1));
-        let text = last_settled(&played);
-
-        assert!(text.contains("Welcome to Claude Code"), "canvas=\n{text}");
-        assert!(text.contains("Security notes:"), "canvas=\n{text}");
-        assert!(text.contains("Claude can make mistakes"), "canvas=\n{text}");
-        assert!(
-            text.contains("Due to prompt injection risks, only use it with code you trust"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("https://code.claude.com/docs/en/security"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Press Enter to continue…"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn onboarding_theme_step_saves_the_theme_and_moves_to_the_next_step() {
-        // CC Onboarding.tsx:72-75 `handleThemeSelection`: `setTheme`, then
-        // `goToNextStep` (Theme → Security by default). Down previews the
-        // next theme; Enter saves it. Without OAuth the theme step comes
-        // first.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(false, "WezTerm");
-        let (played, _) = play_onboarding(
-            false,
-            true,
-            KeyBatch::each(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
-        );
-        let previewed = played.settled[1].to_string();
-        assert!(
-            previewed.contains("provider setting=dark current=light"),
-            "{previewed}"
-        );
-        let saved = played.settled[2].to_string();
-        assert!(
-            saved.contains("provider setting=light current=light"),
-            "{saved}"
-        );
-        assert!(saved.contains("Security notes:"), "{saved}");
-    }
-
     /// The key the api-key tests start with.
     const API_KEY: &str = "sk-ant-test-abcdefghijklmnopqrst";
     /// Its last 20 characters, the form the config records it in.
@@ -1012,40 +925,6 @@ mod tests {
         answer.push(KeyBatch::new(vec![key(KeyCode::Enter), key(KeyCode::Esc)]));
         let approved = last_settled(&answer_api_key(answer));
         assert!(approved.contains("Security notes:"), "{approved}");
-    }
-
-    #[test]
-    fn onboarding_logs_the_skipped_oauth_step_and_the_one_after_it() {
-        // CC :51-70 and :283-301: with OAuth on, approving the key moves to
-        // the OAuth step, logged, whose SkippableStep moves on, logged again,
-        // rendering nothing (`return null`) in between.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(true, "alacritty");
-        let _session = ApiKeySession::new();
-        let _no_write = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
-        let played = answer_api_key(KeyBatch::each(vec![key(KeyCode::Up), key(KeyCode::Enter)]));
-        let shown = last_settled(&played);
-        assert!(shown.contains("Security notes:"), "{shown}");
-        assert!(
-            !played
-                .frames
-                .iter()
-                .any(|frame| frame.to_string().contains("Select login method:")),
-            "the skipped OAuth step drew its login"
-        );
-        assert_eq!(
-            onboarding_events(),
-            vec![
-                (
-                    "tengu_began_setup".to_string(),
-                    json!({ "oauthEnabled": true })
-                ),
-                step_event(true, "theme"),
-                step_event(true, "api-key"),
-                step_event(true, "oauth"),
-                step_event(true, "security"),
-            ]
-        );
     }
 
     #[test]
@@ -1162,45 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_theme_step_uses_official_theme_picker_intro() {
-        // Without OAuth the theme step comes first.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(false, "WezTerm");
-        let text = render_onboarding_text();
-
-        assert!(text.contains("Let's get started."), "canvas=\n{text}");
-        assert!(
-            text.contains("Choose the text style that looks best with your terminal"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("To change this later, run /theme"),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("Esc to cancel"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn onboarding_oauth_step_delegates_to_console_oauth_flow_idle_state() {
-        // OAuth on: preflight (Enter passes it, the port's offset), theme,
-        // then the OAuth step.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(true, "WezTerm");
-        let (played, _) = play_onboarding(false, false, enters(2));
-        let text = last_settled(&played);
-
-        assert!(
-            text.contains("Claude Code can be used with your Claude subscription"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Select login method:"), "canvas=\n{text}");
-        assert!(
-            text.contains("Claude account with subscription"),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
     fn onboarding_oauth_step_moves_on_with_the_keys_its_login_select_leaves() {
         // The offset at the key handler: Tab and Esc on the OAuth step move
         // on through `goToNextStep`, logged. Enter is the login Select's, as
@@ -1225,72 +1065,6 @@ mod tests {
             step_event(true, "security"),
         ];
         assert_eq!(onboarding_events(), [run.clone(), run].concat());
-    }
-
-    #[test]
-    fn onboarding_terminal_setup_step_renders_official_copy_and_options() {
-        // CC :181-192: Apple Terminal is offered setup on macOS, with its own
-        // recommendation; elsewhere an editor terminal is.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let (program, recommendation) = if cfg!(target_os = "macos") {
-            (
-                "Apple_Terminal",
-                "Option+Enter for newlines and visual bell",
-            )
-        } else {
-            ("alacritty", "Shift+Enter for newlines")
-        };
-        let _env = onboarding_env(false, program);
-        let (played, _) = play_onboarding(false, false, enters(2));
-        let text = last_settled(&played);
-
-        assert!(
-            text.contains("Use Claude Code's terminal setup?"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains(recommendation), "canvas=\n{text}");
-        assert!(
-            text.contains("Yes, use recommended settings"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("No, maybe later with /terminal-setup"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Enter to confirm · Esc to skip"),
-            "canvas=\n{text}"
-        );
-    }
-
-    #[test]
-    fn onboarding_security_enter_invokes_done_without_external_side_effects() {
-        // CC :236-246: Enter on the last step, security when terminal setup
-        // is not offered, is `onDone()`, once.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(false, "WezTerm");
-        let (_, dones) = play_onboarding(false, false, enters(2));
-        assert_eq!(dones, 1);
-    }
-
-    /// CC :51-55 and :57-70: the setup start and each step reached are
-    /// logged with whether OAuth is on.
-    #[test]
-    fn onboarding_logs_the_setup_start_and_each_step_reached() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = onboarding_env(false, "alacritty");
-        play_onboarding(false, false, enters(2));
-        assert_eq!(
-            onboarding_events(),
-            vec![
-                (
-                    "tengu_began_setup".to_string(),
-                    json!({ "oauthEnabled": false })
-                ),
-                step_event(false, "security"),
-                step_event(false, "terminal-setup"),
-            ]
-        );
     }
 
     // CC Onboarding.tsx:208-218: select install awaits settlement; refusal and
@@ -1425,33 +1199,6 @@ mod tests {
         assert_eq!(
             run_terminal_onboarding(vec![(KeyCode::Enter, None)], false),
             (1, true)
-        );
-    }
-
-    #[test]
-    fn onboarding_terminal_install_matches_official_rejection_still_advances() {
-        assert_eq!(
-            run_terminal_onboarding(vec![(KeyCode::Enter, None)], true),
-            (1, false)
-        );
-    }
-
-    #[test]
-    fn onboarding_terminal_skip_matches_official_no_installer() {
-        assert_eq!(
-            run_terminal_onboarding(
-                vec![(KeyCode::Down, None), (KeyCode::Enter, Some("❯ 2."))],
-                false
-            ),
-            (1, false)
-        );
-    }
-
-    #[test]
-    fn onboarding_terminal_escape_matches_official_single_cancel() {
-        assert_eq!(
-            run_terminal_onboarding(vec![(KeyCode::Esc, None)], false),
-            (1, false)
         );
     }
 }

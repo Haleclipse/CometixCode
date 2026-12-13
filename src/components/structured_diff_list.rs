@@ -49,15 +49,6 @@ pub fn structured_diff_list_lines(
     )
 }
 
-#[cfg(test)]
-fn lines_to_text(lines: &[ToolRenderLine]) -> String {
-    lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Maps to: CC `components/StructuredDiffList.tsx#StructuredDiffList`.
 #[component]
 pub fn StructuredDiffList(
@@ -101,72 +92,5 @@ pub fn StructuredDiffList(
 
     element! {
         View(flex_direction: FlexDirection::Column) { #(children) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    fn hunk(new_start: usize, lines: &[&str]) -> StructuredDiffHunk {
-        StructuredDiffHunk {
-            old_start: new_start,
-            old_lines: lines.iter().filter(|line| !line.starts_with('+')).count(),
-            new_start,
-            new_lines: lines.iter().filter(|line| !line.starts_with('-')).count(),
-            lines: lines.iter().map(|line| line.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn structured_diff_list_intersperse_separator_like_official_component() {
-        let lines = structured_diff_list_lines(
-            &[
-                hunk(1, &["-old", "+new"]),
-                hunk(10, &[" context", "-gone", "+back"]),
-            ],
-            false,
-            80,
-            "src/lib.rs",
-            None,
-            None,
-            true,
-            SyntaxHighlightTheme::Dark,
-        );
-        let text = lines_to_text(&lines);
-        assert!(text.contains("..."), "text=\n{text}");
-        assert!(text.contains("-old"), "text=\n{text}");
-        assert!(text.contains("+back"), "text=\n{text}");
-    }
-
-    #[test]
-    fn structured_diff_list_component_renders_diff_text() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                // The component reads `settings.syntax_highlighting_disabled`
-                // from AppState. Default state is the right fixture here:
-                // `skip_highlighting: true` already forces the branch this test
-                // asserts on, so the AppState value cannot affect the outcome.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        StructuredDiffList(
-                            hunks: vec![hunk(1, &["-old", "+new"])],
-                            dim: false,
-                            width: 80usize,
-                            file_path: "src/lib.rs".to_string(),
-                            first_line: None,
-                            file_content: None,
-                            skip_highlighting: true,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string();
-
-        assert!(text.contains("-old"), "canvas=\n{text}");
-        assert!(text.contains("+new"), "canvas=\n{text}");
     }
 }

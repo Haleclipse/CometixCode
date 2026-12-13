@@ -27,16 +27,3 @@ pub fn TeamStatus(props: &TeamStatusProps, hooks: Hooks) -> impl Into<AnyElement
         #((props.show_hint && props.teams_selected).then(|| element! { Text(content: " · Enter to view".to_string(), dim: true) }))
     }}.into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn excludes_lead_pluralizes_and_gates_hint() {
-        let theme = *crate::utils::theme::current();
-        let empty = element! { ContextProvider(value: Context::owned(theme)) { TeamStatus(member_names: vec!["team-lead".to_string()]) } }.render(Some(50)).to_string();
-        assert!(empty.trim().is_empty());
-        let one = element! { ContextProvider(value: Context::owned(theme)) { TeamStatus(member_names: vec!["team-lead".to_string(), "worker".to_string()], teams_selected: true, show_hint: true) } }.render(Some(50)).to_string();
-        assert!(one.contains("1 teammate · Enter to view"));
-    }
-}

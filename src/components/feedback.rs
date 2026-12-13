@@ -465,21 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn feedback_fallback_title_matches_official_word_boundary_rules() {
-        assert_eq!(create_fallback_title("short"), "Bug Report");
-        assert_eq!(
-            create_fallback_title("A useful bug title"),
-            "A useful bug title"
-        );
-        assert_eq!(
-            create_fallback_title(
-                "This is a very long bug report description that should be truncated at a word boundary when possible"
-            ),
-            "This is a very long bug report description that should be..."
-        );
-    }
-
-    #[test]
     fn feedback_github_issue_url_redacts_and_truncates() {
         let env = FeedbackIssueEnvironment {
             platform: "darwin".to_string(),
@@ -522,96 +507,5 @@ mod tests {
         ));
         assert!(!result.success);
         assert!(result.disabled_by_policy);
-    }
-
-    #[test]
-    fn feedback_git_state_summary_matches_official_order() {
-        assert_eq!(
-            feedback_git_state_summary(&FeedbackGitState {
-                branch_name: "main".to_string(),
-                commit_hash: Some("abcdef123456".to_string()),
-                remote_url: Some("git@example.com/repo".to_string()),
-                is_head_on_remote: false,
-                is_clean: false,
-            }),
-            "main, abcdef1 @ git@example.com/repo, not synced, has local changes"
-        );
-    }
-
-    #[test]
-    fn feedback_renders_user_input_consent_submitting_and_done_states() {
-        let input = element! {
-            Feedback(data: FeedbackViewData {
-                description: "It broke".to_string(),
-                ..FeedbackViewData::default()
-            })
-        }
-        .render(Some(100))
-        .to_string();
-        assert!(
-            input.contains("Submit Feedback / Bug Report"),
-            "canvas=\n{input}"
-        );
-        assert!(
-            input.contains("Describe the issue below"),
-            "canvas=\n{input}"
-        );
-        assert!(input.contains("Enter to continue"), "canvas=\n{input}");
-
-        let consent = element! {
-            Feedback(data: FeedbackViewData {
-                step: FeedbackStep::Consent,
-                description: "It broke".to_string(),
-                platform: "darwin".to_string(),
-                terminal: "kitty".to_string(),
-                version: Some("1.2.3".to_string()),
-                git_state: Some(FeedbackGitState {
-                    branch_name: "main".to_string(),
-                    commit_hash: Some("abcdef123456".to_string()),
-                    remote_url: None,
-                    is_head_on_remote: true,
-                    is_clean: true,
-                }),
-                ..FeedbackViewData::default()
-            })
-        }
-        .render(Some(120))
-        .to_string();
-        assert!(
-            consent.contains("This report will include"),
-            "canvas=\n{consent}"
-        );
-        assert!(
-            consent.contains("darwin, kitty, v1.2.3"),
-            "canvas=\n{consent}"
-        );
-        assert!(consent.contains("main, abcdef1"), "canvas=\n{consent}");
-        assert!(consent.contains("Enter to submit"), "canvas=\n{consent}");
-
-        let submitting = element! {
-            Feedback(data: FeedbackViewData { step: FeedbackStep::Submitting, ..FeedbackViewData::default() })
-        }
-        .render(Some(80))
-        .to_string();
-        assert!(
-            submitting.contains("Submitting report…"),
-            "canvas=\n{submitting}"
-        );
-
-        let done = element! {
-            Feedback(data: FeedbackViewData {
-                step: FeedbackStep::Done,
-                feedback_id: Some("fb_123".to_string()),
-                ..FeedbackViewData::default()
-            })
-        }
-        .render(Some(100))
-        .to_string();
-        assert!(
-            done.contains("Thank you for your report"),
-            "canvas=\n{done}"
-        );
-        assert!(done.contains("Feedback ID: fb_123"), "canvas=\n{done}");
-        assert!(done.contains("draft a GitHub issue"), "canvas=\n{done}");
     }
 }

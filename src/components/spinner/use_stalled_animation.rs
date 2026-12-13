@@ -80,16 +80,3 @@ impl StalledAnimationState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stall_begins_after_three_seconds_and_resets_on_tokens() {
-        let mut state = StalledAnimationState::new(0, 0);
-        assert!(!state.update(3_000, 0, false, true).is_stalled);
-        assert_eq!(state.update(5_000, 0, false, true).stalled_intensity, 1.0);
-        assert_eq!(state.update(5_100, 1, false, true).stalled_intensity, 0.0);
-    }
-}

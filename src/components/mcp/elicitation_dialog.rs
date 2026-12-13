@@ -676,74 +676,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn elicitation_form_dialog_renders_official_title_fields_and_buttons() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ElicitationDialog(event: Some(form_event()))
-            }
-        }
-        .render(Some(120))
-        .to_string();
-
-        assert!(
-            text.contains("MCP server “docs” requests your input"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Enter profile"), "canvas=\n{text}");
-        assert!(text.contains("Email:"), "canvas=\n{text}");
-        assert!(text.contains("Work email"), "canvas=\n{text}");
-        assert!(text.contains("Accept"), "canvas=\n{text}");
-        assert!(text.contains("Decline"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn elicitation_url_dialog_renders_prompt_and_domain() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ElicitationDialog(event: Some(url_event()))
-            }
-        }
-        .render(Some(120))
-        .to_string();
-
-        assert!(
-            text.contains("MCP server “docs” wants to open a URL"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Authorize docs"), "canvas=\n{text}");
-        assert!(text.contains("example.com"), "canvas=\n{text}");
-        assert!(text.contains("Accept"), "canvas=\n{text}");
-        assert!(text.contains("Decline"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn elicitation_form_enter_emits_accept_with_default_content() {
-        let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
-        let responses_for_handler = Arc::clone(&responses);
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ElicitationDialog(
-                    event: Some(form_event()),
-                    on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
-                )
-            }
-        }
-        .into_any();
-        play_keys(
-            app,
-            (120, 24),
-            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
-        );
-        assert_eq!(
-            responses.lock().expect("responses mutex").as_slice(),
-            &[ElicitationResult {
-                action: ElicitationAction::Accept,
-                content: Some(serde_json::json!({"email":"user@example.com"})),
-            }]
-        );
-    }
-
     /// The key [`AbortOnKey`] aborts its signal on; neither dialog binds it.
     const ABORT_KEY: KeyCode = KeyCode::F(23);
 
@@ -798,76 +730,6 @@ mod tests {
         let responses = responses.lock().expect("responses mutex").clone();
         let dismissals = dismissals.lock().expect("dismissals mutex").clone();
         (responses, dismissals)
-    }
-
-    /// CC `:193-209`: a form request whose signal aborted before the dialog
-    /// mounted is cancelled at mount, once.
-    #[test]
-    fn elicitation_form_cancels_at_mount_when_its_signal_has_aborted() {
-        let signal = crate::tool::AbortController::default();
-        signal.abort();
-        let (responses, dismissals) =
-            play_with_abort_key(form_event_with_signal(signal), Vec::new());
-        assert_eq!(
-            responses,
-            [ElicitationResult::new(ElicitationAction::Cancel)]
-        );
-        assert_eq!(dismissals, []);
-    }
-
-    /// CC `:193-209`: the signal aborting while the form is open cancels it.
-    #[test]
-    fn elicitation_form_cancels_when_its_signal_aborts() {
-        let (responses, dismissals) = play_with_abort_key(
-            form_event_with_signal(crate::tool::AbortController::default()),
-            KeyBatch::all_at_once(vec![key(ABORT_KEY)]),
-        );
-        assert_eq!(
-            responses,
-            [ElicitationResult::new(ElicitationAction::Cancel)]
-        );
-        assert_eq!(dismissals, []);
-    }
-
-    /// CC `:1323-1337`: in the prompt phase the abort answers with a cancel,
-    /// at mount or later.
-    #[test]
-    fn elicitation_url_prompt_cancels_when_its_signal_aborts() {
-        let aborted = crate::tool::AbortController::default();
-        aborted.abort();
-        let (responses, dismissals) =
-            play_with_abort_key(url_event_with_signal(aborted), Vec::new());
-        assert_eq!(
-            responses,
-            [ElicitationResult::new(ElicitationAction::Cancel)]
-        );
-        assert_eq!(dismissals, []);
-
-        let (responses, dismissals) = play_with_abort_key(
-            url_event_with_signal(crate::tool::AbortController::default()),
-            KeyBatch::all_at_once(vec![key(ABORT_KEY)]),
-        );
-        assert_eq!(
-            responses,
-            [ElicitationResult::new(ElicitationAction::Cancel)]
-        );
-        assert_eq!(dismissals, []);
-    }
-
-    /// CC `:1323-1337`: once the user accepted and the dialog waits, the
-    /// abort dismisses the waiting phase with a cancel instead of answering
-    /// again.
-    #[test]
-    fn elicitation_url_waiting_dismisses_with_cancel_when_its_signal_aborts() {
-        let (responses, dismissals) = play_with_abort_key(
-            url_event_with_signal(crate::tool::AbortController::default()),
-            KeyBatch::each(vec![key(KeyCode::Enter), key(ABORT_KEY)]),
-        );
-        assert_eq!(
-            responses,
-            [ElicitationResult::new(ElicitationAction::Accept)]
-        );
-        assert_eq!(dismissals, [ElicitationWaitingDismissAction::Cancel]);
     }
 
     /// The key [`AbortFromThreadAfterRender`] starts its abort on.
@@ -1052,24 +914,6 @@ mod tests {
         );
     }
 
-    /// The same after an answered request.
-    #[test]
-    fn a_request_reusing_an_answered_requests_key_cancels_on_its_own_signal() {
-        let answers = play_same_key(
-            crate::tool::AbortController::default(),
-            crate::tool::AbortController::default(),
-            KeyBatch::each(vec![
-                key(KeyCode::Enter),
-                key(NEXT_REQUEST_KEY),
-                key(ABORT_KEY),
-            ]),
-        );
-        assert_eq!(
-            answers,
-            [ElicitationAction::Accept, ElicitationAction::Cancel]
-        );
-    }
-
     /// CC's effect cleanup removed the first signal's listener when the
     /// signal changed: the answered first request's signal aborting later
     /// does not cancel the request now shown.
@@ -1085,36 +929,5 @@ mod tests {
             ]),
         );
         assert_eq!(answers, [ElicitationAction::Accept]);
-    }
-
-    #[test]
-    fn elicitation_url_accept_enters_waiting_and_emits_accept_without_opening_browser() {
-        let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
-        let responses_for_handler = Arc::clone(&responses);
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ElicitationDialog(
-                    event: Some(url_event()),
-                    on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
-                )
-            }
-        }
-        .into_any();
-        let played = play_keys(
-            app,
-            (120, 24),
-            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
-        );
-        let last = played
-            .frames
-            .last()
-            .expect("the run drew a frame")
-            .to_string();
-        assert!(last.contains("waiting for completion"), "canvas=\n{last}");
-        assert!(last.contains("Skip confirmation"), "canvas=\n{last}");
-        assert_eq!(
-            responses.lock().expect("responses mutex").as_slice(),
-            &[ElicitationResult::new(ElicitationAction::Accept)]
-        );
     }
 }

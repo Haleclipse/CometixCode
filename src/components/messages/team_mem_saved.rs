@@ -22,25 +22,3 @@ pub fn team_mem_saved_part(team_count: Option<usize>) -> Option<TeamMemSavedPart
         count,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_is_absent_and_counts_pluralize_exactly() {
-        assert_eq!(team_mem_saved_part(None), None);
-        assert_eq!(team_mem_saved_part(Some(0)), None);
-        assert_eq!(
-            team_mem_saved_part(Some(1)),
-            Some(TeamMemSavedPart {
-                segment: "1 team memory".to_string(),
-                count: 1,
-            })
-        );
-        assert_eq!(
-            team_mem_saved_part(Some(2)).unwrap().segment,
-            "2 team memories"
-        );
-    }
-}

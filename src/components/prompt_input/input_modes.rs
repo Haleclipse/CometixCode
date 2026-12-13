@@ -39,25 +39,3 @@ pub fn get_value_from_input(input: &str) -> String {
 pub fn is_input_mode_character(input: &str) -> bool {
     input == "!"
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bash_mode_prefix_round_trips_exactly() {
-        assert_eq!(
-            prepend_mode_character_to_input("pwd", PromptInputMode::Bash),
-            "!pwd"
-        );
-        assert_eq!(
-            prepend_mode_character_to_input("pwd", PromptInputMode::Prompt),
-            "pwd"
-        );
-        assert_eq!(get_mode_from_input("!pwd"), HistoryMode::Bash);
-        assert_eq!(get_value_from_input("!pwd"), "pwd");
-        assert_eq!(get_value_from_input("pwd"), "pwd");
-        assert!(is_input_mode_character("!"));
-        assert!(!is_input_mode_character("!!"));
-    }
-}

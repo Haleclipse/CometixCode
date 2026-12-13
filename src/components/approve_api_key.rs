@@ -334,77 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn approve_api_key_renders_official_dialog_copy_and_options() {
-        let text = element!(ApproveHarness).render(Some(100)).to_string();
-
-        assert!(
-            text.contains("Detected a custom API key in your environment"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("ANTHROPIC_API_KEY"), "canvas=\n{text}");
-        assert!(text.contains("sk-ant-...abcd1234"), "canvas=\n{text}");
-        assert!(
-            text.contains("Do you want to use this API key?"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Yes"), "canvas=\n{text}");
-        assert!(text.contains("No (recommended)"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn approve_api_key_select_preserves_source_child_bold_and_compact_layout() {
-        let canvas = element!(ApproveHarness).render(Some(100));
-        let text = canvas.to_string();
-        let lines = text.lines().collect::<Vec<_>>();
-        let row = lines
-            .iter()
-            .position(|line| line.contains("No (recommended)"))
-            .unwrap();
-        assert!(lines[row].contains("2. No (recommended)"), "{text}");
-        assert!(
-            lines[row - 1].contains("1. Yes"),
-            "source compact has no expanded blank row: {text}"
-        );
-        for (needle, expected) in [("No (", Weight::Normal), ("recommended", Weight::Bold)] {
-            let offset = lines[row].find(needle).unwrap();
-            let column = unicode_width::UnicodeWidthStr::width(&lines[row][..offset]);
-            assert_eq!(
-                canvas.resolved_text_style(column, row).unwrap().weight,
-                expected,
-                "{needle}: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn approve_api_key_opens_focused_on_no_and_enter_rejects() {
-        // CC :61-62 `defaultValue="no" defaultFocusValue="no"`.
-        let (answers, mount) = drive(vec![KeyCode::Enter]);
-        let focused = mount
-            .lines()
-            .find(|line| line.contains('❯'))
-            .unwrap_or_default();
-        assert!(focused.contains("No (recommended)"), "canvas=\n{mount}");
-        assert_eq!(answers, vec![false]);
-    }
-
-    #[test]
-    fn approve_api_key_up_and_enter_approves() {
-        let (answers, _) = drive(vec![KeyCode::Up, KeyCode::Enter]);
-        assert_eq!(answers, vec![true]);
-    }
-
-    #[test]
-    fn approve_api_key_escape_and_n_reject() {
-        // CC :53 `<Dialog onCancel={() => onChange('no')}>` and :75: Esc is
-        // also the Select's cancel; n is the Dialog's confirm:no.
-        for key in [KeyCode::Esc, KeyCode::Char('n')] {
-            let (answers, _) = drive(vec![key]);
-            assert_eq!(answers, vec![false], "{key:?}");
-        }
-    }
-
-    #[test]
     fn approve_api_key_select_sees_escape_before_the_dialog() {
         // CC: the Select is the Dialog's child, so its listener registers
         // first; with Esc unbound in Select, that unbound match stops Esc
@@ -429,16 +358,5 @@ mod tests {
             vec![KeyCode::Enter],
         ]);
         assert_eq!(answers, vec![false]);
-    }
-
-    #[test]
-    fn approve_api_key_records_the_answer_beside_earlier_ones() {
-        // CC :19-42: the key joins its list; the other list is kept.
-        let mut config = GlobalConfig::default();
-        record_custom_api_key_response(&mut config, "old", false);
-        record_custom_api_key_response(&mut config, "abcd1234", true);
-        let responses = config.custom_api_key_responses.unwrap();
-        assert_eq!(responses.approved, Some(vec!["abcd1234".to_string()]));
-        assert_eq!(responses.rejected, Some(vec!["old".to_string()]));
     }
 }

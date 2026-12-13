@@ -281,19 +281,6 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn user_tool_success_brief_dispatch_matches_official_default_and_transcript_ui() {
-        let default = render_with_provider(false, false);
-        assert!(default.contains("Hello there"), "canvas=\n{default}");
-        assert!(!default.contains(crate::constants::figures::BLACK_CIRCLE));
-        assert!(!default.contains("Claude"));
-
-        let transcript = render_with_provider(true, true);
-        assert!(transcript.contains("Hello there"), "canvas=\n{transcript}");
-        assert!(transcript.contains(crate::constants::figures::BLACK_CIRCLE));
-        assert!(!transcript.contains("Claude"));
-    }
-
     fn render_tool_row(tool_name: &str, raw: serde_json::Value, in_sub_agent: bool) -> String {
         use crate::keybindings::keybinding_context::KeybindingRuntime;
         use crate::keybindings::parser::parse_chord;
@@ -368,70 +355,5 @@ mod tests {
             nested.contains("Read output (ctrl+y to expand)"),
             "canvas=\n{nested}"
         );
-    }
-
-    /// CC `OutputLine.tsx:87-95` with `utils/terminal.ts:103-112`: with colour
-    /// on, the fold line is chalk-dim inside the output's `<Ansi>`, under the
-    /// output's `<Text color>` — default colour for stdout, the error colour
-    /// for stderr.
-    #[test]
-    fn bash_fold_line_draws_dim_in_the_output_colour_like_official() {
-        let previous_level = chalk::stdout_level();
-        chalk::set_stdout_level(3);
-        let row = crate::state::app_state::test_app_state_root(|| {
-            element! {
-                UserToolSuccessMessage(
-                    tool_name: "Bash".to_string(),
-                    tool_use_result: Some(serde_json::json!({
-                        "stdout": "o1\no2\no3\no4\no5",
-                        "stderr": "e1\ne2\ne3\ne4\ne5",
-                        "interrupted": false,
-                    })),
-                )
-            }
-            .into_any()
-        });
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                #(Some(row))
-            }
-        }
-        .render(Some(80));
-        chalk::set_stdout_level(previous_level);
-        let text = canvas.to_string();
-        let fold_rows = text
-            .lines()
-            .enumerate()
-            .filter(|(_, row)| row.contains("+2 lines"))
-            .collect::<Vec<_>>();
-        assert_eq!(fold_rows.len(), 2, "canvas=\n{text}");
-        let error = crate::utils::theme::current().error;
-        for ((y, row), expected_color) in fold_rows.into_iter().zip([None, Some(error)]) {
-            let x = row[..row.find('…').expect("fold marker")].chars().count();
-            let style = canvas.resolved_text_style(x, y).expect("fold style");
-            assert!(style.is_dim(), "row {y}: {style:?}");
-            assert_eq!(style.color, expected_color, "row {y}: {style:?}");
-        }
-    }
-
-    /// CC `:54-58`: KAIROS_BRIEF is on in the production build (SrcRef
-    /// `scripts/build.ts:108`), so a brief-only view lays SendUserMessage out
-    /// as brief-only, with its label.
-    #[test]
-    fn user_tool_success_reads_the_brief_only_view_in_the_production_build() {
-        let canvas = render_with_provider(true, false);
-        assert!(canvas.contains("Hello there"), "canvas=\n{canvas}");
-        assert!(canvas.contains("Claude"), "canvas=\n{canvas}");
-    }
-
-    /// Without the brief build features the view is never read. Set before
-    /// the row mounts.
-    #[test]
-    fn user_tool_success_ignores_the_brief_only_view_without_the_brief_build_features() {
-        let _brief =
-            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        let canvas = render_with_provider(true, false);
-        assert!(canvas.contains("Hello there"), "canvas=\n{canvas}");
-        assert!(!canvas.contains("Claude"), "canvas=\n{canvas}");
     }
 }

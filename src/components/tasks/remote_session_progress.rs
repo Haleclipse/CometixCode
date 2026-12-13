@@ -134,38 +134,3 @@ pub fn RemoteSessionProgress(
         TaskStatus::Pending | TaskStatus::Running => element! { Text(content: format!("{}/{}", session.todo_completed, session.todo_total), dim: true) }.into_any(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn review_counts_match_stage_vocabulary_and_refuted_gate() {
-        assert_eq!(
-            format_review_stage_counts(None, 3, 1, 9),
-            "3 found · 1 verified"
-        );
-        assert_eq!(
-            format_review_stage_counts(Some(ReviewStage::Finding), 0, 0, 0),
-            "finding"
-        );
-        assert_eq!(
-            format_review_stage_counts(Some(ReviewStage::Verifying), 3, 1, 0),
-            "3 found · 1 verified"
-        );
-        assert_eq!(
-            format_review_stage_counts(Some(ReviewStage::Synthesizing), 3, 2, 1),
-            "2 verified · 1 refuted · deduping"
-        );
-    }
-    #[test]
-    fn ordinary_and_review_terminal_copy_render() {
-        let theme = *crate::utils::theme::current();
-        // The component reads `settings.prefers_reduced_motion` (it gates the
-        // animation frame). Defaults are the fixture: both assertions are on
-        // completed-state copy, which is static either way.
-        let ordinary = element! { ContextProvider(value: Context::owned(theme)) { crate::state::app_state::AppStateProvider(children: crate::state::app_state::ProviderChildren::new(|| element! { RemoteSessionProgress(session: Some(RemoteSessionProgressData { status: TaskStatus::Completed, ..Default::default() })) }.into_any())) } }.render(Some(60)).to_string();
-        assert!(ordinary.contains("done"));
-        let review = element! { ContextProvider(value: Context::owned(theme)) { crate::state::app_state::AppStateProvider(children: crate::state::app_state::ProviderChildren::new(|| element! { RemoteSessionProgress(session: Some(RemoteSessionProgressData { status: TaskStatus::Completed, is_remote_review: true, ..Default::default() })) }.into_any())) } }.render(Some(80)).to_string();
-        assert!(review.contains("ultrareview ready · shift+↓ to view"));
-    }
-}

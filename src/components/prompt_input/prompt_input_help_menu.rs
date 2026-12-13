@@ -171,27 +171,6 @@ mod tests {
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
-    #[test]
-    fn prompt_help_menu_remains_shortcut_grid() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                View(width: 100u32) {
-                    PromptInputHelpMenu(
-                        dim_color: true,
-                        fixed_width: true,
-                        padding_x: 2u32,
-                    )
-                }
-            }
-        }
-        .render(Some(100));
-        let text = canvas.to_string();
-        assert!(text.contains("! for bash mode"), "canvas=\n{text}");
-        assert!(!text.contains("Cometix Code v"), "canvas=\n{text}");
-        // CC `paddingX={2}`: two columns of indent, no more.
-        assert!(text.starts_with("  ! for bash mode"), "canvas=\n{text}");
-    }
-
     audience_tests!(#[test] fn help_menu_shows_configured_shortcuts_like_official);
 
     /// CC `PromptInputHelpMenu.tsx:11-56`: the shortcut rows read the

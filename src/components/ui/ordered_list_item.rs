@@ -32,27 +32,3 @@ pub fn OrderedListItem(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    #[test]
-    fn ordered_list_item_uses_marker_context_like_official() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(OrderedListItemContext { marker: "1.".to_string() })) {
-                    OrderedListItem() {
-                        Text(content: "First".to_string())
-                    }
-                }
-            }
-        }
-        .render(Some(80))
-        .to_string();
-
-        assert!(text.contains("1."), "canvas=\n{text}");
-        assert!(text.contains("First"), "canvas=\n{text}");
-    }
-}

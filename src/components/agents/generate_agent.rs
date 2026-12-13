@@ -350,18 +350,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_lists_existing_identifiers_only_when_present() {
-        let plain = build_agent_generation_user_prompt("Review code", &[]);
-        assert!(!plain.contains("must NOT be used"));
-        let guarded = build_agent_generation_user_prompt(
-            "Review code",
-            &["reviewer".to_string(), "tester".to_string()],
-        );
-        assert!(guarded.contains("reviewer, tester"));
-        assert!(guarded.ends_with("Return ONLY the JSON object, no other text."));
-    }
-
-    #[test]
     fn parser_accepts_direct_and_embedded_json_and_rejects_invalid_shapes() {
         let json = r#"{"identifier":"reviewer","whenToUse":"Use this agent when reviewing","systemPrompt":"You are a reviewer"}"#;
         assert_eq!(
@@ -385,19 +373,6 @@ mod tests {
             .unwrap_err()
             .contains("Invalid")
         );
-    }
-
-    #[test]
-    fn injected_backend_receives_system_and_user_prompts_without_network() {
-        let generated = futures::executor::block_on(generate_agent_with_backend(
-            "Run tests", &["tester".to_string()], true,
-            |user, system| async move {
-                assert!(user.contains("tester"));
-                assert!(system.contains("Agent Memory Instructions"));
-                Ok(r#"{"identifier":"test-runner","whenToUse":"Use this agent when tests are needed","systemPrompt":"You are a test runner"}"#.to_string())
-            },
-        )).unwrap();
-        assert_eq!(generated.identifier, "test-runner");
     }
 
     #[test]

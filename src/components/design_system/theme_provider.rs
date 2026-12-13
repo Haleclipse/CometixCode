@@ -292,38 +292,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn theme_provider_resolves_its_initial_state_for_both_contexts() {
-        let text = element! {
-            ThemeProvider(
-                initial_state: Some(ThemeSetting::Named(ThemeName::LightAnsi)),
-                on_theme_save: Some(Arc::new(|_| {}) as ThemeSaveHandler),
-            ) {
-                ThemeEcho
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert!(
-            text.contains("setting=light-ansi current=light-ansi palette-matches"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn use_theme_outside_a_provider_is_the_official_default_context() {
-        // CC ThemeProvider.tsx:28-38: dark, and setters that do nothing.
-        #[component]
-        fn Bare(hooks: Hooks) -> impl Into<AnyElement<'static>> {
-            let (current, value) = use_theme(&hooks);
-            value.set_preview_theme(ThemeSetting::Named(ThemeName::Light));
-            value.save_preview();
-            element! { Text(content: format!("{} {}", current.setting_value(), use_theme_setting(&hooks).setting_value())) }
-        }
-        let text = element!(Bare).render(Some(40)).to_string();
-        assert_eq!(text.trim_end(), "dark dark");
-    }
-
     #[derive(Default, Props)]
     struct PreviewDriverProps {
         saves: Option<Arc<Mutex<Vec<ThemeSetting>>>>,

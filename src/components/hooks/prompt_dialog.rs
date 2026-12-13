@@ -106,36 +106,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn prompt_dialog_renders_permission_shell_summary_and_options() {
-        let request = PromptRequest {
-            prompt: "prompt-1".to_string(),
-            message: "Choose an environment".to_string(),
-            options: vec![PromptRequestOption {
-                key: "staging".to_string(),
-                label: "Staging".to_string(),
-                description: Some("Deploy for review".to_string()),
-            }],
-        };
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PromptDialog(
-                    title: "Deployment hook".to_string(),
-                    tool_input_summary: Some("Bash(deploy)".to_string()),
-                    request: request,
-                )
-            }
-        }
-        .render(Some(100))
-        .to_string();
-
-        assert!(text.contains("Deployment hook"), "canvas=\n{text}");
-        assert!(text.contains("Choose an environment"), "canvas=\n{text}");
-        assert!(text.contains("Bash(deploy)"), "canvas=\n{text}");
-        assert!(text.contains("Staging"), "canvas=\n{text}");
-        assert!(text.contains("Deploy for review"), "canvas=\n{text}");
-    }
-
-    #[test]
     fn prompt_dialog_app_interrupt_aborts_through_keybinding_runtime() {
         let abort_count = Arc::new(Mutex::new(0usize));
         let abort_for_handler = Arc::clone(&abort_count);

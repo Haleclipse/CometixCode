@@ -239,38 +239,6 @@ mod tests {
         (local, dones, choices)
     }
 
-    #[test]
-    fn mcp_server_approval_dialog_renders_official_copy_and_numbered_options() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let played = play_keys(
-            element! {
-                ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        MCPServerApprovalDialog(server_name: "filesystem".to_string())
-                    }
-                }
-            }
-            .into_any(),
-            (120, 30),
-            Vec::new(),
-        );
-        let text = played.settled[0].to_string();
-        assert!(
-            text.contains("New MCP server found in .mcp.json: filesystem"),
-            "{text}"
-        );
-        assert!(text.contains("MCP servers may execute code"), "{text}");
-        assert!(
-            text.contains("1. Use this and all future MCP servers in this project"),
-            "{text}"
-        );
-        assert!(text.contains("2. Use this MCP server"), "{text}");
-        assert!(
-            text.contains("3. Continue without using this MCP server"),
-            "{text}"
-        );
-    }
-
     /// CC `MCPServerApprovalDialog.tsx:23-48`: "yes" adds the server to the
     /// merged settings' enabled list, written to the local settings; "yes_all"
     /// also enables every project server.

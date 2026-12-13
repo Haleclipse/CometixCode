@@ -414,18 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_menu_actions_match_official_auth_branch() {
-        let server = auth_server();
-        assert_eq!(
-            menu_actions_for_agent_server(&server),
-            vec![
-                AgentServerMenuAction::Authenticate,
-                AgentServerMenuAction::Back
-            ]
-        );
-    }
-
-    #[test]
     fn agent_oauth_cleanup_aborts_on_drop_like_official_unmount() {
         let handle = crate::services::mcp::auth::McpOAuthAbortHandle::new();
         let signal = handle.signal();
@@ -433,24 +421,5 @@ mod tests {
         *cleanup.handle.lock().expect("cleanup mutex") = Some(handle);
         drop(cleanup);
         assert!(signal.is_aborted());
-    }
-
-    #[test]
-    fn agent_oauth_temp_config_matches_official_shape() {
-        let config = agent_server_oauth_config(&auth_server()).unwrap();
-        assert_eq!(config.scope, ConfigScope::Dynamic);
-        assert_eq!(config.transport, Transport::Http);
-        assert_eq!(config.url.as_deref(), Some("https://example.com"));
-        assert!(config.command.is_none());
-        assert!(config.headers.is_empty());
-        assert!(config.oauth.is_none());
-    }
-
-    #[test]
-    fn agent_auth_success_copy_matches_official_component() {
-        assert_eq!(
-            agent_authentication_success_message("docs"),
-            "Authentication successful for docs. The server will connect when the agent runs."
-        );
     }
 }

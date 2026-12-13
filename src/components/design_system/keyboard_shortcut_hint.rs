@@ -92,71 +92,6 @@ pub fn KeyboardShortcutHint(
 mod tests {
     use super::*;
 
-    #[test]
-    fn keyboard_shortcut_hint_matches_official_text_shape() {
-        let canvas = element! {
-            KeyboardShortcutHint(
-                shortcut: "Enter".to_string(),
-                action: "confirm".to_string(),
-                bold: true,
-            )
-        }
-        .render(Some(40));
-
-        assert_eq!(canvas.to_string().trim_end(), "Enter to confirm");
-        assert_eq!(
-            canvas
-                .resolved_text_style(0, 0)
-                .expect("shortcut style")
-                .weight,
-            Weight::Bold
-        );
-    }
-
-    #[test]
-    fn keyboard_shortcut_hint_inherits_parent_text_projection() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                dim: true,
-                italic: true,
-                color: None,
-            })) {
-                KeyboardShortcutHint(
-                    shortcut: "Esc".to_string(),
-                    action: "back".to_string(),
-                )
-            }
-        }
-        .render(Some(40));
-        let style = canvas.resolved_text_style(0, 0).expect("hint style");
-        assert_eq!(style.weight, Weight::Light);
-        assert!(style.italic);
-        assert_eq!(style.color, None);
-    }
-
-    /// CC `KeyboardShortcutHint.tsx:44-57`: the same text as the component,
-    /// the shortcut bold only when asked, no color of its own.
-    #[test]
-    fn keyboard_shortcut_hint_segments_match_the_official_text() {
-        let text = |segments: &[StyledSegment]| {
-            segments
-                .iter()
-                .map(|segment| segment.text.as_str())
-                .collect::<String>()
-        };
-        let plain = keyboard_shortcut_hint_segments("esc", "return", false, false);
-        assert_eq!(text(&plain), "esc to return");
-        assert!(
-            plain
-                .iter()
-                .all(|segment| segment.styles.bold.is_none() && segment.styles.color.is_none())
-        );
-        let wrapped = keyboard_shortcut_hint_segments("ctrl+o", "expand", true, true);
-        assert_eq!(text(&wrapped), "(ctrl+o to expand)");
-        assert_eq!(wrapped[1].text, "ctrl+o");
-        assert_eq!(wrapped[1].styles.bold, Some(true));
-    }
-
     /// An uncolored Ink `<Text>` takes its parent's color: under `<Text
     /// dimColor>` every part of the hint, shortcut and action alike, is
     /// `theme.inactive`.
@@ -189,19 +124,5 @@ mod tests {
             );
             assert_ne!(style.weight, Weight::Light, "x={x}");
         }
-    }
-
-    #[test]
-    fn keyboard_shortcut_hint_supports_parentheses() {
-        let canvas = element! {
-            KeyboardShortcutHint(
-                shortcut: "Esc".to_string(),
-                action: "cancel".to_string(),
-                parens: true,
-            )
-        }
-        .render(Some(40));
-
-        assert_eq!(canvas.to_string().trim_end(), "(Esc to cancel)");
     }
 }

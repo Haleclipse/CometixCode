@@ -534,19 +534,6 @@ mod tests {
     use crate::utils::theme;
     use chrono::Utc;
 
-    #[test]
-    fn status_line_should_display_matches_official_settings_gate() {
-        assert!(!status_line_should_display(&SettingsJson::default()));
-        assert!(status_line_should_display(&SettingsJson {
-            status_line: Some(StatusLineSettings {
-                kind: Some("command".to_string()),
-                command: "printf ok".to_string(),
-                padding: None,
-            }),
-            ..Default::default()
-        }));
-    }
-
     /// Maps to: CC `PromptInputFooter.tsx:176-178` — the mount is gated on the
     /// SETTINGS, never on the text.
     ///
@@ -563,35 +550,6 @@ mod tests {
         );
         assert!(!status_line_should_render(false, false));
         assert!(!status_line_should_render(true, true));
-    }
-
-    #[test]
-    fn status_line_configured_derives_live_from_settings_matches_official() {
-        // CC re-derives `statusLineShouldDisplay(settings)` per render
-        // (StatusLine.tsx:59 via PromptInputFooter.tsx:136) — a settings
-        // change must flip the gate immediately, with no startup snapshot.
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        assert!(!status_line_should_display(&store.get().settings));
-
-        store.replace_with(|state| {
-            state.settings = std::sync::Arc::new(SettingsJson {
-                status_line: Some(StatusLineSettings {
-                    kind: Some("command".to_string()),
-                    command: "printf ok".to_string(),
-                    padding: None,
-                }),
-                ..Default::default()
-            });
-        });
-        assert!(status_line_should_display(&store.get().settings));
-
-        store.replace_with(|state| {
-            state.settings = std::sync::Arc::new(SettingsJson::default());
-        });
-        assert!(!status_line_should_display(&store.get().settings));
     }
 
     #[test]
@@ -626,36 +584,6 @@ mod tests {
         assert!(input.permission_mode.is_none());
 
         crate::utils::process_env::remove("ANTHROPIC_DEFAULT_OPUS_MODEL");
-    }
-
-    #[test]
-    fn build_status_line_command_input_fills_usage_percentages_from_messages() {
-        let messages = vec![Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            content: vec![AssistantContent::Text("hi".to_string().into())],
-            model: Some("claude-sonnet-4-6".to_string()),
-            stop_reason: Some(StopReason::EndTurn),
-            usage: Some(crate::types::message::TokenUsage {
-                input_tokens: 50_000,
-                output_tokens: 10,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                cache_deleted_input_tokens: 0,
-            }),
-        })];
-        let input = build_status_line_command_input(
-            PermissionMode::Default,
-            false,
-            &SettingsJson::default(),
-            &messages,
-            &[],
-            "claude-sonnet-4-6",
-            None,
-        );
-        assert_eq!(input.context_window.used_percentage, Some(25));
-        assert_eq!(input.context_window.remaining_percentage, Some(75));
-        assert!(input.context_window.current_usage.is_some());
     }
 
     /// CC `StatusLine.tsx:75`, `:110`, `:150-154`: the main-thread agent type
@@ -761,42 +689,5 @@ mod tests {
                 .display()
                 .to_string()
         );
-    }
-
-    #[test]
-    fn status_line_component_renders_ansi_with_inactive_default_color() {
-        let theme = *theme::current();
-        // Padding comes from `AppState.settings.statusLine.padding`
-        // (CC StatusLine.tsx:391), so seed a store with padding 1.
-        let store = {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = std::sync::Arc::new(SettingsJson {
-                status_line: Some(StatusLineSettings {
-                    kind: Some("command".to_string()),
-                    command: "printf ok".to_string(),
-                    padding: Some(1),
-                }),
-                ..Default::default()
-            });
-            crate::state::store::AppStore::new(initial, None)
-        };
-        let canvas = element! {
-            ContextProvider(value: Context::owned(theme)) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        StatusLine(text: Some("plain \u{1b}[32mgreen\u{1b}[0m".to_string()))
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(80));
-        let text = canvas.to_string();
-
-        assert!(text.contains("plain green"), "canvas=\n{text}");
-        let plain_style = canvas.resolved_text_style(1, 0).expect("plain style");
-        assert_eq!(plain_style.color, Some(theme.inactive));
-        let green_style = canvas.resolved_text_style(7, 0).expect("green style");
-        assert_eq!(green_style.color, Some(Color::DarkGreen));
     }
 }

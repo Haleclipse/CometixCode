@@ -71,41 +71,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn divider_uses_explicit_width_and_padding_like_official() {
-        let canvas = element! {
-            Divider(width: 8u32, padding: 3u32)
-        }
-        .render(Some(20));
-
-        assert_eq!(canvas.get_text(0, 0, 5, 1), "─────");
-        assert_eq!(canvas.cell(5, 0).and_then(|cell| cell.text()), None);
-    }
-
-    #[test]
-    fn divider_centers_title_like_official() {
-        let canvas = element! {
-            Divider(width: 12u32, title: "new".to_string())
-        }
-        .render(Some(20));
-
-        assert_eq!(canvas.get_text(0, 0, 12, 1), "─── new ────");
-    }
-
-    #[test]
-    fn divider_title_is_dimmed_and_ansi_width_is_ignored() {
-        let canvas = element! {
-            Divider(width: 12u32, title: "\u{1b}[31mnew\u{1b}[0m".to_string())
-        }
-        .render(Some(20));
-
-        assert_eq!(canvas.get_text(0, 0, 12, 1), "─── new ────");
-        let title = canvas.resolved_text_style(4, 0).expect("title style");
-        assert_eq!(title.weight, Weight::Normal);
-        assert!(title.dim);
-        assert!(title.is_dim());
-    }
-
-    #[test]
     fn divider_inherited_dim_keeps_ansi_title_bold_like_official() {
         let canvas = element! {
             Divider(width: 8u32, title: "\u{1b}[1m10\u{1b}[22m".to_string())

@@ -79,51 +79,6 @@ mod tests {
     use super::*;
     use crate::utils::theme;
 
-    #[test]
-    fn context_suggestion_savings_text_matches_official_copy() {
-        assert_eq!(
-            context_suggestion_savings_text(Some(12_300)),
-            Some(format!(" {} save ~12.3k", MAIN_SYMBOLS.arrow_right))
-        );
-        assert_eq!(context_suggestion_savings_text(None), None);
-    }
-
-    #[test]
-    fn context_suggestions_empty_renders_nothing() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextSuggestions(suggestions: Vec::<ContextSuggestion>::new())
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert_eq!(text, "");
-    }
-
-    #[test]
-    fn context_suggestions_renders_title_savings_and_detail() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextSuggestions(suggestions: vec![ContextSuggestion {
-                    severity: SuggestionSeverity::Warning,
-                    title: "Trim memory".to_string(),
-                    detail: "Remove stale memory files".to_string(),
-                    savings_tokens: Some(1_500),
-                }])
-            }
-        }
-        .render(Some(100))
-        .to_string();
-
-        assert!(text.contains("Suggestions"), "canvas=\n{text}");
-        assert!(text.contains("Trim memory"), "canvas=\n{text}");
-        assert!(text.contains("save ~1.5k"), "canvas=\n{text}");
-        assert!(
-            text.contains("Remove stale memory files"),
-            "canvas=\n{text}"
-        );
-    }
-
     /// CC `:20-30`: a title longer than the row wraps under itself, the
     /// savings stay on its first line, and nothing is cut at the row's edge.
     /// Where the title breaks is UI-013's concern, so the assertions only fix

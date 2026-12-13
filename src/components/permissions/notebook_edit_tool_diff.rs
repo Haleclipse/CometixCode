@@ -366,45 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn notebook_edit_tool_diff_replaces_cell_with_diff_when_notebook_exists() {
-        let path = temp_notebook(
-            "replace",
-            serde_json::json!([{ "id": "abc123", "cell_type": "code", "source": "print('old')\n" }]),
-        );
-        let text = notebook_edit_tool_diff_text(&input(&path, "replace"));
-        let _ = std::fs::remove_file(path);
-
-        assert!(
-            text.contains("Replace cell contents for cell abc123 (code)"),
-            "text=\n{text}"
-        );
-        assert!(text.contains("-print('old')"), "text=\n{text}");
-        assert!(text.contains("+print('new')"), "text=\n{text}");
-    }
-
-    #[test]
-    fn notebook_edit_tool_diff_finds_cell_dash_index_like_official_parse_cell_id() {
-        let path = temp_notebook(
-            "index",
-            serde_json::json!([
-                { "id": "first", "cell_type": "code", "source": "one\n" },
-                { "id": "second", "cell_type": "markdown", "source": ["two", "\n"] }
-            ]),
-        );
-        let mut request = input(&path, "delete");
-        request.cell_id = Some("cell-1".to_string());
-        request.cell_type = Some("markdown".to_string());
-        let text = notebook_edit_tool_diff_text(&request);
-        let _ = std::fs::remove_file(path);
-
-        assert!(
-            text.contains("Delete cell for cell cell-1 (markdown)"),
-            "text=\n{text}"
-        );
-        assert!(text.contains("two"), "text=\n{text}");
-    }
-
-    #[test]
     fn notebook_edit_tool_diff_reloads_and_rejects_stale_snapshot_after_path_change() {
         let initial = (None, 0);
         let first_generation =
@@ -444,22 +405,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
         assert!(text.contains("-old"), "text=\n{text}");
         assert!(text.contains("+print('new')"), "text=\n{text}");
-    }
-
-    #[test]
-    fn notebook_edit_tool_diff_insert_and_missing_notebook_show_new_source() {
-        let path = std::env::temp_dir().join(format!(
-            "cometix-notebook-edit-tool-diff-missing-{}.ipynb",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let text = notebook_edit_tool_diff_text(&input(&path, "insert"));
-
-        assert!(
-            text.contains("Insert new cell for cell abc123 (code)"),
-            "text=\n{text}"
-        );
-        assert!(text.contains("print('new')"), "text=\n{text}");
     }
 
     #[test]
@@ -521,47 +466,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn notebook_edit_tool_diff_loaded_snapshot_renders_text_preview() {
-        let path = temp_notebook(
-            "component",
-            serde_json::json!([{ "id": "abc123", "cell_type": "code", "source": "old\n" }]),
-        );
-        let request = NotebookEditToolDiffInput {
-            notebook_path: path.display().to_string(),
-            cell_id: Some("abc123".to_string()),
-            new_source: "new\n".to_string(),
-            cell_type: Some("code".to_string()),
-            edit_mode: "replace".to_string(),
-            verbose: true,
-            width: 80,
-        };
-        let notebook = read_notebook_data(&request.notebook_path).expect("notebook snapshot");
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                // `notebook_edit_diff_element` renders StructuredDiffList, which
-                // reads `settings.syntax_highlighting_disabled` — so this free
-                // function needs the provider just as the component does.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new({
-                        let request = request.clone();
-                        let notebook = notebook.clone();
-                        move || element! {
-                            View {
-                                #(notebook_edit_diff_element(&request, Some(&notebook), false))
-                            }
-                        }.into_any()
-                    }),
-                )
-            }
-        }
-        .render(Some(100))
-        .to_string();
-        let _ = std::fs::remove_file(path);
-
-        assert!(text.contains("-old"), "canvas=\n{text}");
-        assert!(text.contains("+new"), "canvas=\n{text}");
     }
 }

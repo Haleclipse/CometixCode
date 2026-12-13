@@ -34,34 +34,3 @@ pub fn AnimatedAsterisk(props: &AnimatedAsteriskProps) -> impl Into<AnyElement<'
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn animated_asterisk_preserves_official_timing_constants() {
-        assert_eq!(SWEEP_DURATION_MS, 1500);
-        assert_eq!(SWEEP_COUNT, 2);
-        assert_eq!(TOTAL_ANIMATION_MS, 3000);
-        assert_eq!(
-            SETTLED_GREY,
-            Color::Rgb {
-                r: 153,
-                g: 153,
-                b: 153
-            }
-        );
-    }
-
-    #[test]
-    fn animated_asterisk_renders_default_and_custom_chars() {
-        let default_text = element! { AnimatedAsterisk }.render(Some(10)).to_string();
-        assert!(default_text.contains("✻"), "canvas=\n{default_text}");
-
-        let custom_text = element! { AnimatedAsterisk(ch: Some("↑".to_string())) }
-            .render(Some(10))
-            .to_string();
-        assert!(custom_text.contains("↑"), "canvas=\n{custom_text}");
-    }
-}

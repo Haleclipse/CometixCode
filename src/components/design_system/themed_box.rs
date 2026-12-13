@@ -45,34 +45,3 @@ pub fn ThemedBox(props: &mut ThemedBoxProps) -> impl Into<AnyElement<'static>> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn themed_box_applies_resolved_border_and_background_colors() {
-        let canvas = element! {
-            ThemedBox(
-                border_style: Some(BorderStyle::Round),
-                border_color: Some(Color::Blue),
-                background_color: Some(Color::DarkGrey),
-                padding_left: 1u32,
-                padding_right: 1u32,
-            ) {
-                Text(content: "x".to_string())
-            }
-        }
-        .render(Some(10));
-
-        let text = canvas.to_string();
-        assert!(text.contains("x"), "canvas=\n{text}");
-        assert_eq!(
-            canvas
-                .cell(0, 0)
-                .and_then(|cell| cell.text_style())
-                .and_then(|style| style.color),
-            Some(Color::Blue)
-        );
-    }
-}

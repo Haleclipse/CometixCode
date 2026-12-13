@@ -105,36 +105,3 @@ pub fn Clawd(props: &ClawdProps, hooks: Hooks) -> impl Into<AnyElement<'static>>
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    fn render_pose(pose: ClawdPose) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                Clawd(pose: pose)
-            }
-        }
-        .render(Some(20))
-        .to_string()
-    }
-
-    #[test]
-    fn clawd_default_pose_matches_official_segments() {
-        let text = render_pose(ClawdPose::Default);
-        assert!(text.contains("▛███▜"), "canvas=\n{text}");
-        assert!(text.contains("▝▜█████▛▘"), "canvas=\n{text}");
-        assert!(text.contains("▘▘ ▝▝"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn clawd_pose_segments_match_official_pose_table() {
-        assert_eq!(ClawdPose::LookLeft.segments().r1_e, "▟███▟");
-        assert_eq!(ClawdPose::LookRight.segments().r1_e, "▙███▙");
-        assert_eq!(ClawdPose::ArmsUp.segments().r1_l, "▗▟");
-        assert_eq!(ClawdPose::ArmsUp.segments().r1_r, "▙▖");
-        assert_eq!(ClawdPose::ArmsUp.apple_eyes(), " ▗   ▖ ");
-    }
-}

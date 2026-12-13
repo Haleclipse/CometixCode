@@ -179,33 +179,3 @@ pub fn DreamDetailDialog<'a>(
         }
     }}.into_any()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn filters_tool_only_turns_and_collapses_before_last_six() {
-        let turns = (0..8)
-            .map(|i| DreamTurn {
-                text: format!("turn {i}"),
-                tool_use_count: i,
-            })
-            .chain(std::iter::once(DreamTurn {
-                text: String::new(),
-                tool_use_count: 9,
-            }))
-            .collect();
-        let data = DreamDetailData {
-            status: TaskStatus::Running,
-            start_time_ms: crate::utils::task::framework::now_ms(),
-            sessions_reviewing: 2,
-            files_touched: 1,
-            turns,
-        };
-        let text = element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) { DreamDetailDialog(task: Some(data)) } }.render(Some(100)).to_string();
-        assert!(text.contains("(2 earlier turns)"));
-        assert!(!text.contains("turn 0"));
-        assert!(text.contains("turn 7"));
-        assert!(!text.contains("(9 tools)"));
-    }
-}

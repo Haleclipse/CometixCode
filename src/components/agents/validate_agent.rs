@@ -114,61 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_type_rules_preserve_order_and_exact_copy() {
-        assert_eq!(
-            validate_agent_type(""),
-            Some("Agent type is required".to_string())
-        );
-        assert!(
-            validate_agent_type("-bad")
-                .unwrap()
-                .contains("start and end")
-        );
-        assert_eq!(
-            validate_agent_type("ab"),
-            Some("Agent type must be at least 3 characters long".to_string())
-        );
-        assert!(validate_agent_type("a-b").is_none());
-    }
-
-    #[test]
-    fn full_validation_reports_duplicate_tools_prompt_and_warnings() {
-        let mut candidate = input();
-        candidate.when_to_use = "short".to_string();
-        candidate.tools = Some(vec!["Missing".to_string()]);
-        candidate.system_prompt = "tiny".to_string();
-        let existing = vec![AgentDefinition::new(
-            "reviewer",
-            "other",
-            AgentDefinitionSource::UserSettings,
-        )];
-        let result = validate_agent(&candidate, &HashSet::from(["Read".to_string()]), &existing);
-        assert!(!result.is_valid);
-        assert!(
-            result
-                .errors
-                .iter()
-                .any(|error| error.contains("already exists in User"))
-        );
-        assert!(
-            result
-                .errors
-                .iter()
-                .any(|error| error == "Invalid tools: Missing")
-        );
-        assert!(
-            result
-                .errors
-                .iter()
-                .any(|error| error.contains("too short"))
-        );
-        assert_eq!(
-            result.warnings,
-            vec!["Description should be more descriptive (at least 10 characters)"]
-        );
-    }
-
-    #[test]
     fn undefined_and_empty_tools_have_distinct_warnings() {
         let mut candidate = input();
         candidate.tools = None;

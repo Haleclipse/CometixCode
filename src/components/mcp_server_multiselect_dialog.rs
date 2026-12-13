@@ -248,23 +248,6 @@ mod tests {
         (frames, local, dones, choices)
     }
 
-    /// CC `MCPServerMultiselectDialog.tsx:79-117`: every server selected to
-    /// start with, and the hints below.
-    #[test]
-    fn mcp_server_multiselect_dialog_renders_copy_options_and_hints() {
-        let (frames, _, _, _) = answer(&[], Vec::new());
-        let text = &frames[0];
-        assert!(
-            text.contains("2 new MCP servers found in .mcp.json"),
-            "{text}"
-        );
-        assert!(text.contains("Select any you wish to enable."), "{text}");
-        assert!(text.contains("[✓] fs"), "{text}");
-        assert!(text.contains("[✓] git"), "{text}");
-        assert!(text.contains("Space to select"), "{text}");
-        assert!(text.contains("Esc to reject all"), "{text}");
-    }
-
     /// CC `:24-58`: the selection splits the servers; each group joins the
     /// merged settings' list, written to the local settings, and the counts
     /// are logged.

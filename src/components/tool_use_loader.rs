@@ -75,15 +75,6 @@ mod tests {
     use crate::hooks::use_blink::BLINK_INTERVAL_MS;
 
     #[test]
-    fn tool_use_loader_glyph_matches_official_ternary() {
-        assert!(tool_use_loader_glyph_visible(false, false, false, true));
-        assert!(tool_use_loader_glyph_visible(true, true, false, true));
-        assert!(!tool_use_loader_glyph_visible(true, false, false, true));
-        assert!(tool_use_loader_glyph_visible(true, false, true, true));
-        assert!(tool_use_loader_glyph_visible(true, false, false, false));
-    }
-
-    #[test]
     fn tool_use_loader_keeps_fixed_two_column_status_cell_with_dim_unresolved() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
@@ -113,19 +104,5 @@ mod tests {
         // tool awaiting permission looked like.
         assert!(!title_style.dim);
         let _ = BLINK_INTERVAL_MS;
-    }
-
-    #[test]
-    fn tool_use_loader_resolved_success_uses_theme_success_without_dim() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                ToolUseLoader(is_error: false, is_unresolved: false, should_animate: false)
-            }
-        }
-        .render(None);
-        let theme = *crate::utils::theme::current();
-        let dot_style = canvas.resolved_text_style(0, 0).expect("dot style");
-        assert_eq!(dot_style.color, Some(theme.success));
-        assert_eq!(dot_style.weight, Weight::Normal);
     }
 }

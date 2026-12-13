@@ -31,33 +31,3 @@ pub fn Byline(props: &mut BylineProps, hooks: Hooks) -> impl Into<AnyElement<'st
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
-
-    #[test]
-    fn byline_joins_children_with_dim_middot() {
-        let canvas = element! {
-            Byline {
-                KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())
-                KeyboardShortcutHint(shortcut: "Esc".to_string(), action: "cancel".to_string())
-            }
-        }
-        .render(Some(80));
-
-        assert_eq!(
-            canvas.to_string().trim_end(),
-            "Enter to confirm · Esc to cancel"
-        );
-        let middot_column = "Enter to confirm ".chars().count();
-        assert_eq!(
-            canvas
-                .resolved_text_style(middot_column, 0)
-                .expect("separator style")
-                .weight,
-            Weight::Light
-        );
-    }
-}

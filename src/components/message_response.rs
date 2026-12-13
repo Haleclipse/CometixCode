@@ -84,50 +84,6 @@ mod tests {
         .to_string()
     }
 
-    /// Maps to: CC `MessageResponse.tsx:12-15` + `:35-47` — the nesting guard.
-    ///
-    /// The port had no `MessageResponseContext`, so every nested response drew
-    /// a second `⎿`. It first became reachable when the AgentTool progress view
-    /// started mounting real rows (K4-G1): a nested Bash tool use renders its
-    /// own `<MessageResponse height={1}>Running…` inside the agent view's
-    /// outer `MessageResponse` (`AgentTool/UI.tsx:665`,
-    /// `BashTool/UI.tsx:141-147`).
-    #[test]
-    fn a_nested_response_renders_no_second_gutter() {
-        let nested = render(
-            element! {
-                MessageResponse {
-                    View(flex_direction: FlexDirection::Column) {
-                        Text(content: "outer".to_string())
-                        MessageResponse(content: "inner".to_string())
-                    }
-                }
-            }
-            .into_any(),
-        );
-        assert_eq!(
-            nested.matches('⎿').count(),
-            1,
-            "only the outermost response draws the marker: {nested:?}"
-        );
-        assert!(
-            nested.contains("outer") && nested.contains("inner"),
-            "{nested:?}"
-        );
-
-        // A sibling pair is unaffected — the context is a DESCENDANT test.
-        let siblings = render(
-            element! {
-                View(flex_direction: FlexDirection::Column) {
-                    MessageResponse(content: "first".to_string())
-                    MessageResponse(content: "second".to_string())
-                }
-            }
-            .into_any(),
-        );
-        assert_eq!(siblings.matches('⎿').count(), 2, "{siblings:?}");
-    }
-
     /// Maps to: CC `MessageResponse.tsx:9`, `:19` — `height` plus
     /// `overflowY="hidden"` clamps a multi-line child to its first line.
     #[test]

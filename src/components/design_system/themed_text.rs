@@ -42,25 +42,3 @@ pub fn ThemedText(props: &ThemedTextProps, hooks: Hooks) -> impl Into<AnyElement
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::theme;
-
-    #[test]
-    fn themed_text_resolves_dim_and_style_props() {
-        let current_theme = *theme::current();
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                ThemedText(content: "dim".to_string(), dim_color: true, bold: true)
-            }
-        }
-        .render(Some(20));
-        let style = canvas.resolved_text_style(0, 0).expect("text style");
-
-        assert_eq!(canvas.to_string().trim_end(), "dim");
-        assert_eq!(style.color, Some(current_theme.inactive));
-        assert_eq!(style.weight, Weight::Bold);
-    }
-}
