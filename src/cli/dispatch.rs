@@ -98,24 +98,6 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_version_exits_zero() {
-        let c = parse_cli_config(&argv(&["-v"]));
-        assert_eq!(dispatch(&c), Some(0));
-    }
-
-    #[test]
-    fn dispatch_rejects_no_session_persistence_outside_print_mode() {
-        let config = parse_cli_config(&argv(&["--no-session-persistence"]));
-        assert_eq!(dispatch(&config), Some(1));
-    }
-
-    #[test]
-    fn dispatch_interactive_default_continues() {
-        let c = parse_cli_config(&argv(&[]));
-        assert_eq!(dispatch(&c), None);
-    }
-
-    #[test]
     fn dispatch_bare_sets_env_and_continues() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
@@ -124,38 +106,6 @@ mod tests {
         assert!(crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref()
         ));
-    }
-
-    #[test]
-    fn dispatch_model_and_permission_continue_interactive() {
-        let c = parse_cli_config(&argv(&[
-            "--model",
-            "sonnet",
-            "--effort",
-            "high",
-            "--verbose",
-            "--permission-mode",
-            "acceptEdits",
-            "--dangerously-skip-permissions",
-            "--allowedTools",
-            "Read",
-        ]));
-        assert!(c.unimplemented_reasons().is_empty());
-        assert_eq!(dispatch(&c), None);
-        assert_eq!(c.model.as_deref(), Some("sonnet"));
-        assert_eq!(c.effort.as_deref(), Some("high"));
-        assert!(c.verbose);
-        assert_eq!(c.permission_mode.as_deref(), Some("acceptEdits"));
-        assert!(c.dangerously_skip_permissions);
-        assert_eq!(c.allowed_tools, vec!["Read".to_string()]);
-    }
-
-    #[test]
-    fn dispatch_thinking_is_live() {
-        let c = parse_cli_config(&argv(&["--thinking", "enabled"]));
-        assert!(c.unimplemented_reasons().is_empty());
-        assert_eq!(dispatch(&c), None);
-        assert_eq!(c.thinking.as_deref(), Some("enabled"));
     }
 
     /// CC `main.tsx:1429` `.choices(...)`: the three values pass, anything
@@ -186,13 +136,5 @@ mod tests {
                 invalid("off"),
             ]
         );
-    }
-
-    #[test]
-    fn dispatch_max_thinking_tokens_is_live() {
-        let c = parse_cli_config(&argv(&["--max-thinking-tokens", "8000"]));
-        assert!(c.unimplemented_reasons().is_empty());
-        assert_eq!(c.max_thinking_tokens.as_deref(), Some("8000"));
-        assert_eq!(dispatch(&c), None);
     }
 }

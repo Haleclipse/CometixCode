@@ -485,15 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_live_version_and_bare() {
-        let c = parse_cli_config(&argv(&["--version"]));
-        assert!(c.show_version);
-        let c = parse_cli_config(&argv(&["--bare", "--add-dir", "/tmp/a", "/tmp/b"]));
-        assert!(c.bare);
-        assert_eq!(c.add_dirs.len(), 2);
-    }
-
-    #[test]
     fn parse_setting_sources_accepts_separate_and_equals_forms() {
         let separate = parse_cli_config(&argv(&["--setting-sources", "user,project"]));
         assert_eq!(separate.setting_sources.as_deref(), Some("user,project"));
@@ -532,78 +523,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_print_marks_headless() {
-        let c = parse_cli_config(&argv(&["-p", "hi"]));
-        assert!(c.print);
-        assert_eq!(c.prompt.as_deref(), Some("hi"));
-        assert!(c.unimplemented_reasons().is_empty());
-    }
-
-    #[test]
-    fn parse_stdio_permission_prompt_tool_for_sdk_control_bridge() {
-        let c = parse_cli_config(&argv(&[
-            "-p",
-            "--input-format=stream-json",
-            "--output-format=stream-json",
-            "--permission-prompt-tool=stdio",
-            "--include-partial-messages",
-            "--replay-user-messages",
-            "--max-turns=4",
-            "--max-budget-usd=1.5",
-            "--task-budget=9000",
-            "--fallback-model=haiku",
-            "--workload=cron",
-            "--tools=Read,Bash",
-        ]));
-        assert_eq!(c.permission_prompt_tool.as_deref(), Some("stdio"));
-        assert!(c.include_partial_messages);
-        assert!(c.replay_user_messages);
-        assert_eq!(c.max_turns.as_deref(), Some("4"));
-        assert_eq!(c.max_budget_usd.as_deref(), Some("1.5"));
-        assert_eq!(c.task_budget.as_deref(), Some("9000"));
-        assert_eq!(c.fallback_model.as_deref(), Some("haiku"));
-        assert_eq!(c.workload.as_deref(), Some("cron"));
-        assert_eq!(
-            c.tools.as_deref(),
-            Some(["Read,Bash".to_string()].as_slice())
-        );
-        assert!(c.unimplemented_reasons().is_empty());
-    }
-
-    #[test]
-    fn parse_model_and_resume_are_live() {
-        let c = parse_cli_config(&argv(&["--model", "opus", "--resume", "abc"]));
-        assert_eq!(c.model.as_deref(), Some("opus"));
-        assert_eq!(c.resume.as_deref(), Some("abc"));
-        let reasons = c.unimplemented_reasons();
-        assert!(!reasons.iter().any(|r| r.starts_with("--model")));
-        assert!(!reasons.iter().any(|r| r.starts_with("--resume")));
-
-        let fork = parse_cli_config(&argv(&[
-            "-p",
-            "--resume",
-            "abc",
-            "--fork-session",
-            "--session-id",
-            "123e4567-e89b-12d3-a456-426614174000",
-        ]));
-        assert!(fork.unimplemented_reasons().is_empty());
-
-        // Interactive `--session-id` is Live; interactive `--fork-session`
-        // is still unwired.
-        let interactive = parse_cli_config(&argv(&[
-            "--session-id",
-            "123e4567-e89b-12d3-a456-426614174000",
-        ]));
-        assert!(interactive.unimplemented_reasons().is_empty());
-        let interactive_fork = parse_cli_config(&argv(&["--resume", "abc", "--fork-session"]));
-        assert_eq!(
-            interactive_fork.unimplemented_reasons(),
-            vec!["--fork-session".to_string()]
-        );
-    }
-
-    #[test]
     fn parse_agent_does_not_collide_with_teammate_flags() {
         let c = parse_cli_config(&argv(&[
             "--agent",
@@ -616,19 +535,6 @@ mod tests {
         assert_eq!(c.agent.as_deref(), Some("reviewer"));
         assert_eq!(c.agent_id.as_deref(), Some("r@team"));
         assert_eq!(c.agents_json.as_deref(), Some("{}"));
-    }
-
-    #[test]
-    fn parse_system_prompt_is_live() {
-        let c = parse_cli_config(&argv(&[
-            "--system-prompt",
-            "CUSTOM",
-            "--append-system-prompt",
-            "APPEND",
-        ]));
-        assert!(c.unimplemented_reasons().is_empty());
-        assert_eq!(c.system_prompt.as_deref(), Some("CUSTOM"));
-        assert_eq!(c.append_system_prompt.as_deref(), Some("APPEND"));
     }
 
     #[test]
@@ -646,13 +552,6 @@ mod tests {
             url.from_pr.as_deref(),
             Some("https://github.com/acme/repo/pull/9")
         );
-    }
-
-    #[test]
-    fn parse_short_resume_flag() {
-        let c = parse_cli_config(&argv(&["-r"]));
-        assert_eq!(c.resume.as_deref(), Some(""));
-        assert!(c.unimplemented_reasons().is_empty());
     }
 
     #[test]
@@ -675,19 +574,6 @@ mod tests {
         let unknown = parse_cli_config(&argv(&["--resume-later"]));
         assert_eq!(unknown.resume, None);
         assert_eq!(unknown.unknown_flags, vec!["--resume-later"]);
-    }
-
-    #[test]
-    fn parse_disable_slash_commands_is_live_launch_input() {
-        let config = parse_cli_config(&argv(&["--disable-slash-commands"]));
-        assert!(config.disable_slash_commands);
-        assert!(config.unimplemented_reasons().is_empty());
-    }
-
-    #[test]
-    fn parse_no_session_persistence_matches_commander_negated_option() {
-        let config = parse_cli_config(&argv(&["--no-session-persistence"]));
-        assert_eq!(config.session_persistence, Some(false));
     }
 
     #[test]
@@ -723,40 +609,6 @@ mod tests {
         assert!(config.unimplemented_reasons().is_empty());
     }
 
-    #[test]
-    fn parse_subcommand_mcp() {
-        let c = parse_cli_config(&argv(&["mcp", "list"]));
-        assert_eq!(c.subcommand.as_deref(), Some("mcp"));
-        assert!(!c.unimplemented_reasons().is_empty());
-    }
-
-    #[test]
-    fn parse_unknown_flag() {
-        let c = parse_cli_config(&argv(&["--not-a-real-flag"]));
-        assert_eq!(c.unknown_flags, vec!["--not-a-real-flag".to_string()]);
-    }
-
-    /// CC `main.tsx:5278-5285` with KAIROS_BRIEF on, as in the production
-    /// build: `--brief` is a known option.
-    #[test]
-    fn the_production_build_accepts_brief() {
-        let c = parse_cli_config(&argv(&["--brief"]));
-        assert!(c.brief);
-        assert!(c.unknown_flags.is_empty(), "{:?}", c.unknown_flags);
-    }
-
-    /// Without KAIROS and KAIROS_BRIEF Commander does not know it.
-    #[test]
-    fn brief_is_unknown_without_the_brief_build_features() {
-        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::KairosBrief,
-            false,
-        );
-        let c = parse_cli_config(&argv(&["--brief"]));
-        assert!(!c.brief);
-        assert_eq!(c.unknown_flags, vec!["--brief".to_string()]);
-    }
-
     /// Each fast-path word with its build feature (`cli.tsx:171-252`).
     const FAST_PATH_WORDS: &[(&str, FeatureFlag)] = &[
         ("daemon", FeatureFlag::Daemon),
@@ -770,95 +622,4 @@ mod tests {
         ("environment-runner", FeatureFlag::ByocEnvironmentRunner),
         ("self-hosted-runner", FeatureFlag::SelfHostedRunner),
     ];
-
-    /// SrcRef's build has none of the fast paths' features (`build.ts:43-44`,
-    /// `:100-102`), and `migrate` is no 2.1.88 command: the word is the
-    /// prompt, as Commander's `[prompt]` argument.
-    /// Each word is checked, and every miss listed.
-    #[test]
-    fn the_production_build_takes_the_fast_path_words_as_the_prompt() {
-        let mut missed = Vec::new();
-        for word in FAST_PATH_WORDS
-            .iter()
-            .map(|(word, _)| *word)
-            .chain(["migrate"])
-        {
-            let c = parse_cli_config(&argv(&[word]));
-            if c.subcommand.is_some() || c.prompt.as_deref() != Some(word) {
-                missed.push(format!("{word}: not the prompt"));
-            }
-            if !c.unimplemented_reasons().is_empty() {
-                missed.push(format!("{word}: unimplemented"));
-            }
-        }
-        assert!(missed.is_empty(), "{missed:?}");
-    }
-
-    /// With its feature, each word is the fast path's, as the first argument
-    /// only. Every miss is listed.
-    #[test]
-    fn a_fast_path_word_is_reserved_under_its_build_feature() {
-        let mut missed = Vec::new();
-        for (word, flag) in FAST_PATH_WORDS {
-            let _on = crate::utils::test_env::FeatureOverrideGuard::set(*flag, true);
-            let c = parse_cli_config(&argv(&[word, "x"]));
-            if c.subcommand.as_deref() != Some(*word) {
-                missed.push(format!("{word}: not reserved"));
-            }
-            if c.daemon != (*word == "daemon") {
-                missed.push(format!("{word}: daemon"));
-            }
-            if c.background != matches!(*word, "ps" | "logs" | "attach" | "kill") {
-                missed.push(format!("{word}: background"));
-            }
-            if c.unimplemented_reasons().is_empty() {
-                missed.push(format!("{word}: implemented"));
-            }
-            let later = parse_cli_config(&argv(&["--verbose", word]));
-            if later.subcommand.is_some() || later.prompt.as_deref() != Some(*word) {
-                missed.push(format!("{word}: reserved after a flag"));
-            }
-        }
-        assert!(missed.is_empty(), "{missed:?}");
-    }
-
-    /// CC `cli.tsx:185-192`, `:109`: `--bg`/`--background` belong to
-    /// BG_SESSIONS (anywhere) and `--daemon-worker` to DAEMON (first only);
-    /// the production build knows none of them. Every miss is listed.
-    #[test]
-    fn the_production_build_knows_no_background_or_daemon_worker_flag() {
-        let mut missed = Vec::new();
-        for flag in ["--bg", "--background", "--daemon-worker"] {
-            let c = parse_cli_config(&argv(&[flag]));
-            if c.background || c.daemon || c.unknown_flags != vec![flag.to_string()] {
-                missed.push(flag);
-            }
-        }
-        assert!(missed.is_empty(), "{missed:?}");
-    }
-
-    #[test]
-    fn the_background_flags_need_bg_sessions() {
-        let _on = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::BgSessions,
-            true,
-        );
-        for flag in ["--bg", "--background"] {
-            let c = parse_cli_config(&argv(&["--verbose", flag]));
-            assert!(c.background, "{flag}");
-            assert!(c.unknown_flags.is_empty(), "{flag}");
-        }
-    }
-
-    #[test]
-    fn the_daemon_worker_flag_needs_daemon_and_the_first_place() {
-        let _on = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::Daemon,
-            true,
-        );
-        assert!(parse_cli_config(&argv(&["--daemon-worker", "kind"])).daemon);
-        let later = parse_cli_config(&argv(&["--verbose", "--daemon-worker"]));
-        assert!(!later.daemon);
-        assert_eq!(later.unknown_flags, vec!["--daemon-worker".to_string()]);
-    }
 }

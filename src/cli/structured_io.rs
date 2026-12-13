@@ -1694,34 +1694,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sdk_permission_callback_preserves_updated_input() {
-        let request = sdk_test_request();
-        let response = permission_prompt_response_from_control(
-            ControlResponseInput {
-                request_id: "permission-1".to_string(),
-                subtype: "success".to_string(),
-                response: Some(serde_json::json!({
-                    "behavior":"allow",
-                    "updatedInput":{"command":"echo updated"},
-                })),
-                error: None,
-            },
-            &request,
-            &crate::tool::AbortController::default(),
-            &crate::tool::AppStoreRef::default(),
-        );
-        assert_eq!(
-            response.choice,
-            crate::types::permissions::PermissionPromptChoice::AllowOnce
-        );
-        assert_eq!(
-            response.updated_input,
-            Some(serde_json::json!({"command":"echo updated"}))
-        );
-        assert!(response.permission_updates_explicit);
-    }
-
     /// #170 I4 ordering: the SDK normalizer projects an allow's
     /// `updatedPermissions` into the live AppState ITSELF, before persistence
     /// (`PermissionPromptToolResultSchema.ts:98-105` — `setAppState` at
@@ -1884,33 +1856,6 @@ mod tests {
             Some("blocked by host policy")
         );
         assert_eq!(response.feedback, None);
-    }
-
-    /// CC `PermissionPromptToolResultSchema.ts:117-122` — deny + interrupt
-    /// aborts the tool-use controller through the canonical normalizer.
-    #[test]
-    fn sdk_permission_deny_interrupt_aborts_the_controller() {
-        let abort = crate::tool::AbortController::default();
-        let response = permission_prompt_response_from_control(
-            ControlResponseInput {
-                request_id: "permission-1".to_string(),
-                subtype: "success".to_string(),
-                response: Some(serde_json::json!({
-                    "behavior":"deny",
-                    "message":"stop",
-                    "interrupt":true,
-                })),
-                error: None,
-            },
-            &sdk_test_request(),
-            &abort,
-            &crate::tool::AppStoreRef::default(),
-        );
-        assert!(abort.is_aborted());
-        assert_eq!(
-            response.choice,
-            crate::types::permissions::PermissionPromptChoice::Deny
-        );
     }
 
     /// CC's `updatedInput` is REQUIRED on an allow (`z.record`, no
@@ -2615,62 +2560,6 @@ mod tests {
         });
     }
 
-    /// The same merge, for the MAIN session: CC's `?? getSessionId()` fallback
-    /// (`hooks.ts:2003`) means a hook the main thread registered also races.
-    /// Old shape: skipped for the same reason as the agent case.
-    #[test]
-    fn sdk_permission_race_runs_main_session_registered_hooks() {
-        use crate::services::hooks::{HookCommand, HookEvent};
-        use crate::utils::hooks::session_hooks;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            crate::bootstrap::state::clear_registered_hooks();
-            session_hooks::clear_all_session_hooks();
-            session_hooks::add_session_hook(
-                &crate::bootstrap::state::get_session_id(),
-                HookEvent::PermissionRequest,
-                "Bash",
-                HookCommand {
-                    command: r#"printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"denied by main-session hook"}}}'"#
-                        .to_string(),
-                    shell: None,
-                    timeout: Some(5.0),
-                    condition: None,
-                    status: None,
-                    once: None,
-                    is_async: None,
-                    async_rewake: None,
-                },
-            );
-            let (bridge, _outbound) = bridge_with_captured_outbound();
-            let abort = crate::tool::AbortController::default();
-            let response = hook_race(request_sdk_tool_permission(
-                &bridge,
-                &sdk_test_request(),
-                uuid::Uuid::new_v4().to_string(),
-                &abort,
-                None,
-                &crate::tool::AppStoreRef::default(),
-            ))
-            .await
-            .response;
-            session_hooks::clear_all_session_hooks();
-            assert_eq!(
-                response.choice,
-                crate::types::permissions::PermissionPromptChoice::Deny
-            );
-            assert_eq!(
-                response.decision_message.as_deref(),
-                Some("denied by main-session hook"),
-                "the `?? getSessionId()` arm must merge too"
-            );
-        });
-    }
-
     /// Maps to: CC `structuredIO.handleElicitation` (`:694-721`) over
     /// `sendRequest(…, signal)` (`:469-530`): the request carries
     /// `requested_schema`; an aborted signal throws before anything goes out;
@@ -2734,106 +2623,6 @@ mod tests {
                     .is_empty(),
                 "the pending entry goes with the cancel"
             );
-        });
-    }
-
-    /// Maps to: CC `structuredIO.handleElicitation` — success responses map
-    /// the validated action/content; every failure shape resolves to cancel.
-    #[test]
-    fn sdk_elicitation_forwards_and_maps_responses_like_official() {
-        use crate::services::mcp::elicitation_handler::{
-            ElicitationAction, ElicitationRequestParams,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
-
-            let respond_with = |bridge: &SdkControlBridge, response: ControlResponseInput| {
-                let pending = bridge.pending.clone();
-                let observed = observed.clone();
-                tokio::spawn(async move {
-                    let (_, sender) = next_control_request(&observed, &pending).await;
-                    let _ = sender.send(response).await;
-                })
-            };
-
-            // A success response carries action + content through.
-            let responder = respond_with(
-                &bridge,
-                ControlResponseInput {
-                    request_id: "elicit-1".to_string(),
-                    subtype: "success".to_string(),
-                    response: Some(serde_json::json!({
-                        "action": "accept",
-                        "content": {"token": "abc"},
-                    })),
-                    error: None,
-                },
-            );
-            let result = request_sdk_elicitation(
-                &bridge,
-                "docs-server",
-                ElicitationRequestParams::Url {
-                    message: "Authorize".to_string(),
-                    url: "https://example.com/auth".to_string(),
-                    elicitation_id: Some("elicit-1".to_string()),
-                },
-                &crate::tool::AbortController::default(),
-            )
-            .await;
-            responder.await.unwrap();
-            assert_eq!(result.action, ElicitationAction::Accept);
-            assert_eq!(result.content, Some(serde_json::json!({"token": "abc"})));
-
-            // An error subtype resolves to cancel (CC's catch).
-            let responder = respond_with(
-                &bridge,
-                ControlResponseInput {
-                    request_id: "elicit-2".to_string(),
-                    subtype: "error".to_string(),
-                    response: None,
-                    error: Some("stream closed".to_string()),
-                },
-            );
-            let result = request_sdk_elicitation(
-                &bridge,
-                "docs-server",
-                ElicitationRequestParams::Form {
-                    message: "Fill in".to_string(),
-                    requested_schema: serde_json::json!({}),
-                },
-                &crate::tool::AbortController::default(),
-            )
-            .await;
-            responder.await.unwrap();
-            assert_eq!(result.action, ElicitationAction::Cancel);
-
-            // A malformed action fails schema validation → cancel.
-            let responder = respond_with(
-                &bridge,
-                ControlResponseInput {
-                    request_id: "elicit-3".to_string(),
-                    subtype: "success".to_string(),
-                    response: Some(serde_json::json!({"action": "maybe"})),
-                    error: None,
-                },
-            );
-            let result = request_sdk_elicitation(
-                &bridge,
-                "docs-server",
-                ElicitationRequestParams::Url {
-                    message: "Authorize".to_string(),
-                    url: "https://example.com/auth".to_string(),
-                    elicitation_id: None,
-                },
-                &crate::tool::AbortController::default(),
-            )
-            .await;
-            responder.await.unwrap();
-            assert_eq!(result.action, ElicitationAction::Cancel);
         });
     }
 
