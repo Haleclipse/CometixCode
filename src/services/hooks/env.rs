@@ -495,14 +495,12 @@ pub async fn execute_file_changed_hooks(file_path: &str, event: &str) -> EnvHook
 /// whose `timeoutMs` defaults to `TOOL_HOOK_EXECUTION_TIMEOUT_MS`
 /// (`hooks.ts:4217`, `:166` — 10 minutes).
 ///
-/// Trigger seam: CC fires this from the settings watcher
+/// CC fires this from the settings watcher
 /// (`utils/settings/changeDetector.ts:292-301` on change, `:344-353` after the
-/// deletion grace timer) and from the skills watcher
-/// (`utils/skills/skillChangeDetector.ts:267`), and in the settings case the
-/// result GATES the change — `hasBlockingResult(results)` skips `fanOut(source)`
-/// entirely. `utils/settings/change_detector.rs` (this port's counterpart)
-/// documents that gating as a deliberate subset in its own header; wiring it is
-/// a change_detector-side edit, not a hooks-side one.
+/// deletion grace timer), where the result gates the change —
+/// `hasBlockingResult(results)` skips `fanOut(source)` entirely, as
+/// `utils/settings/change_detector.rs` does — and from the skills watcher
+/// (`utils/skills/skillChangeDetector.ts:267`), not ported yet.
 pub async fn execute_config_change_hooks(
     source: ConfigChangeSource,
     file_path: Option<&str>,

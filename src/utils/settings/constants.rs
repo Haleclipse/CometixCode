@@ -16,6 +16,16 @@ pub enum SettingSource {
     Policy,
 }
 
+/// Maps to: CC `utils/settings/constants.ts:7-22#SETTING_SOURCES`: every
+/// source, in priority order.
+pub const SETTING_SOURCES: [SettingSource; 5] = [
+    SettingSource::User,
+    SettingSource::Project,
+    SettingSource::Local,
+    SettingSource::Flag,
+    SettingSource::Policy,
+];
+
 /// Maps to: CC `utils/settings/constants.ts:182-185#EditableSettingSource`.
 /// Rust carries the source's excluded union as a separate enum so functions
 /// accepting editable destinations cannot receive policy or flag settings.
