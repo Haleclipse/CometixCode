@@ -1346,25 +1346,27 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     {
         *ask_context = Some(context.clone());
     }
+    // The whole ask runs under its controller (`:368`, `:388`), which
+    // `interrupt()` aborts (`:1158-1160`): the orphaned permission below, the
+    // UserPromptSubmit hooks `processUserInput` runs, and the query, which
+    // later takes the same controller. An interrupt that came before is
+    // applied now.
+    if let Some(active_abort) = active_abort {
+        let controller = context.abort_controller.clone();
+        let pending = {
+            let mut state = active_abort
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.abort_controller = Some(controller.clone());
+            state.pending_abort.take()
+        };
+        apply_pending_abort(&controller, pending);
+    }
     // CC `QueryEngine.ts:397-408`: an orphaned permission runs its tool use
     // after the system prompt and before the input is processed, with the
     // context the input is processed with; what it adds joins the history
     // the input then sees, and what it yields goes out first.
     if let Some(orphaned_permission) = orphaned_permission {
-        // It runs under the ask's controller (`:388`), which `interrupt()`
-        // aborts (`:1158-1160`), one that came before it included; the query
-        // later takes the same controller.
-        if let Some(active_abort) = active_abort {
-            let controller = context.abort_controller.clone();
-            let pending = {
-                let mut state = active_abort
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.abort_controller = Some(controller.clone());
-                state.pending_abort.take()
-            };
-            apply_pending_abort(&controller, pending);
-        }
         crate::utils::query_helpers::handle_orphaned_permission(
             orphaned_permission,
             &context,

@@ -5064,6 +5064,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // The port keeps a local query's and a compaction's controllers in
     // `active_query` and `active_compact_abort`.
     let foreground_task_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
+    // Maps to CC `handlePromptSubmit.ts:419-420`: `executeUserInput` makes the
+    // turn's controller and `setAbortController`s it before `processUserInput`
+    // runs, so Escape can stop what the dispatch awaits — the
+    // UserPromptSubmit hooks among it — and the query it then starts takes
+    // the same controller (here a child of it, `query.rs`
+    // `create_query_abort_controller`). Set while a submit dispatches.
+    let submit_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
     // Maps to CC `userInputOnProcessing` (`REPL.tsx:1340-1342`): the input of
     // the submit in flight, set by `onSubmit` for a prompt that is not a slash
     // command (`:4529-4544`) and by `processUserInput` for a prompt-mode,
@@ -6778,6 +6785,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let active_query_for_on_cancel = active_query;
     let active_compact_for_on_cancel = active_compact_abort;
     let foreground_task_abort_for_on_cancel = foreground_task_abort;
+    let submit_abort_for_on_cancel = submit_abort;
     let permission_queue_for_cancel = permission_queue;
     let history_state_for_cancel = history_state;
     let streaming_preview_for_cancel = streaming_text_preview;
@@ -6839,6 +6847,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         if let Some(abort) = active_compact_for_on_cancel.read().clone() {
             abort.abort_with_reason("user-cancel");
         }
+        // A submit still dispatching (its UserPromptSubmit hooks, say): the
+        // same `abortController` CC aborts here, before any query exists.
+        if let Some(abort) = submit_abort_for_on_cancel.read().clone() {
+            abort.abort_with_reason("user-cancel");
+        }
         // Maps to CC `REPL.tsx:2869` and `:2876`: a foregrounded task's
         // controller is aborted, then the slot is cleared so a later Escape
         // does not see a stale aborted signal.
@@ -6874,6 +6887,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .read()
                     .as_ref()
                     .is_some_and(|abort| !abort.is_aborted())
+                // ... and for a submit still dispatching.
+                || submit_abort
+                    .read()
+                    .as_ref()
+                    .is_some_and(|abort| !abort.is_aborted())
         })
     };
     let cancel_request_on_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(on_cancel);
@@ -6899,13 +6917,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
         move |()| {
             // CC `:3334`: the foreground query stops so the background one
-            // takes over. CC's one `abortController` is the query's, or a
-            // compaction's, which the port keeps apart.
+            // takes over. CC's one `abortController` is the query's, a
+            // compaction's or a dispatching submit's, which the port keeps
+            // apart.
             if let Some(handle) = active_query.read().clone() {
                 handle.abort_controller.abort_with_reason("background");
                 let _ = handle.commands.try_send(QueryCommand::Abort);
             }
             if let Some(abort) = active_compact_abort.read().clone() {
+                abort.abort_with_reason("background");
+            }
+            if let Some(abort) = submit_abort.read().clone() {
                 abort.abort_with_reason("background");
             }
             // CC `:3335-3340`: notifications the abort may produce go to the
@@ -8072,6 +8094,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let haiku_title_attempted_for_submit_outer = Arc::clone(&haiku_title_attempted);
         let haiku_title_tx_for_submit_outer = haiku_title_tx.clone();
         let mut active_compact_abort_for_submit = active_compact_abort;
+        let mut submit_abort_for_submit = submit_abort;
         let mut stream_mode = stream_mode;
         let mut response_length_ref = response_length_ref;
         let response_length_ref_for_submit = response_length_ref;
@@ -8477,12 +8500,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 } else {
-                    prompt_submit_for_submit
+                    let command_context =
+                        command_context.expect("built for every input that is not an MCP prompt");
+                    submit_abort_for_submit.set(Some(command_context.abort_controller.clone()));
+                    let result = prompt_submit_for_submit
                         .submit_queued_commands_deferred_query_with_context(
                             queued_commands,
-                            command_context.expect("built for every input that is not an MCP prompt"),
+                            command_context,
                         )
-                        .await
+                        .await;
+                    submit_abort_for_submit.set(None);
+                    result
                 };
                 let local_action = result.local_action.clone();
                 // CC REPL.tsx:4302-4310: the live-query gate combines the
@@ -8890,6 +8918,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // (`processUserInput.ts:174-262`): the
                             // `UserPromptSubmit` hooks run when it asks for a
                             // query.
+                            submit_abort_for_submit
+                                .set(Some(continuation.context.abort_controller.clone()));
                             result = prompt_submit_for_submit
                                 .complete_local_command_deferred_query(
                                     continuation.input,
@@ -8899,6 +8929,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     &continuation.hook_session_id,
                                 )
                                 .await;
+                            submit_abort_for_submit.set(None);
                         }
                         (Some(LocalCommandResult::Messages(messages)), _) => {
                             result.messages =

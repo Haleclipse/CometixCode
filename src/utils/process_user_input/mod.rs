@@ -220,12 +220,24 @@ const MAX_HOOK_OUTPUT_LENGTH: usize = 10_000;
 
 /// Maps to: CC `processUserInput.ts:274-280` `applyTruncation`.
 fn apply_truncation(content: &str) -> String {
-    if content.chars().count() > MAX_HOOK_OUTPUT_LENGTH {
-        // CC slices by UTF-16 code units; Rust slices by chars so the cut
-        // never lands inside a codepoint. The limit is a guard, not a wire
-        // format, so the one-unit difference on astral characters is inert.
-        let head: String = content.chars().take(MAX_HOOK_OUTPUT_LENGTH).collect();
-        format!("{head}… [output truncated - exceeded {MAX_HOOK_OUTPUT_LENGTH} characters]")
+    // CC's `content.length` counts UTF-16 code units, so astral characters
+    // count twice toward the limit.
+    if content.encode_utf16().count() > MAX_HOOK_OUTPUT_LENGTH {
+        // `substring(0, MAX)` may split a surrogate pair; a Rust string cannot
+        // hold the lone half, so the cut is the last char boundary at or below
+        // that unit.
+        let mut units = 0;
+        let end = content
+            .char_indices()
+            .find_map(|(index, ch)| {
+                units += ch.len_utf16();
+                (units > MAX_HOOK_OUTPUT_LENGTH).then_some(index)
+            })
+            .unwrap_or(content.len());
+        format!(
+            "{}… [output truncated - exceeded {MAX_HOOK_OUTPUT_LENGTH} characters]",
+            &content[..end]
+        )
     } else {
         content.to_string()
     }
@@ -243,15 +255,19 @@ fn apply_truncation(content: &str) -> String {
 ///    the hook rejected the submission, so nothing should reach the model.
 /// 2. `preventContinuation` — APPEND a plain user message and stop, keeping
 ///    the original prompt in context (CC's comment at `:211-212`).
-/// 3. `additionalContext` — append one `hook_additional_context` attachment.
+/// 3. `additionalContexts` — append one `hook_additional_context` attachment.
 /// 4. a hook message — append it; `hook_success` gets truncated content and is
 ///    dropped when it has none.
+///
+/// The results are `executeHooks`' aggregated yields, in its order, so a JSON
+/// `systemMessage` arrives as a `hook_system_message` message (`hooks.ts:2772`)
+/// and a hook that both stops and blocks is seen stopping first (`:2744-2760`).
 ///
 /// Consumed by [`process_user_input`], which owns *when* this runs.
 pub fn apply_user_prompt_submit_hook_results(
     result: &mut ProcessUserInputBaseResult,
     original_prompt: &str,
-    hook_results: &[crate::services::hooks::HookResult],
+    hook_results: &[crate::services::hooks::AggregatedHookResult],
 ) {
     for hook_result in hook_results {
         if let Some(blocking) = &hook_result.blocking_error {
@@ -288,15 +304,19 @@ pub fn apply_user_prompt_submit_hook_results(
             return;
         }
 
-        if let Some(additional_context) = &hook_result.additional_context {
+        if let Some(additional_contexts) = hook_result
+            .additional_contexts
+            .as_ref()
+            .filter(|contexts| !contexts.is_empty())
+        {
             result.messages.push(RenderableMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 kind: crate::types::message::RenderableMessageKind::Attachment(
                     crate::utils::attachments::Attachment::HookAdditionalContext {
-                        // CC maps the whole `additionalContexts` array through
-                        // `applyTruncation`; the Rust hook result aggregates to
-                        // one string, so this is that array with one entry.
-                        content: vec![apply_truncation(additional_context)],
+                        content: additional_contexts
+                            .iter()
+                            .map(|context| apply_truncation(context))
+                            .collect(),
                         hook_name: "UserPromptSubmit".to_string(),
                         tool_use_id: format!("hook-{}", uuid::Uuid::new_v4()),
                         hook_event: "UserPromptSubmit".to_string(),
@@ -329,17 +349,6 @@ pub fn apply_user_prompt_submit_hook_results(
                         attachment.clone(),
                     ),
                 }),
-            }
-        }
-
-        // A JSON hook's `systemMessage` (the port's own carrier for it).
-        if let Some(system_message) = &hook_result.system_message {
-            if !system_message.is_empty() {
-                result.messages.push(RenderableMessage::system_notice(
-                    uuid::Uuid::new_v4().to_string(),
-                    apply_truncation(system_message),
-                    crate::types::message::SystemMessageLevel::Info,
-                ));
             }
         }
     }
@@ -379,6 +388,8 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
         .agent_id
         .clone()
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
+    // CC `hooks.ts:3850`: the hooks run under `toolUseContext.abortController`.
+    let abort = params.tool_use_context.abort_controller.clone();
 
     let result = process_user_input_base(params);
     continue_processed_user_input(
@@ -387,6 +398,7 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
         &quoted_input,
         permission_mode,
         &session_id,
+        &abort,
     )
     .await
 }
@@ -398,13 +410,15 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
 /// `hook_input` is what the hooks get (`getContentText(input) || ''`,
 /// `:180`), `quoted_input` what a blocking message quotes (`${input}`,
 /// `:202`, [`PromptValue::to_js_string`]); for a string input both are the
-/// string.
+/// string. `abort` is the turn's controller, the signal CC's hooks run under
+/// (`hooks.ts:3850`).
 pub(crate) async fn continue_processed_user_input(
     mut result: ProcessUserInputBaseResult,
     hook_input: &str,
     quoted_input: &str,
     permission_mode: &str,
     session_id: &str,
+    abort: &crate::tool::AbortController,
 ) -> ProcessUserInputBaseResult {
     if !result.should_query {
         return result;
@@ -429,6 +443,7 @@ pub(crate) async fn continue_processed_user_input(
         hook_input,
         permission_mode,
         Vec::new(),
+        Some(abort),
     )
     .await;
     apply_user_prompt_submit_hook_results(&mut result, quoted_input, &hook_results);

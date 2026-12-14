@@ -685,25 +685,6 @@ pub fn create_base_hook_input_object(
     object
 }
 
-/// Classify a hook execution result by exit code.
-/// Maps to: CC hooks.ts:2196-2220 exit-code-2 blocking semantics.
-///
-/// - Exit 0: success
-/// - Exit 2: blocking (hook wants to prevent the operation)
-/// - Other non-zero: non-blocking error
-/// - Aborted (timeout): cancelled
-pub fn classify_exit_code(result: &CommandExecResult) -> HookOutcome {
-    if result.aborted {
-        HookOutcome::Cancelled
-    } else if result.status == 0 {
-        HookOutcome::Success
-    } else if result.status == 2 {
-        HookOutcome::Blocking
-    } else {
-        HookOutcome::NonBlockingError
-    }
-}
-
 /// Shared test scaffolding for the hook subsystem.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -964,11 +945,13 @@ mod tests {
 
     /// Every function that can reach `exec_command_hook`, grouped by the
     /// executor loop it goes through. The list is closed: `rg -l
-    /// 'exec_command_hook\(|exec_callback_hook\(' src/` now returns TWELVE
-    /// files, all inside this module — `compaction`, `elicitation`, `env`,
-    /// `exec` (the spawner itself), `file_suggestion`, `lifecycle`, `prompt`,
-    /// `statusline`, `task`, `teammate`, `tool` and `worktree`. Until this
-    /// batch it also returned `query/stop_hooks.rs`, from OUTSIDE the module.
+    /// 'exec_command_hook\(|exec_callback_hook\(' src/` now returns TEN
+    /// files, all inside this module — `compaction`, `env`, `exec` (the
+    /// spawner itself), `file_suggestion`, `lifecycle`, `statusline`, `task`,
+    /// `teammate`, `tool` and `worktree`; `elicitation` reaches the spawner
+    /// through `env`'s loop and `prompt` through `lifecycle`'s, so each keeps
+    /// its row as a call path. The search once also returned
+    /// `query/stop_hooks.rs`, from OUTSIDE the module.
     ///
     /// That outsider was named by this doc comment from the day the list was
     /// written and still left out of it, which is how it stayed ungated through
@@ -1139,9 +1122,15 @@ mod tests {
             ),
             (
                 "prompt::execute_user_prompt_submit_hooks",
-                !prompt::execute_user_prompt_submit_hooks(&config, "a prompt", "default", vec![])
-                    .await
-                    .is_empty(),
+                !prompt::execute_user_prompt_submit_hooks(
+                    &config,
+                    "a prompt",
+                    "default",
+                    vec![],
+                    None,
+                )
+                .await
+                .is_empty(),
             ),
             (
                 "teammate::execute_teammate_idle_hooks",
@@ -1799,6 +1788,7 @@ mod tests {
             "a prompt",
             "default",
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(

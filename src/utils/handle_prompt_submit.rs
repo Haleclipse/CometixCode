@@ -329,6 +329,7 @@ impl HandlePromptSubmit {
             &input.to_js_string(),
             mode,
             hook_session_id,
+            &context.abort_controller,
         )
         .await;
         Self::into_deferred_query(hook_input, Uuid::new_v4().to_string(), processed, context)

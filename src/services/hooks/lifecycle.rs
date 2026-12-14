@@ -6,7 +6,9 @@
 //! (`:3914`) end in `yield* executeHooks({…})`, while Notification (`:3587`),
 //! StopFailure (`:3621`) and SessionEnd (`:4119`) `await
 //! executeHooksOutsideREPL({…})`. Both mint the `toolUseID` a callback hook
-//! receives; neither can hand it `undefined`.
+//! receives; neither can hand it `undefined`. UserPromptSubmit's builder
+//! (`prompt.rs`, `:3847`) also ends in `executeHooks` and runs through
+//! [`execute_hooks`] here.
 
 use super::exec::{exec_command_hook, get_session_end_hook_timeout_ms};
 use super::matching::get_matching_hooks;
@@ -68,11 +70,12 @@ pub type HookProgressSink =
 /// The distinction is not cosmetic: it decides where the `toolUseID` a callback
 /// hook receives is minted, and whether progress is yielded at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Executor<'a> {
+pub(super) enum Executor<'a> {
     /// CC `executeHooks` (hooks.ts:1955-2116): ONE `toolUseID: randomUUID()`
     /// per batch, minted by the builder — Stop (`:3690`), SessionStart
-    /// (`:3886`), Setup (`:3916`) — and shared by every hook in the batch, by
-    /// its progress messages (`:2110-2111`) and by the messages it yields.
+    /// (`:3886`), Setup (`:3916`), UserPromptSubmit (`:3849`) — and shared by
+    /// every hook in the batch, by its progress messages (`:2110-2111`) and
+    /// by the messages it yields.
     /// `hook_name` is built from the matchQuery the builder passes
     /// ([`hook_name`]), which is not always the one hooks match on: Stop and
     /// SubagentStop pass none. This is the family that yields progress.
@@ -90,27 +93,28 @@ enum Executor<'a> {
 /// The arguments CC's executors take as one destructured object
 /// (`executeHooks({hookInput, toolUseID, matchQuery, signal, …})`,
 /// hooks.ts:1955-1977).
-struct EventExecution<'a> {
-    event: HookEvent,
-    match_query: &'a str,
-    input: &'a serde_json::Value,
-    base_env: Vec<(String, String)>,
-    executor: Executor<'a>,
-    /// CC `signal?: AbortSignal`. Only the three builders CC gives one can
-    /// supply it: Stop (`:3641`), SessionStart (`:3872`), Setup (`:3904`).
+pub(super) struct EventExecution<'a> {
+    pub(super) event: HookEvent,
+    pub(super) match_query: &'a str,
+    pub(super) input: &'a serde_json::Value,
+    pub(super) base_env: Vec<(String, String)>,
+    pub(super) executor: Executor<'a>,
+    /// CC `signal?: AbortSignal`. Only the builders CC gives one can supply
+    /// it: Stop (`:3641`), SessionStart (`:3872`), Setup (`:3904`) and
+    /// UserPromptSubmit (`:3850`, the turn's `abortController.signal`).
     /// `executeNotificationHooks` (`:3570-3577`) and `executeStopFailureHooks`
     /// (`:3594-3598`) have no signal parameter at all, so they pass `None` —
     /// CC's `undefined`.
-    abort: Option<&'a crate::tool::AbortController>,
+    pub(super) abort: Option<&'a crate::tool::AbortController>,
     /// `None` for every builder whose port-side caller collects results instead
     /// of streaming rows. CC yields progress for the whole `executeHooks`
     /// family, so SessionStart/Setup passing `None` is a consumer-side seam,
     /// not a claim that CC is silent there; Stop is the one lifecycle event
     /// with a live consumer (the REPL spinner).
-    progress: Option<&'a HookProgressSink>,
+    pub(super) progress: Option<&'a HookProgressSink>,
     /// CC `messages?: Message[]`, which only `executeStopHooks` passes
     /// (`:3694`); a function hook needs it (`:2165-2179`).
-    messages: Option<&'a std::sync::Arc<[crate::types::message::Message]>>,
+    pub(super) messages: Option<&'a std::sync::Arc<[crate::types::message::Message]>>,
 }
 
 /// The `...createBaseHookInput(...)` spread every lifecycle builder opens with.
@@ -802,7 +806,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
 /// what removes a skill's `once: true` hook after its first success
 /// (`registerSkillHooks.ts:35-51`). Seam: not ported, so such a Stop hook runs
 /// every turn (hook executor series).
-async fn execute_hooks(
+pub(super) async fn execute_hooks(
     config: &RegisteredHooks,
     execution: EventExecution<'_>,
 ) -> Vec<AggregatedHookResult> {
