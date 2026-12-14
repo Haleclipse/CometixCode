@@ -4178,6 +4178,8 @@ fn resume(
     }
     // CC REPL.tsx:2407-2420: hooks see the old global identity and receive
     // the target identity explicitly. The switch happens only below.
+    // Seam: CC's rejection leaves `onResume` here. Only an SDK callback hook
+    // throws, and the REPL has none; logged, with no message.
     let hook_result_messages = crate::services::hooks::block_on_hook_future(
         crate::utils::session_start::process_session_start_hooks(
             "resume",
@@ -4185,7 +4187,11 @@ fn resume(
             agent_type.as_deref(),
             model.as_deref(),
         ),
-    );
+    )
+    .unwrap_or_else(|thrown| {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown));
+        Vec::new()
+    });
     // `messages.push(...hookMessages)` (:2413): attachment messages, read by
     // both projections like any other.
     entries.extend(hook_result_messages.iter().map(|message| {

@@ -148,6 +148,10 @@ pub fn load_conversation_for_resume(
     restore_skill_state_from_messages(&messages);
     let deserialized =
         crate::utils::conversation::deserialize_messages_with_interrupt_detection(messages);
+    // Seam: CC logs the rejection and rethrows it to its callers
+    // (`:593-596`). Only an SDK
+    // callback hook throws: the REPL has none, and headless registers them at
+    // `initialize`, after the resume loaded. Logged, with no message.
     let hook_result_messages = crate::services::hooks::block_on_hook_future(
         crate::utils::session_start::process_session_start_hooks(
             "resume",
@@ -155,7 +159,11 @@ pub fn load_conversation_for_resume(
             None,
             None,
         ),
-    );
+    )
+    .unwrap_or_else(|thrown| {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown));
+        Vec::new()
+    });
     // CC `:565-568`: the hook messages are attachment messages appended to
     // the one array, so both projections read them like any other.
     let mut typed = messages_from_entries(&deserialized.messages);

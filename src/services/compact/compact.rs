@@ -715,13 +715,15 @@ pub async fn compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::SessionStart,
             });
+        // A SessionStart batch that throws rejects inside the `try`
+        // (`compact.ts:592`): the catch below and the finally answer it.
         let hook_messages = crate::utils::session_start::process_session_start_hooks(
             "compact",
             None,
             None,
             context.main_loop_model.as_deref(),
         )
-        .await;
+        .await?;
 
         // CC `compact.ts:704`: the next API success is tagged post-compaction.
         crate::bootstrap::state::mark_post_compaction();
@@ -976,13 +978,14 @@ pub async fn partial_compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::SessionStart,
             });
+        // Inside the `try` as well (`compact.ts:981`).
         let hook_results = crate::utils::session_start::process_session_start_hooks(
             "compact",
             None,
             None,
             context.main_loop_model.as_deref(),
         )
-        .await;
+        .await?;
         let parent = if direction == PartialCompactDirection::UpTo {
             all_messages[..pivot]
                 .iter()

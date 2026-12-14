@@ -274,7 +274,12 @@ pub async fn auto_compact_if_needed(
                     consecutive_failures: Some(0),
                 }
             }
-            Err(_error) => {
+            Err(error) => {
+                // CC `autoCompact.ts:335-337`: every failure but the user's
+                // abort is logged.
+                if error != crate::services::compact::compact::ERROR_MESSAGE_USER_ABORT {
+                    crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+                }
                 // Preserve CC's failure circuit-breaker position: only failed
                 // attempted compactions increment this count.
                 let next_failures = consecutive_failures.unwrap_or(0).saturating_add(1);

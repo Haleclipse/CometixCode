@@ -296,13 +296,25 @@ pub async fn clear_conversation(params: ClearConversationParams<'_>) {
 
     // Execute SessionStart hooks after clearing (`:245-250`), then update
     // messages with hook results.
+    // Seam: CC's rejection leaves `clearConversation`: `/clear`'s local
+    // command catch answers it, while the plan-mode exit's initial message
+    // (`REPL.tsx:4107-4118`) and the idle-return dialog (`:6539-6548`) await
+    // it with no catch. Only an SDK callback hook throws. CC reaches it
+    // headless once `/clear` is in the command table, which a refresh after
+    // `initialize` puts there unfiltered (`print.ts:1770`, `:1824-1828`,
+    // `:3089-3096`); here only the REPL calls this, as headless drops the
+    // `/clear` action (`query_engine.rs#run_query`). Logged, with no message.
     let hook_messages = crate::utils::session_start::process_session_start_hooks(
         "clear",
         Some(&new_session_id),
         None,
         None,
     )
-    .await;
+    .await
+    .unwrap_or_else(|thrown| {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown));
+        Vec::new()
+    });
     if !hook_messages.is_empty() {
         set_messages(hook_messages);
     }

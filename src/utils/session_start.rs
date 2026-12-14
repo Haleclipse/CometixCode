@@ -68,14 +68,17 @@ fn hook_result_messages(results: &[AggregatedHookResult]) -> Vec<HookResultMessa
 /// Maps to: CC `processSessionStartHooks(source, …)` (`utils/sessionStart.ts`),
 /// async as CC's is. A caller with no async context of its own (the resume
 /// paths) bridges it with `block_on_hook_future` at the call.
+///
+/// `Err` is the rejection a hook batch that throws leaves it with (CC's
+/// `error.message`), for the caller to handle as CC's does.
 pub async fn process_session_start_hooks(
     source: &str,
     session_id: Option<&str>,
     agent_type: Option<&str>,
     model: Option<&str>,
-) -> Vec<HookResultMessage> {
+) -> Result<Vec<HookResultMessage>, String> {
     if crate::utils::env_utils::is_bare_mode() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let loaded =
         crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
@@ -108,18 +111,16 @@ pub async fn process_session_start_hooks(
     // CC's loop (`:132-156`) has no catch, so a batch that throws rejects
     // this function: of what was yielded before, only the initial user
     // message the loop itself stored stands; the watch paths and the context
-    // attachment after the loop (`:158-172`) never happen. Seam: the callers
-    // do not take the rejection yet; it is logged and no message comes back.
-    if let Some(thrown) = results.thrown.as_ref() {
+    // attachment after the loop (`:158-172`) never happen.
+    if let Some(thrown) = results.thrown.clone() {
         for result in results.iter() {
             if let Some(initial_user_message) = result.initial_user_message.clone() {
                 set_pending_initial_user_message(Some(initial_user_message));
             }
         }
-        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
-        return Vec::new();
+        return Err(thrown);
     }
-    hook_result_messages(&results)
+    Ok(hook_result_messages(&results))
 }
 
 #[cfg(test)]
@@ -179,7 +180,8 @@ mod tests {
 
         let hook_messages = crate::services::hooks::block_on_hook_future(
             process_session_start_hooks("startup", None, None, None),
-        );
+        )
+        .expect("no hook batch throws");
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
 
         // The two hooks run at once and yield as they finish (`hooks.ts:2143`),
@@ -311,7 +313,8 @@ mod tests {
             Some("plugin-resume-session"),
             None,
             None,
-        ));
+        ))
+        .expect("no hook batch throws");
         assert!(messages.iter().any(|message| matches!(
             &message.attachment,
             Attachment::HookSuccess { content, .. } if content == "plugin-session-start"

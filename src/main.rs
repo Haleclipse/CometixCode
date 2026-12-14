@@ -1212,6 +1212,10 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let run =
                 crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+                    // Seam: CC's `.then` leaves a rejection to
+                    // `awaitPendingHooks` to rethrow on every submit. Only
+                    // an SDK callback hook throws, and the REPL has none;
+                    // logged, with no message.
                     let _ = sender.send(
                         crate::utils::session_start::process_session_start_hooks(
                             "startup",
@@ -1219,7 +1223,11 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             agent_type.as_deref(),
                             model.as_deref(),
                         )
-                        .await,
+                        .await
+                        .unwrap_or_else(|thrown| {
+                            crate::utils::log::log_error(crate::utils::log::LogError::new(thrown));
+                            Vec::new()
+                        }),
                     );
                 });
             // CC's promise runs on Node's one process loop; detached work

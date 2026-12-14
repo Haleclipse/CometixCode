@@ -1260,10 +1260,20 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // (`print.ts:5193-5196`, `main.tsx:3674-3677`), here at the first
         // submit, into the array `loadInitialMessages` would have filled.
         if !resumed {
+            // CC's run (`print.ts:686`) is before `initialize` registers any
+            // SDK callback (`:4448`), so no SDK callback is called and its
+            // batch cannot throw. This one follows `initialize`, so it calls
+            // them and can throw, a reach of the port's alone. Seam: logged,
+            // with no message, and the session goes on; the settled hooks'
+            // messages, context and watch paths that CC would keep are lost.
             let hook_messages = crate::utils::session_start::process_session_start_hooks(
                 "startup", None, None, None,
             )
-            .await;
+            .await
+            .unwrap_or_else(|thrown| {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(thrown));
+                Vec::new()
+            });
             messages.extend(hook_messages.into_iter().map(Message::Attachment));
         }
     }
