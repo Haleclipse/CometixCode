@@ -222,6 +222,41 @@ pub fn process_hook_json_output_for_event(
     process_hook_json_output(json, command)
 }
 
+/// The error CC's `processHookJSONOutput` throws for a callback hook's
+/// output, `None` when it accepts it.
+///
+/// Maps to: CC `hooks.ts:580-590` as a callback reaches it through
+/// `executeHookCallback` (`:4871-4890`, `expectedHookEvent: hookEvent`; an
+/// async answer returns before it, `types/hooks.ts:192`):
+/// `hookSpecificOutput` names another event. `value` is the output as the
+/// callback answered it, read as CC reads the object and printed in the
+/// message (`jsonStringify(json, null, 2)`). The other two throws (`:539`,
+/// `:571`, unknown `decision` and `permissionDecision` values) cannot fire
+/// for a callback: its answer went through the SDK's schema first
+/// (`structuredIO.ts:661-686`).
+pub fn rejected_callback_output(
+    value: &serde_json::Value,
+    expected_hook_event: &str,
+) -> Option<String> {
+    if value.get("async") == Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    let specific = value
+        .get("hookSpecificOutput")
+        .filter(|specific| !specific.is_null())?;
+    let got = specific
+        .get("hookEventName")
+        .and_then(serde_json::Value::as_str);
+    if got == Some(expected_hook_event) {
+        return None;
+    }
+    Some(format!(
+        "Hook returned incorrect event name: expected '{expected_hook_event}' but got '{}'. Full stdout: {}",
+        got.unwrap_or("undefined"),
+        crate::utils::slow_operations::json_stringify(value, 2)
+    ))
+}
+
 /// Process validated JSON output into a HookResult.
 /// Maps to: CC `utils/hooks.ts:489-742#processHookJSONOutput`.
 /// JSON processing does not classify command completion: both command and

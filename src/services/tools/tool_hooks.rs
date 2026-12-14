@@ -45,6 +45,19 @@ pub struct ToolHookSeamResult {
     /// Maps to CC PermissionContext.ts:230-262: the first nested decision,
     /// including the deny message that is distinct from a blocking hook error.
     pub permission_request_result: Option<crate::types::hooks::PermissionRequestResult>,
+    /// The error the hook batch threw after the values above
+    /// (`HookBatch::thrown`), set only by [`run_permission_denied_hooks`]:
+    /// PermissionDenied's catch is the tool call's own
+    /// (`toolExecution.ts:469-489`), so its caller reads this. The other run
+    /// functions handle a throw as their CC counterparts' catches do
+    /// (PreToolUse logs and stops, PermissionRequest logs and leaves the
+    /// dialog to follow, PostToolUse and PostToolUseFailure log).
+    pub thrown: Option<String>,
+}
+
+/// CC `logError(error)` for the error a hook batch threw.
+fn log_thrown_hook_error(thrown: &str) {
+    crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.to_string()));
 }
 
 /// Maps to: CC `services/tools/toolHooks.ts` `runPreToolUseHooks(...)`.
@@ -175,6 +188,13 @@ pub async fn run_pre_tool_use_hooks(
                 )));
         }
     }
+    // CC `toolHooks.ts:645-649`: the batch threw out of the `for await`, past
+    // its per-result try; the outer catch logs it and yields the `stop` that
+    // ends the tool call (`toolExecution.ts:848-860`).
+    if let Some(thrown) = results.thrown.as_ref() {
+        log_thrown_hook_error(thrown);
+        output.stop_execution = true;
+    }
     output.updated_input = match output.permission_behavior {
         Some(crate::services::hooks::PermissionBehavior::Deny) => None,
         Some(crate::services::hooks::PermissionBehavior::Allow)
@@ -278,6 +298,11 @@ pub async fn run_post_tool_use_hooks(
                 )));
         }
     }
+    // CC `toolHooks.ts:188-190`: the outer catch logs it and the generator
+    // ends; what was yielded stands, and nothing reaches the tool call.
+    if let Some(thrown) = results.thrown.as_ref() {
+        log_thrown_hook_error(thrown);
+    }
     output.messages = render_tool_hook_results(
         "post-tool-use",
         "PostToolUse",
@@ -377,6 +402,11 @@ pub async fn run_post_tool_use_failure_hooks(
                 )));
         }
     }
+    // CC `toolHooks.ts:316-318`: the outer catch logs it and the generator
+    // ends; the failed call's `tool_result` goes out as before.
+    if let Some(thrown) = results.thrown.as_ref() {
+        log_thrown_hook_error(thrown);
+    }
     output.messages = render_tool_hook_results(
         "post-tool-use-failure",
         "PostToolUseFailure",
@@ -472,6 +502,9 @@ pub async fn run_permission_denied_hooks_with_config(
                 )));
         }
     }
+    // CC `toolExecution.ts:1081` has no try: the throw rejects the tool call,
+    // and `runToolUse`'s catch (`:469-489`) answers it — the caller does that.
+    output.thrown = results.thrown.clone();
     output.messages = render_tool_hook_results(
         "permission-denied",
         "PermissionDenied",
@@ -528,6 +561,16 @@ pub async fn run_permission_request_hooks_with_config(
                     }
                 }
             }
+        }
+    }
+    // CC `PermissionContext.ts:216-263` has no catch. A decision yielded
+    // before the throw returned first; otherwise the rejection reaches
+    // `interactiveHandler.ts:414`'s unawaited call (logged as unhandled) or
+    // `coordinatorHandler.ts:31-54`'s `logError`, and the dialog follows
+    // either way.
+    if output.permission_request_result.is_none() {
+        if let Some(thrown) = results.thrown.as_ref() {
+            log_thrown_hook_error(thrown);
         }
     }
     output.messages =

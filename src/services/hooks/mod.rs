@@ -463,6 +463,67 @@ impl<H> Default for HookResult<H> {
     }
 }
 
+/// What an `executeHooks` batch yielded, and the error it then threw.
+///
+/// Maps to: CC `executeHooks` as an async generator its consumer iterates
+/// (`utils/hooks.ts:2744`): a callback hook's output that
+/// `processHookJSONOutput` rejects (`:582-590`) makes `all()` reject
+/// (`utils/generators.ts:56-57`) and the generator throw, after the consumer
+/// already took the values of the hooks that settled before. A consumer reads
+/// `yielded` as its `for await` did, then handles `thrown` (CC's
+/// `error.message`) as its own `catch` does; see
+/// `docs/research/hook-batch-throw-consumers-2026-12-14.md` for each one.
+///
+/// It reads as a slice of the yielded values, so a consumer with no catch to
+/// port keeps iterating it as before.
+#[derive(Debug, Clone)]
+pub struct HookBatch<T> {
+    pub yielded: Vec<T>,
+    pub thrown: Option<String>,
+}
+
+impl<T> HookBatch<T> {
+    /// A batch that yielded `yielded` and threw nothing.
+    pub fn settled(yielded: Vec<T>) -> Self {
+        Self {
+            yielded,
+            thrown: None,
+        }
+    }
+}
+
+impl<T> Default for HookBatch<T> {
+    fn default() -> Self {
+        Self::settled(Vec::new())
+    }
+}
+
+impl<T> std::ops::Deref for HookBatch<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.yielded
+    }
+}
+
+impl<T> IntoIterator for HookBatch<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.yielded.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a HookBatch<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.yielded.iter()
+    }
+}
+
 /// One value `executeHooks` yields after a hook settles.
 ///
 /// Maps to: CC `utils/hooks.ts:359-376`, the `AggregatedHookResult` that file

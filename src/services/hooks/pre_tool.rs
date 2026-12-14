@@ -4,7 +4,7 @@
 //! Runs matched hooks before a tool executes. Hooks can approve, deny,
 //! or modify the tool input. Returns a stream of HookResults.
 
-use super::{HookContext, HookEvent, HookResult, RegisteredHooks};
+use super::{HookBatch, HookContext, HookEvent, HookResult, RegisteredHooks};
 
 /// Maps to: CC `utils/hooks.ts:3394-3436#executePreToolHooks`.
 pub async fn execute_pre_tool_hooks(
@@ -15,7 +15,7 @@ pub async fn execute_pre_tool_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     crate::utils::debug::log_for_debugging(&format!(
         "executePreToolHooks called for tool: {tool_name}"
     ));

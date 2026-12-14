@@ -9,9 +9,10 @@ use crate::services::hooks::exec::exec_command_hook;
 use crate::services::hooks::matching::get_matching_hooks;
 use crate::services::hooks::parsing::{
     ParsedHookOutput, parse_hook_output, process_hook_json_output_for_event,
+    rejected_callback_output,
 };
 use crate::services::hooks::{
-    HookBlockingError, HookContext, HookEvent, HookOutcome, HookResult, RegisteredHooks,
+    HookBatch, HookBlockingError, HookContext, HookEvent, HookOutcome, HookResult, RegisteredHooks,
 };
 use futures::StreamExt;
 use std::time::{Duration, Instant};
@@ -49,7 +50,7 @@ pub async fn execute_post_tool_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUse")
         .set("tool_name", tool_name)
@@ -93,7 +94,7 @@ pub async fn execute_post_tool_use_failure_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUseFailure")
         .set("tool_name", tool_name)
@@ -125,7 +126,7 @@ pub async fn execute_permission_denied_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PermissionDenied")
         .set("tool_name", tool_name)
@@ -159,7 +160,7 @@ pub(super) async fn execute_hooks(
     input_json: &serde_json::Value,
     base_env: &[(String, String)],
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     // Maps to: CC `utils/hooks.ts:1978-1999` — the gate block `executeHooks`
     // opens with, BEFORE it resolves the session id, assembles `getHooksConfig`,
     // or matches anything. Placing it here rather than in each event wrapper is
@@ -169,17 +170,17 @@ pub(super) async fn execute_hooks(
     // callers merge in — has to be stopped by the same gate. `match_query` is
     // CC's, i.e. the tool name (`:3437`, `:3455`, `:3522`, `:3555`, `:4183`).
     if crate::services::hooks::should_skip_hook_execution(event, tool_name) {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     let matched = get_matching_hooks(config, event, tool_name, Some(tool_input));
     if matched.is_empty() {
-        return Vec::new();
+        return HookBatch::default();
     }
     // CC `hooks.ts:2015-2017`: a signal that has already aborted runs nothing,
     // checked after matching — PostToolUseFailure after an interrupt, say.
     if abort_controller.is_some_and(crate::tool::AbortController::is_aborted) {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     let input_str = input_json.to_string();
@@ -207,7 +208,7 @@ pub(super) async fn execute_hooks(
                     let start = Instant::now();
                     // `hooks.ts:2147-2161`: under the run's signal combined
                     // with its own timeout, or the executor's.
-                    let json = super::exec::exec_callback_hook(
+                    let (json, value) = super::exec::exec_callback_hook(
                         callback,
                         input_str,
                         Some(tool_use_id.to_string()),
@@ -215,6 +216,11 @@ pub(super) async fn execute_hooks(
                         super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
                     )
                     .await;
+                    // `processHookJSONOutput` rejecting the answer throws out
+                    // of the whole batch (`:582-590`, no try around `:2153`).
+                    if let Some(thrown) = rejected_callback_output(&value, event.as_str()) {
+                        return Err(thrown);
+                    }
                     // Callbacks don't have stdout/stderr/exitCode
                     // (hooks.ts:4879-4888), so command completion semantics below
                     // never apply to them.
@@ -306,13 +312,26 @@ pub(super) async fn execute_hooks(
             };
 
             result.hook_source = hook.hook_source.clone();
-            result
+            Ok(result)
         });
     }
 
     let mut results = Vec::new();
     let mut permission_behavior = None;
-    while let Some(mut result) = pending.next().await {
+    while let Some(settled) = pending.next().await {
+        // `all()` rejects as the throwing hook settles (`utils/generators.ts:
+        // 56-57`): what was yielded so far stands, nothing after it is read.
+        // The hooks still running are dropped with `pending`, which kills a
+        // command hook's child; CC leaves them to finish unobserved.
+        let mut result = match settled {
+            Ok(result) => result,
+            Err(thrown) => {
+                return HookBatch {
+                    yielded: results,
+                    thrown: Some(thrown),
+                };
+            }
+        };
         // Maps to CC hooks.ts:2820-2867. This is executeHooks' aggregation,
         // before toolHooks receives a yield. Ranking the raw results later at
         // the caller loses the separate updatedInput-only yield (:2872-2880).
@@ -354,7 +373,7 @@ pub(super) async fn execute_hooks(
         }
     }
 
-    results
+    HookBatch::settled(results)
 }
 
 #[cfg(test)]

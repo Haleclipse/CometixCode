@@ -5,7 +5,7 @@
 //! otherwise be shown. They can approve/deny the request programmatically and
 //! can update the tool input for allow decisions.
 
-use super::{HookContext, HookEvent, HookResult, RegisteredHooks};
+use super::{HookBatch, HookContext, HookEvent, HookResult, RegisteredHooks};
 use crate::types::permissions::PermissionRequest;
 
 /// Entry point for the two rails that hold no whole `ToolUseContext` here: the
@@ -26,7 +26,7 @@ pub async fn execute_permission_request_hooks(
     agent_type: Option<&str>,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let hook_context = HookContext {
         permission_mode: Some(
             crate::utils::permissions::permission_mode::to_external_permission_mode(request.mode)
@@ -86,7 +86,7 @@ pub async fn execute_permission_request_hooks_with_context(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     crate::utils::debug::log_for_debugging(&format!(
         "executePermissionRequestHooks called for tool: {}",
         request.tool_name

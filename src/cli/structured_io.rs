@@ -1033,8 +1033,8 @@ async fn sdk_tool_permission_response(
             hook = async { hook_task.as_mut().expect("guarded by if").await }, if hook_task.is_some() => {
                 // A JoinError (panicked hook task) maps to CC's always-resolves
                 // contract: no decision, keep awaiting the SDK prompt.
-                match hook.ok().flatten() {
-                    Some(decision) => {
+                match hook.unwrap_or(SdkPermissionHooks::PassedThrough) {
+                    SdkPermissionHooks::Decided(decision) => {
                         // CC `:613-619` — hook decided: suppress and abort the
                         // pending SDK request, return the hook decision.
                         cancel_on_drop.armed = false;
@@ -1042,10 +1042,30 @@ async fn sdk_tool_permission_response(
                         *still_pending = counted.take();
                         return decision;
                     }
-                    None => {
+                    SdkPermissionHooks::PassedThrough => {
                         // CC `:620-628` — hook passed through: wait for the
                         // SDK prompt response.
                         hook_task = None;
+                    }
+                    SdkPermissionHooks::Rejected(deny) => {
+                        // CC `:638-648` — the catch answers; nothing aborts
+                        // the SDK request. It stays open on the host and in
+                        // `pendingRequests` until the host's answer or the
+                        // stream's close settles it (`sendRequest`'s
+                        // `finally`, `:524-530`), so the `finally` at
+                        // `:650-656` still counts it.
+                        cancel_on_drop.armed = false;
+                        let counted = counted.take();
+                        let receiver = receiver.clone();
+                        let settled = async move {
+                            let _ = receiver.recv().await;
+                            drop(counted);
+                        };
+                        match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                            Some(handle) => drop(handle.spawn(settled)),
+                            None => drop(tokio::spawn(settled)),
+                        }
+                        return deny;
                     }
                 }
             }
@@ -1077,7 +1097,8 @@ async fn sdk_tool_permission_response(
 
 /// Maps to: CC `cli/structuredIO.ts:783-859#executePermissionRequestHooksForSDK`
 /// — execute PermissionRequest hooks and return a decision if one is made;
-/// `None` when no hook decided (or no hooks are registered).
+/// [`SdkPermissionHooks::PassedThrough`] when no hook decided (or no hooks are
+/// registered), [`SdkPermissionHooks::Rejected`] where CC's promise rejects.
 ///
 /// The first allow/deny `permissionRequestResult` wins (`:808-813` — the
 /// decision object, NOT the flattened permissionBehavior). An allow applies
@@ -1119,10 +1140,11 @@ async fn execute_permission_request_hooks_for_sdk(
     abort: &crate::tool::AbortController,
     agent_id: Option<&str>,
     app_store: &crate::tool::AppStoreRef,
-) -> Option<crate::types::permissions::PermissionPromptResponse> {
+) -> SdkPermissionHooks {
     use crate::types::permissions::{
         PermissionDecisionReason, PermissionPromptChoice, PermissionPromptResponse,
     };
+    use SdkPermissionHooks::{Decided, PassedThrough, Rejected};
 
     let loaded = crate::services::hooks::load_hooks_config();
     let mut config = loaded.config;
@@ -1142,7 +1164,7 @@ async fn execute_permission_request_hooks_for_sdk(
         .get("PermissionRequest")
         .is_some_and(|entries| !entries.is_empty());
     if !has_hooks {
-        return None;
+        return PassedThrough;
     }
     // The QueryEngine hands the resolver its own context's `agent_id` and no
     // `agent_type` (`query_engine.rs`), so the base carries the main
@@ -1188,7 +1210,7 @@ async fn execute_permission_request_hooks_for_sdk(
                             // the hook promise, and `createCanUseTool`'s catch
                             // (`:639-649`) feeds the synthetic deny through
                             // the canonical normalizer.
-                            return Some(normalized_sdk_permission_response(
+                            return Rejected(normalized_sdk_permission_response(
                                 sdk_permission_request_failed(
                                     request,
                                     &format!("Error: {error}"),
@@ -1200,7 +1222,7 @@ async fn execute_permission_request_hooks_for_sdk(
                         }
                     }
                 }
-                return Some(
+                return Decided(
                     PermissionPromptResponse::allow_once_with_input(final_input)
                         // CC's decision has no updatedPermissions field
                         // (`:834-842`). The response carries them as a record
@@ -1215,7 +1237,7 @@ async fn execute_permission_request_hooks_for_sdk(
                 );
             }
             crate::types::hooks::PermissionRequestResult::Deny { message, .. } => {
-                return Some(
+                return Decided(
                     PermissionPromptResponse::new(PermissionPromptChoice::Deny)
                         .with_decision_message(
                             message
@@ -1234,7 +1256,32 @@ async fn execute_permission_request_hooks_for_sdk(
             }
         }
     }
-    None
+    // CC `:798-806` has no catch: a batch that throws before any decision
+    // rejects the hook promise, which `createCanUseTool`'s catch (`:638-648`)
+    // turns into the synthetic deny, logging nothing. (When the host answers
+    // first, `Promise.race` absorbs the rejection; here the race has already
+    // taken the answer.)
+    if let Some(thrown) = results.thrown.as_ref() {
+        return Rejected(normalized_sdk_permission_response(
+            sdk_permission_request_failed(request, &format!("Error: {thrown}")),
+            request,
+            abort,
+            app_store,
+        ));
+    }
+    PassedThrough
+}
+
+/// How CC's `hookPromise` (`structuredIO.ts:576-583`) settles.
+enum SdkPermissionHooks {
+    /// Resolved with a decision: the race aborts the SDK request (`:613-619`).
+    Decided(crate::types::permissions::PermissionPromptResponse),
+    /// Resolved with `undefined`: the race waits for the host (`:620-628`).
+    PassedThrough,
+    /// Rejected: the race rejects with it, and `createCanUseTool`'s catch
+    /// (`:638-648`) answers with the synthetic deny carried here. Nothing
+    /// aborts the SDK request.
+    Rejected(crate::types::permissions::PermissionPromptResponse),
 }
 
 /// Maps to: CC `cli/structuredIO.ts:611-649` — every control_response outcome

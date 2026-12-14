@@ -75,18 +75,26 @@ pub fn get_session_end_hook_timeout_ms() -> u64 {
 /// because every callback this port registers is the SDK one
 /// (`structured_io.rs` `create_hook_callback`); a ported internal callback
 /// that ignores the signal must not be raced.
+///
+/// Returns the projection the executors read, and the answer as given, which
+/// CC checks for the event it names and prints when it rejects it
+/// (`parsing::rejected_callback_output`).
 pub async fn exec_callback_hook(
     callback: &crate::schemas::hooks::HookCallback,
     json_input: &str,
     tool_use_id: Option<String>,
     signal: Option<&crate::tool::AbortController>,
     timeout_ms: u64,
-) -> crate::services::hooks::parsing::HookJsonOutput {
+) -> (
+    crate::services::hooks::parsing::HookJsonOutput,
+    serde_json::Value,
+) {
+    let empty = || (Default::default(), serde_json::json!({}));
     // CC `sendRequest` throws `Request aborted` before it writes anything
     // (`structuredIO.ts:483-485`), and the callback answers `{}`: a signal
     // that already aborted sends the host nothing.
     if signal.is_some_and(crate::tool::AbortController::is_aborted) {
-        return Default::default();
+        return empty();
     }
     let input: serde_json::Value =
         serde_json::from_str(json_input).unwrap_or(serde_json::Value::Null);
@@ -101,10 +109,11 @@ pub async fn exec_callback_hook(
     let stopped = combined_signal_fires(signal, Duration::from_millis(timeout));
     let run = (callback.callback)(input, tool_use_id);
     match futures::future::select(run, std::pin::pin!(stopped)).await {
-        futures::future::Either::Left((value, _)) => {
-            serde_json::from_value(value).unwrap_or_default()
-        }
-        futures::future::Either::Right(_) => Default::default(),
+        futures::future::Either::Left((value, _)) => (
+            serde_json::from_value(value.clone()).unwrap_or_default(),
+            value,
+        ),
+        futures::future::Either::Right(_) => empty(),
     }
 }
 

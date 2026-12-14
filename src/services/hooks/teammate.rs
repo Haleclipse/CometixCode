@@ -79,7 +79,7 @@ pub async fn execute_teammate_idle_hooks(
                 // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
                 // executor's timeout when the hook has none. No signal: this
                 // builder is not given one yet.
-                let json = super::exec::exec_callback_hook(
+                let (json, _) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(tool_use_id.clone()),
@@ -171,7 +171,7 @@ pub async fn execute_subagent_start_hooks(
                 // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
                 // executor's timeout when the hook has none. No signal: this
                 // builder is not given one yet.
-                let json = super::exec::exec_callback_hook(
+                let (json, _) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(tool_use_id.clone()),

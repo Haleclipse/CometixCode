@@ -1790,6 +1790,16 @@ async fn resolve_headless_ask_owned(
                 }
             }
         }
+        // CC `permissions.ts:462-468`: a batch that throws before any
+        // decision is logged as a failed headless hook, and the ask falls
+        // through to the auto-deny. The thrown error is only the logged
+        // error's `cause`, which neither its message nor its stack — what
+        // `logError` records — carries.
+        if results.thrown.is_some() {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(
+                "PermissionRequest hook failed for headless agent",
+            ));
+        }
     }
     // CC `:944-951` — no hook decision: auto-deny.
     request.message = crate::utils::messages::auto_reject_message(&request.tool_name);

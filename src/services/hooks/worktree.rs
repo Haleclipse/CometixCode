@@ -84,7 +84,7 @@ pub async fn execute_worktree_create_hook(
                 // CC `hooks.ts:3087-3100`: a fresh `randomUUID()` per
                 // callback, under its own timeout or `timeoutMs`; no signal
                 // (`:4937-4940` passes none).
-                let json = super::exec::exec_callback_hook(
+                let (json, _) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(uuid::Uuid::new_v4().to_string()),

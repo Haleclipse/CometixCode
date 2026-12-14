@@ -1166,6 +1166,26 @@ pub(crate) fn permission_check_error_result(
     assistant_message: Option<&AssistantMessage>,
     error: &crate::utils::errors::AbortError,
 ) -> ToolExecutionUpdate {
+    let (message, tool_result) =
+        run_tool_use_error_result(tool_use_id, tool_name, assistant_message, error);
+    ToolExecutionUpdate {
+        blocked_on_permission: false,
+        request: None,
+        message: Some(message),
+        tool_result,
+        forced_choice: None,
+    }
+}
+
+/// Maps to CC `toolExecution.ts:469-489`: the `tool_use_error` `runToolUse`'s
+/// catch answers the tool use with, as the row and its model copy. The
+/// catch's `logError` is the caller's.
+fn run_tool_use_error_result(
+    tool_use_id: &str,
+    tool_name: &str,
+    assistant_message: Option<&AssistantMessage>,
+    error: impl std::fmt::Display,
+) -> (RenderableMessage, Option<UserMessage>) {
     let detailed_error = format!("Error calling tool ({tool_name}): {error}");
     let message = RenderableMessage::user_tool_result(
         uuid::Uuid::new_v4().to_string(),
@@ -1176,13 +1196,7 @@ pub(crate) fn permission_check_error_result(
     .with_tool_use_result(Some(serde_json::Value::String(detailed_error)));
     let mut tool_result = transcript_tool_result_to_model_message(&message, tool_name);
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    ToolExecutionUpdate {
-        blocked_on_permission: false,
-        request: None,
-        message: Some(message),
-        tool_result,
-        forced_choice: None,
-    }
+    (message, tool_result)
 }
 
 /// Maps to CC `toolExecution.ts:668-676`: `toolUseResult` is the unformatted
@@ -3423,6 +3437,43 @@ async fn check_permissions_and_call_tool_with_config_inner(
     } else {
         ToolHookSeamResult::default()
     };
+    // CC `toolExecution.ts:1081` loops PermissionDenied with no try, so a
+    // batch that throws rejects `checkPermissionsAndCallTool`: none of its
+    // messages reach the stream, the denial included
+    // (`streamedCheckPermissionsAndCallTool`'s `.catch(error =>
+    // stream.error(error))`, `:563`), and `runToolUse`'s catch (`:469-489`)
+    // logs it and answers the tool use with a `tool_use_error`. Only the
+    // PermissionDenied branch above leaves `thrown` set.
+    //
+    // The attachment rows are `resultingMessages` entries in CC (the pre-tool
+    // attachments, the `hook_permission_decision` one) and go with it. The
+    // hook summary rows are this port's display adapter
+    // (`tool_hooks.rs#render_tool_hook_results`) and stay, as on every path.
+    if let Some(thrown) = post_hook_result.thrown.as_ref() {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
+        let (message, tool_result) = run_tool_use_error_result(
+            &effective_request.tool_use_id,
+            &effective_request.tool_name,
+            assistant_message,
+            thrown,
+        );
+        pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
+        hook_messages.extend(post_hook_result.messages.clone());
+        return ToolExecutionResult {
+            message: Some(message),
+            hook_messages,
+            pre_tool_messages,
+            pre_tool_model_messages: Vec::new(),
+            post_tool_messages: post_hook_result.messages,
+            post_tool_model_messages: Vec::new(),
+            new_messages: Vec::new(),
+            continuation_messages: Vec::new(),
+            new_context,
+            permission_decision,
+            tool_result,
+            context_modifier: None,
+        };
+    }
     let post_tool_model_messages = post_hook_result.model_messages.clone();
     let post_tool_messages = post_hook_result.messages;
     hook_messages.extend(post_tool_messages.clone());

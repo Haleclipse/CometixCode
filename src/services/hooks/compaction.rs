@@ -41,7 +41,7 @@ async fn execute_compact_hooks_in_parallel(
                     // CC `hooks.ts:3087-3100`: a fresh `randomUUID()` per
                     // callback, under the run's signal combined with its own
                     // timeout or `timeoutMs`.
-                    let json = super::exec::exec_callback_hook(
+                    let (json, _) = super::exec::exec_callback_hook(
                         callback,
                         input,
                         Some(uuid::Uuid::new_v4().to_string()),

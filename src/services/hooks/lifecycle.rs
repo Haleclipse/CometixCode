@@ -469,7 +469,7 @@ pub async fn execute_session_end_hooks(
                 // `execute_event` used to hand every other lifecycle event.
                 // `:3087-3100`: under the run's signal combined with its own
                 // timeout, or the budget.
-                let json = super::exec::exec_callback_hook(
+                let (json, _) = super::exec::exec_callback_hook(
                     callback,
                     input_str,
                     Some(uuid::Uuid::new_v4().to_string()),
@@ -678,7 +678,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                         Executor::InRepl { tool_use_id, .. } => tool_use_id.to_string(),
                         Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
                     };
-                    let json = super::exec::exec_callback_hook(
+                    let (json, _) = super::exec::exec_callback_hook(
                         callback,
                         input_str,
                         Some(tool_use_id),
@@ -1115,8 +1115,10 @@ fn in_repl_command_hook_result(
                 let got = specific.hook_event_name.as_deref().unwrap_or("undefined");
                 (got != hook_event).then(|| got.to_string())
             }) {
+                // The `json` `parseHookOutput` produced: `jsonParse`, which
+                // takes what a strict parser refuses (`1e400`), then the schema.
                 let full_stdout =
-                    serde_json::from_str::<serde_json::Value>(exec_result.stdout.js_trim())
+                    crate::utils::json::parse_json_value(exec_result.stdout.js_trim())
                         .ok()
                         .and_then(|value| {
                             crate::utils::zod::safe_parse(
