@@ -143,11 +143,12 @@ pub struct FsWatcher {
 
 impl FsWatcher {
     /// Maps to: `close()` (`index.js:389-418`), which removes every listener
-    /// at once: no handler call starts after it returns. It does not wait
-    /// for one already under way on the worker thread, which a closer
-    /// holding a lock the handler wants would deadlock on; a caller that
-    /// must not act after closing keeps its own flag, as CC's cron watcher
-    /// does with `stopped`.
+    /// at once. Here the worker starts no handler call once it sees the
+    /// flag, but one it had already decided on may still start after this
+    /// returns, and one under way is not waited for, which a closer holding
+    /// a lock the handler wants would deadlock on. A caller that must not
+    /// act after closing keeps its own flag, as CC's cron watcher does with
+    /// `stopped`.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.sender.send(Message::Close);

@@ -22,7 +22,8 @@ pub struct FsWatch {
 }
 
 impl Drop for FsWatch {
-    /// Maps to: `close()`: no listener call starts after it. One already
+    /// Maps to: `close()`. The listener thread starts no call once it sees
+    /// the flag, but one it had already decided on may still start, and one
     /// under way is not waited for, which a dropper holding a lock the
     /// listener wants would deadlock on.
     fn drop(&mut self) {
