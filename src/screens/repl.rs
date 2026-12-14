@@ -15351,6 +15351,7 @@ mod tests {
     /// query it started.
     struct InitialMessageRun {
         queries: usize,
+        state: Arc<crate::state::app_state_store::AppState>,
         title_requests: Vec<String>,
     }
 
@@ -15414,6 +15415,7 @@ mod tests {
         let started = probe.started_queries.lock().unwrap();
         let run = InitialMessageRun {
             queries: started.len(),
+            state: store.get(),
             title_requests: SESSION_TITLE_REQUESTS.lock().unwrap().clone(),
         };
         crate::utils::session_storage::clear_session_metadata();
@@ -15437,6 +15439,54 @@ mod tests {
 
         assert_eq!(run.queries, 1);
         assert_eq!(run.title_requests, Vec::<String>::new());
+    }
+
+    /// CC `REPL.tsx:4146-4153`: for auto the mode is set to auto with the
+    /// dangerous allow rules stripped, so the classifier is not bypassed by
+    /// them.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_auto_initial_message_sets_auto_mode_and_strips_dangerous_rules() {
+        let python = crate::types::permissions::PermissionRuleValue::new(
+            "Bash",
+            Some("python:*".to_string()),
+        );
+        let mut state = crate::state::app_state_store::AppState::default();
+        {
+            let context = Arc::make_mut(&mut state.tool_permission_context);
+            context.pre_plan_mode = Some(crate::types::permissions::PermissionMode::Default);
+            context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![python.clone()],
+            );
+        }
+        state.initial_message = Some(plan_initial_message(
+            crate::types::permissions::PermissionMode::Auto,
+        ));
+        let run = run_initial_message(state, None);
+
+        let context = &run.state.tool_permission_context;
+        assert_eq!(
+            context.mode,
+            crate::types::permissions::PermissionMode::Auto
+        );
+        assert!(
+            context
+                .always_allow_rules
+                .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                .is_none_or(|rules| !rules.contains(&python)),
+            "{context:?}"
+        );
+        assert!(
+            context
+                .stripped_dangerous_rules
+                .as_ref()
+                .and_then(|stripped| {
+                    stripped.get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                })
+                .is_some_and(|rules| rules.contains(&python)),
+            "{context:?}"
+        );
     }
 
     /// CC `REPL.tsx:4089-4091`: the effect waits for the turn to end — the

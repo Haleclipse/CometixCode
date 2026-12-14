@@ -2445,20 +2445,20 @@ mod tests {
         );
     }
 
-    /// CC `AgentTool/UI.tsx:1013-1024#userFacingNameBackgroundColor` runs on
-    /// the RAW `subagent_type`, while `userFacingName` (`:1004-1007`) rewrites
-    /// `worker` to "Agent" — so a `worker` row shows the bare name ON its
-    /// assigned background. The name is not, and cannot be, the colour key.
+    /// CC `AgentTool/UI.tsx:1013-1024#userFacingNameBackgroundColor` reads the
+    /// raw `subagent_type` behind `if (!input?.subagent_type) return
+    /// undefined`, which is JS-truthy: the empty string gets no colour.
     #[test]
     fn assistant_agent_tool_use_colors_worker_rows_despite_the_agent_facing_name() {
+        use crate::tools::agent_tool::agent_color_manager::{AgentColorName, set_agent_color};
         use crate::tools::agent_tool::ui::user_facing_name_background_color;
 
-        // `if (!input?.subagent_type) return undefined` is JS-truthy: the
-        // empty string gets no colour.
-        assert_eq!(
-            user_facing_name_background_color(Some(&agent_tool_use_input("", "Run tests"))),
-            None
-        );
+        // A colour assigned to "" leaves the truthiness guard as the only
+        // thing that can answer None.
+        set_agent_color("", Some(AgentColorName::Cyan));
+        let color = user_facing_name_background_color(Some(&agent_tool_use_input("", "Run tests")));
+        set_agent_color("", None);
+        assert_eq!(color, None);
     }
 
     #[test]

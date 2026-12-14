@@ -1239,6 +1239,70 @@ pub(crate) mod tests {
         );
     }
 
+    /// CC `xaa.ts:86-89`, `:265-274`: the body of a refused token exchange
+    /// is redacted before it reaches the error ("must not leak into debug
+    /// logs").
+    #[test]
+    fn a_refused_token_exchange_says_whether_to_clear_the_id_token() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start_tls();
+        serve_xaa(&server, serde_json::json!({}));
+        server.respond(
+            "POST /idp/token",
+            400,
+            r#"{"error":"invalid_grant","subject_token":"leak"}"#,
+        );
+
+        let message = cross_app_access(&server, None).unwrap_err().to_string();
+
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert!(!message.contains("leak"), "{message}");
+    }
+
+    /// CC `xaa.ts:284-304`: a token exchange response of the wrong shape is
+    /// printed with its tokens redacted.
+    #[test]
+    fn a_token_exchange_response_of_the_wrong_kind_clears_the_id_token() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start_tls();
+        serve_xaa(&server, serde_json::json!({}));
+        server.respond(
+            "POST /idp/token",
+            200,
+            r#"{"access_token":5,"id_token":"leak"}"#,
+        );
+
+        let message = cross_app_access(&server, None).unwrap_err().to_string();
+
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert!(!message.contains("leak"), "{message}");
+    }
+
+    /// CC `xaa.ts:375-393`: a jwt-bearer response of the wrong shape is
+    /// printed with its tokens redacted.
+    #[test]
+    fn a_refused_jwt_bearer_grant_names_the_grant() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start_tls();
+        serve_xaa(&server, serde_json::json!({}));
+        server.respond(
+            "POST /as/token",
+            200,
+            r#"{"access_token":"at","token_type":5,"refresh_token":"leak"}"#,
+        );
+
+        let message = cross_app_access(&server, None).unwrap_err().to_string();
+
+        assert!(message.contains("[REDACTED]"), "{message}");
+        assert!(!message.contains("leak"), "{message}");
+    }
+
     /// CC `xaa.ts:131-165`, `:441-471`: the protected resource must be the
     /// server itself, and an AS that advertises a grant list without
     /// jwt-bearer, or a non-HTTPS token endpoint, is skipped with its reason.

@@ -1508,6 +1508,22 @@ mod tests {
         );
     }
 
+    /// CC `pathValidation.ts:791-817`: the shell-quote entries keep a glob
+    /// (`*.rs`) and an empty string as arguments, so a wildcard reaches the
+    /// write, working-directory and dangerous-removal checks.
+    #[test]
+    fn command_argument_parser_delegates_to_shell_quote_owner() {
+        assert_eq!(
+            parse_command_arguments("grep '' *.rs /tmp/file"),
+            ["grep", "", "*.rs", "/tmp/file"]
+        );
+        assert_eq!(
+            parse_command_arguments("echo x > out"),
+            ["echo", "x", "out"]
+        );
+        assert!(parse_command_arguments("echo ${}").is_empty());
+    }
+
     #[test]
     fn dangerous_removal_paths_override_allowlike_results() {
         let result = check_dangerous_removal_paths(PathCommand::Rm, &["/".to_string()], "/tmp");

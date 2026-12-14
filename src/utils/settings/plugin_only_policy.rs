@@ -38,3 +38,27 @@ pub fn is_source_admin_trusted(source: &str) -> bool {
         "plugin" | "policySettings" | "built-in" | "builtin" | "bundled"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `strictPluginOnlyCustomization: true` locks every surface; an array
+    /// locks the surfaces it names.
+    #[test]
+    fn strict_plugin_only_policy_matches_official_bool_and_array_forms() {
+        assert!(!is_restricted_to_plugin_only_with_policy("mcp", None));
+        assert!(is_restricted_to_plugin_only_with_policy(
+            "mcp",
+            Some(&serde_json::json!(true))
+        ));
+        assert!(is_restricted_to_plugin_only_with_policy(
+            "mcp",
+            Some(&serde_json::json!(["hooks", "mcp"]))
+        ));
+        assert!(!is_restricted_to_plugin_only_with_policy(
+            "agents",
+            Some(&serde_json::json!(["hooks", "mcp"]))
+        ));
+    }
+}

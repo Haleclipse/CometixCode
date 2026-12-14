@@ -333,6 +333,22 @@ impl SdkControlBridge {
         }
     }
 
+    /// A `can_use_tool` request for `tool_use_id` waiting on `sender`, as
+    /// [`request_sdk_tool_permission`] registers one.
+    #[cfg(test)]
+    pub(super) fn register_permission_request_for_test(
+        &self,
+        request_id: &str,
+        tool_use_id: &str,
+        sender: async_channel::Sender<ControlResponseInput>,
+    ) {
+        assert!(self.register_pending(request_id, sender));
+        self.permission_tool_use_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(request_id.to_string(), tool_use_id.to_string());
+    }
+
     /// Whether the tool use's permission request was answered or aborted
     /// (CC `resolvedToolUseIds.has`, `:388`).
     pub(super) fn is_resolved_tool_use_id(&self, tool_use_id: &str) -> bool {
@@ -1746,6 +1762,35 @@ mod tests {
             Some("blocked by host policy")
         );
         assert_eq!(response.feedback, None);
+    }
+
+    /// CC `PermissionPromptToolResultSchema.ts:117-122` — deny + interrupt
+    /// aborts the tool-use controller. CC aborts inside the normalizer; this
+    /// port returns `abort_requested` and aborts at the caller, so the two
+    /// halves only meet here.
+    #[test]
+    fn sdk_permission_deny_interrupt_aborts_the_controller() {
+        let abort = crate::tool::AbortController::default();
+        let response = permission_prompt_response_from_control(
+            ControlResponseInput {
+                request_id: "permission-1".to_string(),
+                subtype: "success".to_string(),
+                response: Some(serde_json::json!({
+                    "behavior":"deny",
+                    "message":"stop",
+                    "interrupt":true,
+                })),
+                error: None,
+            },
+            &sdk_test_request(),
+            &abort,
+            &crate::tool::AppStoreRef::default(),
+        );
+        assert!(abort.is_aborted());
+        assert_eq!(
+            response.choice,
+            crate::types::permissions::PermissionPromptChoice::Deny
+        );
     }
 
     /// CC's `updatedInput` is REQUIRED on an allow (`z.record`, no

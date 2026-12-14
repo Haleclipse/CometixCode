@@ -5376,6 +5376,41 @@ mod tests {
         assert_eq!(flow_error_reason(&mcp_flow_events()), "state_mismatch");
     }
 
+    /// CC `:1119-1140`: an `error` redirect gets the error page with the
+    /// provider's values escaped — this port's own escaping stands in for
+    /// js-xss.
+    #[test]
+    fn an_error_redirect_fails_the_flow_with_the_providers_error() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |_| {
+                Some(format!(
+                    "error=access_denied&error_description={}&error_uri={}",
+                    form_encode("<b>no</b>"),
+                    form_encode("https://docs.example/err")
+                ))
+            },
+        );
+
+        assert!(run.result.is_err());
+        let page = run.page.unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(
+            page.ends_with(
+                "<h1>Authentication Error</h1><p>access_denied: &lt;b&gt;no&lt;/b&gt;</p><p>You can close this window.</p>"
+            ),
+            "{page}"
+        );
+    }
+
     /// DEVIATION(SECURITY) (PORTING Honest seams): a redirect whose `iss` is
     /// not the issuer of the metadata the flow fetched is refused before the
     /// code is exchanged; the code was obtained, so `token_exchange_failed`.

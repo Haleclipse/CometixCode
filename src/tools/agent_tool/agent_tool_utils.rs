@@ -553,6 +553,44 @@ mod tests {
         }
     }
 
+    /// CC `agentToolUtils.ts:122-160`: a subagent's tools leave out its
+    /// frontmatter `disallowedTools` (Edit) and the tools no agent gets
+    /// (TaskOutput), whatever its `tools` list names.
+    #[test]
+    fn resolve_agent_tools_filters_disallowed_and_honors_frontmatter() {
+        let mut agent = AgentDefinition::new(
+            "custom",
+            "Use custom",
+            AgentDefinitionSource::ProjectSettings,
+        );
+        agent.tools = Some(vec![
+            "Read".to_string(),
+            "Agent(general-purpose)".to_string(),
+            "TaskOutput".to_string(),
+            "Bash".to_string(),
+            "Edit".to_string(),
+        ]);
+        agent.disallowed_tools = Some(vec!["Edit".to_string()]);
+        let resolved = resolve_agent_tools(
+            &agent,
+            &[
+                tool("Read"),
+                tool("Agent"),
+                tool("TaskOutput"),
+                tool("Bash"),
+                tool("Edit"),
+            ],
+            false,
+            false,
+        );
+        let names = resolved
+            .resolved_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["Read", "Bash"]);
+    }
+
     /// An assistant turn whose Bash tool_use projects to a non-empty
     /// classifier line (`BashTool.toAutoClassifierInput` returns
     /// `input.command`), so `buildTranscriptForClassifier` is non-empty and

@@ -1417,6 +1417,89 @@ mod tests {
         }
     }
 
+    /// CC `loadSkillsDir.ts:650`, `:926`: with the skills surface locked by
+    /// `strictPluginOnlyCustomization`, the user and project skills and
+    /// commands are not loaded; only the managed source's skills are.
+    #[test]
+    fn initial_skill_dirs_apply_source_plugin_only_and_bare_mode_gates() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _state = SkillDiscoveryStateGuard::capture();
+        let _dynamic = DynamicSkillsTestSnapshot::capture();
+        clear_dynamic_skills();
+        let root = temp_dir("initial-gates");
+        let managed = root.join("managed");
+        let config = root.join("config");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        for (path, description) in [
+            (
+                managed.join(".claude/skills/managed-skill/SKILL.md"),
+                "Managed skill",
+            ),
+            (config.join("skills/user-skill/SKILL.md"), "User skill"),
+            (
+                project.join(".claude/skills/project-skill/SKILL.md"),
+                "Project skill",
+            ),
+        ] {
+            write_file(
+                &path,
+                &format!("---\ndescription: {description}\n---\nBody"),
+            );
+        }
+        for (path, body) in [
+            (
+                managed.join(".claude/commands/managed-command.md"),
+                "Managed command",
+            ),
+            (config.join("commands/user-command.md"), "User command"),
+            (
+                project.join(".claude/commands/project-command.md"),
+                "Project command",
+            ),
+        ] {
+            write_file(&path, body);
+        }
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "0");
+        let _policy_disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "0");
+        crate::bootstrap::state::set_allowed_setting_sources(vec!["projectSettings".to_string()]);
+
+        // `get_skill_dir_commands` is memoized by cwd (CC `:638`), and this
+        // test re-reads the same cwd under another policy, so each round
+        // clears the skill caches the way CC's `clearSkillCaches()` does.
+        clear_skill_caches();
+        let names = get_skill_dir_commands(&project)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"project-skill".to_string()), "{names:?}");
+
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"strictPluginOnlyCustomization":["skills"]}"#,
+        )
+        .unwrap();
+        // Writing the file directly bypasses `update_settings_for_source`, the
+        // only writer that invalidates the merged-settings cache
+        // (settings.ts:505-506). The read above already populated it.
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        clear_skill_caches();
+        let names = get_skill_dir_commands(&project)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["managed-skill"]);
+
+        std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        clear_skill_caches();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn loads_skills_directory_format_only_like_official() {
         let root = temp_dir("skills-dir");

@@ -127,7 +127,9 @@ mod tests {
             }
         }
         .render(Some(40));
+        let text = canvas_lines(&canvas).join("\n");
+        assert!(text.contains("❯ Run"), "canvas=\n{text}");
         // This build declares no cursor by default; CC's ListItem does.
-        assert_eq!(canvas.cursor_declaration(), None);
+        assert_eq!(canvas.cursor_declaration(), None, "canvas=\n{text}");
     }
 }

@@ -1847,4 +1847,20 @@ mod tests {
             uuid::Uuid::new_v4()
         ))
     }
+
+    /// CC `NotebookEditTool.ts` `toAutoClassifierInput`: an empty projection
+    /// is allowed outright as "no classifier-relevant input"
+    /// (`yoloClassifier.ts:1023-1029`), so the edit must project its path,
+    /// mode and source.
+    #[test]
+    fn notebook_edit_tool_schema_matches_official_input_shape() {
+        assert_eq!(
+            NotebookEditTool.to_auto_classifier_input(&serde_json::json!({
+                "notebook_path": "/repo/demo.ipynb",
+                "new_source": "new",
+                "edit_mode": "delete"
+            })),
+            "/repo/demo.ipynb delete: new"
+        );
+    }
 }

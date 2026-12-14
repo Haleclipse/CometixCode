@@ -2613,6 +2613,40 @@ mod tests {
         .expect("bash command runs")
     }
 
+    /// CC `BashTool/utils.ts:167-191`: after a main-thread command the global
+    /// cwd is checked; outside the allowed working directories it is reset to
+    /// the original cwd and the notice becomes the stderr
+    /// (`BashTool.tsx:950-955,1075`). This build's sandbox write scope follows
+    /// each command's cwd, so the reset is what bounds it.
+    #[test]
+    fn cd_outside_project_matches_official_reset_and_notice() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+        let outside = std::env::temp_dir().join(format!(
+            "cometix-bash-outside-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.canonicalize().unwrap();
+
+        let output = run_bash(
+            &format!(
+                "cd {}",
+                crate::utils::bash::shell_quote::quote(&[&outside.display().to_string()])
+            ),
+            &crate::tool::ToolUseContext::default(),
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+
+        assert_eq!(
+            (crate::bootstrap::state::get_cwd_state(), output.stderr),
+            (
+                scratch.root.clone(),
+                format!("\nShell cwd was reset to {}", scratch.root.display()),
+            )
+        );
+    }
+
     /// CC `BashTool.tsx:876-877`: `preventCwdChanges = !!agentId`, so a
     /// subagent's `cd` reaches neither the global state nor its own next
     /// command.

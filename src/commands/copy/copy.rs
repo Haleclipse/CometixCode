@@ -245,7 +245,7 @@ fn prepare_call(messages: &[Message], args: &str, copy_full_response: bool) -> C
 /// (getuid() ?? 0))` (`/tmp/claude-<uid>` on macOS too; the variable trimmed,
 /// as 2.1.285's environment reads are), created 0700 and checked to be the
 /// user's own (`verify_owned_temp_dir`). 2.1.285 checks once per path; this
-/// checks on every call (user, 10-03): the root is sandbox-writable, and a
+/// checks on every call: the root is sandbox-writable, and a
 /// sandboxed command could replace it with a symlink after a first check.
 /// Its refusal in a diskless session has no 2.1.88 counterpart and is not
 /// ported.
@@ -716,7 +716,7 @@ mod tests {
 
     /// 2.1.285 refuses a root that is a symlink, which another user could
     /// plant on a shared `/tmp`.
-    /// Checked on every call (user, 10-03; 2.1.285 checks once per path): a
+    /// Checked on every call (2.1.285 checks once per path): a
     /// loosened mode is fixed again, and a root replaced by a symlink after
     /// the first call is refused. `CLAUDE_CODE_TMPDIR` is trimmed.
     #[cfg(unix)]

@@ -116,8 +116,10 @@ mod tests {
 
     #[test]
     fn aws_auth_status_box_renders_title_last_five_lines_links_and_error() {
+        // Authenticating, so the box renders (it hides with no error and no
+        // authentication in progress).
         let canvas = render(AwsAuthStatus {
-            is_authenticating: false,
+            is_authenticating: true,
             output: vec!["open https://example.com/device now".to_string()],
             error: None,
         });

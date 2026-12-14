@@ -1646,6 +1646,46 @@ mod gate_tests {
         crate::utils::config::set_test_global_config(None);
     }
 
+    /// CC `permissionSetup.ts:699-811`, `:1270-1280`: at startup an
+    /// organization policy that disables bypass skips the CLI's bypass and
+    /// falls back to the settings' default mode with the policy notice; a
+    /// nested `permissions.disableAutoMode: "disable"` disables auto mode, a
+    /// top-level `"true"` does not.
+    #[test]
+    fn initial_mode_matches_official_policy_priority_and_nested_auto_setting() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _telemetry = EnvVarGuard::unset("DISABLE_TELEMETRY");
+        let _traffic = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        let _node = EnvVarGuard::unset("NODE_ENV");
+        crate::services::analytics::growthbook::reset_growth_book();
+        settings(
+            serde_json::json!({"permissions":{"defaultMode":"plan","disableAutoMode":"disable"}}),
+        );
+        assert!(is_auto_mode_disabled_by_settings());
+        let mut config = crate::utils::config::GlobalConfig::default();
+        config.cached_growth_book_features = Some(HashMap::from([
+            (
+                "tengu_disable_bypass_permissions_mode".into(),
+                serde_json::json!(true),
+            ),
+            (
+                "tengu_auto_mode_config".into(),
+                serde_json::json!({"enabled":"disabled"}),
+            ),
+        ]));
+        crate::utils::config::set_test_global_config(Some(config));
+        assert_eq!(
+            initial_permission_mode_from_cli(Some("auto"), true),
+            (
+                PermissionMode::Plan,
+                Some("Bypass permissions mode was disabled by your organization policy".into())
+            )
+        );
+        settings(serde_json::json!({"disableAutoMode":"true"}));
+        assert!(!is_auto_mode_disabled_by_settings());
+        crate::utils::config::set_test_global_config(None);
+    }
+
     #[tokio::test]
     async fn auto_gate_matches_official_fresh_context_kickout_and_identity() {
         // permissionSetup.ts:1183-1261: notification uses old intent; mutations use fresh ctx.

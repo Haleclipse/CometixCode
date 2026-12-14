@@ -1407,4 +1407,20 @@ mod tests {
             "Content contains potential secrets (GitHub PAT) and cannot be written to team memory. Team memory is shared with all repository collaborators. Remove the sensitive content and try again."
         );
     }
+
+    /// CC `FileWriteTool.ts` `toAutoClassifierInput`: an empty projection is
+    /// allowed outright as "no classifier-relevant input"
+    /// (`yoloClassifier.ts:1023-1029`), so the write must project its path
+    /// and content.
+    #[test]
+    fn metadata_consumers_match_official_write_contract() {
+        let input = serde_json::json!({
+            "file_path": "relative.txt",
+            "content": "hello"
+        });
+        assert_eq!(
+            FileWriteTool.to_auto_classifier_input(&input),
+            "relative.txt: hello"
+        );
+    }
 }

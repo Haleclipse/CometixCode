@@ -987,6 +987,12 @@ mod tests {
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
+    fn update_read_state(context: &ToolUseContext, update: impl FnOnce(&mut ReadFileStateEntry)) {
+        let mut entries = context.read_file_state.snapshot();
+        update(&mut entries[0]);
+        context.read_file_state.replace(entries);
+    }
+
     struct TestGlobalConfigRestore(Option<crate::utils::config::GlobalConfig>);
 
     impl TestGlobalConfigRestore {
@@ -1172,6 +1178,52 @@ mod tests {
         assert_eq!(
             context.read_file_state.keys(),
             vec![path.display().to_string(), decoy.display().to_string()]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `FileEditTool.ts:276-312`: an edit needs a read of the file — none,
+    /// or only an auto-injected partial view, is code 6 — and a file changed
+    /// since that read is code 7.
+    #[test]
+    fn validation_enforces_non_partial_read_unique_match_and_freshness() {
+        let root = temp_root("validation");
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "old\nold\n").unwrap();
+        let input = FileEditInput {
+            file_path: path.display().to_string(),
+            old_string: "old".to_string(),
+            new_string: "new".to_string(),
+            replace_all: true,
+        };
+        let mut context = ToolUseContext::default();
+        assert_eq!(
+            validate_edit_input(&input, &context)
+                .unwrap_err()
+                .error_code,
+            6
+        );
+
+        seed_read_state(&mut context, &path, "old\nold\n");
+        update_read_state(&context, |entry| entry.is_partial_view = true);
+        assert_eq!(
+            validate_edit_input(&input, &context)
+                .unwrap_err()
+                .error_code,
+            6
+        );
+        update_read_state(&context, |entry| entry.is_partial_view = false);
+        assert!(validate_edit_input(&input, &context).is_ok());
+
+        update_read_state(&context, |entry| {
+            entry.timestamp_ms = Some(0);
+            entry.content = Some("stale".to_string());
+        });
+        assert_eq!(
+            validate_edit_input(&input, &context)
+                .unwrap_err()
+                .error_code,
+            7
         );
         let _ = std::fs::remove_dir_all(root);
     }

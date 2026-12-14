@@ -124,8 +124,10 @@ mod tests {
 
     #[test]
     fn ide_status_indicator_text_matches_selection_and_file_copy() {
-        // Node `path.basename` of a POSIX path. A Windows-style path read on a
-        // POSIX host is where `ide_selection_basename` and Node part ways.
+        // Node `path.basename` of a POSIX path. `ide_selection_basename` and
+        // Node part ways on a Windows-style path read on a POSIX host, on
+        // surrounding whitespace (trimmed here), and on "/" (None here, an
+        // empty name in Node).
         let file = IdeSelection {
             file_path: Some("/tmp/demo.rs".to_string()),
             ..Default::default()

@@ -1035,6 +1035,12 @@ mod tests {
             store: &store,
         });
 
+        // The transition did run, so the file below was there to be written.
+        let snapshot = crate::tools::task_output_tool::get_task_output_data(
+            store.get().tasks.get(&task_id).unwrap(),
+        );
+        assert_eq!(snapshot.status, "completed");
+        assert_eq!(snapshot.result.as_deref(), Some("done"));
         assert_eq!(
             std::fs::read_to_string(&task.output_file).unwrap(),
             "{\"type\":\"assistant\"}\n",

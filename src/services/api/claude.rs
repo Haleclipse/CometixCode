@@ -7838,6 +7838,27 @@ mod tests {
 
     // -- update_usage --
 
+    /// CC `claude.ts` `updateUsage`: a `message_delta` carrying
+    /// `input_tokens: 0` keeps the input count the stream started with; the
+    /// usage feeds the cost.
+    #[test]
+    fn update_usage_preserves_input_on_zero() {
+        let usage = NonNullableUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            ..Default::default()
+        };
+
+        // Simulate a message_delta with input_tokens=0 (should not overwrite)
+        let mut delta = serde_json::Map::new();
+        delta.insert("input_tokens".to_string(), JsonValue::from(0u64));
+        delta.insert("output_tokens".to_string(), JsonValue::from(750u64));
+
+        let updated = update_usage(&usage, Some(&delta));
+        assert_eq!(updated.input_tokens, 1000); // Preserved
+        assert_eq!(updated.output_tokens, 750); // Updated
+    }
+
     /// CC `claude.ts:2956-2964`, `:2985`: a `message_delta`'s usage has
     /// `cache_creation` and `speed`, which the SDK's `BetaMessageDeltaUsage`
     /// does not declare ("missing cache_creation, but it's real!"). The

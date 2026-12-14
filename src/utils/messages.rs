@@ -4662,6 +4662,77 @@ mod tests {
         assert!(blocks(empty.last().unwrap()).is_empty(), "{empty:#?}");
     }
 
+    /// The typed advisor and server-tool branches, which the raw JSON tests
+    /// do not reach. CC `utils/messages.ts:5206-5211` builds
+    /// `serverResultIds` from any block carrying a `tool_use_id`, so an
+    /// `advisor_tool_result` resolves its `server_tool_use` (a type whitelist
+    /// dropped the id and stripped a correctly paired block, which the API
+    /// rejects); a `server_tool_use` whose result never arrived is an orphan
+    /// (`:5235-5241`), left as the interrupted placeholder; and an
+    /// advisor-only message becomes the advisor placeholder.
+    #[test]
+    fn paired_advisor_server_tool_use_survives_pairing() {
+        use crate::types::message::{AssistantContent, Message, TextBlockParam};
+        let advisor = |with_result: bool| {
+            let mut content = vec![AssistantContent::ServerToolUse(
+                crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
+                    name: "advisor".to_string(),
+                    input: serde_json::json!({}),
+                },
+            )];
+            if with_result {
+                content.push(AssistantContent::Advisor {
+                    tool_use_id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
+                    content: crate::types::message::AdvisorResult::Result {
+                        text: "advice".to_string(),
+                    },
+                });
+            }
+            vec![assistant_of(content)]
+        };
+        let server_tool_use_survived = |messages: &[Message]| {
+            assistant_content_of(&messages[0]).iter().any(|content| {
+                matches!(content, AssistantContent::ServerToolUse(block)
+                    if block.id.0 == "srvtoolu_advisor")
+            })
+        };
+        assert!(server_tool_use_survived(&ensure_tool_result_pairing(
+            advisor(true)
+        )));
+        assert!(!server_tool_use_survived(&ensure_tool_result_pairing(
+            advisor(false)
+        )));
+
+        let repaired =
+            ensure_tool_result_pairing(vec![assistant_of(vec![AssistantContent::ServerToolUse(
+                crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("srvu_missing".to_string()),
+                    name: "web_search".to_string(),
+                    input: serde_json::json!({"query": "missing"}),
+                },
+            )])]);
+        assert_eq!(
+            assistant_content_of(&repaired[0]),
+            [AssistantContent::Text(TextBlockParam::placeholder(
+                "[Tool use interrupted]"
+            ))]
+        );
+
+        let stripped = strip_advisor_blocks(vec![assistant_of(vec![AssistantContent::Advisor {
+            tool_use_id: crate::types::ids::ToolUseId("toolu_advisor".to_string()),
+            content: crate::types::message::AdvisorResult::Result {
+                text: "private advisor output".to_string(),
+            },
+        }])]);
+        assert_eq!(
+            assistant_content_of(&stripped[0]),
+            [AssistantContent::Text(TextBlockParam::placeholder(
+                "[Advisor response]"
+            ))]
+        );
+    }
+
     fn assistant_of(
         content: Vec<crate::types::message::AssistantContent>,
     ) -> crate::types::message::Message {
@@ -4813,8 +4884,9 @@ mod tests {
 #[cfg(test)]
 mod message_merge_tests {
     use super::*;
-    use crate::types::message::ToolResult;
+    use crate::types::message::{ToolResult, ToolResultContentBlock as Block};
     use crate::utils::messages::create_user_message;
+    use crate::utils::test_env::TEST_ENV_LOCK;
     use serde_json::json;
 
     fn result(content: &str) -> ToolResult {
@@ -4884,6 +4956,116 @@ mod message_merge_tests {
     }
 
     #[test]
+    fn tool_result_merge_matches_official_legacy_and_universal_gate() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = crate::utils::config::replace_test_global_config(Some(Default::default()));
+        crate::services::analytics::growthbook::reset_growth_book();
+        for enabled in [false, true] {
+            let config = crate::utils::config::GlobalConfig {
+                cached_growth_book_features: Some(std::collections::HashMap::from([(
+                    "tengu_chair_sermon".into(),
+                    json!(enabled),
+                )])),
+                ..Default::default()
+            };
+            crate::utils::config::set_test_global_config(Some(config));
+            assert_eq!(crate::services::analytics::growthbook::check_statsig_feature_gate_cached_may_be_stale("tengu_chair_sermon"),enabled);
+            // CC :2600-2649 string + text is folded under BOTH gate states.
+            let a = vec![UserContent::ToolResult(result(" \u{feff}done \n"))];
+            let b = vec![UserContent::MetaText(
+                "\n<system-reminder>skills</system-reminder>  ".into(),
+            )];
+            let merged = merge_user_content_blocks(a.clone(), b.clone());
+            let UserContent::ToolResult(tr) = &merged[0] else {
+                panic!()
+            };
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                tr.content,
+                "done\n\n<system-reminder>skills</system-reminder>"
+            );
+            assert_eq!(tr.tool_use_result, json!({"runtime":"preserve"}).into());
+            let mut array = result("ignored fallback");
+            array.content_blocks = vec![Block::text("done")];
+            let merged = merge_user_content_blocks(vec![UserContent::ToolResult(array)], b);
+            assert_eq!(merged.len(), if enabled { 1 } else { 2 });
+            if enabled {
+                let UserContent::ToolResult(tr) = &merged[0] else {
+                    panic!()
+                };
+                assert_eq!(
+                    tr.content_blocks,
+                    vec![Block::text(
+                        "done\n\n<system-reminder>skills</system-reminder>"
+                    )]
+                );
+            }
+            let merged = merge_user_content_blocks(
+                a,
+                vec![
+                    UserContent::Text("tail".into()),
+                    UserContent::ToolResult(result("two")),
+                ],
+            );
+            assert_eq!(merged.len(), if enabled { 2 } else { 3 });
+        }
+        crate::utils::config::replace_test_global_config(previous);
+    }
+
+    #[test]
+    fn tool_result_smoosh_matches_official_media_error_and_reference_boundaries() {
+        // CC :2538-2598 tool_reference rejects merge; errors only accept text.
+        let mut empty = result("stale");
+        empty.content_blocks = vec![Block::text(" ")];
+        let empty = smoosh_into_tool_result(empty, vec![UserContent::Text(" ".into())]).unwrap();
+        assert!(empty.content.is_empty());
+        assert!(empty.content_blocks.is_empty());
+        let media = UserContent::Image {
+            media_type: "image/png".into(),
+            data: "a".into(),
+        };
+        let mut reference = result("");
+        reference.content_blocks = vec![Block::ToolReference {
+            tool_name: "Bash".into(),
+        }];
+        assert!(
+            smoosh_into_tool_result(reference, vec![UserContent::Text("reminder".into())])
+                .is_none()
+        );
+        let mut error = result("error");
+        error.is_error = true;
+        assert_eq!(
+            smoosh_into_tool_result(error.clone(), vec![media.clone()]),
+            Some(error.clone())
+        );
+        let merged = smoosh_into_tool_result(
+            error,
+            vec![media.clone(), UserContent::Text("reason".into())],
+        )
+        .unwrap();
+        assert_eq!(merged.content, "error\n\nreason");
+        let merged = smoosh_into_tool_result(
+            result(" first "),
+            vec![
+                UserContent::Text(" second ".into()),
+                media,
+                UserContent::Text(" \u{85}keep\u{85} ".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            merged.content_blocks,
+            vec![
+                Block::text("first\n\nsecond"),
+                Block::image_base64("image/png", "a"),
+                Block::text("\u{85}keep\u{85}")
+            ]
+        );
+    }
+
+    #[test]
     fn whitespace_filter_matches_official_envelope_identity_and_js_trim() {
         use crate::types::message::{AssistantContent, AssistantMessageIdentity};
         let identity = AssistantContent::MessageIdentity(AssistantMessageIdentity::default());
@@ -4904,6 +5086,7 @@ mod api_normalization_tests {
     use super::*;
     use crate::types::message::{AttachmentMessage, ToolResult};
     use crate::utils::messages::{create_assistant_message, create_user_message};
+    use crate::utils::test_env::TEST_ENV_LOCK;
     use chrono::Utc;
     use serde_json::json;
 
@@ -4978,6 +5161,38 @@ mod api_normalization_tests {
                 "later"
             ]
         );
+    }
+
+    #[test]
+    fn attachment_merge_matches_official_tool_result_fold() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = crate::utils::config::replace_test_global_config(Some(Default::default()));
+        let mut tool = create_user_message("ignored".into());
+        tool.content = vec![tool_result()];
+        let normalized = normalize_messages_for_api(vec![
+            Message::User(tool),
+            user("next", "next prompt"),
+            attachment("commit: Record changes"),
+        ]);
+        let Message::User(user) = &normalized[0] else {
+            panic!()
+        };
+        let wire = serde_json::to_value(
+            crate::services::api::claude::user_message_to_message_param(user, false, false, None),
+        )
+        .unwrap();
+        // TS :2372/2600: attachment moves immediately after tool result, folds
+        // into string content; real next prompt remains a sibling text block.
+        assert_eq!(
+            wire["content"],
+            json!([
+                {"type":"tool_result","tool_use_id":"t","content":"done\n\n<system-reminder>\nThe following skills are available for use with the Skill tool:\n\ncommit: Record changes\n</system-reminder>","is_error":false},
+                {"type":"text","text":"next prompt"}
+            ])
+        );
+        crate::utils::config::replace_test_global_config(prev);
     }
 
     #[test]
@@ -5154,6 +5369,89 @@ mod reminder_normalization_tests {
                 false
             )]
         );
+    }
+
+    #[test]
+    fn smoosh_system_reminder_siblings_matches_official_tool_reference_refusal() {
+        // CC :1860-1862 returns the entire original message when the LAST
+        // tool_result contains tool_reference, even if an earlier one is plain.
+        let original = vec![Message::User(user(vec![
+            tool_result("plain", "output", vec![], false),
+            UserContent::Text("<system-reminder>note</system-reminder>".into()),
+            tool_result(
+                "ref",
+                "",
+                vec![ToolResultContentBlock::ToolReference {
+                    tool_name: "Read".into(),
+                }],
+                false,
+            ),
+        ]))];
+        assert_eq!(smoosh_system_reminder_siblings(original.clone()), original);
+    }
+
+    #[test]
+    fn sanitize_error_tool_result_content_matches_official_filter_and_no_trim() {
+        // CC :1897-1907 preserves all-text arrays, otherwise joins text with
+        // two newlines verbatim (including empty/whitespace text).
+        let blocks = vec![
+            ToolResultContentBlock::text("  first "),
+            ToolResultContentBlock::image_base64("image/png", "a"),
+            ToolResultContentBlock::text(""),
+            ToolResultContentBlock::document_base64("application/pdf", "b"),
+            ToolResultContentBlock::text("last  "),
+        ];
+        let original = user(vec![
+            tool_result("bad", "display fallback", blocks.clone(), true),
+            tool_result("ok", "", blocks, false),
+            tool_result(
+                "text",
+                "",
+                vec![
+                    ToolResultContentBlock::text("one"),
+                    ToolResultContentBlock::text("two"),
+                ],
+                true,
+            ),
+        ]);
+        let output = sanitize_error_tool_result_content(vec![Message::User(original.clone())]);
+        let Message::User(result) = &output[0] else {
+            panic!("user message")
+        };
+        let UserContent::ToolResult(first) = &result.content[0] else {
+            panic!("tool result")
+        };
+        assert_eq!(
+            first.content_blocks,
+            vec![ToolResultContentBlock::text("  first \n\n\n\nlast  ")]
+        );
+        assert_eq!(result.content[1..], original.content[1..]);
+        assert_eq!(result.uuid, original.uuid);
+        assert_eq!(sanitize_error_tool_result_content(output.clone()), output);
+    }
+
+    #[test]
+    fn sanitize_error_tool_result_content_matches_official_empty_text_result_without_stale_fallback()
+     {
+        // CC :1902-1906 produces [] if every block is non-text. The typed
+        // carrier cannot distinguish [] from string; ensure no stale content.
+        let output =
+            sanitize_error_tool_result_content(vec![Message::User(user(vec![tool_result(
+                "bad",
+                "stale fallback",
+                vec![ToolResultContentBlock::ToolReference {
+                    tool_name: "Read".into(),
+                }],
+                true,
+            )]))]);
+        let Message::User(result) = &output[0] else {
+            panic!("user message")
+        };
+        let UserContent::ToolResult(result) = &result.content[0] else {
+            panic!("tool result")
+        };
+        assert!(result.content_blocks.is_empty());
+        assert!(result.content.is_empty());
     }
 }
 

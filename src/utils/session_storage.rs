@@ -7299,6 +7299,26 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// `--no-session-persistence` and `CLAUDE_CODE_SKIP_PROMPT_HISTORY` win
+    /// over this build's `COMETIX_WRITE_ENABLED`: with either set, nothing
+    /// of the session is written.
+    #[test]
+    fn should_skip_persistence_honors_bootstrap_and_prompt_history_gates() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert!(is_session_write_enabled());
+
+        crate::utils::process_env::set("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1");
+        assert!(!is_session_write_enabled());
+        crate::utils::process_env::remove("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+
+        crate::bootstrap::state::set_session_persistence_disabled(true);
+        assert!(!is_session_write_enabled());
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+    }
+
     #[test]
     fn record_content_replacement_is_safe_noop_while_session_writes_disabled() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();

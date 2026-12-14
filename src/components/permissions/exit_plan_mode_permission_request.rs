@@ -1587,6 +1587,64 @@ mod tests {
         assert!(!frame.contains("Plan body"), "frame=\n{frame}");
     }
 
+    /// A dangerous allow rule auto mode strips (`permissionSetup.ts`
+    /// `findDangerousClassifierPermissions`).
+    fn python_rule() -> PermissionRuleValue {
+        PermissionRuleValue::new("Bash", Some("python:*".to_string()))
+    }
+
+    fn allow_rules(store: &crate::state::store::AppStore) -> Vec<PermissionRuleValue> {
+        store
+            .get()
+            .tool_permission_context
+            .always_allow_rules
+            .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// CC `:545-573`: with the gate open, "Yes, and use auto mode" sets the
+    /// mode to auto with the dangerous allow rules stripped, so the
+    /// classifier is not bypassed by them.
+    #[test]
+    fn exit_plan_mode_resume_auto_turns_auto_mode_on_with_the_gate_open() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let _model =
+            crate::utils::test_env::EnvVarGuard::set("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+        assert!(crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled());
+        let store = plan_store(|context| {
+            context.is_auto_mode_available = Some(true);
+            context.pre_plan_mode = Some(PermissionMode::Default);
+            context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![python_rule()],
+            );
+        });
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        let context = store.get().tool_permission_context.clone();
+        assert_eq!(context.mode, PermissionMode::Auto);
+        assert!(allow_rules(&store).is_empty());
+        assert!(
+            context
+                .stripped_dangerous_rules
+                .as_ref()
+                .is_some_and(|stripped| {
+                    stripped
+                        .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                        .is_some_and(|rules| rules == &vec![python_rule()])
+                })
+        );
+    }
+
     /// Pastes `image` into the "No" row and submits it.
     fn reject_with_pasted_image(
         image: crate::utils::image_paste::ClipboardImage,

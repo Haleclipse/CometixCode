@@ -613,6 +613,45 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
+    /// The Stop summary as `handleStopHooks` writes it (`stopHooks.ts:299-307`)
+    /// goes into the transcript under CC's keys (`toolUseID`,
+    /// `hookInfos[].durationMs`), without the keys it leaves out. This port's
+    /// reader takes camelCase and snake_case alike, so a round trip would not
+    /// catch a wrong key; the written entry is what CC reads.
+    #[test]
+    fn a_stop_hook_summary_round_trips_through_the_transcript_like_official() {
+        let summary = crate::types::message::SystemMessage::StopHookSummary {
+            base: crate::types::message::SystemBase::new(),
+            hook_count: 1,
+            hook_infos: vec![crate::types::message::StopHookInfo {
+                command: Some("./check.sh".to_string()),
+                prompt_text: None,
+                duration_ms: Some(12),
+                output: None,
+                error: None,
+                prevented_continuation: false,
+            }],
+            hook_errors: vec!["boom".to_string()],
+            prevented_continuation: false,
+            stop_reason: Some(String::new()),
+            has_output: true,
+            level: SystemMessageLevel::Suggestion,
+            tool_use_id: Some("toolu-stop".to_string()),
+            hook_label: None,
+            total_duration_ms: None,
+        };
+        let entry = crate::utils::session_storage::system_entry_json(&summary, "u-stop");
+        assert_eq!(entry["level"], "suggestion");
+        assert_eq!(entry["stopReason"], "");
+        assert_eq!(entry["toolUseID"], "toolu-stop");
+        assert_eq!(
+            entry["hookInfos"],
+            json!([{"command": "./check.sh", "durationMs": 12}])
+        );
+        assert!(entry.get("hookLabel").is_none());
+        assert!(entry.get("totalDurationMs").is_none());
+    }
+
     /// CC writes `retryInMs` as the jittered JS number (`withRetry.ts:546-547`),
     /// usually fractional; a resumed api_error keeps its delay instead of 0.
     #[test]

@@ -44,9 +44,10 @@ mod tests {
 
         let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         assert_eq!(super::command().description, "Switch Anthropic accounts");
-        // Fixed when built: the earlier descriptor does not follow the key.
+        // Fixed when built: read the way consumers read it (a getter would
+        // answer here), the earlier descriptor does not follow the key.
         assert_eq!(
-            signed_out.description,
+            crate::commands::command_description(&signed_out),
             "Sign in with your Anthropic account"
         );
     }

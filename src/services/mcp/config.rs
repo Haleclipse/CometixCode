@@ -1931,6 +1931,55 @@ mod tests {
     }
 
     #[test]
+    fn all_configured_mcp_servers_filters_project_mcpjson_by_official_approval_status() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cometix-mcp-project-approval-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config_dir = temp_dir.join("config");
+        let project_dir = temp_dir.join("project");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join(".claude")).unwrap();
+        std::fs::write(
+            project_dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "docs": { "type": "http", "url": "https://project.example/mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir);
+        let _non_interactive = EnvVarGuard::unset("COMETIX_NON_INTERACTIVE_SESSION");
+        let previous_interactive = crate::bootstrap::state::get_is_interactive();
+        crate::bootstrap::state::set_is_interactive(true);
+        let _project_root = ProjectRootGuard::pin(&project_dir);
+
+        let project = ProjectConfig::default();
+        let none = indexmap::IndexMap::new();
+        let unapproved = get_claude_code_mcp_configs_readonly(&project, &none, &none);
+        assert!(!unapproved.servers.contains_key("docs"));
+
+        std::fs::write(
+            project_dir.join(".claude/settings.local.json"),
+            serde_json::json!({ "enabledMcpjsonServers": ["docs"] }).to_string(),
+        )
+        .unwrap();
+        // Writing the file directly bypasses `update_settings_for_source`,
+        // which is what normally invalidates the merged-settings cache
+        // (settings.ts:505-506). The read above already populated it.
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let approved = get_claude_code_mcp_configs_readonly(&project, &none, &none);
+        assert_eq!(approved.servers["docs"].scope, ConfigScope::Project);
+
+        crate::bootstrap::state::set_is_interactive(previous_interactive);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn set_mcp_server_enabled_persists_disabled_membership_like_official_toggle() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let temp_dir =

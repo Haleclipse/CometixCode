@@ -4286,6 +4286,47 @@ mod tests {
         );
     }
 
+    /// The hook loading chain once ran in no test build (it was
+    /// `#[cfg(not(test))]`), and its session-hook merge has broken before.
+    /// The pinned harness environment (CLAUDE_CONFIG_DIR +
+    /// COMETIX_TEST_PROJECT_DIR) has no hooks, so the loader returns None;
+    /// registering a session hook makes the merge leg produce a config, as
+    /// CC merges `getSessionHooks` into the loaded settings.
+    #[test]
+    fn tool_hook_loader_reads_the_pinned_environment_and_session_hooks() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let context = crate::tool::ToolUseContext::default();
+
+        // The pinned environment configures no hooks anywhere.
+        assert!(load_tool_hooks_config_and_env(&context).is_none());
+
+        // A session hook rides the merge leg into the loaded config.
+        let session_id = crate::bootstrap::state::get_session_id();
+        crate::utils::hooks::session_hooks::add_session_hook(
+            &session_id,
+            crate::services::hooks::HookEvent::PreToolUse,
+            "Bash",
+            crate::services::hooks::HookCommand {
+                command: "true".to_string(),
+                shell: None,
+                timeout: None,
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+        let loaded = load_tool_hooks_config_and_env(&context);
+        crate::utils::hooks::session_hooks::clear_session_hooks(&session_id);
+        let (config, base_env) = loaded.expect("session hook must surface through the loader");
+        assert!(!config.is_empty());
+        // `exec_command_hook` sets `CLAUDE_PROJECT_DIR` for every caller
+        // (CC `hooks.ts:816,882-885`); the tool family adds nothing.
+        assert!(base_env.is_empty(), "{base_env:?}");
+    }
+
     /// Maps to: CC `utils/hooks.ts:301-328#createBaseHookInput`, resolved for
     /// the arguments every tool-event builder passes it —
     /// `createBaseHookInput(permissionMode, undefined, toolUseContext)`
@@ -5190,6 +5231,24 @@ mod tests {
             }
             other => panic!("unexpected ToolSearch model content: {other:?}"),
         }
+    }
+
+    #[test]
+    fn aborted_context_permission_gate_yields_cancelled_tool_result() {
+        let mut queue = Vec::new();
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
+        context.abort_controller.abort();
+        let update = run_tool_use_permission_gate(&queued_bash(), &context, &mut queue);
+
+        assert!(!update.blocked_on_permission);
+        assert!(queue.is_empty());
+        assert!(update.request.is_none());
+        assert!(matches!(
+            update.message.as_ref().and_then(user_tool_result_block),
+            Some(block) if block.derived_status() == ToolResultStatus::Canceled
+                && block.content == crate::utils::messages::CANCEL_MESSAGE
+        ));
+        assert!(update.tool_result.is_some());
     }
 
     /// The row no longer carries a status, so "already finished" is not
@@ -6660,6 +6719,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC `toolHooks.ts:345`, `:356-370`: with `requireCanUseTool`, a
+    /// PreToolUse hook allow still goes through the context's own
+    /// `canUseTool` (speculation's overlay rewrite and refusals) without a
+    /// forced decision, and takes its `updatedInput`.
+    #[tokio::test]
+    async fn hook_allow_still_runs_required_can_use_without_forcing_and_rewrites_input() {
+        let request = mock_permission_request_with_input(
+            "perm-required",
+            "toolu-required",
+            "Edit",
+            "/original/file",
+            serde_json::json!({
+                "file_path":"/original/file",
+                "old_string":"old",
+                "new_string":"new"
+            }),
+            PermissionMode::Default,
+        );
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let saw_force = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_force_for_callback = saw_force.clone();
+        let mut context = ToolUseContext::default();
+        context.tools = vec![crate::tools::file_edit_tool::file_edit_tool_schema()];
+        context.require_can_use_tool = true;
+        context.can_use_tool = crate::tool::CanUseToolCallback::new_async(
+            move |_tool, input, _context, _assistant, _tool_use_id, force| {
+                saw_force_for_callback.store(force.is_some(), std::sync::atomic::Ordering::SeqCst);
+                let mut input = input.clone();
+                Box::pin(async move {
+                    input["file_path"] = serde_json::Value::String("/overlay/file".into());
+                    crate::types::permissions::PermissionDecision::Allow {
+                        updated_input: Some(input),
+                        user_modified: None,
+                        decision_reason: None,
+                        tool_use_id: None,
+                        accept_feedback: None,
+                        content_blocks: Vec::new(),
+                    }
+                })
+            },
+        );
+
+        let required = apply_required_can_use_tool_after_hooks(
+            request,
+            &context,
+            Some(&assistant),
+            Some(PermissionPromptChoice::AllowOnce),
+            false,
+        )
+        .await
+        .expect("permission check should not abort");
+
+        assert!(!saw_force.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(required.response.choice, PermissionPromptChoice::AllowOnce);
+        assert_eq!(
+            required
+                .request
+                .input
+                .get("file_path")
+                .and_then(serde_json::Value::as_str),
+            Some("/overlay/file")
+        );
+        assert_eq!(
+            required
+                .request
+                .call_input
+                .as_ref()
+                .and_then(|input| {
+                    input.get(crate::tools::file_edit_tool::CHECKED_EDIT_APPROVED_PATH_KEY)
+                })
+                .and_then(serde_json::Value::as_str),
+            Some("/overlay/file")
+        );
+    }
+
     /// Maps to: CC `toolHooks.ts:350-356` — `interactionSatisfied`. A
     /// PreToolUse hook allow that carries `updatedInput` for an interactive
     /// tool (AskUserQuestion) IS the user interaction; CC skips the duplicate
@@ -6673,8 +6814,7 @@ mod tests {
     /// context has no callback of its own, so that `canUseTool` is the
     /// session's: the permission check asks and the ask goes on to the prompt
     /// leg (`force_ask`). This port used to deny there with no message, which
-    /// aborted the turn. The ask's copy is checked end to end in
-    /// `cli::print::tests::a_hook_allow_for_an_interactive_tool_still_asks_like_official`.
+    /// aborted the turn.
     #[tokio::test]
     async fn hook_updated_input_satisfies_interaction_and_skips_duplicate_can_use_tool() {
         // The unsatisfied leg runs the full permission check, which loads
@@ -10304,6 +10444,38 @@ rl.on('line', line => {
                     raw["error"]
                         == crate::tools::shared::write_gate::NOTEBOOK_EDIT_DISABLED_ERROR
                 })
+        ));
+    }
+
+    /// CC `toolExecution.ts:415-453`: an aborted turn still yields the
+    /// cancelled tool_result after the permission was answered — the abort,
+    /// not the answer, decides.
+    #[tokio::test]
+    async fn local_tool_executor_permission_terminal_results_match_official_control_copy() {
+        let request = mock_permission_request(
+            "perm-bash".to_string(),
+            "toolu_bash".to_string(),
+            "Bash".to_string(),
+            "echo fallback".to_string(),
+            PermissionMode::Default,
+        );
+        let aborted_context = crate::tool::ToolUseContext::default();
+        aborted_context.abort_controller.abort();
+        let canceled = check_permissions_and_call_tool_with_response_async(
+            &request,
+            &PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
+            false,
+            None,
+            &aborted_context,
+            None,
+        )
+        .await
+        .message
+        .expect("an aborted turn should produce the cancelled tool_result");
+        assert!(matches!(
+            user_tool_result_block(&canceled),
+            Some(block) if block.derived_status() == ToolResultStatus::Canceled
+                && block.content == crate::utils::messages::CANCEL_MESSAGE
         ));
     }
 

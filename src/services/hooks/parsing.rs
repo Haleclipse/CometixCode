@@ -437,6 +437,17 @@ mod tests {
         );
     }
 
+    /// Output that starts with `{` but is not JSON is plain text (CC
+    /// `hooks.ts:385-416`), so exit code 2 still blocks with it; read as a
+    /// validation error it would turn into a non-blocking error.
+    #[test]
+    fn malformed_json_falls_back_to_plain_text_like_official() {
+        let ParsedHookOutput::PlainText(text) = parse_hook_output("{\n") else {
+            panic!("syntax-invalid JSON must use the plain-text fallback");
+        };
+        assert_eq!(text, "{\n");
+    }
+
     /// CC `jsonParse` (`hooks.ts:385`) takes what a strict parser refuses: a
     /// lone surrogate and `1e400` are JSON, so such output is read as hook
     /// JSON — valid or a validation error — and never as plain text, which

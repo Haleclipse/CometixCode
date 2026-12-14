@@ -7520,6 +7520,60 @@ mod tests {
         .to_string()
     }
 
+    /// CC `structuredIO.ts:374-400`: an answer to a pending request settles
+    /// it and records its tool use as resolved; a later answer for that tool
+    /// use is dropped; any other answer no request waits for goes to the
+    /// orphan handler, failures included (the handler decides).
+    #[test]
+    fn an_answer_no_request_waits_for_goes_to_the_orphan_handler_like_official() {
+        let bridge = SdkControlBridge::default();
+        let (sender, receiver) = async_channel::bounded(1);
+        bridge.register_permission_request_for_test("req-1", "toolu_1", sender);
+        let allow =
+            serde_json::json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "toolu_1"});
+        let taken = process_line(
+            Ok(permission_answer_line("req-1", "success", allow.clone())),
+            1,
+            &bridge,
+            false,
+        );
+        assert!(taken.is_none());
+        assert_eq!(receiver.try_recv().unwrap().request_id, "req-1");
+        assert!(bridge.is_resolved_tool_use_id("toolu_1"));
+
+        // A duplicate delivery under another request id.
+        let duplicate = process_line(
+            Ok(permission_answer_line("req-again", "success", allow)),
+            2,
+            &bridge,
+            false,
+        );
+        assert!(duplicate.is_none());
+
+        for (subtype, response) in [
+            (
+                "success",
+                serde_json::json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "toolu_2"}),
+            ),
+            ("error", serde_json::Value::Null),
+        ] {
+            let orphan = process_line(
+                Ok(permission_answer_line("req-unknown", subtype, response)),
+                3,
+                &bridge,
+                false,
+            );
+            assert!(
+                matches!(
+                    orphan,
+                    Some(Ok(StructuredInput::OrphanedPermission(ref answer)))
+                        if answer.request_id == "req-unknown" && answer.subtype == subtype
+                ),
+                "{subtype}"
+            );
+        }
+    }
+
     /// The transcript line of an assistant message holding one tool use.
     fn tool_use_line(
         id: &str,
@@ -7635,6 +7689,138 @@ mod tests {
             assert_eq!(queue::get_command_queue().len(), 1);
         });
         queue::reset_command_queue();
+    }
+
+    /// A session whose transcript holds `pending`, unresolved, in which the
+    /// host's `answer` for `toolu_orphan` arrives with no request waiting:
+    /// the requests the API received and what was written.
+    fn ask_orphaned_permission(
+        runtime: &tokio::runtime::Runtime,
+        fixture: &PrintResumeFixture,
+        pending: &serde_json::Value,
+        answer: serde_json::Value,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        use crate::utils::message_queue_manager as queue;
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+        let mut pending = pending.clone();
+        pending["uuid"] = serde_json::json!(format!("{id}-pending"));
+        pending["parentUuid"] = serde_json::json!(format!("{id}-user"));
+        pending["sessionId"] = serde_json::json!(id);
+        fixture.write_session(&id, &[pending]);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let taken = process_line(
+            Ok(permission_answer_line("req-gone", "success", answer)),
+            1,
+            &SdkControlBridge::default(),
+            false,
+        )
+        .expect("the answer reaches the stdin loop");
+        assert!(take_on_arrival(
+            &taken,
+            &session.engine_control,
+            &session.suggestion
+        ));
+        input.try_send(taken).unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        queue::reset_command_queue();
+        outcome.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        (requests, written(&output))
+    }
+
+    /// The tool result for `toolu_orphan` in the first request.
+    fn orphan_tool_result(requests: &[serde_json::Value]) -> serde_json::Value {
+        requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_orphan")
+            .unwrap_or_else(|| panic!("{requests:#?}"))
+    }
+
+    /// CC `queryHelpers.ts:279-285`: the tool runs on the host's answer
+    /// alone — a deny refuses a Read the rules would allow, with the
+    /// answer's message.
+    #[test]
+    fn an_orphaned_deny_refuses_a_tool_the_rules_allow_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (fixture, runtime) = session_fixture("orphan-deny");
+        let target = fixture.original.join("allowed.txt");
+        std::fs::write(&target, "readable content\n").unwrap();
+        let pending = tool_use_line(
+            "",
+            "pending",
+            "toolu_orphan",
+            serde_json::json!({"file_path": target.display().to_string()}),
+        );
+        let (requests, _) = ask_orphaned_permission(
+            &runtime,
+            &fixture,
+            &pending,
+            serde_json::json!({"behavior": "deny", "message": "the host says no",
+                "toolUseID": "toolu_orphan"}),
+        );
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let result = orphan_tool_result(&requests);
+        assert_eq!(result["is_error"], true, "{result:#}");
+        assert!(
+            result.to_string().contains("the host says no"),
+            "{result:#}"
+        );
+        assert!(!requests[0].to_string().contains("readable content"));
+    }
+
+    /// And an allow runs a tool the rules would refuse here: a Write, which
+    /// default mode asks for and print with no permission tool refuses.
+    #[test]
+    fn an_orphaned_allow_runs_a_tool_the_rules_refuse_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let (fixture, runtime) = session_fixture("orphan-allow");
+        let target = fixture.original.join("written.txt");
+        let input = serde_json::json!({"file_path": target.display().to_string(),
+            "content": "written by the orphan\n"});
+        let mut pending = tool_use_line("", "pending", "toolu_orphan", input.clone());
+        pending["message"]["content"][0]["name"] = serde_json::json!("Write");
+        let (requests, _) = ask_orphaned_permission(
+            &runtime,
+            &fixture,
+            &pending,
+            serde_json::json!({"behavior": "allow", "updatedInput": input,
+                "toolUseID": "toolu_orphan"}),
+        );
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let result = orphan_tool_result(&requests);
+        assert_ne!(result["is_error"], true, "{result:#}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "written by the orphan\n"
+        );
     }
 
     /// CC `print.ts:2764-2778` → `QueryEngine.ts:397-408` →
@@ -10836,6 +11022,15 @@ mod tests {
             event["usage"],
             serde_json::json!({"total_tokens": 120, "tool_uses": 3, "duration_ms": 4500})
         );
+
+        // No tool use id, and no usage without both counts: the keys are
+        // omitted, not null.
+        let event = task_notification_event(
+            "<task-id>bg-2</task-id><status>weird</status><usage><total_tokens>5</total_tokens></usage>",
+        )
+        .unwrap();
+        assert!(event.get("tool_use_id").is_none(), "{event}");
+        assert!(event.get("usage").is_none(), "{event}");
     }
 
     /// CC `print.ts:3011-3016`: `cancel_async_message` takes the queued
@@ -12778,8 +12973,8 @@ mod tests {
     /// in `--workload` when the command has none: a scheduled fire queued
     /// beside the user's prompt is asked on its own, and each request's
     /// billing header carries its ask's tag. (The fire's `isMeta` already
-    /// keeps the two apart; `canBatchWith`'s workload condition is pinned by
-    /// `only_a_prompt_with_the_heads_meta_flag_batches_like_official`.)
+    /// keeps the two apart, so this does not exercise `canBatchWith`'s
+    /// workload condition.)
     #[test]
     fn each_ask_carries_its_commands_workload_like_official() {
         use crate::utils::message_queue_manager as queue;
@@ -14701,6 +14896,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        // Present under the wire names, so the omissions below are not met by
+        // a misspelt key.
+        assert_eq!(model("opus[1m]")["supportsFastMode"], true);
+        assert_eq!(model("opus[1m]")["supportsAutoMode"], true);
         let haiku = model("haiku");
         assert_eq!(haiku.get("supportsEffort"), None);
         assert_eq!(haiku.get("supportsFastMode"), None);
