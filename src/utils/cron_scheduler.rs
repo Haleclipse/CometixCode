@@ -1,25 +1,65 @@
 //! Non-React scheduler core for session and durable cron tasks.
 //!
-//! Maps to: CC `utils/cronScheduler.ts`. REPL drives `on_tick` every 1s, which
-//! stands in for CC's three intervals (`enablePoll`, `lockProbeTimer`,
-//! `checkTimer`); durable tasks are polled from disk and guarded by the
-//! scheduler lease. `enable()` runs CC's initial `load(true)`, which surfaces
-//! missed one-shot tasks. File watching (`chokidar`, whose events call
-//! `load(false)`) is not ported: `check` reads the cron file on every tick in
-//! place of the `tasks` cache those reloads keep fresh.
+//! Maps to: CC `utils/cronScheduler.ts`. The caller (the REPL hook, print
+//! mode) drives `on_tick` every 1s, which stands in for CC's three intervals
+//! (`enablePoll`, `lockProbeTimer`, `checkTimer`). `enable()` takes the
+//! scheduler lease, runs the initial `load(true)`, which surfaces missed
+//! one-shot tasks, and watches the cron file with chokidar
+//! (`utils/chokidar.rs`): its events reach the next tick, which reloads the
+//! `tasks` cache (`load(false)`) or, on `unlink`, empties it before `check`
+//! reads it. Session tasks are read fresh on every tick.
+//!
+//! The scheduler's own writes (removing fired and missed tasks, stamping
+//! `lastFiredAt`) come back to CC as the watch's reload; here the cache is
+//! reloaded right after the write, which the port's synchronous write makes
+//! possible, so a reload the watch misses — the write that precedes it at
+//! `enable()`, or a watch that failed — cannot leave a fired one-shot task in
+//! the cache to fire again.
+//!
+//! As in CC, the watch is set up once, at `enable()`: a `.claude/` removed
+//! mid-session is not watched again when it comes back (chokidar carries the
+//! basename up past the missing parent), so a cron file written there
+//! afterwards is not seen this session
+//! (docs/research/file-watch-carrier-scout-2026-12-15.md).
 
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::utils::cron_tasks::{
-    CronJitterConfig, CronTask, DEFAULT_CRON_JITTER_CONFIG, find_missed_tasks,
-    get_scheduled_tasks_enabled, has_cron_tasks_sync, jittered_next_cron_run_ms,
-    list_all_cron_tasks, mark_cron_tasks_fired, one_shot_jittered_next_cron_run_ms,
-    read_cron_tasks, remove_cron_tasks, set_scheduled_tasks_enabled,
+    CronJitterConfig, CronTask, DEFAULT_CRON_JITTER_CONFIG, find_missed_tasks, get_cron_file_path,
+    get_scheduled_tasks_enabled, get_session_cron_tasks, has_cron_tasks_sync,
+    jittered_next_cron_run_ms, mark_cron_tasks_fired, one_shot_jittered_next_cron_run_ms,
+    read_cron_tasks, remove_cron_tasks, remove_session_cron_tasks, set_scheduled_tasks_enabled,
 };
 
 /// Maps to: CC `cronScheduler.ts:40` `CHECK_INTERVAL_MS`.
 pub const CHECK_INTERVAL_MS: u64 = 1000;
+
+/// Maps to: CC `cronScheduler.ts:41` `FILE_STABILITY_MS`.
+const FILE_STABILITY_MS: u64 = 300;
+
+/// One `check()`'s running state: CC's `now`, `jitterCfg`, `seen` and
+/// `firedFileRecurring`, and the tasks `onFireTask` gets.
+struct CheckTick {
+    now: u64,
+    jitter_cfg: CronJitterConfig,
+    seen: HashSet<String>,
+    fired: Vec<CronTask>,
+    fired_file_recurring: Vec<String>,
+    /// Ids put in flight, cleared once the check is done.
+    in_flight: Vec<String>,
+    /// The cron file was written: reload once the check is done.
+    wrote: bool,
+}
+
+/// What the cron file's watch reports, for the next tick to act on.
+enum CronFileEvent {
+    /// `add` or `change`: `load(false)`.
+    Changed,
+    /// `unlink`: the tasks and their schedule go.
+    Unlinked,
+}
 
 /// Maps to: CC `cronScheduler.ts:44` `LOCK_PROBE_INTERVAL_MS`.
 const LOCK_PROBE_INTERVAL_MS: u64 = 5000;
@@ -54,7 +94,18 @@ pub struct CronSchedulerOptions {
 /// Maps to: CC `CronScheduler` (tick-driven; no internal timer).
 pub struct CronScheduler {
     options: CronSchedulerOptions,
+    /// CC `tasks`: the cron file's tasks as the last `load` read them.
+    tasks: Vec<CronTask>,
     next_fire_at: HashMap<String, u64>,
+    /// CC `inFlight`: file tasks fired and being removed or stamped. CC
+    /// clears them when its asynchronous write settles, after the check;
+    /// here at the end of the check, so a second copy of the id in the same
+    /// check does not fire.
+    in_flight: HashSet<String>,
+    /// CC `watcher`, set by `enable()`, and where its events wait for the
+    /// next tick.
+    watcher: Option<crate::utils::chokidar::FsWatcher>,
+    file_events: Option<mpsc::Receiver<CronFileEvent>>,
     /// CC `missedAsked`: ids already surfaced as missed, so they are not
     /// asked about again.
     missed_asked: HashSet<String>,
@@ -79,7 +130,11 @@ impl CronScheduler {
     pub fn create(options: CronSchedulerOptions) -> Self {
         Self {
             options,
+            tasks: Vec::new(),
             next_fire_at: HashMap::new(),
+            in_flight: HashSet::new(),
+            watcher: None,
+            file_events: None,
             missed_asked: HashSet::new(),
             started: false,
             enable_poll: false,
@@ -95,8 +150,8 @@ impl CronScheduler {
     /// Maps to: CC `cronScheduler.ts:396-460` `enable()`: take the
     /// per-project scheduler lock (only the owner runs file tasks; a failed
     /// attempt is `false`), probe for it while another session owns it, run
-    /// the initial load whether or not this session owns the lock, and start
-    /// checking.
+    /// the initial load whether or not this session owns the lock, watch the
+    /// cron file, and start checking.
     fn enable(&mut self) {
         if !self.started {
             return;
@@ -106,21 +161,83 @@ impl CronScheduler {
         if !is_owner {
             self.lock_probe_ticks = Some(0);
         }
-        self.load();
+        self.load(true);
+
+        let (sender, receiver) = mpsc::channel();
+        self.watcher = Some(crate::utils::chokidar::watch(
+            vec![get_cron_file_path()],
+            crate::utils::chokidar::WatchOptions {
+                ignore_initial: true,
+                await_write_finish: Some(crate::utils::chokidar::AwaitWriteFinish {
+                    stability_threshold: Duration::from_millis(FILE_STABILITY_MS),
+                    ..crate::utils::chokidar::AwaitWriteFinish::default()
+                }),
+                ignore_permission_errors: true,
+                ..crate::utils::chokidar::WatchOptions::default()
+            },
+            move |event| {
+                let event = match event {
+                    crate::utils::chokidar::WatchEvent::Add(_)
+                    | crate::utils::chokidar::WatchEvent::Change(_) => CronFileEvent::Changed,
+                    crate::utils::chokidar::WatchEvent::Unlink(_) => CronFileEvent::Unlinked,
+                    // No CC listener for `error`, which its `EventEmitter`
+                    // throws.
+                    crate::utils::chokidar::WatchEvent::Error(error) => {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "[ScheduledTasks] cron file watcher error: {error}"
+                        ));
+                        return;
+                    }
+                    crate::utils::chokidar::WatchEvent::AddDir(_)
+                    | crate::utils::chokidar::WatchEvent::UnlinkDir(_)
+                    | crate::utils::chokidar::WatchEvent::Ready => return,
+                };
+                let _ = sender.send(event);
+            },
+        ));
+        self.file_events = Some(receiver);
+
         self.check_timer = true;
     }
 
-    /// Maps to: CC `cronScheduler.ts:179-228` `load(initial)`, as the
-    /// `load(true)` that `enable()` runs (`:438`); `load(false)` comes only
-    /// from the chokidar watcher, which is not ported, so there is no
-    /// `initial` flag. One-shot tasks whose fire time passed while no session
-    /// was running are not fired: their prompts go out once, fenced inside a
-    /// notification that tells the model to ask the user before running them
+    /// The cron file's events since the last tick, as CC's listeners would
+    /// have run them (`cronScheduler.ts:447-453`).
+    fn take_file_events(&mut self) {
+        let Some(receiver) = self.file_events.as_ref() else {
+            return;
+        };
+        let events = receiver.try_iter().collect::<Vec<_>>();
+        for event in events {
+            match event {
+                CronFileEvent::Changed => self.load(false),
+                CronFileEvent::Unlinked => {
+                    if self.started {
+                        self.tasks.clear();
+                        self.next_fire_at.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Maps to: CC `cronScheduler.ts:179-228` `load(initial)`: the cron
+    /// file's tasks replace the cache. On the initial load only, one-shot
+    /// tasks whose fire time passed while no session was running are not
+    /// fired: their prompts go out once, fenced inside a notification that
+    /// tells the model to ask the user before running them
     /// (`buildMissedTaskNotification`), and the tasks are deleted. Recurring
     /// tasks are left to `check`, which fires them on the first owned tick
-    /// and reschedules them forward.
-    fn load(&mut self) {
+    /// and reschedules them forward; a reload leaves tasks that became
+    /// overdue mid-session to `check` too.
+    fn load(&mut self, initial: bool) {
         let next = read_cron_tasks();
+        if !self.started {
+            return;
+        }
+        self.tasks = next.clone();
+        if !initial {
+            return;
+        }
         let now = now_ms();
         let missed = find_missed_tasks(&next, now)
             .into_iter()
@@ -144,10 +261,13 @@ impl CronScheduler {
             }),
         );
         (self.options.on_fire)(&build_missed_task_notification(&missed));
-        if let Err(error) = remove_cron_tasks(&ids) {
-            crate::utils::debug::log_for_debugging(&format!(
+        match remove_cron_tasks(&ids) {
+            // The reload this write brings in CC, whose watch is already up;
+            // here the watch comes after this load.
+            Ok(_) => self.load(false),
+            Err(error) => crate::utils::debug::log_for_debugging(&format!(
                 "[ScheduledTasks] failed to remove missed tasks: {error}"
-            ));
+            )),
         }
         crate::utils::debug::log_for_debugging(&format!(
             "[ScheduledTasks] surfaced {} missed one-shot task(s)",
@@ -180,13 +300,15 @@ impl CronScheduler {
         self.enable_poll = true;
     }
 
-    /// Maps to: CC `cronScheduler.ts:499-519` `stop()`.
+    /// Maps to: CC `cronScheduler.ts:499-519` `stop()`, which keeps the
+    /// schedule.
     pub fn stop(&mut self) {
         self.started = false;
         self.enable_poll = false;
         self.check_timer = false;
         self.lock_probe_ticks = None;
-        self.next_fire_at.clear();
+        self.watcher = None;
+        self.file_events = None;
         self.durable_lock.release();
     }
 
@@ -218,6 +340,7 @@ impl CronScheduler {
         if !self.started {
             return Vec::new();
         }
+        self.take_file_events();
         if self.enable_poll {
             if get_scheduled_tasks_enabled() {
                 self.enable();
@@ -268,86 +391,166 @@ impl CronScheduler {
             .map(|f| f())
             .unwrap_or_else(|| DEFAULT_CRON_JITTER_CONFIG.clone());
 
-        let mut fired = Vec::new();
-        let mut seen = HashSet::new();
-        let tasks = list_all_cron_tasks();
+        let mut tick = CheckTick {
+            now,
+            jitter_cfg,
+            seen: HashSet::new(),
+            fired: Vec::new(),
+            fired_file_recurring: Vec::new(),
+            in_flight: Vec::new(),
+            wrote: false,
+        };
 
-        for t in tasks {
-            let durable = t.durable != Some(false);
-            // CC `:347-378`: file-backed tasks only while this session owns
-            // the scheduler lock; session tasks always.
-            if durable && !self.durable_lock.is_owned() {
-                continue;
+        // File-backed tasks only while this session owns the scheduler lock,
+        // which keeps two sessions in one project from firing a task twice.
+        if self.durable_lock.is_owned() {
+            for t in self.tasks.clone() {
+                self.process(&t, false, &mut tick);
             }
-            seen.insert(t.id.clone());
-            let mut next = self.next_fire_at.get(&t.id).copied();
-            if next.is_none() {
+            // One `lastFiredAt` write for every recurring file task fired.
+            if !tick.fired_file_recurring.is_empty() {
+                let ids = std::mem::take(&mut tick.fired_file_recurring);
+                self.in_flight.extend(ids.iter().cloned());
+                match mark_cron_tasks_fired(&ids, now) {
+                    Ok(()) => tick.wrote = true,
+                    Err(error) => crate::utils::debug::log_for_debugging(&format!(
+                        "[ScheduledTasks] failed to persist lastFiredAt: {error}"
+                    )),
+                }
+                tick.in_flight.extend(ids);
+            }
+        }
+        // Session tasks: process-private, so the lock does not apply; read
+        // fresh every tick.
+        for t in get_session_cron_tasks() {
+            self.process(&t, true, &mut tick);
+        }
+
+        // CC's writes settle after the check, and its watch then reloads the
+        // file; here both happen now (see the module doc).
+        for id in &tick.in_flight {
+            self.in_flight.remove(id);
+        }
+        if tick.wrote {
+            self.load(false);
+        }
+
+        if tick.seen.is_empty() {
+            // Nothing live: `getNextFireTime()` is null again.
+            self.next_fire_at.clear();
+            return tick.fired;
+        }
+        // Tasks no longer present lose their schedule; a file task while
+        // another session owns the lock re-anchors on the first owned tick.
+        self.next_fire_at.retain(|id, _| tick.seen.contains(id));
+        tick.fired
+    }
+
+    /// Maps to: CC `check`'s `process(t, isSession)` (`cronScheduler.ts:248-345`).
+    fn process(&mut self, t: &CronTask, is_session: bool, tick: &mut CheckTick) {
+        tick.seen.insert(t.id.clone());
+        if self.in_flight.contains(&t.id) {
+            return;
+        }
+        let next = match self.next_fire_at.get(&t.id) {
+            Some(next) => *next,
+            None => {
+                // First sight: recurring tasks anchor on `lastFiredAt`, or
+                // `createdAt` before their first fire.
                 let computed = if t.recurring {
                     jittered_next_cron_run_ms(
                         &t.cron,
                         t.last_fired_at.unwrap_or(t.created_at),
                         &t.id,
-                        &jitter_cfg,
+                        &tick.jitter_cfg,
                     )
                 } else {
-                    one_shot_jittered_next_cron_run_ms(&t.cron, t.created_at, &t.id, &jitter_cfg)
+                    one_shot_jittered_next_cron_run_ms(
+                        &t.cron,
+                        t.created_at,
+                        &t.id,
+                        &tick.jitter_cfg,
+                    )
                 }
                 .unwrap_or(u64::MAX);
                 self.next_fire_at.insert(t.id.clone(), computed);
-                next = Some(computed);
+                // `new Date(next).toISOString()`, of the time rounded up to
+                // the millisecond, where CC's fractional one truncates.
+                let when = if computed == u64::MAX {
+                    "never".to_string()
+                } else {
+                    crate::utils::js_date::date_to_iso_string(computed as f64)
+                        .unwrap_or_else(|_| computed.to_string())
+                };
                 crate::utils::debug::log_for_debugging(&format!(
-                    "[ScheduledTasks] scheduled {} for {}",
-                    t.id,
-                    if computed == u64::MAX {
-                        "never".to_string()
-                    } else {
-                        computed.to_string()
-                    }
+                    "[ScheduledTasks] scheduled {} for {when}",
+                    t.id
                 ));
+                computed
             }
-            let next = next.unwrap_or(u64::MAX);
-            if now < next {
-                continue;
-            }
+        };
+        if tick.now < next {
+            return;
+        }
 
+        crate::utils::debug::log_for_debugging(&format!(
+            "[ScheduledTasks] firing {}{}",
+            t.id,
+            if t.recurring { " (recurring)" } else { "" }
+        ));
+        crate::services::analytics::log_event(
+            "tengu_scheduled_task_fire",
+            serde_json::json!({
+                "recurring": t.recurring,
+                "taskId": t.id,
+            }),
+        );
+        tick.fired.push(t.clone());
+
+        // An aged-out recurring task fires one last time, then goes the
+        // one-shot way.
+        let aged = is_recurring_task_aged(t, tick.now, tick.jitter_cfg.recurring_max_age_ms);
+        if aged {
+            let age_hours = tick.now.saturating_sub(t.created_at) / 1000 / 60 / 60;
             crate::utils::debug::log_for_debugging(&format!(
-                "[ScheduledTasks] firing {}{}",
-                t.id,
-                if t.recurring { " (recurring)" } else { "" }
+                "[ScheduledTasks] recurring task {} aged out ({age_hours}h since creation), deleting after final fire",
+                t.id
             ));
+            crate::services::analytics::log_event(
+                "tengu_scheduled_task_expired",
+                serde_json::json!({
+                    "taskId": t.id,
+                    "ageHours": age_hours,
+                }),
+            );
+        }
 
-            let aged = is_recurring_task_aged(&t, now, jitter_cfg.recurring_max_age_ms);
-            fired.push(t.clone());
-
-            if t.recurring && !aged {
-                let new_next =
-                    jittered_next_cron_run_ms(&t.cron, now, &t.id, &jitter_cfg).unwrap_or(u64::MAX);
-                self.next_fire_at.insert(t.id.clone(), new_next);
-                if durable {
-                    if let Err(error) = mark_cron_tasks_fired(&[t.id.clone()], now) {
-                        crate::utils::debug::log_for_debugging(&format!(
-                            "[ScheduledTasks] failed to stamp {}: {error}",
-                            t.id
-                        ));
-                    }
-                }
-            } else {
-                if let Err(error) = remove_cron_tasks(&[t.id.clone()]) {
-                    crate::utils::debug::log_for_debugging(&format!(
-                        "[ScheduledTasks] failed to remove {}: {error}",
-                        t.id
-                    ));
-                }
-                self.next_fire_at.remove(&t.id);
+        if t.recurring && !aged {
+            // Rescheduled from now, not from `next`, so a blocked session
+            // does not catch up in a burst.
+            let new_next = jittered_next_cron_run_ms(&t.cron, tick.now, &t.id, &tick.jitter_cfg)
+                .unwrap_or(u64::MAX);
+            self.next_fire_at.insert(t.id.clone(), new_next);
+            if !is_session {
+                tick.fired_file_recurring.push(t.id.clone());
             }
+        } else if is_session {
+            remove_session_cron_tasks(std::slice::from_ref(&t.id));
+            self.next_fire_at.remove(&t.id);
+        } else {
+            // In flight until the check is done; the reload after it drops
+            // the task from the cache.
+            self.in_flight.insert(t.id.clone());
+            match remove_cron_tasks(std::slice::from_ref(&t.id)) {
+                Ok(_) => tick.wrote = true,
+                Err(error) => crate::utils::debug::log_for_debugging(&format!(
+                    "[ScheduledTasks] failed to remove task {}: {error}",
+                    t.id
+                )),
+            }
+            tick.in_flight.push(t.id.clone());
+            self.next_fire_at.remove(&t.id);
         }
-
-        if seen.is_empty() {
-            self.next_fire_at.clear();
-            return fired;
-        }
-        self.next_fire_at.retain(|id, _| seen.contains(id));
-        fired
     }
 }
 
