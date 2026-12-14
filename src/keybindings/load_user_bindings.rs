@@ -1,7 +1,8 @@
 //! Maps to: CC `keybindings/loadUserBindings.ts`.
 //!
 //! The synchronous startup loader, merged default/user ordering, cached warning
-//! snapshot, explicit reload path, and background stable-write watcher are wired.
+//! snapshot, explicit reload path, and the chokidar watch on `keybindings.json`
+//! (`utils/chokidar.rs`), whose events arrive on the watch's own thread.
 
 use super::default_bindings::default_bindings;
 use super::parser::parse_chord;
@@ -10,7 +11,7 @@ use super::validate::KeybindingWarning;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeybindingsLoadResult {
@@ -73,87 +74,168 @@ fn emit_keybinding_change(result: &KeybindingsLoadResult) {
     }
 }
 
-/// Reloads from disk and tells every subscriber, the way a watcher-detected
-/// change does. Used after `/keybindings` returns from the external editor.
-pub fn reload_keybindings_and_notify() {
-    emit_keybinding_change(&reload_keybindings_sync_with_warnings());
-}
-
+/// Maps to: CC `FILE_STABILITY_THRESHOLD_MS` (loadUserBindings.ts:51).
 const FILE_STABILITY_THRESHOLD: Duration = Duration::from_millis(500);
+/// Maps to: CC `FILE_STABILITY_POLL_INTERVAL_MS` (loadUserBindings.ts:56).
 const FILE_STABILITY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileFingerprint {
-    modified: Option<SystemTime>,
-    len: u64,
+/// CC's module-level `watcher`, `initialized` and `disposed`
+/// (loadUserBindings.ts:66-68).
+#[derive(Default)]
+struct WatcherState {
+    watcher: Option<crate::utils::chokidar::FsWatcher>,
+    initialized: bool,
+    disposed: bool,
+    /// Which watch the handlers belong to: CC's `close()` drops every
+    /// listener at once, where a closed watch here may still run one call.
+    generation: u64,
 }
 
-fn file_fingerprint(path: &std::path::Path) -> Option<FileFingerprint> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(FileFingerprint {
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
-    })
-}
+static WATCHER: LazyLock<std::sync::Mutex<WatcherState>> =
+    LazyLock::new(|| std::sync::Mutex::new(WatcherState::default()));
 
-/// L1 adaptation of CC's chokidar watcher: polling runs on a background thread,
-/// never in the retained frame, and waits for the same 500 ms write stability.
-pub struct KeybindingWatcher {
-    stop_tx: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for KeybindingWatcher {
-    fn drop(&mut self) {
-        if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+fn watcher_state() -> std::sync::MutexGuard<'static, WatcherState> {
+    WATCHER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Maps to: CC `initializeKeybindingWatcher()` (loadUserBindings.ts:353-404):
-/// a stable write reloads the file and emits the result to every
-/// `subscribe_to_keybinding_changes` subscriber (:424-437).
-pub fn initialize_keybinding_watcher() -> Option<KeybindingWatcher> {
+/// once per process, a chokidar watch on `keybindings.json` whose stable
+/// writes reload the file and whose deletion restores the defaults, each
+/// emitted to every `subscribe_to_keybinding_changes` subscriber. Nothing is
+/// watched, and a later call tries again, when the config directory is not
+/// there.
+pub fn initialize_keybinding_watcher() {
+    let mut state = watcher_state();
+    if state.initialized || state.disposed {
+        return;
+    }
     if !is_keybinding_customization_enabled() {
-        return None;
+        crate::utils::debug::log_for_debugging(
+            "[keybindings] Skipping file watcher - user customization disabled",
+        );
+        return;
     }
-    let path = get_keybindings_path();
-    if !path.parent().is_some_and(std::path::Path::is_dir) {
-        return None;
-    }
-
-    let initial_fingerprint = file_fingerprint(&path);
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        let mut observed = initial_fingerprint;
-        let mut pending: Option<(Option<FileFingerprint>, Instant)> = None;
-        loop {
-            match stop_rx.recv_timeout(FILE_STABILITY_POLL_INTERVAL) {
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            let current = file_fingerprint(&path);
-            if current != observed {
-                observed = current;
-                pending = Some((current, Instant::now()));
-                continue;
-            }
-            if pending.as_ref().is_some_and(|(fingerprint, since)| {
-                *fingerprint == current && since.elapsed() >= FILE_STABILITY_THRESHOLD
-            }) {
-                pending = None;
-                emit_keybinding_change(&reload_keybindings_sync_with_warnings());
-            }
+    let user_path = get_keybindings_path();
+    let watch_dir = user_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    match std::fs::metadata(&watch_dir) {
+        Ok(stats) if stats.is_dir() => {}
+        Ok(_) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[keybindings] Not watching: {} is not a directory",
+                watch_dir.display()
+            ));
+            return;
         }
-    });
-    Some(KeybindingWatcher {
-        stop_tx: Some(stop_tx),
-        thread: Some(thread),
-    })
+        Err(_) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[keybindings] Not watching: {} does not exist",
+                watch_dir.display()
+            ));
+            return;
+        }
+    }
+    state.initialized = true;
+    state.generation += 1;
+    let generation = state.generation;
+    crate::utils::debug::log_for_debugging(&format!(
+        "[keybindings] Watching for changes to {}",
+        user_path.display()
+    ));
+    state.watcher = Some(crate::utils::chokidar::watch(
+        vec![user_path],
+        crate::utils::chokidar::WatchOptions {
+            ignore_initial: true,
+            await_write_finish: Some(crate::utils::chokidar::AwaitWriteFinish {
+                stability_threshold: FILE_STABILITY_THRESHOLD,
+                poll_interval: FILE_STABILITY_POLL_INTERVAL,
+            }),
+            ignore_permission_errors: true,
+            use_polling: false,
+            atomic: true,
+            ..crate::utils::chokidar::WatchOptions::default()
+        },
+        move |event| match event {
+            crate::utils::chokidar::WatchEvent::Add(path)
+            | crate::utils::chokidar::WatchEvent::Change(path) => handle_change(generation, &path),
+            crate::utils::chokidar::WatchEvent::Unlink(path) => handle_delete(generation, &path),
+            // No CC listener for `error`, which its `EventEmitter` throws.
+            crate::utils::chokidar::WatchEvent::Error(error) => {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "[keybindings] Watcher error: {error}"
+                ))
+            }
+            // CC listens to no `ready`; a test waits on it before it writes.
+            crate::utils::chokidar::WatchEvent::Ready => {
+                #[cfg(test)]
+                signal_watcher_ready_for_testing(generation);
+            }
+            crate::utils::chokidar::WatchEvent::AddDir(_)
+            | crate::utils::chokidar::WatchEvent::UnlinkDir(_) => {}
+        },
+    ));
+    drop(state);
+    let _ =
+        crate::utils::cleanup_registry::register_cleanup(|| async { dispose_keybinding_watcher() });
+}
+
+/// Maps to: CC `disposeKeybindingWatcher()` (loadUserBindings.ts:409-416):
+/// the watch closes and every subscriber goes.
+pub fn dispose_keybinding_watcher() {
+    let watcher = {
+        let mut state = watcher_state();
+        state.disposed = true;
+        state.watcher.take()
+    };
+    drop(watcher);
+    CHANGE_SUBSCRIBERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Whether a handler of watch `generation` still speaks for the loader: not
+/// after `dispose`, nor once a reset or a later watch has replaced it.
+fn is_current_watch(generation: u64) -> bool {
+    let state = watcher_state();
+    state.generation == generation && !state.disposed
+}
+
+/// Maps to: CC `handleChange` (loadUserBindings.ts:424-437): `loadKeybindings()`
+/// refills the cache, and the result goes to every subscriber.
+fn handle_change(generation: u64, path: &std::path::Path) {
+    if !is_current_watch(generation) {
+        return;
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "[keybindings] Detected change to {}",
+        path.display()
+    ));
+    emit_keybinding_change(&reload_keybindings_sync_with_warnings());
+}
+
+/// Maps to: CC `handleDelete` (loadUserBindings.ts:439-448): the defaults,
+/// without warnings, cached and emitted.
+fn handle_delete(generation: u64, path: &std::path::Path) {
+    if !is_current_watch(generation) {
+        return;
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "[keybindings] Detected deletion of {}",
+        path.display()
+    ));
+    let result = KeybindingsLoadResult {
+        bindings: default_bindings(),
+        warnings: Vec::new(),
+    };
+    *CACHED_RESULT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+    emit_keybinding_change(&result);
 }
 
 /// Maps to: CC `isKeybindingCustomizationEnabled()`.
@@ -303,7 +385,9 @@ pub fn load_keybindings_sync() -> Vec<ParsedBinding> {
     load_keybindings_sync_with_warnings().bindings
 }
 
-/// Explicit reload used after `/keybindings` returns from the external editor.
+/// Maps to: CC `loadKeybindings()` (loadUserBindings.ts:133-237), the
+/// watcher's reload: read errors and invalid JSON become warnings, and the
+/// cache is refilled.
 pub fn reload_keybindings_sync_with_warnings() -> KeybindingsLoadResult {
     let result = load_uncached(true);
     *CACHED_RESULT
@@ -348,11 +432,56 @@ pub fn set_cached_keybindings_for_testing(bindings: Vec<ParsedBinding>) {
     });
 }
 
+/// The last watch generation whose `ready` came, for a test to wait on.
+#[cfg(test)]
+static WATCHER_READY: LazyLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    LazyLock::new(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+
+#[cfg(test)]
+fn signal_watcher_ready_for_testing(generation: u64) {
+    let (ready, changed) = &*WATCHER_READY;
+    *ready
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = generation;
+    changed.notify_all();
+}
+
+/// Waits until the current watch has its OS watch in place, so a write made
+/// after it is seen. A watch that never gets ready leaves the test to the
+/// harness timeout.
+#[cfg(test)]
+pub fn wait_for_keybinding_watcher_ready_for_testing() {
+    let generation = watcher_state().generation;
+    let (ready, changed) = &*WATCHER_READY;
+    let mut current = ready
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *current != generation {
+        current = changed
+            .wait(current)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Maps to: CC `resetKeybindingLoaderForTesting()` (loadUserBindings.ts:461-472):
+/// the cache, the watch and its flags, and the subscribers.
 #[cfg(test)]
 pub fn reset_keybinding_loader_for_testing() {
     *CACHED_RESULT
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let watcher = {
+        let mut state = watcher_state();
+        state.initialized = false;
+        state.disposed = false;
+        state.generation += 1;
+        state.watcher.take()
+    };
+    drop(watcher);
+    CHANGE_SUBSCRIBERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 #[cfg(test)]
@@ -441,8 +570,14 @@ mod tests {
             futures::executor::block_on(futures::StreamExt::next(&mut changes))
                 .unwrap_or_else(|| panic!("the change subscription ended before {what}"))
         };
-        let watcher =
-            initialize_keybinding_watcher().expect("existing config directory should be watched");
+        initialize_keybinding_watcher();
+        assert!(
+            watcher_state().initialized,
+            "existing config directory should be watched"
+        );
+        // The watch is set up on its own thread; a write before it is in
+        // would be missed, or taken as initial and ignored.
+        wait_for_keybinding_watcher_ready_for_testing();
         std::fs::write(
             root.join("keybindings.json"),
             r#"{"bindings":[{"context":"Chat","bindings":{"enter":"chat:cancel"}}]}"#,
@@ -464,6 +599,5 @@ mod tests {
                 && binding.chord == parse_chord("enter")
         }));
         assert!(deleted.warnings.is_empty());
-        drop(watcher);
     }
 }

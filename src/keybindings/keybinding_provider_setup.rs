@@ -2,9 +2,11 @@
 //!
 //! iocraft adaptation: the interceptor is a bypass terminal-event listener.
 //! It observes every key while per-component hooks retain ownership of
-//! single-keystroke propagation. The startup load fills the loader cache and
-//! the watcher runs off the render thread; each `KeybindingSetup` mount reads
-//! the cache and subscribes to reloads.
+//! single-keystroke propagation. The startup load fills the loader cache;
+//! each `KeybindingSetup` mount reads the cache, subscribes to reloads, and
+//! starts the file watcher once per process from its mount effect — a stat
+//! of the config directory there, where CC awaits it — whose reloads run on
+//! the watch's own thread.
 
 use iocraft::prelude::*;
 use std::time::Duration;
@@ -153,6 +155,9 @@ fn use_keybinding_setup_instance(hooks: &mut Hooks) -> KeybindingRuntime {
         },
         (),
     );
+    // CC :199-200 — the mount starts the file watcher, once per process;
+    // its reload I/O runs on the watch's own thread.
+    hooks.use_effect(super::load_user_bindings::initialize_keybinding_watcher, ());
     // CC :198-218 — subscribe on mount, unsubscribe on unmount (dropping the
     // subscription). A reload replaces this mount's bindings and re-renders
     // the subtree, as CC's `setLoadResult` does.

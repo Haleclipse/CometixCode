@@ -1955,8 +1955,8 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     }
     // Maps to CC `loadKeybindingsSyncWithWarnings()` (loadUserBindings.ts,
     // cached): the first load, done here so it fills the loader cache before
-    // anything mounts. Every `KeybindingSetup` then reads that cache, so no
-    // config read enters a retained frame.
+    // anything mounts. Every `KeybindingSetup` then reads that cache, so the
+    // file is never read in a retained frame.
     let _ = crate::keybindings::load_user_bindings::load_keybindings_sync_with_warnings();
 
     let launch = match build_interactive_launch_with_system_prompts(
@@ -2018,13 +2018,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // is dropped after the retained tree unmounts.
     let _claude_ai_limits_subscription =
         crate::services::claude_ai_limits::bind_app_store(store.clone());
-    // Maps to CC `initializeKeybindingWatcher()` (loadUserBindings.ts:353-404),
-    // which CC starts from the first KeybindingSetup mount and keeps for the
-    // process. The watcher and all reload I/O live outside the retained tree;
-    // each `KeybindingSetup` mount subscribes to what it emits.
-    let _keybinding_watcher =
-        crate::keybindings::load_user_bindings::initialize_keybinding_watcher();
-
     // Maps to: CC `setup.ts:383-393`: Logo v2's recent activity is read only
     // outside bare mode and when there are release notes to show; the logo
     // renders what this cached (`getRecentActivitySync`). The release notes

@@ -6203,11 +6203,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Some(runtime) => runtime.edit_file(&path).await,
                         None => crate::utils::prompt_editor::EditorResult::default(),
                     };
-                    // CC reloads through its file watcher, whose change
+                    // CC reloads through its file watcher alone, whose change
                     // reaches every KeybindingSetup's subscription
                     // (loadUserBindings.ts:424-437); the new bindings and
                     // their warnings land there, not in this REPL body.
-                    crate::keybindings::load_user_bindings::reload_keybindings_and_notify();
                     Ok(crate::commands::keybindings::keybindings::editor_result_message(
                         &path,
                         file_exists,
