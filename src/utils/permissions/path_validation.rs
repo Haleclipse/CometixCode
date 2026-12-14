@@ -333,7 +333,16 @@ pub fn is_dangerous_removal_path(resolved_path: &str) -> bool {
         return true;
     }
 
-    if parent_dir_string(&normalized_path).as_deref() == Some("/") {
+    // Direct children of root (`/usr`, `/tmp`). Node's `dirname` is lexical:
+    // `/.` has `/` for its parent and `/tmp/.` has `/tmp`, where
+    // `Path::parent` drops the `.` and answers the other way round.
+    //
+    // DEVIATION(SECURITY): CC compares the dirname as a string
+    // (`dirname(p) === '/'`); this compares paths, whose components treat a
+    // `.` segment as nothing, so `/.` equals `/`. An absolute path written as
+    // `/./usr` (its dirname `/.`) is therefore a direct child of root here and
+    // asks, where CC lets `rm -rf /./usr` through — and `rm` does remove it.
+    if fs_operations::native::dirname(Path::new(&normalized_path)) == Path::new("/") {
         return true;
     }
 
@@ -425,7 +434,9 @@ fn contains_path_traversal(path: &str) -> bool {
     path.split(['/', '\\']).any(|part| part == "..")
 }
 
-fn strip_surrounding_quotes(path: &str) -> String {
+/// JS `path.replace(/^['"]|['"]$/g, '')`: at most one leading and one
+/// trailing quote.
+pub(crate) fn strip_surrounding_quotes(path: &str) -> String {
     let path = path.strip_prefix(['\'', '"']).unwrap_or(path);
     path.strip_suffix(['\'', '"']).unwrap_or(path).to_string()
 }
@@ -434,7 +445,9 @@ fn has_glob_pattern(path: &str) -> bool {
     path.contains(GLOB_PATTERN_CHARS)
 }
 
-fn absolute_path(path: &str, cwd: &str) -> String {
+/// JS `isAbsolute(path) ? path : resolve(cwd, path)`: an absolute path is
+/// kept as written; a relative one is resolved, `.` and `..` included.
+pub(crate) fn absolute_path(path: &str, cwd: &str) -> String {
     let path_buf = PathBuf::from(path);
     if crate::utils::fs_operations::native::is_absolute(&path_buf) {
         path.to_string()
@@ -475,12 +488,6 @@ fn collapse_to_forward_slashes(path: &str) -> String {
         }
     }
     result
-}
-
-fn parent_dir_string(path: &str) -> Option<String> {
-    Path::new(path)
-        .parent()
-        .map(|parent| collapse_to_forward_slashes(&parent.display().to_string()))
 }
 
 #[cfg(test)]

@@ -14,11 +14,10 @@ use crate::utils::bash::parsed_command::OutputRedirection;
 use crate::utils::path::get_directory_for_path;
 use crate::utils::permissions::filesystem::all_working_directories;
 use crate::utils::permissions::path_validation::{
-    FileOperationType, expand_tilde, format_directory_list, is_dangerous_removal_path,
-    validate_path,
+    FileOperationType, absolute_path, expand_tilde, format_directory_list,
+    is_dangerous_removal_path, strip_surrounding_quotes, validate_path,
 };
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
-use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PathCommand {
@@ -624,7 +623,13 @@ fn extract_jq_paths(args: &[String]) -> Vec<String> {
     paths
 }
 
-/// Maps to CC local `checkDangerousRemovalPaths(command, args, cwd)`.
+/// Maps to CC local `checkDangerousRemovalPaths(command, args, cwd)`
+/// (`pathValidation.ts:70-108`). A relative path is resolved as CC's
+/// `resolve(cwd, cleanPath)` does, so `rm -rf ../me` run in `/Users/me`
+/// reaches the critical-path check as the home directory itself (`.` and `..`
+/// resolve the same way, though `rm` refuses those on its own). Joined
+/// without resolving, it read `/Users/me/../me`, missed the check, and
+/// acceptEdits then allowed the `rm`. An absolute path is checked as written.
 pub fn check_dangerous_removal_paths(
     command: PathCommand,
     args: &[String],
@@ -637,12 +642,8 @@ pub fn check_dangerous_removal_paths(
         ));
     }
     for path in extract_paths(command, args) {
-        let clean_path = expand_tilde(path.trim_matches(['\'', '"']));
-        let absolute_path = if Path::new(&clean_path).is_absolute() {
-            clean_path
-        } else {
-            PathBuf::from(cwd).join(clean_path).display().to_string()
-        };
+        let clean_path = expand_tilde(&strip_surrounding_quotes(&path));
+        let absolute_path = absolute_path(&clean_path, cwd);
         if is_dangerous_removal_path(&absolute_path) {
             let message = format!(
                 "Dangerous {} operation detected: '{}'\n\nThis command would remove a critical system directory. This requires explicit approval and cannot be auto-allowed by permission rules.",
@@ -1361,6 +1362,7 @@ fn passthrough(message: String) -> PermissionResult {
 mod tests {
     use super::*;
     use crate::types::permissions::{AdditionalWorkingDirectory, PermissionRuleSource};
+    use std::path::Path;
 
     fn context_with_allowed_dir(dir: &Path) -> ToolPermissionContext {
         let mut context = ToolPermissionContext::default();
