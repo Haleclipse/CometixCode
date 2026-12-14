@@ -8510,7 +8510,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                         .await;
                     submit_abort_for_submit.set(None);
-                    result
+                    match result {
+                        Ok(result) => result,
+                        // `processUserInput` rejected: `executeUserInput`
+                        // ends through its finally alone
+                        // (`handlePromptSubmit.ts:598-608`), and the REPL's
+                        // unhandled rejection goes only to the diagnostics
+                        // log and analytics (`gracefulShutdown.ts:313-332`),
+                        // neither ported. Only an SDK callback hook throws,
+                        // so a REPL session does not get here.
+                        Err(_) => {
+                            finish();
+                            return;
+                        }
+                    }
                 };
                 let local_action = result.local_action.clone();
                 // CC REPL.tsx:4302-4310: the live-query gate combines the
@@ -8920,7 +8933,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // query.
                             submit_abort_for_submit
                                 .set(Some(continuation.context.abort_controller.clone()));
-                            result = prompt_submit_for_submit
+                            let completed = prompt_submit_for_submit
                                 .complete_local_command_deferred_query(
                                     continuation.input,
                                     processed,
@@ -8930,6 +8943,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 )
                                 .await;
                             submit_abort_for_submit.set(None);
+                            match completed {
+                                Ok(completed) => result = completed,
+                                // As for the queued submit above. The local
+                                // command UI stays as CC leaves it: its
+                                // `clearLocalJSX` (`handlePromptSubmit.ts:
+                                // 546-583`) comes after `processUserInput`
+                                // returns.
+                                Err(_) => {
+                                    finish();
+                                    return;
+                                }
+                            }
                         }
                         (Some(LocalCommandResult::Messages(messages)), _) => {
                             result.messages =

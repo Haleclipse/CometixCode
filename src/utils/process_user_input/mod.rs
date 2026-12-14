@@ -365,8 +365,12 @@ pub fn apply_user_prompt_submit_hook_results(
 /// already `ProcessUserInputBaseResult`, which belongs to the inner half.
 ///
 /// The hook loop runs only when `should_query` survived the dispatch: CC
-/// returns local-command results untouched at `:171-173`.
-pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
+/// returns local-command results untouched at `:171-173`. `Err` is the
+/// rejection a hook batch that throws leaves `processUserInput` with (CC's
+/// `error.message`), for the caller to handle as CC's does.
+pub async fn process_user_input(
+    params: ProcessUserInputParams,
+) -> Result<ProcessUserInputBaseResult, String> {
     // The hooks get `getContentText(input) || ''` (`:180`) and the blocking
     // message quotes `${input}` (`:202`): the submitted input, not anything
     // the dispatch produced.
@@ -411,7 +415,7 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
 /// `:180`), `quoted_input` what a blocking message quotes (`${input}`,
 /// `:202`, [`PromptValue::to_js_string`]); for a string input both are the
 /// string. `abort` is the turn's controller, the signal CC's hooks run under
-/// (`hooks.ts:3850`).
+/// (`hooks.ts:3850`). `Err` as for [`process_user_input`].
 pub(crate) async fn continue_processed_user_input(
     mut result: ProcessUserInputBaseResult,
     hook_input: &str,
@@ -419,9 +423,9 @@ pub(crate) async fn continue_processed_user_input(
     permission_mode: &str,
     session_id: &str,
     abort: &crate::tool::AbortController,
-) -> ProcessUserInputBaseResult {
+) -> Result<ProcessUserInputBaseResult, String> {
     if !result.should_query {
-        return result;
+        return Ok(result);
     }
 
     // CC's `hasHookForEvent` (`hooks.ts:1582-1593`) considers three sources:
@@ -449,26 +453,13 @@ pub(crate) async fn continue_processed_user_input(
     apply_user_prompt_submit_hook_results(&mut result, quoted_input, &hook_results);
     // CC's loop (`processUserInput.ts:182-224`) returns at a block or a stop
     // before it reaches the throw a batch then ends with. Past them it has no
-    // catch, so the throw rejects `processUserInput` and its callers handle
-    // it: the REPL's unhandled rejection drops the submission, and headless
-    // ends with an `error_during_execution` result and exit 1
-    // (`print.ts:2424-2451`). Only an SDK callback can throw, so only the
-    // headless case is reachable. Seam: the callers do not take it yet; the
-    // submission is dropped here, logged, which answers headless with an
-    // empty success instead.
+    // catch, so the throw rejects `processUserInput`, with nothing logged.
     if result.should_query
-        && let Some(thrown) = hook_results.thrown.as_ref()
+        && let Some(thrown) = hook_results.thrown
     {
-        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
-        result.messages.clear();
-        result.should_query = false;
-        result.allowed_tools = None;
-        result.model = None;
-        result.effort = None;
-        result.result_text = None;
-        result.local_action = None;
+        return Err(thrown);
     }
-    result
+    Ok(result)
 }
 
 /// Maps to: CC `processUserInput.ts:269+` `processUserInputBase(...)` — the
@@ -816,7 +807,9 @@ mod tests {
 
         let mut with_agent = params("hello");
         with_agent.tool_use_context.agent_id = Some(session.to_string());
-        let result = process_user_input(with_agent).await;
+        let result = process_user_input(with_agent)
+            .await
+            .expect("no hook batch throws");
 
         crate::utils::hooks::session_hooks::clear_all_session_hooks();
 
@@ -871,7 +864,9 @@ mod tests {
             serde_json::json!({"type": "text", "text": " describe it "}),
         ]);
         input.tool_use_context.agent_id = Some(session.to_string());
-        let result = process_user_input(input).await;
+        let result = process_user_input(input)
+            .await
+            .expect("no hook batch throws");
         crate::utils::hooks::session_hooks::clear_all_session_hooks();
 
         let hook_input: serde_json::Value =

@@ -197,7 +197,7 @@ impl HandlePromptSubmit {
         &self,
         deps: &impl QueryDeps,
         input: String,
-    ) -> HandlePromptSubmitResult {
+    ) -> Result<HandlePromptSubmitResult, String> {
         let turn_id = Uuid::new_v4().to_string();
         let token_budget = turn_token_budget(&input);
         let tool_use_context = crate::tool::ToolUseContext::default();
@@ -214,7 +214,7 @@ impl HandlePromptSubmit {
             image_content_blocks: Vec::new(),
             image_paste_ids: Vec::new(),
         })
-        .await;
+        .await?;
         let query_params = processed.should_query.then(|| QueryParams {
             turn_id,
             input,
@@ -237,7 +237,7 @@ impl HandlePromptSubmit {
             .map(|params| query(deps, params))
             .unwrap_or_default();
 
-        HandlePromptSubmitResult {
+        Ok(HandlePromptSubmitResult {
             messages: processed.messages,
             pending,
             should_query: processed.should_query,
@@ -247,7 +247,7 @@ impl HandlePromptSubmit {
             model: processed.model,
             effort: processed.effort,
             result_text: processed.result_text,
-        }
+        })
     }
 
     /// Converts an already-processed prompt/slash-command result into the
@@ -309,6 +309,9 @@ impl HandlePromptSubmit {
     /// `processUserInput.ts:151`, ahead of the await on the command's dialog,
     /// and hands `appState.toolPermissionContext.mode` to the hooks at `:184`.
     /// A mode the user picked while the dialog was up is not what they get.
+    ///
+    /// `Err` is `processUserInput`'s rejection, as for the submit methods
+    /// below.
     pub(crate) async fn complete_local_command_deferred_query(
         &self,
         input: impl Into<super::process_user_input::PromptValue>,
@@ -316,7 +319,7 @@ impl HandlePromptSubmit {
         context: crate::tool::ToolUseContext,
         permission_mode: crate::types::permissions::PermissionMode,
         hook_session_id: &str,
-    ) -> HandlePromptSubmitResult {
+    ) -> Result<HandlePromptSubmitResult, String> {
         let input = input.into();
         let mode = crate::utils::permissions::permission_mode::permission_mode_internal_name(
             permission_mode,
@@ -331,8 +334,13 @@ impl HandlePromptSubmit {
             hook_session_id,
             &context.abort_controller,
         )
-        .await;
-        Self::into_deferred_query(hook_input, Uuid::new_v4().to_string(), processed, context)
+        .await?;
+        Ok(Self::into_deferred_query(
+            hook_input,
+            Uuid::new_v4().to_string(),
+            processed,
+            context,
+        ))
     }
 
     /// Submit a prompt but defer query execution to the caller-owned actor.
@@ -345,7 +353,7 @@ impl HandlePromptSubmit {
         &self,
         input: String,
         tool_permission_context: ToolPermissionContext,
-    ) -> HandlePromptSubmitResult {
+    ) -> Result<HandlePromptSubmitResult, String> {
         self.submit_prompt_deferred_query_with_context(
             super::process_user_input::PromptValue::Text(input),
             Vec::new(),
@@ -378,6 +386,10 @@ impl HandlePromptSubmit {
     /// or blocks; a block input comes normalized
     /// ([`super::process_user_input::normalize_input_blocks`]) with its
     /// `image_metadata_texts`.
+    ///
+    /// `Err` is `processUserInput`'s rejection (a `UserPromptSubmit` batch
+    /// that threw), which CC's `submitMessage` does not catch
+    /// (`QueryEngine.ts:416`).
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_prompt_deferred_query_with_context(
         &self,
@@ -388,7 +400,7 @@ impl HandlePromptSubmit {
         image_paste_ids: Vec<u32>,
         uuid: Option<String>,
         is_meta: bool,
-    ) -> HandlePromptSubmitResult {
+    ) -> Result<HandlePromptSubmitResult, String> {
         let turn_id = uuid
             .filter(|uuid| !uuid.is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -409,8 +421,13 @@ impl HandlePromptSubmit {
         // Maps to CC `handlePromptSubmit.ts:476` `await processUserInput({...})`
         // — the outer layer, so a `UserPromptSubmit` hook can erase the
         // submission or stop the turn before any of it reaches `query`.
-        let processed = process_user_input(params).await;
-        Self::into_deferred_query(input_text, turn_id, processed, tool_use_context)
+        let processed = process_user_input(params).await?;
+        Ok(Self::into_deferred_query(
+            input_text,
+            turn_id,
+            processed,
+            tool_use_context,
+        ))
     }
 
     /// Same, minus the `UserPromptSubmit` hooks.
@@ -454,12 +471,15 @@ impl HandlePromptSubmit {
     /// `skipSlashCommands`, pasted metadata, UUID, and `isMeta` fields follow
     /// the same execution path as every other queued command. Each command
     /// goes through `processUserInput` (`handlePromptSubmit.ts:476`), its
-    /// `UserPromptSubmit` hooks included, as a typed submit's does.
+    /// `UserPromptSubmit` hooks included, as a typed submit's does. A command
+    /// whose `processUserInput` rejects ends the whole batch with `Err`, the
+    /// earlier commands' messages with it: `executeUserInput` has no catch
+    /// around the loop (`:430-604`).
     pub async fn submit_queued_commands_deferred_query_with_context(
         &self,
         commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
         tool_use_context: crate::tool::ToolUseContext,
-    ) -> HandlePromptSubmitResult {
+    ) -> Result<HandlePromptSubmitResult, String> {
         let inputs = commands
             .iter()
             .map(|command| command.value.clone())
@@ -518,7 +538,7 @@ impl HandlePromptSubmit {
                 image_content_blocks,
                 image_paste_ids,
             })
-            .await;
+            .await?;
             let mut result = result;
             // CC `handlePromptSubmit.ts:497-512`: the command's user messages
             // carry its origin (a channel message's), or for a
@@ -559,7 +579,7 @@ impl HandlePromptSubmit {
             }
             is_first_command = false;
         }
-        aggregate
+        Ok(aggregate)
     }
 
     /// Shared tail of both: fold the dispatch result into the deferred query
@@ -673,7 +693,8 @@ mod tests {
                 dispatched_mode,
                 session,
             )
-            .await;
+            .await
+            .expect("no hook batch throws");
         let hook_input: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&input_path).unwrap()).unwrap();
         assert_eq!(hook_input["permission_mode"], "auto");
@@ -694,7 +715,8 @@ mod tests {
                 dispatched_mode,
                 session,
             )
-            .await;
+            .await
+            .expect("no hook batch throws");
         let params = resumed
             .query_params
             .expect("completed permission retry must request query");
@@ -745,7 +767,8 @@ mod tests {
                 )],
                 context,
             )
-            .await;
+            .await
+            .expect("no hook batch throws");
         crate::utils::hooks::session_hooks::clear_all_session_hooks();
         assert!(!blocked.should_query);
         assert!(blocked.query_params.is_none());
@@ -828,7 +851,8 @@ mod tests {
                 None,
                 false,
             )
-            .await;
+            .await
+            .expect("no hook batch throws");
 
         assert!(!result.should_query);
         assert!(matches!(
@@ -862,7 +886,8 @@ mod tests {
                 None,
                 false,
             )
-            .await;
+            .await
+            .expect("no hook batch throws");
 
         assert!(result.should_query);
         assert_eq!(
@@ -900,11 +925,11 @@ mod tests {
             )
         };
 
-        let given = submit(Some("sdk-1")).await;
+        let given = submit(Some("sdk-1")).await.expect("no hook batch throws");
         assert_eq!(given.messages[0].uuid, "sdk-1");
         assert_eq!(given.query_params.as_ref().unwrap().turn_id, "sdk-1");
 
-        let empty = submit(Some("")).await;
+        let empty = submit(Some("")).await.expect("no hook batch throws");
         assert!(!empty.messages[0].uuid.is_empty());
     }
 }

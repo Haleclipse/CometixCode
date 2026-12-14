@@ -1455,6 +1455,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             &mut processed,
             image_metadata_texts,
         );
+        // A `UserPromptSubmit` batch that threw rejects `processUserInput`,
+        // which `submitMessage` does not catch (`QueryEngine.ts:416`): the
+        // ask throws, and print's catch answers it (`print.ts:2424-2452`).
         submitter
             .complete_local_command_deferred_query(
                 prompt,
@@ -1463,11 +1466,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 permission_mode,
                 &crate::bootstrap::state::get_session_id(),
             )
-            .await
+            .await?
     } else {
         // Headless input carries no pasted images; a block input's images
         // are its own blocks.
-        // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
+        // Maps to QueryEngine.ts:416 await processUserInput, whose rejection
+        // throws out of the ask as above. The existing Rust
         // async submitter still includes synchronous local command callbacks;
         // run that whole subtree off the print executor, not just a warmed
         // catalog. It runs inside the ask, so in its async context: a
@@ -1495,7 +1499,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         })
         .await
         {
-            Ok(Some(submitted)) => submitted,
+            Ok(Some(submitted)) => submitted?,
             failed => {
                 return Err(match failed {
                     Err(error) => error.to_string(),
