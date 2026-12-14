@@ -1838,54 +1838,31 @@ pub struct SandboxSettingsUpdate {
     pub allow_unsandboxed_commands: Option<bool>,
 }
 
-fn local_settings_path() -> anyhow::Result<PathBuf> {
-    get_settings_file_path_for_source(SettingSource::Local)
-        .ok_or_else(|| anyhow::anyhow!("local settings path is unavailable"))
+/// `existingSettings?.sandbox` of `getSettingsForSource('localSettings')`,
+/// to spread into the patch.
+fn existing_local_sandbox() -> serde_json::Map<String, serde_json::Value> {
+    get_settings_for_source(SettingSource::Local)
+        .and_then(|settings| settings.sandbox)
+        .and_then(|sandbox| match sandbox {
+            serde_json::Value::Object(sandbox) => Some(sandbox),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
-fn read_local_settings_value() -> anyhow::Result<serde_json::Value> {
-    let path = local_settings_path()?;
-    match std::fs::read_to_string(&path) {
-        Ok(content) => Ok(serde_json::from_str::<serde_json::Value>(&content)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn write_local_settings_value(value: &serde_json::Value) -> anyhow::Result<()> {
-    use std::io::Write as _;
+/// `updateSettingsForSource('localSettings', { sandbox })`, which marks the
+/// write internal, so the settings watcher does not take it for an outside
+/// change, and resets the settings cache, so the session sees it at once
+/// (`settings.ts:497-506`). The session's write gate comes first.
+fn update_local_sandbox_settings(
+    sandbox: serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<()> {
     if !crate::utils::session_storage::is_session_write_enabled() {
         anyhow::bail!(crate::tools::shared::write_gate::SANDBOX_SETTINGS_DISABLED_ERROR);
     }
-    let path = local_settings_path()?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("sandbox settings path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".sandbox-settings-{}-{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &path)?;
-        Ok::<_, anyhow::Error>(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    let mut updates = serde_json::Map::new();
+    updates.insert("sandbox".to_string(), serde_json::Value::Object(sandbox));
+    crate::utils::settings::update_settings_for_source(SettingSource::Local, &updates)
 }
 
 /// Maps to: CC `sandbox-adapter.ts:669-691#setSandboxSettings`. Its promise
@@ -1900,34 +1877,23 @@ pub fn set_sandbox_settings(options: SandboxSettingsUpdate) {
 }
 
 fn write_sandbox_settings_update(options: SandboxSettingsUpdate) -> anyhow::Result<()> {
-    let mut value = read_local_settings_value()?;
-    if !value.is_object() {
-        value = serde_json::json!({});
-    }
-    let root = value.as_object_mut().expect("object checked above");
-    let sandbox = root
-        .entry("sandbox".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !sandbox.is_object() {
-        *sandbox = serde_json::json!({});
-    }
-    let sandbox_object = sandbox.as_object_mut().expect("object checked above");
+    let mut sandbox = existing_local_sandbox();
     if let Some(enabled) = options.enabled {
-        sandbox_object.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        sandbox.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
     }
     if let Some(auto_allow) = options.auto_allow_bash_if_sandboxed {
-        sandbox_object.insert(
+        sandbox.insert(
             "autoAllowBashIfSandboxed".to_string(),
             serde_json::Value::Bool(auto_allow),
         );
     }
     if let Some(allow_unsandboxed) = options.allow_unsandboxed_commands {
-        sandbox_object.insert(
+        sandbox.insert(
             "allowUnsandboxedCommands".to_string(),
             serde_json::Value::Bool(allow_unsandboxed),
         );
     }
-    write_local_settings_value(&value)
+    update_local_sandbox_settings(sandbox)
 }
 
 fn sandbox_excluded_command_pattern(
@@ -1972,43 +1938,25 @@ pub fn add_to_excluded_commands(
 }
 
 fn write_excluded_command(command_pattern: &str) -> anyhow::Result<()> {
-    let mut value = read_local_settings_value()?;
-    if !value.is_object() {
-        value = serde_json::json!({});
-    }
-    let root = value.as_object_mut().expect("object checked above");
-    let sandbox = root
-        .entry("sandbox".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !sandbox.is_object() {
-        *sandbox = serde_json::json!({});
-    }
-    let sandbox_object = sandbox.as_object_mut().expect("object checked above");
-    let existing = sandbox_object
+    let mut sandbox = existing_local_sandbox();
+    // `existingSettings?.sandbox?.excludedCommands || []`
+    let mut excluded = sandbox
         .get("excludedCommands")
         .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_str().map(ToString::to_string))
-                .collect::<Vec<_>>()
-        })
+        .cloned()
         .unwrap_or_default();
-
-    if !existing.iter().any(|value| value == command_pattern) {
-        let mut updated = existing
-            .into_iter()
-            .map(serde_json::Value::String)
-            .collect::<Vec<_>>();
-        updated.push(serde_json::Value::String(command_pattern.to_string()));
-        sandbox_object.insert(
-            "excludedCommands".to_string(),
-            serde_json::Value::Array(updated),
-        );
-        write_local_settings_value(&value)?;
+    if excluded
+        .iter()
+        .any(|value| value.as_str() == Some(command_pattern))
+    {
+        return Ok(());
     }
-
-    Ok(())
+    excluded.push(serde_json::Value::String(command_pattern.to_string()));
+    sandbox.insert(
+        "excludedCommands".to_string(),
+        serde_json::Value::Array(excluded),
+    );
+    update_local_sandbox_settings(sandbox)
 }
 
 /// Maps to: CC `areSandboxSettingsLockedByPolicy()`.
