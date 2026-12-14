@@ -38,7 +38,17 @@ async fn execute_compact_hooks_in_parallel(
                     )
                 }
                 crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                    let json = super::exec::exec_callback_hook(callback, input, None).await;
+                    // CC `hooks.ts:3087-3100`: a fresh `randomUUID()` per
+                    // callback, under the run's signal combined with its own
+                    // timeout or `timeoutMs`.
+                    let json = super::exec::exec_callback_hook(
+                        callback,
+                        input,
+                        Some(uuid::Uuid::new_v4().to_string()),
+                        Some(abort_controller),
+                        super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                    )
+                    .await;
                     // CC hooks.ts:3122-3133 — a resolved callback succeeds and
                     // surfaces systemMessage as its output; no process exit.
                     (
@@ -97,6 +107,10 @@ pub async fn execute_pre_compact_hooks(
     }
     let matched = get_matching_hooks(config, HookEvent::PreCompact, trigger, None);
     if matched.is_empty() {
+        return PreCompactResult::default();
+    }
+    // CC `hooks.ts:3051-3053`: an already-aborted signal runs nothing.
+    if abort_controller.is_aborted() {
         return PreCompactResult::default();
     }
 
@@ -170,6 +184,10 @@ pub async fn execute_post_compact_hooks(
     }
     let matched = get_matching_hooks(config, HookEvent::PostCompact, trigger, None);
     if matched.is_empty() {
+        return PostCompactResult::default();
+    }
+    // CC `hooks.ts:3051-3053`: an already-aborted signal runs nothing.
+    if abort_controller.is_aborted() {
         return PostCompactResult::default();
     }
 

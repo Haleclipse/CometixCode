@@ -76,7 +76,17 @@ pub async fn execute_teammate_idle_hooks(
                 )
             }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
+                // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
+                // executor's timeout when the hook has none. No signal: this
+                // builder is not given one yet.
+                let json = super::exec::exec_callback_hook(
+                    callback,
+                    &input_str,
+                    Some(tool_use_id.clone()),
+                    None,
+                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                )
+                .await;
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
@@ -158,7 +168,17 @@ pub async fn execute_subagent_start_hooks(
                 )
             }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
+                // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
+                // executor's timeout when the hook has none. No signal: this
+                // builder is not given one yet.
+                let json = super::exec::exec_callback_hook(
+                    callback,
+                    &input_str,
+                    Some(tool_use_id.clone()),
+                    None,
+                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                )
+                .await;
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {

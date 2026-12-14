@@ -1221,7 +1221,8 @@ pub(crate) mod streaming_hook_decision_tests {
                     Box::pin(async move {
                         // Only the winner's start releases this one; an
                         // executor that ran them one by one leaves the test to
-                        // the harness timeout.
+                        // the harness timeout — no timeout of its own, so it
+                        // cannot settle `{}` early and leave the winner alone.
                         eprintln!("hook handshake: waiting for the winning hook to start");
                         receiver.recv().await.unwrap();
                         if !decide {
@@ -1232,7 +1233,7 @@ pub(crate) mod streaming_hook_decision_tests {
                         }}})
                     })
                 }),
-                timeout: Some(3),
+                timeout: None,
             });
             let pre_ask = RegisteredHook::Callback(HookCallback {
                 callback: Arc::new(|_, _| {

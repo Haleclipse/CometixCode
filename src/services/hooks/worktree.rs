@@ -81,7 +81,17 @@ pub async fn execute_worktree_create_hook(
                 ));
             }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
+                // CC `hooks.ts:3087-3100`: a fresh `randomUUID()` per
+                // callback, under its own timeout or `timeoutMs`; no signal
+                // (`:4937-4940` passes none).
+                let json = super::exec::exec_callback_hook(
+                    callback,
+                    &input_str,
+                    Some(uuid::Uuid::new_v4().to_string()),
+                    None,
+                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                )
+                .await;
                 // CC hooks.ts:3116-3123 — WorktreeCreate callbacks yield the
                 // path via hookSpecificOutput.worktreePath, falling back to
                 // systemMessage; a resolved callback never joins failedOutputs.
@@ -197,7 +207,15 @@ pub async fn execute_worktree_remove_hook(
                 super::exec::log_function_hook_outside_repl(HookEvent::WorktreeRemove);
             }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let _ = super::exec::exec_callback_hook(callback, &input_str, None).await;
+                // As WorktreeCreate's above.
+                let _ = super::exec::exec_callback_hook(
+                    callback,
+                    &input_str,
+                    Some(uuid::Uuid::new_v4().to_string()),
+                    None,
+                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                )
+                .await;
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);

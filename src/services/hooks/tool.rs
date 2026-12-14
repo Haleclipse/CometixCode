@@ -176,6 +176,11 @@ pub(super) async fn execute_hooks(
     if matched.is_empty() {
         return Vec::new();
     }
+    // CC `hooks.ts:2015-2017`: a signal that has already aborted runs nothing,
+    // checked after matching — PostToolUseFailure after an interrupt, say.
+    if abort_controller.is_some_and(crate::tool::AbortController::is_aborted) {
+        return Vec::new();
+    }
 
     let input_str = input_json.to_string();
     // CC hooks.ts:2143,2739 starts every matched hook and observes completion
@@ -200,10 +205,14 @@ pub(super) async fn execute_hooks(
                 }
                 crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                     let start = Instant::now();
+                    // `hooks.ts:2147-2161`: under the run's signal combined
+                    // with its own timeout, or the executor's.
                     let json = super::exec::exec_callback_hook(
                         callback,
                         input_str,
                         Some(tool_use_id.to_string()),
+                        abort_controller,
+                        super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
                     )
                     .await;
                     // Callbacks don't have stdout/stderr/exitCode

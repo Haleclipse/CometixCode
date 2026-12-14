@@ -2297,9 +2297,10 @@ mod foundation_tests {
             callback: Arc::new(move |_, _| {
                 let receiver = receiver.clone();
                 Box::pin(async move {
-                    // A sequential executor cannot complete this handshake;
-                    // nothing races a callback hook against its `timeout` on
-                    // this path, so it leaves the test to the harness timeout.
+                    // A sequential executor cannot complete this handshake:
+                    // this hook would sit out its 3-second timeout and settle
+                    // `{}` first, and the completion-order assertions below
+                    // fail on the missing reason.
                     eprintln!("hook handshake: waiting for the signaling hook to start");
                     receiver.recv().await.unwrap();
                     json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",

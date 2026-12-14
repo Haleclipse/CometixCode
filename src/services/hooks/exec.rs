@@ -59,15 +59,53 @@ pub fn get_session_end_hook_timeout_ms() -> u64 {
 /// already validated against `hook_json_output_schema` on the print leg
 /// (`createHookCallback`'s sendRequest), and callback errors were mapped to
 /// `{}` there, so a projection miss degrades to the empty output.
+///
+/// Under the signal both CC executors build for a callback:
+/// `createCombinedAbortSignal(signal, { timeoutMs: hook.timeout ?
+/// hook.timeout * 1000 : timeoutMs })` (`:2147-2152`, `:3087-3091`; a zero
+/// timeout is falsy), `timeout_ms` being the executor's `timeoutMs`. Once it
+/// fires the SDK's callback answers `{}` (`structuredIO.ts:661-686`, after
+/// `sendRequest` rejects, `:483-506`); its request leaves the pending map as
+/// CC's `finally` takes it out (`cli/structured_io.rs`). Deviation: CC also
+/// tells the host with a `control_cancel_request`; the port's callback takes
+/// no signal, so the host is not told.
+///
+/// CC only awaits the callback (`:4864-4870`) and it is the SDK callback that
+/// heeds the signal; here the race cuts any callback off. The two agree
+/// because every callback this port registers is the SDK one
+/// (`structured_io.rs` `create_hook_callback`); a ported internal callback
+/// that ignores the signal must not be raced.
 pub async fn exec_callback_hook(
     callback: &crate::schemas::hooks::HookCallback,
     json_input: &str,
     tool_use_id: Option<String>,
+    signal: Option<&crate::tool::AbortController>,
+    timeout_ms: u64,
 ) -> crate::services::hooks::parsing::HookJsonOutput {
+    // CC `sendRequest` throws `Request aborted` before it writes anything
+    // (`structuredIO.ts:483-485`), and the callback answers `{}`: a signal
+    // that already aborted sends the host nothing.
+    if signal.is_some_and(crate::tool::AbortController::is_aborted) {
+        return Default::default();
+    }
     let input: serde_json::Value =
         serde_json::from_str(json_input).unwrap_or(serde_json::Value::Null);
-    let value = (callback.callback)(input, tool_use_id).await;
-    serde_json::from_value(value).unwrap_or_default()
+    // Past `setTimeout`'s 2^31-1 ms Node fires after 1 ms; per ENV_REDESIGN
+    // D9 such a value takes the default, as `HookCommand::timeout_ms` does.
+    let timeout = callback
+        .timeout
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| seconds.saturating_mul(1000))
+        .filter(|&ms| ms <= i32::MAX as u64)
+        .unwrap_or(timeout_ms);
+    let stopped = combined_signal_fires(signal, Duration::from_millis(timeout));
+    let run = (callback.callback)(input, tool_use_id);
+    match futures::future::select(run, std::pin::pin!(stopped)).await {
+        futures::future::Either::Left((value, _)) => {
+            serde_json::from_value(value).unwrap_or_default()
+        }
+        futures::future::Either::Right(_) => Default::default(),
+    }
 }
 
 /// Resolves once CC's `createCombinedAbortSignal(abort, { timeoutMs })`

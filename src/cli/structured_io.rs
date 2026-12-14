@@ -439,6 +439,23 @@ pub(super) fn create_hook_callback(
     }
 }
 
+/// Takes a hook callback's request out of the pending map when its wait
+/// ends; see [`request_sdk_hook_callback`].
+struct PendingHookCallback<'a> {
+    bridge: &'a SdkControlBridge,
+    request_id: &'a str,
+}
+
+impl Drop for PendingHookCallback<'_> {
+    fn drop(&mut self) {
+        self.bridge
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(self.request_id);
+    }
+}
+
 async fn request_sdk_hook_callback(
     bridge: &SdkControlBridge,
     callback_id: &str,
@@ -453,6 +470,14 @@ async fn request_sdk_hook_callback(
         // returns the empty output.
         return serde_json::json!({});
     }
+    // CC `sendRequest`'s `finally` (`:524-530`): the request leaves the
+    // pending map however its wait ends — answered, or dropped by the hook's
+    // timeout or abort — so a late answer goes to the orphan handler rather
+    // than to a receiver no one reads.
+    let _pending = PendingHookCallback {
+        bridge,
+        request_id: &request_id,
+    };
     let mut request = serde_json::json!({
         "subtype": "hook_callback",
         "callback_id": callback_id,

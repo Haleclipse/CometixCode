@@ -467,35 +467,16 @@ pub async fn execute_session_end_hooks(
                 // which mints a fresh `randomUUID()` per callback hook
                 // (`:3095`). Old shape: `None` — the same null the shared
                 // `execute_event` used to hand every other lifecycle event.
-                let run = super::exec::exec_callback_hook(
+                // `:3087-3100`: under the run's signal combined with its own
+                // timeout, or the budget.
+                let json = super::exec::exec_callback_hook(
                     callback,
                     input_str,
                     Some(uuid::Uuid::new_v4().to_string()),
-                );
-                // `:3087-3100`: the callback runs under the run's signal
-                // combined with its own timeout, or the budget. The SDK's
-                // callback answers `{}` once that fires (`structuredIO.ts:
-                // 661-686`, after `sendRequest`'s rejection, `:483-506`).
-                // Deviation: CC also tells the host with a
-                // `control_cancel_request`; the port's callback takes no
-                // signal, so its request is dropped unanswered.
-                // `hook.timeout ? hook.timeout * 1000 : timeoutMs`: a zero
-                // timeout is falsy, the budget then.
-                let timeout = callback
-                    .timeout
-                    .filter(|&seconds| seconds > 0)
-                    .map_or(get_session_end_hook_timeout_ms(), |seconds| {
-                        seconds.saturating_mul(1000)
-                    });
-                let stopped =
-                    super::exec::combined_signal_fires(signal, Duration::from_millis(timeout));
-                let json =
-                    match futures::future::select(std::pin::pin!(run), std::pin::pin!(stopped))
-                        .await
-                    {
-                        futures::future::Either::Left((json, _)) => json,
-                        futures::future::Either::Right(_) => Default::default(),
-                    };
+                    signal,
+                    get_session_end_hook_timeout_ms(),
+                )
+                .await;
                 (process_hook_json_output(&json, "callback"), None)
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
@@ -690,36 +671,21 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                     }
                 },
                 crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                    // `:2147-2161` (`:3087-3100` outside the REPL): the
-                    // callback runs under the run's signal combined with its
-                    // own timeout, or the executor's (`hook.timeout ?
-                    // hook.timeout * 1000 : timeoutMs`; a zero is falsy). Once
-                    // that fires the SDK's callback answers `{}`
-                    // (`structuredIO.ts:661-686`). Deviation: CC also tells
-                    // the host with a `control_cancel_request`; the port's
-                    // callback takes no signal, so its request is dropped
-                    // unanswered.
+                    // `:2147-2161` (`:3087-3100` outside the REPL): under the
+                    // run's signal combined with its own timeout, or the
+                    // executor's.
                     let tool_use_id = match executor {
                         Executor::InRepl { tool_use_id, .. } => tool_use_id.to_string(),
                         Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
                     };
-                    let timeout = callback
-                        .timeout
-                        .filter(|&seconds| seconds > 0)
-                        .map_or(TOOL_HOOK_EXECUTION_TIMEOUT_MS, |seconds| {
-                            seconds.saturating_mul(1000)
-                        });
-                    let run =
-                        super::exec::exec_callback_hook(callback, input_str, Some(tool_use_id));
-                    let stopped =
-                        super::exec::combined_signal_fires(abort, Duration::from_millis(timeout));
-                    let json =
-                        match futures::future::select(std::pin::pin!(run), std::pin::pin!(stopped))
-                            .await
-                        {
-                            futures::future::Either::Left((json, _)) => json,
-                            futures::future::Either::Right(_) => Default::default(),
-                        };
+                    let json = super::exec::exec_callback_hook(
+                        callback,
+                        input_str,
+                        Some(tool_use_id),
+                        abort,
+                        TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                    )
+                    .await;
                     match executor {
                         Executor::InRepl { tool_use_id, .. } => {
                             in_repl_callback_hook_result(event, tool_use_id, &json)

@@ -199,8 +199,17 @@ pub async fn execute_hooks_outside_repl_with_config(
                         }
                     }
                     crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                        let json =
-                            super::exec::exec_callback_hook(callback, json_input, None).await;
+                        // CC `:3087-3100`: a fresh `randomUUID()` per
+                        // callback, under the run's signal combined with its
+                        // own timeout or `timeoutMs`.
+                        let json = super::exec::exec_callback_hook(
+                            callback,
+                            json_input,
+                            Some(uuid::Uuid::new_v4().to_string()),
+                            signal,
+                            timeout_ms,
+                        )
+                        .await;
                         // CC hooks.ts:3122-3133 — callbacks succeed, surface
                         // systemMessage as output, and block via decision === 'block';
                         // they carry no process exit semantics.

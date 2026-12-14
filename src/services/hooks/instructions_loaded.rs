@@ -3,8 +3,6 @@
 
 use super::{HookContext, RegisteredHooks};
 
-pub const INSTRUCTIONS_LOADED_TIMEOUT_MS: u64 = 60_000;
-
 #[derive(Clone, Debug)]
 pub struct InstructionsLoadedInput {
     pub file_path: String,
@@ -55,11 +53,15 @@ pub async fn execute_instructions_loaded_hooks_with_config(
             serde_json::Value::String(path),
         );
     }
+    // CC `hooks.ts:4346-4351`: `timeoutMs = TOOL_HOOK_EXECUTION_TIMEOUT_MS`,
+    // which neither caller overrides (`claudemd.ts:1060`,
+    // `attachments.ts:1760`). Old shape: a 60-second constant with no CC
+    // source.
     let _ = super::env::execute_hooks_outside_repl_with_config(
         config,
         hook_input,
         Some(input.load_reason),
-        INSTRUCTIONS_LOADED_TIMEOUT_MS,
+        super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
         Vec::new(),
         None,
     )

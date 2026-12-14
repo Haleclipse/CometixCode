@@ -10676,7 +10676,9 @@ mod permission_request_hook_decision_tests {
                 let loser = loser.clone();
                 Box::pin(async move {
                     // An executor that ran them one by one leaves the test to
-                    // the harness timeout.
+                    // the harness timeout: this hook has no timeout of its
+                    // own, so it waits out the executor's ten minutes rather
+                    // than settling `{}` and handing the winner the batch.
                     eprintln!("hook handshake: waiting for the winning hook to start");
                     receiver.recv().await.unwrap();
                     json!({"hookSpecificOutput": {
@@ -10684,7 +10686,7 @@ mod permission_request_hook_decision_tests {
                     }})
                 })
             }),
-            timeout: Some(3),
+            timeout: None,
         });
         let winning = RegisteredHook::Callback(HookCallback {
             callback: Arc::new(move |_, _| {
@@ -10898,7 +10900,8 @@ mod pre_tool_hook_decision_tests {
                         let output = second.clone();
                         Box::pin(async move {
                             // An executor that ran them one by one leaves the
-                            // test to the harness timeout.
+                            // test to the harness timeout: no timeout of its
+                            // own, so this hook cannot settle `{}` early.
                             eprintln!(
                                 "hook handshake: waiting for the first-completing hook to start"
                             );
@@ -10906,7 +10909,7 @@ mod pre_tool_hook_decision_tests {
                             output
                         })
                     }),
-                    timeout: Some(3),
+                    timeout: None,
                 }),
             );
         }
