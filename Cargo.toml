@@ -92,6 +92,9 @@ icu_collator = "2.2.1"
 icu_locale = "2.2.0"
 sys-locale = "0.3.2"
 regex = "1.12.4"
+# The OS file notifications under CC's chokidar 4.0.3 and Node `fs.watch`
+# (`utils/chokidar.rs`, `utils/fs_watch.rs`).
+notify = "8.2.2"
 # CC's `new URL(...)` is the WHATWG parser of its runtime; under Node 24.12 that
 # is ada 3.3.0, and this crate bundles that exact release (pinned to match).
 ada-url = "=3.3.0"
