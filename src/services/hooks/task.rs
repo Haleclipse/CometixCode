@@ -3,10 +3,12 @@
 
 use super::exec::exec_command_hook;
 use super::matching::get_matching_hooks;
-use super::parsing::{ParsedHookOutput, parse_hook_output, process_hook_json_output};
+use super::parsing::{
+    ParsedHookOutput, parse_hook_output, process_hook_json_output, rejected_callback_output,
+};
 use super::{
-    HookBlockingError, HookContext, HookEvent, HookInputBuilder, HookOutcome, HookResult,
-    RegisteredHooks,
+    HookBatch, HookBlockingError, HookContext, HookEvent, HookInputBuilder, HookOutcome,
+    HookResult, RegisteredHooks,
 };
 use std::time::Duration;
 
@@ -50,7 +52,7 @@ pub async fn execute_task_created_hooks(
     teammate_name: Option<&str>,
     team_name: Option<&str>,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let input = task_base_input()
         .set("hook_event_name", "TaskCreated")
         .set("task_id", task_id)
@@ -71,7 +73,7 @@ pub async fn execute_task_completed_hooks(
     teammate_name: Option<&str>,
     team_name: Option<&str>,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     let input = task_base_input()
         .set("hook_event_name", "TaskCompleted")
         .set("task_id", task_id)
@@ -88,16 +90,16 @@ async fn execute_task_event(
     event: HookEvent,
     input: &serde_json::Value,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     // Maps to: CC `hooks.ts:1978-1999`. Neither `executeTaskCreatedHooks`
     // (`:3766-3772`) nor `executeTaskCompletedHooks` (`:3810-3816`) passes a
     // `matchQuery`, so CC's `hookName` is the bare event name.
     if crate::services::hooks::should_skip_hook_execution(event, "") {
-        return Vec::new();
+        return HookBatch::default();
     }
     let matched = get_matching_hooks(config, event, "", None);
     if matched.is_empty() {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     let input_str = input.to_string();
@@ -120,7 +122,7 @@ async fn execute_task_event(
                 // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
                 // executor's timeout when the hook has none. No signal: this
                 // builder is not given one yet.
-                let (json, _) = super::exec::exec_callback_hook(
+                let (json, value) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(tool_use_id.clone()),
@@ -128,6 +130,15 @@ async fn execute_task_event(
                     super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
                 )
                 .await;
+                // `processHookJSONOutput` rejecting the answer throws out of
+                // the whole batch (`:582-590`, no try around `:2147-2161`),
+                // after what the hooks before it yielded.
+                if let Some(thrown) = rejected_callback_output(&value, event.as_str()) {
+                    return HookBatch {
+                        yielded: results,
+                        thrown: Some(thrown),
+                    };
+                }
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
@@ -165,5 +176,5 @@ async fn execute_task_event(
             break;
         }
     }
-    results
+    HookBatch::settled(results)
 }

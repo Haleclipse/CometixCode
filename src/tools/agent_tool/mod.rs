@@ -2677,7 +2677,22 @@ impl crate::tool::ToolCall for AgentTool {
                         }
                         Err(error) => {
                             let _ = cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
-                            agent_tool_error(format!("Agent execution failed: {error}"))
+                            if error.is::<run_agent::AgentExecutionAborted>() {
+                                agent_tool_error(format!("Agent execution failed: {error}"))
+                            } else {
+                                // CC `AgentTool.tsx:1618-1627`: with no
+                                // assistant message collected, the error is
+                                // rethrown, and toolExecution's catch answers
+                                // with `formatError(error)`, no wrapper
+                                // (`toolExecution.ts:1691`, `:1717-1724`).
+                                crate::tool::ToolResult {
+                                    data: crate::tool::ToolOutput::Composed {
+                                        content: crate::utils::tool_errors::format_error(&error),
+                                        status: crate::types::message::ToolResultStatus::Error,
+                                    },
+                                    new_messages: Vec::new(),
+                                }
+                            }
                         }
                     }
                 })
@@ -2784,8 +2799,15 @@ impl crate::tool::ToolCall for AgentTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
+                // An error `call()` threw is recorded as toolExecution's
+                // catch records it, `Error: ${content}` (`:1726`); only this
+                // tool's own `<tool_use_error>` rows carry the tag, leading.
+                let message = if content.starts_with("<tool_use_error>") {
+                    crate::utils::messages::extract_tag(content, "tool_use_error")
+                        .unwrap_or_else(|| content.clone())
+                } else {
+                    format!("Error: {content}")
+                };
                 Some(serde_json::Value::String(message))
             }
             _ => None,

@@ -403,9 +403,22 @@ async fn execute_forked_skill(
         Ok(RunAgentOutcome::Backgrounded(_)) => skill_tool_error(format!(
             "Skill {command_name} forked execution was backgrounded unexpectedly"
         )),
-        Err(error) => skill_tool_error(format!(
-            "Skill {command_name} forked execution failed: {error}"
-        )),
+        Err(error) if error.is::<crate::tools::agent_tool::run_agent::AgentExecutionAborted>() => {
+            skill_tool_error(format!(
+                "Skill {command_name} forked execution failed: {error}"
+            ))
+        }
+        // CC `SkillTool.ts:223` runs the agent inside a try/finally with no
+        // catch, and `call()` has none either: the error reaches
+        // toolExecution's catch, which answers with `formatError(error)`, no
+        // wrapper (`toolExecution.ts:1691`, `:1717-1724`).
+        Err(error) => crate::tool::ToolResult {
+            data: crate::tool::ToolOutput::Composed {
+                content: crate::utils::tool_errors::format_error(&error),
+                status: crate::types::message::ToolResultStatus::Error,
+            },
+            new_messages: Vec::new(),
+        },
     }
 }
 
@@ -757,8 +770,15 @@ impl crate::tool::ToolCall for SkillTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
+                // An error `call()` threw is recorded as toolExecution's
+                // catch records it, `Error: ${content}` (`:1726`); only this
+                // tool's own `<tool_use_error>` rows carry the tag, leading.
+                let message = if content.starts_with("<tool_use_error>") {
+                    crate::utils::messages::extract_tag(content, "tool_use_error")
+                        .unwrap_or_else(|| content.clone())
+                } else {
+                    format!("Error: {content}")
+                };
                 Some(serde_json::Value::String(message))
             }
             _ => None,

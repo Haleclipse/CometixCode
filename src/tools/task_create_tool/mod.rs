@@ -108,14 +108,17 @@ pub(crate) fn task_create_output(input: &serde_json::Value) -> Result<TaskCreate
 
 /// Runs the TaskCreated hooks for a freshly persisted task.
 ///
-/// Maps to: CC `TaskCreateTool.ts:92-113`. `Err` carries the joined blocking
-/// feedback, which is the caller's signal to delete the task and fail the
-/// tool call — CC throws it, so the model sees why its task was rejected.
+/// Maps to: CC `TaskCreateTool.ts:92-113`. `Ok(Err(..))` carries the joined
+/// blocking feedback, which is the caller's signal to delete the task and
+/// fail the tool call — CC throws it, so the model sees why its task was
+/// rejected. `Err` is the rejection a hook batch that throws leaves the call
+/// with: the `for await` has no catch, so the call fails with it before the
+/// block check, and the task stays.
 async fn run_task_created_hooks(
     output: &TaskCreateOutput,
     description: Option<&str>,
     agent_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     // CC `TaskCreateTool.ts:93-103` passes `context` as
     // `executeTaskCreatedHooks`' ninth argument, which reaches
     // `executeHooks({toolUseContext})` and therefore
@@ -136,7 +139,7 @@ async fn run_task_created_hooks_with_config(
     config: &crate::services::hooks::RegisteredHooks,
     output: &TaskCreateOutput,
     description: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     let results = crate::services::hooks::task::execute_task_created_hooks(
         config,
         &output.task.id,
@@ -148,15 +151,18 @@ async fn run_task_created_hooks_with_config(
         Vec::new(),
     )
     .await;
+    if let Some(thrown) = results.thrown {
+        return Err(thrown);
+    }
     let blocking: Vec<String> = results
         .iter()
         .filter_map(|result| result.blocking_error.as_ref())
         .map(crate::services::hooks::task::get_task_created_hook_message)
         .collect();
     if blocking.is_empty() {
-        Ok(())
+        Ok(Ok(()))
     } else {
-        Err(blocking.join("\n"))
+        Ok(Err(blocking.join("\n")))
     }
 }
 
@@ -222,9 +228,12 @@ impl crate::tool::ToolCall for TaskCreateTool {
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
             let _ = request;
+            // Every failure here is an error `call()` throws, which
+            // toolExecution's catch answers with `formatError(error)`
+            // (`toolExecution.ts:1691`).
             let error_result = |error: String| crate::tool::ToolResult {
                 data: crate::tool::ToolOutput::Composed {
-                    content: error,
+                    content: crate::utils::tool_errors::format_error(&anyhow::anyhow!(error)),
                     status: crate::types::message::ToolResultStatus::Error,
                 },
                 new_messages: Vec::new(),
@@ -237,15 +246,19 @@ impl crate::tool::ToolCall for TaskCreateTool {
             // AFTER the task is persisted, and a blocking one un-does it:
             // `await deleteTask(getTaskListId(), taskId)` then throw. Creating
             // first is what lets a hook see the real task id.
+            // A batch that throws fails the call the same way, with the task
+            // left in place.
             let description = args.get("description").and_then(|value| value.as_str());
-            if let Err(feedback) =
-                run_task_created_hooks(&output, description, context.agent_id.as_deref()).await
-            {
-                crate::utils::tasks::delete_task(
-                    &crate::utils::tasks::get_task_list_id(),
-                    &output.task.id,
-                );
-                return error_result(feedback);
+            match run_task_created_hooks(&output, description, context.agent_id.as_deref()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(feedback)) => {
+                    crate::utils::tasks::delete_task(
+                        &crate::utils::tasks::get_task_list_id(),
+                        &output.task.id,
+                    );
+                    return error_result(feedback);
+                }
+                Err(thrown) => return error_result(thrown),
             }
             // Maps to: CC `TaskCreateTool.ts:115-119` — creating a task
             // auto-expands the tasks panel unless it already is expanded
@@ -299,6 +312,12 @@ impl crate::tool::ToolCall for TaskCreateTool {
             crate::tool::ToolOutput::TaskCreate(output) => Some(serde_json::json!({
                 "task": { "id": output.task.id, "subject": output.task.subject }
             })),
+            // The error `call()` threw, as toolExecution's catch records it
+            // (`toolExecution.ts:1726`).
+            crate::tool::ToolOutput::Composed {
+                content,
+                status: crate::types::message::ToolResultStatus::Error,
+            } => Some(serde_json::Value::String(format!("Error: {content}"))),
             _ => None,
         }
     }
@@ -360,10 +379,12 @@ mod tests {
 
         assert_eq!(
             blocked,
-            Err("TaskCreated hook feedback:\ntasks are frozen".to_string())
+            Ok(Err(
+                "TaskCreated hook feedback:\ntasks are frozen".to_string()
+            ))
         );
         assert!(
-            other_agent.is_ok(),
+            other_agent == Ok(Ok(())),
             "CC scopes session hooks by id (hooks.ts:1542); another agent must not inherit them"
         );
     }

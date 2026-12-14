@@ -116,10 +116,15 @@ fn task_id_of(input: &serde_json::Value) -> String {
 /// Maps to: CC `TaskUpdateTool.ts:231-265`. The guard is CC's exactly: the
 /// requested status must be `completed` AND differ from what is stored, so
 /// re-asserting an already-completed status fires nothing.
+///
+/// `Ok(Err(..))` is the joined blocking feedback, answered with
+/// `success: false`. `Err` is the rejection a hook batch that throws leaves
+/// the call with: the `for await` has no catch, so the call fails with it
+/// before the block check, as a tool error.
 async fn run_task_completed_hooks(
     input: &serde_json::Value,
     agent_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     // CC `TaskUpdateTool.ts:235-245` passes `context` as
     // `executeTaskCompletedHooks`' ninth argument, so `executeHooks` keys the
     // config on `toolUseContext.agentId ?? getSessionId()`
@@ -136,9 +141,9 @@ async fn run_task_completed_hooks(
 async fn run_task_completed_hooks_with_config(
     config: &crate::services::hooks::RegisteredHooks,
     input: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     let Some("completed") = input.get("status").and_then(|value| value.as_str()) else {
-        return Ok(());
+        return Ok(Ok(()));
     };
     let list_id = crate::utils::tasks::get_task_list_id();
     let task_id = task_id_of(input);
@@ -146,10 +151,10 @@ async fn run_task_completed_hooks_with_config(
         // CC reaches its hook block only after `existingTask` resolved; a
         // missing task falls through to `task_update_output`'s "Task not
         // found".
-        return Ok(());
+        return Ok(Ok(()));
     };
     if existing.status == "completed" {
-        return Ok(());
+        return Ok(Ok(()));
     }
 
     let results = crate::services::hooks::task::execute_task_completed_hooks(
@@ -162,15 +167,18 @@ async fn run_task_completed_hooks_with_config(
         Vec::new(),
     )
     .await;
+    if let Some(thrown) = results.thrown {
+        return Err(thrown);
+    }
     let blocking: Vec<String> = results
         .iter()
         .filter_map(|result| result.blocking_error.as_ref())
         .map(crate::services::hooks::task::get_task_completed_hook_message)
         .collect();
     if blocking.is_empty() {
-        Ok(())
+        Ok(Ok(()))
     } else {
-        Err(blocking.join("\n"))
+        Ok(Err(blocking.join("\n")))
     }
 }
 
@@ -532,19 +540,36 @@ impl crate::tool::ToolCall for TaskUpdateTool {
             // contrast with TaskCreate, which writes first and rolls back:
             // there the hook needs the task id, here nothing exists to undo.
             // CC returns from the whole function, so a block also drops the
-            // other field updates in the same call.
-            if let Err(error) = run_task_completed_hooks(args, context.agent_id.as_deref()).await {
-                return crate::tool::ToolResult {
-                    data: crate::tool::ToolOutput::TaskUpdate(TaskUpdateOutput {
-                        success: false,
-                        task_id: task_id_of(args),
-                        updated_fields: Vec::new(),
-                        error: Some(error),
-                        status_change: None,
-                        verification_nudge_needed: None,
-                    }),
-                    new_messages: Vec::new(),
-                };
+            // other field updates in the same call. A batch that throws
+            // rejects the call instead: a tool error, nothing written.
+            match run_task_completed_hooks(args, context.agent_id.as_deref()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return crate::tool::ToolResult {
+                        data: crate::tool::ToolOutput::TaskUpdate(TaskUpdateOutput {
+                            success: false,
+                            task_id: task_id_of(args),
+                            updated_fields: Vec::new(),
+                            error: Some(error),
+                            status_change: None,
+                            verification_nudge_needed: None,
+                        }),
+                        new_messages: Vec::new(),
+                    };
+                }
+                // toolExecution's catch answers it with `formatError(error)`
+                // (`toolExecution.ts:1691`).
+                Err(thrown) => {
+                    return crate::tool::ToolResult {
+                        data: crate::tool::ToolOutput::Composed {
+                            content: crate::utils::tool_errors::format_error(&anyhow::anyhow!(
+                                thrown
+                            )),
+                            status: crate::types::message::ToolResultStatus::Error,
+                        },
+                        new_messages: Vec::new(),
+                    };
+                }
             }
             crate::tool::ToolResult {
                 data: crate::tool::ToolOutput::TaskUpdate(task_update_output(args)),
@@ -607,6 +632,12 @@ impl crate::tool::ToolCall for TaskUpdateTool {
                 }
                 Some(serde_json::Value::Object(map))
             }
+            // The error `call()` threw, as toolExecution's catch records it
+            // (`toolExecution.ts:1726`).
+            crate::tool::ToolOutput::Composed {
+                content,
+                status: crate::types::message::ToolResultStatus::Error,
+            } => Some(serde_json::Value::String(format!("Error: {content}"))),
             _ => None,
         }
     }
@@ -689,10 +720,10 @@ mod tests {
 
         assert_eq!(
             blocked,
-            Err("TaskCompleted hook feedback:\nverify first".to_string())
+            Ok(Err("TaskCompleted hook feedback:\nverify first".to_string()))
         );
         assert!(
-            other_agent.is_ok(),
+            other_agent == Ok(Ok(())),
             "CC scopes session hooks by id (hooks.ts:1542); another agent must not inherit them"
         );
     }

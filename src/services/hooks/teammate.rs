@@ -4,10 +4,12 @@
 
 use super::exec::exec_command_hook;
 use super::matching::get_matching_hooks;
-use super::parsing::{ParsedHookOutput, parse_hook_output, process_hook_json_output};
+use super::parsing::{
+    ParsedHookOutput, parse_hook_output, process_hook_json_output, rejected_callback_output,
+};
 use super::{
-    CommandExecResult, HookContext, HookEvent, HookInputBuilder, HookOutcome, HookResult,
-    RegisteredHooks,
+    CommandExecResult, HookBatch, HookContext, HookEvent, HookInputBuilder, HookOutcome,
+    HookResult, RegisteredHooks,
 };
 use std::time::{Duration, Instant};
 
@@ -39,15 +41,15 @@ pub async fn execute_teammate_idle_hooks(
     team_name: &str,
     permission_mode: Option<&str>,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     // Maps to: CC `hooks.ts:1978-1999`. `executeTeammateIdleHooks`
     // (`:3723-3728`) passes no `matchQuery`.
     if crate::services::hooks::should_skip_hook_execution(HookEvent::TeammateIdle, "") {
-        return Vec::new();
+        return HookBatch::default();
     }
     let matched = get_matching_hooks(config, HookEvent::TeammateIdle, "", None);
     if matched.is_empty() {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     let input_str = teammate_base_input(permission_mode, None, None)
@@ -79,7 +81,7 @@ pub async fn execute_teammate_idle_hooks(
                 // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
                 // executor's timeout when the hook has none. No signal: this
                 // builder is not given one yet.
-                let (json, _) = super::exec::exec_callback_hook(
+                let (json, value) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(tool_use_id.clone()),
@@ -87,6 +89,15 @@ pub async fn execute_teammate_idle_hooks(
                     super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
                 )
                 .await;
+                // `processHookJSONOutput` rejecting the answer throws out of
+                // the whole batch (`:582-590`, no try around `:2147-2161`),
+                // after what the hooks before it yielded.
+                if let Some(thrown) = rejected_callback_output(&value, hook_event.as_str()) {
+                    return HookBatch {
+                        yielded: results,
+                        thrown: Some(thrown),
+                    };
+                }
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
@@ -123,7 +134,7 @@ pub async fn execute_teammate_idle_hooks(
             break;
         }
     }
-    results
+    HookBatch::settled(results)
 }
 
 /// Maps to: CC `executeSubagentStartHooks()` (hooks.ts:3932-3952).
@@ -132,15 +143,15 @@ pub async fn execute_subagent_start_hooks(
     agent_id: &str,
     agent_type: &str,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
+) -> HookBatch<HookResult> {
     // Maps to: CC `hooks.ts:1978-1999`. `executeSubagentStartHooks`
     // (`:3945-3951`) passes `matchQuery: agentType`.
     if crate::services::hooks::should_skip_hook_execution(HookEvent::SubagentStart, agent_type) {
-        return Vec::new();
+        return HookBatch::default();
     }
     let matched = get_matching_hooks(config, HookEvent::SubagentStart, agent_type, None);
     if matched.is_empty() {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     // CC `createBaseHookInput(undefined)` (`hooks.ts:3939`) — no permissionMode.
@@ -171,7 +182,7 @@ pub async fn execute_subagent_start_hooks(
                 // `hooks.ts:2147-2161`: the batch's `toolUseID`, the
                 // executor's timeout when the hook has none. No signal: this
                 // builder is not given one yet.
-                let (json, _) = super::exec::exec_callback_hook(
+                let (json, value) = super::exec::exec_callback_hook(
                     callback,
                     &input_str,
                     Some(tool_use_id.clone()),
@@ -179,6 +190,15 @@ pub async fn execute_subagent_start_hooks(
                     super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
                 )
                 .await;
+                // `processHookJSONOutput` rejecting the answer throws out of
+                // the whole batch (`:582-590`, no try around `:2147-2161`),
+                // after what the hooks before it yielded.
+                if let Some(thrown) = rejected_callback_output(&value, hook_event.as_str()) {
+                    return HookBatch {
+                        yielded: results,
+                        thrown: Some(thrown),
+                    };
+                }
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
@@ -215,7 +235,7 @@ pub async fn execute_subagent_start_hooks(
             break;
         }
     }
-    results
+    HookBatch::settled(results)
 }
 
 // SubagentStop has no executor here: CC's only one is `executeStopHooks`'

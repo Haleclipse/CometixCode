@@ -785,17 +785,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     if let Some(subdir) = input.transcript_subdir.filter(|subdir| !subdir.is_empty()) {
         crate::utils::session_storage::set_agent_transcript_subdir(&agent_id, subdir);
     }
-    // Maps to: CC `runAgent.ts` `writeAgentMetadata(agentId, ...)`.
-    // The call lives on the official AgentTool/runAgent data-flow seam and
-    // writes under the shared session persistence policy.
-    let _ = crate::utils::session_storage::write_agent_metadata(
-        &agent_id,
-        &crate::utils::session_storage::AgentMetadata {
-            agent_type: input.agent_definition.agent_type.clone(),
-            worktree_path: input.worktree_path.map(ToOwned::to_owned),
-            description: input.description.map(ToOwned::to_owned),
-        },
-    );
     // Maps to CC `runAgent.ts:332` `const appState = toolUseContext
     // .getAppState()` — one read on entry, used again at `:505`.
     let app_state = input.context.get_app_state();
@@ -909,6 +898,15 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     let subagent_start_results =
         execute_subagent_start_hooks_from_settings(&agent_id, &input.agent_definition.agent_type)
             .await;
+    // CC's loop (`runAgent.ts:532-543`) sits before the first try (`:747`),
+    // so a batch that throws rejects `runAgent` before anything is yielded:
+    // the sync caller, with no assistant message, rethrows it
+    // (`AgentTool.tsx:1618-1627`) for toolExecution's catch to answer the
+    // tool use with, and the async lifecycle fails the task
+    // (`agentToolUtils.ts:638`).
+    if let Some(thrown) = subagent_start_results.thrown {
+        return Err(anyhow::anyhow!(thrown));
+    }
     // Maps to: CC `runAgent.ts:530-555` — collect every hook's
     // additionalContexts and, when any exist, push the
     // `createAttachmentMessage` equivalent: a `hook_additional_context`
@@ -986,6 +984,18 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     let mut sidechain = crate::utils::session_storage::SidechainTranscriptRecorder::start(
         &agent_id,
         &prompt_messages,
+    );
+    // Maps to: CC `runAgent.ts:738-742` `writeAgentMetadata(agentId, ...)`,
+    // right after that record: a run that fails before it (the SubagentStart
+    // hooks throwing, the skill preload) leaves no metadata. It writes under
+    // the shared session persistence policy.
+    let _ = crate::utils::session_storage::write_agent_metadata(
+        &agent_id,
+        &crate::utils::session_storage::AgentMetadata {
+            agent_type: input.agent_definition.agent_type.clone(),
+            worktree_path: input.worktree_path.map(ToOwned::to_owned),
+            description: input.description.map(ToOwned::to_owned),
+        },
     );
 
     let mut agent_mcp =
@@ -1640,9 +1650,9 @@ fn register_agent_frontmatter_hooks_for_run(
 async fn execute_subagent_start_hooks_from_settings(
     agent_id: &str,
     agent_type: &str,
-) -> Vec<crate::services::hooks::HookResult> {
+) -> crate::services::hooks::HookBatch<crate::services::hooks::HookResult> {
     let Some(config) = subagent_hook_config(agent_id) else {
-        return Vec::new();
+        return crate::services::hooks::HookBatch::default();
     };
     crate::services::hooks::teammate::execute_subagent_start_hooks(
         &config,
