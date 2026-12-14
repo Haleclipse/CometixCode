@@ -17,8 +17,6 @@ use crate::services::hooks::{
 use futures::StreamExt;
 use std::time::{Duration, Instant};
 
-const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
-
 /// The `...createBaseHookInput(permissionMode, undefined, toolUseContext)`
 /// spread every tool-event builder opens with (CC `hooks.ts:3419`, `:3461`,
 /// `:3510`, `:3546`, `:4175`).
@@ -232,7 +230,12 @@ pub(super) async fn execute_hooks(
                 }
                 crate::schemas::hooks::RegisteredHook::Command(command) => {
                     let start = Instant::now();
-                    let timeout = Duration::from_millis(command.timeout_ms(TOOL_HOOK_TIMEOUT_MS));
+                    // The builders' `timeoutMs = TOOL_HOOK_EXECUTION_TIMEOUT_MS`
+                    // (`hooks.ts:3401`, `:3458`, `:3501`, `:3537`, `:4165`),
+                    // under the call's signal (`toolUseContext.abortController`).
+                    let timeout = Duration::from_millis(
+                        command.timeout_ms(super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS),
+                    );
                     let exec_result = exec_command_hook(
                         command,
                         event.as_str(),

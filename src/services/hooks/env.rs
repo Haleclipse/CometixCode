@@ -132,7 +132,9 @@ fn outside_result_from_exec(
     }
 }
 
-/// Maps to the command-hook branch of CC `executeHooksOutsideREPL(...)`.
+/// Maps to: CC `executeHooksOutsideREPL(...)` (`hooks.ts:3002-3380`) for the
+/// command, callback and function hooks the port runs; prompt, agent and
+/// http hooks are not registered (`schemas/hooks.rs`).
 ///
 /// `signal` is CC's: a signal already aborted runs no hook (`:3051-3053`),
 /// and each command hook runs under it and its own timeout together
@@ -210,13 +212,32 @@ pub async fn execute_hooks_outside_repl_with_config(
                             timeout_ms,
                         )
                         .await;
-                        // CC hooks.ts:3122-3133 — callbacks succeed, surface
-                        // systemMessage as output, and block via decision === 'block';
-                        // they carry no process exit semantics.
+                        // CC hooks.ts:3105-3114 — an async answer succeeds
+                        // with no output.
+                        if json.is_async == Some(true) {
+                            return HookOutsideReplResult {
+                                command: "callback".to_string(),
+                                succeeded: true,
+                                ..Default::default()
+                            };
+                        }
+                        // CC hooks.ts:3116-3133 — callbacks succeed and block
+                        // via decision === 'block'; their output is a
+                        // WorktreeCreate answer's worktreePath, otherwise the
+                        // systemMessage. No process exit semantics.
+                        let output = json
+                            .hook_specific_output
+                            .as_ref()
+                            .filter(|specific| {
+                                event == HookEvent::WorktreeCreate
+                                    && specific.hook_event_name.as_deref() == Some("WorktreeCreate")
+                            })
+                            .map(|specific| specific.worktree_path.clone().unwrap_or_default())
+                            .unwrap_or_else(|| json.system_message.clone().unwrap_or_default());
                         HookOutsideReplResult {
                             command: "callback".to_string(),
                             succeeded: true,
-                            output: json.system_message.clone().unwrap_or_default(),
+                            output,
                             blocked: json.decision.as_deref() == Some("block"),
                             ..Default::default()
                         }

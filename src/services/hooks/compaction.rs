@@ -6,8 +6,6 @@ use super::matching::{MatchedHook, get_matching_hooks};
 use super::{HookContext, HookEvent, RegisteredHooks, create_base_hook_input};
 use std::time::Duration;
 
-const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
-
 async fn execute_compact_hooks_in_parallel(
     event: HookEvent,
     match_query: &str,
@@ -63,7 +61,9 @@ async fn execute_compact_hooks_in_parallel(
                     )
                 }
                 crate::schemas::hooks::RegisteredHook::Command(command) => {
-                    let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
+                    // `timeoutMs = TOOL_HOOK_EXECUTION_TIMEOUT_MS` (`hooks.ts:
+                    // 3967`, `:4040`), under the compaction's signal.
+                    let timeout = command.timeout_ms(super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS);
                     let result = exec_command_hook(
                         command,
                         event.as_str(),

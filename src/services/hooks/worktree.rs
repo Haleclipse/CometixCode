@@ -2,13 +2,10 @@
 //! Maps to: CC utils/hooks.ts:4910-5004 (hasWorktreeCreateHook,
 //! executeWorktreeCreateHook, executeWorktreeRemoveHook).
 
-use super::exec::exec_command_hook;
-use super::matching::get_matching_hooks;
+use super::env::{TOOL_HOOK_EXECUTION_TIMEOUT_MS, execute_hooks_outside_repl_with_config};
 use super::{HookEvent, RegisteredHooks};
+use crate::utils::string_utils::JsTrim;
 use serde_json::Value;
-use std::time::Duration;
-
-const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 
 /// Maps to: CC `executeWorktreeCreateHook(...)` return shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,47 +13,39 @@ pub struct WorktreeCreateHookResult {
     pub worktree_path: String,
 }
 
-/// Maps to: CC `hasWorktreeCreateHook()` for settings-file hooks.
+/// Maps to: CC `hasWorktreeCreateHook()`.
 ///
-/// Registered plugin/SDK callback hooks are not yet present in Cometix; this
-/// helper intentionally checks the same merged `HooksConfig` that execution
-/// consumes, so it cannot return true for hooks that execution would filter out.
+/// This helper checks the same merged `HooksConfig` that execution consumes,
+/// so it cannot return true for hooks that execution would filter out.
 pub fn has_worktree_create_hook(config: &RegisteredHooks) -> bool {
     config
         .get(HookEvent::WorktreeCreate.as_str())
         .is_some_and(|entries| !entries.is_empty())
 }
 
-fn build_hook_input(mut base_input: Value, event_fields: &[(&str, Value)]) -> String {
+fn build_hook_input(mut base_input: Value, event_fields: &[(&str, Value)]) -> Value {
     let mut object = base_input.as_object_mut().cloned().unwrap_or_default();
     for (key, value) in event_fields {
         object.insert((*key).to_string(), value.clone());
     }
-    Value::Object(object).to_string()
+    Value::Object(object)
 }
 
 /// Maps to: CC `executeWorktreeCreateHook(name)` (hooks.ts:4928-4966).
 ///
-/// Official behavior executes all configured `WorktreeCreate` hooks via the
-/// normal outside-REPL hook pipeline and returns the first successful hook with
-/// non-empty stdout as the worktree path. Failing hooks are summarized in the
-/// thrown error when no successful output exists.
+/// `executeHooksOutsideREPL({hookInput, timeoutMs})` (`:4937-4940`): every
+/// hook starts at once with no signal and the 10-minute default, and all of
+/// them settle (`Promise.all`, `:3380`). Then the first successful result
+/// with non-empty output is the worktree path; with none, the failed ones'
+/// outputs make the thrown message. A gated call gets `[]`, so it throws the
+/// "no successful output" text.
 pub async fn execute_worktree_create_hook(
     config: &RegisteredHooks,
     name: &str,
     base_input: Value,
     base_env: Vec<(String, String)>,
 ) -> Result<WorktreeCreateHookResult, String> {
-    // Maps to: CC `hooks.ts:3016-3036`, reached through
-    // `executeHooksOutsideREPL({hookInput, timeoutMs})` (`:4937-4940`) with no
-    // `matchQuery`. A gated call gets `[]` back, finds no `successfulResult`,
-    // and throws with an EMPTY `failedOutputs` — i.e. exactly the
-    // "no successful output" text [`worktree_create_failure`] produces.
-    if crate::services::hooks::should_skip_hook_execution(HookEvent::WorktreeCreate, "") {
-        return Err(worktree_create_failure(&[]));
-    }
-    let matched = get_matching_hooks(config, HookEvent::WorktreeCreate, "", None);
-    let input_str = build_hook_input(
+    let hook_input = build_hook_input(
         base_input,
         &[
             (
@@ -66,93 +55,48 @@ pub async fn execute_worktree_create_hook(
             ("name", Value::String(name.to_string())),
         ],
     );
+    let results = execute_hooks_outside_repl_with_config(
+        config,
+        hook_input,
+        None,
+        TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+        base_env,
+        None,
+    )
+    .await;
 
-    let mut failed_outputs = Vec::new();
-    for hook in &matched {
-        // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
-        match &hook.hook {
-            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
-            // function hook, which joins `failedOutputs` (`:4948-4950`).
-            crate::schemas::hooks::RegisteredHook::Function(_) => {
-                super::exec::log_function_hook_outside_repl(HookEvent::WorktreeCreate);
-                failed_outputs.push(format!(
-                    "function: {}",
-                    super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT
-                ));
-            }
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                // CC `hooks.ts:3087-3100`: a fresh `randomUUID()` per
-                // callback, under its own timeout or `timeoutMs`; no signal
-                // (`:4937-4940` passes none).
-                let (json, _) = super::exec::exec_callback_hook(
-                    callback,
-                    &input_str,
-                    Some(uuid::Uuid::new_v4().to_string()),
-                    None,
-                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
-                )
-                .await;
-                // CC hooks.ts:3116-3123 — WorktreeCreate callbacks yield the
-                // path via hookSpecificOutput.worktreePath, falling back to
-                // systemMessage; a resolved callback never joins failedOutputs.
-                let output = json
-                    .hook_specific_output
-                    .as_ref()
-                    .filter(|specific| {
-                        specific.hook_event_name.as_deref() == Some("WorktreeCreate")
-                    })
-                    .and_then(|specific| specific.worktree_path.clone())
-                    .or_else(|| json.system_message.clone())
-                    .unwrap_or_default();
-                if !output.trim().is_empty() {
-                    return Ok(WorktreeCreateHookResult {
-                        worktree_path: output.trim().to_string(),
-                    });
-                }
-            }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
-                let exec_result = exec_command_hook(
-                    command,
-                    HookEvent::WorktreeCreate.as_str(),
-                    HookEvent::WorktreeCreate.as_str(),
-                    &input_str,
-                    Duration::from_millis(timeout),
-                    base_env.clone(),
-                    hook.plugin_root.as_deref(),
-                    hook.plugin_id.as_deref(),
-                    None,
-                    false,
-                )
-                .await;
-
-                if exec_result.status == 0 && !exec_result.stdout.trim().is_empty() {
-                    return Ok(WorktreeCreateHookResult {
-                        worktree_path: exec_result.stdout.trim().to_string(),
-                    });
-                }
-
-                let stderr = exec_result.stderr.trim();
-                let stdout = exec_result.stdout.trim();
-                let output = if !stderr.is_empty() {
-                    stderr
-                } else if !stdout.is_empty() {
-                    stdout
-                } else {
-                    "no output"
-                };
-                failed_outputs.push(format!("{}: {}", command.command, output));
-            }
-        }
+    // `:4943-4945`.
+    if let Some(successful) = results
+        .iter()
+        .find(|result| result.succeeded && !result.output.js_trim().is_empty())
+    {
+        return Ok(WorktreeCreateHookResult {
+            worktree_path: successful.output.js_trim().to_string(),
+        });
     }
-
+    // `:4947-4953`.
+    let failed_outputs = results
+        .iter()
+        .filter(|result| !result.succeeded)
+        .map(|result| {
+            let output = result.output.js_trim();
+            format!(
+                "{}: {}",
+                result.command,
+                if output.is_empty() {
+                    "no output"
+                } else {
+                    output
+                }
+            )
+        })
+        .collect::<Vec<_>>();
     Err(worktree_create_failure(&failed_outputs))
 }
 
 /// Maps to: CC `hooks.ts:4948-4953` — the thrown message, whose
 /// `failedOutputs.join('; ') || 'no successful output'` falls back on an empty
-/// list. Extracted so the gated early return and the exhausted-loop return
-/// cannot drift apart.
+/// list.
 fn worktree_create_failure(failed_outputs: &[String]) -> String {
     format!(
         "WorktreeCreate hook failed: {}",
@@ -166,29 +110,16 @@ fn worktree_create_failure(failed_outputs: &[String]) -> String {
 
 /// Maps to: CC `executeWorktreeRemoveHook(worktreePath)` (hooks.ts:4967-5004).
 ///
-/// Returns true when `WorktreeRemove` hooks are configured and executed, false
-/// when no hooks are configured. Individual failing hook outputs are ignored at
-/// this boundary just like CC, which logs failures and still returns true after
-/// attempting the configured hooks.
+/// `executeHooksOutsideREPL({hookInput, timeoutMs})` (`:4984-4987`), as
+/// WorktreeCreate's. `false` when no hook ran (`:4989-4991`, a gated call
+/// included); otherwise each failure is logged and the answer is `true`.
 pub async fn execute_worktree_remove_hook(
     config: &RegisteredHooks,
     worktree_path: &str,
     base_input: Value,
     base_env: Vec<(String, String)>,
 ) -> bool {
-    // Maps to: CC `hooks.ts:3016-3036`, reached through
-    // `executeHooksOutsideREPL({hookInput, timeoutMs})` (`:4984-4987`) with no
-    // `matchQuery`. A gated call gets `[]`, which CC turns into `false` at
-    // `:4989-4991` — the same answer the empty-matched branch below gives.
-    if crate::services::hooks::should_skip_hook_execution(HookEvent::WorktreeRemove, "") {
-        return false;
-    }
-    let matched = get_matching_hooks(config, HookEvent::WorktreeRemove, "", None);
-    if matched.is_empty() {
-        return false;
-    }
-
-    let input_str = build_hook_input(
+    let hook_input = build_hook_input(
         base_input,
         &[
             (
@@ -198,42 +129,28 @@ pub async fn execute_worktree_remove_hook(
             ("worktree_path", Value::String(worktree_path.to_string())),
         ],
     );
-
-    for hook in &matched {
-        // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
-        match &hook.hook {
-            // CC hooks.ts:3172-3186.
-            crate::schemas::hooks::RegisteredHook::Function(_) => {
-                super::exec::log_function_hook_outside_repl(HookEvent::WorktreeRemove);
-            }
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                // As WorktreeCreate's above.
-                let _ = super::exec::exec_callback_hook(
-                    callback,
-                    &input_str,
-                    Some(uuid::Uuid::new_v4().to_string()),
-                    None,
-                    super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS,
-                )
-                .await;
-            }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
-                let _ = exec_command_hook(
-                    command,
-                    HookEvent::WorktreeRemove.as_str(),
-                    HookEvent::WorktreeRemove.as_str(),
-                    &input_str,
-                    Duration::from_millis(timeout),
-                    base_env.clone(),
-                    hook.plugin_root.as_deref(),
-                    hook.plugin_id.as_deref(),
-                    None,
-                    false,
-                )
-                .await;
-            }
-        }
+    let results = execute_hooks_outside_repl_with_config(
+        config,
+        hook_input,
+        None,
+        TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+        base_env,
+        None,
+    )
+    .await;
+    if results.is_empty() {
+        return false;
+    }
+    // `:4993-4999`.
+    for result in results.iter().filter(|result| !result.succeeded) {
+        crate::utils::debug::log_for_debugging_with_level(
+            &format!(
+                "WorktreeRemove hook failed [{}]: {}",
+                result.command,
+                result.output.js_trim()
+            ),
+            crate::utils::debug::DebugLogLevel::Error,
+        );
     }
     true
 }
