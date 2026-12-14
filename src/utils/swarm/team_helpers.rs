@@ -177,17 +177,19 @@ fn maybe_skip_disk_io_in_tests() -> bool {
     }
 }
 
-/// Maps to: CC `teamHelpers.ts#sanitizeName`.
+/// Maps to: CC `teamHelpers.ts#sanitizeName`. The regex has no `u` flag, so
+/// it replaces UTF-16 code units: a character outside the BMP becomes two
+/// `-`.
 pub fn sanitize_name(name: &str) -> String {
-    name.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
+    let mut sanitized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            sanitized.push(ch.to_ascii_lowercase());
+        } else {
+            sanitized.extend(std::iter::repeat_n('-', ch.len_utf16()));
+        }
+    }
+    sanitized
 }
 
 /// Maps to: CC `teamHelpers.ts#sanitizeAgentName`.

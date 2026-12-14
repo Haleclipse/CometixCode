@@ -54,18 +54,19 @@ pub fn notify_tasks_updated() {
     }));
 }
 
-/// Maps to: CC `utils/tasks.ts#sanitizePathComponent`.
+/// Maps to: CC `utils/tasks.ts#sanitizePathComponent`. The regex has no `u`
+/// flag, so it replaces UTF-16 code units: a character outside the BMP
+/// becomes two `-`.
 pub fn sanitize_path_component(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect()
+    let mut sanitized = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.extend(std::iter::repeat_n('-', ch.len_utf16()));
+        }
+    }
+    sanitized
 }
 
 /// Maps to: CC `utils/tasks.ts#setLeaderTeamName`.
