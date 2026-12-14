@@ -87,6 +87,13 @@ pub fn parse_setting_sources_flag(flag: &str) -> Result<Vec<SettingSource>, Stri
 }
 
 /// Maps to: CC `utils/settings/constants.ts#getEnabledSettingSources`.
+///
+/// @cometix offset: CC keeps `--setting-sources` in the order typed and
+/// appends policy then flag (`new Set(allowed)` plus two `add`s), so under
+/// that flag `--settings` merges last and overrides managed policy's scalar
+/// fields. Here the editable sources keep their fixed order and policy always
+/// merges last, as it does in CC without the flag: managed settings are not
+/// overridden by `--settings`.
 pub fn get_enabled_setting_sources() -> Vec<SettingSource> {
     let allowed = crate::bootstrap::state::get_allowed_setting_sources();
     let mut sources = Vec::new();

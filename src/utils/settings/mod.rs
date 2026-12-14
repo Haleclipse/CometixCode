@@ -921,6 +921,57 @@ mod tests {
         }
     }
 
+    /// The `promptCache1h.allowlist` offset stands in for CC's single
+    /// GrowthBook payload: the last enabled source that sets it replaces the
+    /// earlier ones whole, never a union of them.
+    #[test]
+    fn prompt_cache_1h_allowlist_later_source_overrides() {
+        let _lock = env_lock().lock().unwrap();
+        settings_cache::reset_settings_cache();
+        struct ResetCache;
+        impl Drop for ResetCache {
+            fn drop(&mut self) {
+                settings_cache::reset_settings_cache();
+            }
+        }
+        let _reset = ResetCache;
+        for source in [
+            SettingSource::User,
+            SettingSource::Project,
+            SettingSource::Local,
+            SettingSource::Flag,
+            SettingSource::Policy,
+        ] {
+            settings_cache::set_cached_settings_for_source(source, None);
+        }
+        settings_cache::set_cached_settings_for_source(
+            SettingSource::User,
+            Some(SettingsJson {
+                prompt_cache_1h: Some(types::PromptCache1hSettings {
+                    allowlist: Some(vec!["sdk".into()]),
+                }),
+                ..Default::default()
+            }),
+        );
+        settings_cache::set_cached_settings_for_source(
+            SettingSource::Policy,
+            Some(SettingsJson {
+                prompt_cache_1h: Some(types::PromptCache1hSettings {
+                    allowlist: Some(vec!["repl_main_thread*".into()]),
+                }),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            get_prompt_cache_1h_allowlist(),
+            vec!["repl_main_thread*".to_string()]
+        );
+        settings_cache::set_cached_settings_for_source(SettingSource::Policy, None);
+        assert_eq!(get_prompt_cache_1h_allowlist(), vec!["sdk".to_string()]);
+        settings_cache::set_cached_settings_for_source(SettingSource::User, None);
+        assert!(get_prompt_cache_1h_allowlist().is_empty());
+    }
+
     #[test]
     fn settings_source_matches_official_schema_failure_and_auto_mode_field_spelling() {
         let _lock = env_lock().lock().unwrap();
