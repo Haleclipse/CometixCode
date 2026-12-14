@@ -707,10 +707,11 @@ pub fn initialize_lsp_if_trusted(workspace_trusted: bool) {
     }
 }
 
-/// Start the process-wide settings change detector.
+/// Start the process-wide settings and skill change detectors.
 ///
-/// Maps to: CC `main.tsx:689` `void settingsChangeDetector.initialize()`,
-/// inside `startDeferredPrefetches()`. In interactive mode CC calls that from
+/// Maps to: CC `main.tsx:689-692` `void settingsChangeDetector.initialize()`
+/// and `void skillChangeDetector.initialize()`, inside
+/// `startDeferredPrefetches()`. In interactive mode CC calls that from
 /// `renderAndRun` (`interactiveHelpers.tsx:142`), after `showSetupScreens`, so
 /// the detector starts once setup and trust are done. The call sits in the
 /// retained setup phase's completion (`Main`). Started any earlier, an
@@ -740,6 +741,9 @@ pub fn start_settings_change_detector() {
     }
     #[cfg(not(test))]
     crate::utils::settings::change_detector::initialize();
+    // CC `main.tsx:690` repeats the bare-mode check returned on above.
+    #[cfg(not(test))]
+    crate::utils::skills::skill_change_detector::initialize();
 }
 
 /// Maps to: CC `main.tsx` `TeammateOptions`.

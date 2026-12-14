@@ -335,6 +335,22 @@ static ACTIVATED_CONDITIONAL_SKILL_NAMES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static DYNAMIC_SKILLS_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Maps to: CC `skillsLoaded` (`:832`): fired when dynamic skills load, for
+/// the listeners `onDynamicSkillsLoaded` registers. The generation above is
+/// how this port's command memos see the same event.
+static SKILLS_LOADED: LazyLock<crate::utils::signal::Signal<()>> =
+    LazyLock::new(crate::utils::signal::create_signal);
+
+/// Maps to: CC `onDynamicSkillsLoaded(callback)` (`:839-851`). Returns the
+/// unsubscribe function. CC's `try`/`catch` + `logError` around the callback
+/// has nothing to catch here: a listener returns no error, and a panic
+/// aborts the release build.
+pub fn on_dynamic_skills_loaded(
+    callback: impl Fn() + Send + Sync + 'static,
+) -> impl FnOnce() + Send + Sync + 'static {
+    SKILLS_LOADED.subscribe(move |()| callback())
+}
+
 /// Maps to: CC `memoize(...)` around `getSkillDirCommands` (`:638`), keyed by
 /// `cwd` exactly as lodash keys on the first argument. Cleared by
 /// `clear_skill_caches()` (`:806-811`) and by nothing else — in particular NOT
@@ -621,6 +637,7 @@ pub fn add_skill_directories(dirs: &[PathBuf]) {
     // so a directory that had just appeared with no loadable SKILL.md never
     // invalidated anything.
     DYNAMIC_SKILLS_GENERATION.fetch_add(1, Ordering::AcqRel);
+    SKILLS_LOADED.emit(&());
 }
 
 /// Maps to: CC `skills/loadSkillsDir.ts#activateConditionalSkillsForPaths`.
@@ -697,6 +714,8 @@ pub fn activate_conditional_skills_for_paths(file_paths: &[PathBuf], cwd: &Path)
         activated_names.extend(activated_skills.into_iter().map(|(name, _)| name));
     }
     DYNAMIC_SKILLS_GENERATION.fetch_add(1, Ordering::AcqRel);
+    // CC `:1054`, inside `if (activated.length > 0)`.
+    SKILLS_LOADED.emit(&());
     activated
 }
 

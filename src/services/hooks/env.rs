@@ -500,7 +500,8 @@ pub async fn execute_file_changed_hooks(file_path: &str, event: &str) -> EnvHook
 /// deletion grace timer), where the result gates the change —
 /// `hasBlockingResult(results)` skips `fanOut(source)` entirely, as
 /// `utils/settings/change_detector.rs` does — and from the skills watcher
-/// (`utils/skills/skillChangeDetector.ts:267`), not ported yet.
+/// (`utils/skills/skillChangeDetector.ts:267`), where a blocking result skips
+/// the reload, as `utils/skills/skill_change_detector.rs` does.
 pub async fn execute_config_change_hooks(
     source: ConfigChangeSource,
     file_path: Option<&str>,

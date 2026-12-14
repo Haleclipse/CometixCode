@@ -1132,11 +1132,14 @@ static LOAD_ALL_COMMANDS_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64), Arc<Vec<C
 /// `commands`/`skills` custom paths are included by those readers before this
 /// aggregate is cached.
 fn load_all_commands(cwd: &Path) -> Vec<Command> {
-    // Rust adaptation of the `skillsLoaded` SUBSCRIPTION, not of the merge: CC
-    // wires `onDynamicSkillsLoaded(() => clearCommandMemoizationCaches())` in
-    // `utils/skills/skillChangeDetector.ts:92-100`, which is unported. Keying
-    // the memo on the generation counter and discarding stale generations gives
-    // the same invalidation without the watcher module.
+    // CC invalidates this memo on dynamically loaded skills only through
+    // `onDynamicSkillsLoaded(() => clearCommandMemoizationCaches())`
+    // (`utils/skills/skillChangeDetector.ts:89-101`), registered when the
+    // detector starts. `utils/skills/skill_change_detector.rs` registers the
+    // same; this generation key, older than it, still keeps the memo fresh
+    // where that listener is missing: the print path, which does not start
+    // the detector yet (CC `main.tsx:3913` does), and bare mode, where CC
+    // starts none either and its memo stays stale.
     let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
     // CC `commands.ts:449` lodash `memoize(async (cwd: string) => …)`: keyed by
     // the cwd string as passed.

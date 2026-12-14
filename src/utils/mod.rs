@@ -191,6 +191,7 @@ pub mod side_query;
 pub mod side_question;
 pub mod signal;
 pub mod sinks;
+pub mod skills;
 pub mod slash_command_parsing;
 pub mod slow_operations;
 pub mod stats;
