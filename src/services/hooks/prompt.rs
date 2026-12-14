@@ -12,7 +12,7 @@
 //! go through `processUserInput`).
 
 use super::lifecycle::{EventExecution, Executor, execute_hooks, hook_name};
-use super::{AggregatedHookResult, HookBlockingError, HookEvent, RegisteredHooks};
+use super::{AggregatedHookResult, HookBatch, HookBlockingError, HookEvent, RegisteredHooks};
 
 /// Maps to: CC `utils/hooks.ts:1936-1940`
 /// `getUserPromptSubmitHookBlockingMessage(...)`.
@@ -60,14 +60,15 @@ pub fn get_user_prompt_submit_hook_blocking_message(blocking_error: &HookBlockin
 /// hook has settled, so a fast blocking hook waits for the slowest one,
 /// where CC's loop returns on it (`processUserInput.ts:193-224`) and leaves
 /// the rest running unobserved. The outcome is the same: the results come in
-/// the order the hooks finished.
+/// the order the hooks finished. A batch that throws ends there instead, and
+/// the hooks still running are dropped.
 pub async fn execute_user_prompt_submit_hooks(
     config: &RegisteredHooks,
     prompt: &str,
     permission_mode: &str,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
-) -> Vec<AggregatedHookResult> {
+) -> HookBatch<AggregatedHookResult> {
     // Maps to: CC `hooks.ts:3841-3845` — `createBaseHookInput(permissionMode)`
     // plus `hook_event_name` and `prompt` only
     // (`UserPromptSubmitHookInputSchema`, `coreSchemas.ts:484-491`).

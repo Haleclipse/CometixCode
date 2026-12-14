@@ -447,6 +447,27 @@ pub(crate) async fn continue_processed_user_input(
     )
     .await;
     apply_user_prompt_submit_hook_results(&mut result, quoted_input, &hook_results);
+    // CC's loop (`processUserInput.ts:182-224`) returns at a block or a stop
+    // before it reaches the throw a batch then ends with. Past them it has no
+    // catch, so the throw rejects `processUserInput` and its callers handle
+    // it: the REPL's unhandled rejection drops the submission, and headless
+    // ends with an `error_during_execution` result and exit 1
+    // (`print.ts:2424-2451`). Only an SDK callback can throw, so only the
+    // headless case is reachable. Seam: the callers do not take it yet; the
+    // submission is dropped here, logged, which answers headless with an
+    // empty success instead.
+    if result.should_query
+        && let Some(thrown) = hook_results.thrown.as_ref()
+    {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
+        result.messages.clear();
+        result.should_query = false;
+        result.allowed_tools = None;
+        result.model = None;
+        result.effort = None;
+        result.result_text = None;
+        result.local_action = None;
+    }
     result
 }
 

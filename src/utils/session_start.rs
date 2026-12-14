@@ -105,6 +105,20 @@ pub async fn process_session_start_hooks(
         None,
     )
     .await;
+    // CC's loop (`:132-156`) has no catch, so a batch that throws rejects
+    // this function: of what was yielded before, only the initial user
+    // message the loop itself stored stands; the watch paths and the context
+    // attachment after the loop (`:158-172`) never happen. Seam: the callers
+    // do not take the rejection yet; it is logged and no message comes back.
+    if let Some(thrown) = results.thrown.as_ref() {
+        for result in results.iter() {
+            if let Some(initial_user_message) = result.initial_user_message.clone() {
+                set_pending_initial_user_message(Some(initial_user_message));
+            }
+        }
+        crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
+        return Vec::new();
+    }
     hook_result_messages(&results)
 }
 

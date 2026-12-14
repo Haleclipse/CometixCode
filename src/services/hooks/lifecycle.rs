@@ -14,9 +14,10 @@ use super::exec::{exec_command_hook, get_session_end_hook_timeout_ms};
 use super::matching::get_matching_hooks;
 use super::parsing::{
     HookJsonOutput, ParsedHookOutput, parse_hook_output, process_hook_json_output,
+    rejected_callback_output,
 };
 use super::{
-    AggregatedHookResult, CommandExecResult, HookBlockingError, HookContext, HookEvent,
+    AggregatedHookResult, CommandExecResult, HookBatch, HookBlockingError, HookContext, HookEvent,
     HookInputBuilder, HookOutcome, HookResult, PermissionBehavior, RegisteredHooks,
 };
 use crate::types::message::{Attachment, AttachmentMessage};
@@ -32,8 +33,8 @@ use super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS;
 /// Maps to: CC `executeHooks` (hooks.ts:2094-2116) — "Yield progress messages
 /// for each hook before execution" — whose payload is `types/hooks.ts:234-241`
 /// `HookProgress` inside a progress message carrying `toolUseID`. CC's consumer
-/// PULLS an `AsyncGenerator`; this executor returns `Vec<HookResult>`, so the
-/// same notifications are PUSHED through a sink the caller supplies.
+/// PULLS an `AsyncGenerator`; this executor returns a settled [`HookBatch`],
+/// so the same notifications are PUSHED through a sink the caller supplies.
 ///
 /// `Completed`/`Finished` have no yield of their own in CC: its consumer counts
 /// hooks off the resolved attachments that arrive next
@@ -146,7 +147,7 @@ pub async fn execute_session_start_hooks(
     model: Option<&str>,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
-) -> Vec<AggregatedHookResult> {
+) -> HookBatch<AggregatedHookResult> {
     // CC `createBaseHookInput(undefined, sessionId)`: the explicit session id
     // also drives `transcript_path`, and it is the ONLY builder that overrides
     // it (`hooks.ts:3877`). `agent_type: agentType` (`:3880`) replaces the
@@ -195,7 +196,7 @@ pub async fn execute_setup_hooks(
     trigger: &str,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
-) -> Vec<AggregatedHookResult> {
+) -> HookBatch<AggregatedHookResult> {
     let input = lifecycle_base_input(None, None)
         .set("hook_event_name", "Setup")
         .set("trigger", trigger)
@@ -253,7 +254,7 @@ pub async fn execute_stop_hooks(
     subagent_id: Option<&str>,
     messages: Option<&std::sync::Arc<[crate::types::message::Message]>>,
     agent_type: Option<&str>,
-) -> Vec<AggregatedHookResult> {
+) -> HookBatch<AggregatedHookResult> {
     // CC hooks.ts:3653,3670-3685: a subagent stops with SubagentStop, never Stop.
     let event = if subagent_id.is_some_and(|id| !id.is_empty()) {
         HookEvent::SubagentStop
@@ -358,6 +359,7 @@ pub async fn execute_stop_failure_hooks(
         },
     )
     .await
+    .yielded
 }
 
 /// Maps to: CC `executeNotificationHooks()` (hooks.ts:3570-3592).
@@ -554,7 +556,10 @@ fn session_end_failure(
 ///
 /// Maps to: CC `executeHooks` (hooks.ts:1955-2116, :2143-2700) and
 /// `executeHooksOutsideREPL` (`:3002-3380`).
-async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) -> Vec<HookResult> {
+async fn execute_event(
+    config: &RegisteredHooks,
+    execution: EventExecution<'_>,
+) -> HookBatch<HookResult> {
     let EventExecution {
         event,
         match_query,
@@ -571,17 +576,17 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
     // this one loop, and none of them was gated before — an enterprise
     // `disableAllHooks` still ran every one of them.
     if crate::services::hooks::should_skip_hook_execution(event, match_query) {
-        return Vec::new();
+        return HookBatch::default();
     }
     let matched = get_matching_hooks(config, event, match_query, None);
     if matched.is_empty() {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     // Maps to: CC `hooks.ts:2015-2017` and `:3051-3053` — both executors bail
     // AFTER matching when the signal is already aborted.
     if abort.is_some_and(crate::tool::AbortController::is_aborted) {
-        return Vec::new();
+        return HookBatch::default();
     }
 
     // CC's `toolUseID`, which `executeHookCallback` types as a non-optional
@@ -616,7 +621,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
             })
             .await;
             if !delivered {
-                return Vec::new();
+                return HookBatch::default();
             }
         }
     }
@@ -678,7 +683,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                         Executor::InRepl { tool_use_id, .. } => tool_use_id.to_string(),
                         Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
                     };
-                    let (json, _) = super::exec::exec_callback_hook(
+                    let (json, value) = super::exec::exec_callback_hook(
                         callback,
                         input_str,
                         Some(tool_use_id),
@@ -688,6 +693,14 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                     .await;
                     match executor {
                         Executor::InRepl { tool_use_id, .. } => {
+                            // `processHookJSONOutput` rejecting the answer
+                            // throws out of the whole batch (`:582-590`, no
+                            // try around `:2147-2161`). Outside the REPL the
+                            // answer is not processed that way
+                            // (`:3087-3130`), so nothing there throws.
+                            if let Some(thrown) = rejected_callback_output(&value, event.as_str()) {
+                                return Err(thrown);
+                            }
                             in_repl_callback_hook_result(event, tool_use_id, &json)
                         }
                         Executor::OutsideRepl => process_hook_json_output(&json, "callback"),
@@ -778,17 +791,17 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                 }
                 None => true,
             };
-            (result, delivered)
+            Ok::<_, String>((result, delivered))
         }
     });
 
     // No early stop on a blocking or stopping result, and none on an abort:
-    // neither executor stops early. An abort reaches every hook still running
-    // through its own signal (combined with its timeout), and each settles —
-    // a command or function hook as cancelled, a callback with `{}`. Of these
-    // executors' consumers only Stop's looks at the signal between results
-    // (`stopHooks.ts:283-294`), which `query/stop_hooks.rs` does once the
-    // batch has settled.
+    // only a throw ends the in-REPL batch early. An abort reaches every hook
+    // still running through its own signal (combined with its timeout), and
+    // each settles — a command or function hook as cancelled, a callback with
+    // `{}`. Of these executors' consumers only Stop's looks at the signal
+    // between results (`stopHooks.ts:283-294`), which `query/stop_hooks.rs`
+    // does once the batch has settled.
     let mut results = Vec::with_capacity(matched.len());
     match executor {
         // `executeHooksOutsideREPL` awaits `Promise.all` (`:3380`): the
@@ -797,7 +810,10 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
             results = futures::future::join_all(runs)
                 .await
                 .into_iter()
-                .map(|(result, _)| result)
+                .map(|run| match run {
+                    Ok((result, _)) => result,
+                    Err(_) => unreachable!("only the in-REPL callback branch throws"),
+                })
                 .collect();
         }
         // `executeHooks` consumes `all(hookPromises)` (`:2744`,
@@ -805,14 +821,35 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         Executor::InRepl { .. } => {
             use futures::StreamExt as _;
             let mut pending = runs.collect::<futures::stream::FuturesUnordered<_>>();
-            while let Some((result, delivered)) = pending.next().await {
+            while let Some(settled) = pending.next().await {
+                // `all()` rejects as the throwing hook settles
+                // (`utils/generators.ts:56-57`): what was yielded so far
+                // stands, and the generator ends with the throw, which ends
+                // the consumer's progress as its exhaustion does. The hooks
+                // still running are dropped with `pending`, which kills a
+                // command hook's child; CC leaves them to finish unobserved.
+                let (result, delivered) = match settled {
+                    Ok(settled) => settled,
+                    Err(thrown) => {
+                        if let Some(progress) = progress {
+                            progress(HookProgress::Finished {
+                                tool_use_id: batch_tool_use_id.clone(),
+                            })
+                            .await;
+                        }
+                        return HookBatch {
+                            yielded: results,
+                            thrown: Some(thrown),
+                        };
+                    }
+                };
                 results.push(result);
                 // Deviation: a gone consumer ends CC's generator and leaves
                 // the hooks still running to finish unobserved; dropping
                 // `pending` here drops them, which kills a command hook's
                 // child (PORTING.md A6).
                 if !delivered {
-                    return results;
+                    return HookBatch::settled(results);
                 }
             }
         }
@@ -825,7 +862,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         .await;
     }
 
-    results
+    HookBatch::settled(results)
 }
 
 /// Maps to: CC `executeHooks` (`hooks.ts:1952-2930`) for the in-REPL family:
@@ -841,7 +878,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
 pub(super) async fn execute_hooks(
     config: &RegisteredHooks,
     execution: EventExecution<'_>,
-) -> Vec<AggregatedHookResult> {
+) -> HookBatch<AggregatedHookResult> {
     let Executor::InRepl {
         tool_use_id,
         hook_name,
@@ -852,7 +889,10 @@ pub(super) async fn execute_hooks(
     let hook_event = execution.event.as_str();
     let mut yielded = Vec::new();
     let mut permission_behavior: Option<PermissionBehavior> = None;
-    for result in execute_event(config, execution).await {
+    // The values of the hooks that settled before a throw are yielded, then
+    // the generator throws (`HookBatch`).
+    let batch = execute_event(config, execution).await;
+    for result in batch.yielded {
         if result.prevent_continuation {
             yielded.push(AggregatedHookResult {
                 prevent_continuation: true,
@@ -981,7 +1021,10 @@ pub(super) async fn execute_hooks(
             });
         }
     }
-    yielded
+    HookBatch {
+        yielded,
+        thrown: batch.thrown,
+    }
 }
 
 /// CC `executeHooks`'s `hookName` (`hooks.ts:1987`): the event, followed by
@@ -1209,8 +1252,8 @@ fn in_repl_command_hook_result(
 /// Maps to: CC `executeHookCallback` (`hooks.ts:4840-4895`): an async
 /// response is a bare success; otherwise `processHookJSONOutput` with
 /// `command: 'callback'`, `hookName: `${hookEvent}:Callback`` and no
-/// stdout/stderr/exit code. Seam: CC lets a mismatched event name throw out of
-/// the whole batch; the port applies the fields as before.
+/// stdout/stderr/exit code. An answer naming another event never gets here:
+/// it throws out of the whole batch first ([`execute_event`]).
 fn in_repl_callback_hook_result(
     event: HookEvent,
     tool_use_id: &str,
@@ -1351,6 +1394,7 @@ mod tests {
             None,
         )
         .await
+        .yielded
     }
 
     /// What a batch yielded, one line per value.

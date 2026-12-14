@@ -937,14 +937,13 @@ pub fn create_assistant_api_error_message(
 /// when a retry is actually scheduled. Everything else — SDK failures, fallback
 /// notices (`query.ts:945`) — comes through here.
 ///
-/// PRESERVE — zero Rust callers, deliberately. CC's consumers are the startup
-/// banner rows in `main.tsx` (`:4336` connect info, `:4418` ssh info, `:4539`
-/// info, `:4737` remote info, `:5157`/`:5170` deep-link banner) plus
-/// `query.ts:945`; the `main.tsx` banners belong to remote/bridge and deep-link
-/// features that are out of scope here, so no Rust caller exists YET rather
-/// than by mistake. Bottom-up porting leaves the constructor finished before
-/// its callers — that is the correct order, not debt. Do NOT delete it under
-/// "nothing calls it in Rust".
+/// CC's consumers are the startup banner rows in `main.tsx` (`:4336` connect
+/// info, `:4418` ssh info, `:4539` info, `:4737` remote info, `:5157`/`:5170`
+/// deep-link banner), `query.ts:945` and the Stop hooks' catch
+/// (`query/stopHooks.ts:467-470`, ported in `query/stop_hooks.rs`); the
+/// `main.tsx` banners belong to remote/bridge and deep-link features that are
+/// out of scope here, so those callers do not exist YET rather than by
+/// mistake.
 pub fn create_system_message(
     content: String,
     level: crate::types::message::SystemMessageLevel,

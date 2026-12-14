@@ -10,7 +10,7 @@
 
 use crate::constants::query_source::QuerySource;
 use crate::services::hooks::lifecycle::HookProgress;
-use crate::services::hooks::{AggregatedHookResult, RegisteredHooks};
+use crate::services::hooks::{AggregatedHookResult, HookBatch, RegisteredHooks};
 use crate::tool::ToolUseContext;
 use crate::types::message::{AssistantContent, AssistantMessage, Message};
 use crate::types::message::{
@@ -247,7 +247,7 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> Result<StopHookResult,
         Some((announced, results)) => {
             yield_stop_hook_results(
                 &announced,
-                results,
+                HookBatch::settled(results),
                 &params.tool_use_context,
                 params.event_tx.as_ref(),
             )
@@ -384,21 +384,29 @@ async fn yield_message(
 /// hooks run still drops the blocking errors, yields the interruption and
 /// skips the summary. The hooks run at once (`hooks.ts:2143`), so by then each
 /// has settled — a command or function hook the abort caught as cancelled, a
-/// callback with `{}` — and all their values are delivered; CC stops after the
-/// first value it reads once aborted.
+/// callback with `{}` — and all their values are delivered, unless the batch
+/// threw first; CC stops after the first value it reads once aborted. The one
+/// sample comes before the throw is looked at, so an abort that lands after
+/// the throwing callback answered yields the interruption where CC, having
+/// read no value since, takes the catch and its warning.
 ///
 /// Seam: the teammate branch (`:331-450`, TaskCompleted and TeammateIdle
 /// hooks after a passing Stop) is not ported; its executors still run their
 /// own loops (docs/SESSION_START_HOOKS_CENSUS.md §2, hook executor series).
-/// The `catch` (`:451-471`) has nothing to catch: the executor returns
-/// results rather than throwing.
+/// The `catch` (`:456-471`) takes a batch that throws (`HookBatch::thrown`)
+/// after the values yielded before it.
 async fn yield_stop_hook_results(
     announced: &[HookProgress],
-    results: Vec<AggregatedHookResult>,
+    results: HookBatch<AggregatedHookResult>,
     tool_use_context: &ToolUseContext,
     event_tx: Option<&super::QueryEventSender>,
 ) -> Result<StopHookResult, ()> {
     use crate::utils::string_utils::JsTrim;
+
+    let HookBatch {
+        yielded: results,
+        thrown,
+    } = results;
 
     let mut blocking_errors = Vec::new();
     let mut stop_hook_tool_use_id = String::new();
@@ -576,6 +584,27 @@ async fn yield_stop_hook_results(
         return Ok(StopHookResult {
             blocking_errors: Vec::new(),
             prevent_continuation: true,
+        });
+    }
+
+    // `:456-471`: the throw ends the loop past everything after it. The
+    // warning is for the user to debug the hook; what was yielded before it
+    // stays, the blocking errors and the stopped continuation included, but
+    // the turn ends normally.
+    if let Some(thrown) = thrown {
+        yield_message(
+            event_tx,
+            Message::System(crate::utils::messages::create_system_message(
+                format!("Stop hook failed: {thrown}"),
+                SystemMessageLevel::Warning,
+                None,
+                None,
+            )),
+        )
+        .await?;
+        return Ok(StopHookResult {
+            blocking_errors: Vec::new(),
+            prevent_continuation: false,
         });
     }
 
