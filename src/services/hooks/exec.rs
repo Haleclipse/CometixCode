@@ -22,10 +22,6 @@ use std::time::Duration;
 /// settles with (`#handleTimeout` → `#doKill(SIGTERM)`).
 const SIGTERM_EXIT: i32 = 143;
 
-/// Default timeout for hook commands (seconds).
-/// Maps to: CC's per-hook timeout or 30s default.
-pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 30;
-
 /// Timeout for status line commands (much shorter).
 /// Maps to: CC STATUS_LINE_TIMEOUT_MS = 5000.
 pub const STATUSLINE_TIMEOUT_MS: u64 = 5_000;

@@ -391,8 +391,8 @@ async fn yield_message(
 /// read no value since, takes the catch and its warning.
 ///
 /// Seam: the teammate branch (`:331-450`, TaskCompleted and TeammateIdle
-/// hooks after a passing Stop) is not ported; its executors still run their
-/// own loops (docs/SESSION_START_HOOKS_CENSUS.md §2, hook executor series).
+/// hooks after a passing Stop) is not ported; its executors
+/// (`services/hooks/task.rs`, `teammate.rs`) have no Stop-side caller.
 /// The `catch` (`:456-471`) takes a batch that throws (`HookBatch::thrown`)
 /// after the values yielded before it.
 async fn yield_stop_hook_results(

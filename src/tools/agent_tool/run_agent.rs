@@ -895,9 +895,19 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         ),
     };
 
-    let subagent_start_results =
-        execute_subagent_start_hooks_from_settings(&agent_id, &input.agent_definition.agent_type)
-            .await;
+    // CC `runAgent.ts:524-528`, ahead of the SubagentStart hooks that run
+    // under it (`:532-536`).
+    let agent_abort_controller = select_agent_abort_controller(
+        input.r#override.abort_controller.clone(),
+        is_async,
+        &input.context.abort_controller,
+    );
+    let subagent_start_results = execute_subagent_start_hooks_from_settings(
+        &agent_id,
+        &input.agent_definition.agent_type,
+        &agent_abort_controller,
+    )
+    .await;
     // CC's loop (`runAgent.ts:532-543`) sits before the first try (`:747`),
     // so a batch that throws rejects `runAgent` before anything is yielded:
     // the sync caller, with no assistant message, rethrows it
@@ -916,11 +926,13 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     //
     // The emptiness gate is CC's, one layer up: `hooks.ts:2783`
     // `if (result.additionalContext)` is JS-truthy, so `""` is never yielded
-    // while whitespace-only IS (no trim anywhere on this path).
+    // while whitespace-only IS (no trim anywhere on this path) — the shared
+    // executor applies it (`lifecycle::execute_hooks`).
     let additional_contexts = subagent_start_results
         .iter()
-        .filter_map(|result| result.additional_context.as_deref())
-        .filter(|context| !context.is_empty())
+        .filter_map(|result| result.additional_contexts.as_deref())
+        .flatten()
+        .map(String::as_str)
         .collect::<Vec<_>>();
     if !additional_contexts.is_empty() {
         prompt_messages.push(Message::Attachment(
@@ -1006,11 +1018,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     // the exact-tool child's options and its own query/retry source.
     let query_source = input.query_source.clone();
 
-    let agent_abort_controller = select_agent_abort_controller(
-        input.r#override.abort_controller.clone(),
-        is_async,
-        &input.context.abort_controller,
-    );
     // Maps to CC `runAgent.ts:668-704` `agentOptions` followed by the complete
     // `createSubagentContext` override object.
     let mut agent_options = input.context.options();
@@ -1650,7 +1657,8 @@ fn register_agent_frontmatter_hooks_for_run(
 async fn execute_subagent_start_hooks_from_settings(
     agent_id: &str,
     agent_type: &str,
-) -> crate::services::hooks::HookBatch<crate::services::hooks::HookResult> {
+    agent_abort_controller: &crate::tool::AbortController,
+) -> crate::services::hooks::HookBatch<crate::services::hooks::AggregatedHookResult> {
     let Some(config) = subagent_hook_config(agent_id) else {
         return crate::services::hooks::HookBatch::default();
     };
@@ -1659,6 +1667,7 @@ async fn execute_subagent_start_hooks_from_settings(
         agent_id,
         agent_type,
         Vec::new(),
+        Some(agent_abort_controller),
     )
     .await
 }

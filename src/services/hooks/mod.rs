@@ -1010,11 +1010,11 @@ mod tests {
 
     /// Every function that can reach `exec_command_hook`, grouped by the
     /// executor loop it goes through. The list is closed: `rg -l
-    /// 'exec_command_hook\(|exec_callback_hook\(' src/` now returns TEN
+    /// 'exec_command_hook\(|exec_callback_hook\(' src/` now returns EIGHT
     /// files, all inside this module — `compaction`, `env`, `exec` (the
-    /// spawner itself), `file_suggestion`, `lifecycle`, `statusline`, `task`,
-    /// `teammate`, `tool` and `worktree`; `elicitation` reaches the spawner
-    /// through `env`'s loop and `prompt` through `lifecycle`'s, so each keeps
+    /// spawner itself), `file_suggestion`, `lifecycle`, `statusline`, `tool`
+    /// and `worktree`; `elicitation` reaches the spawner through `env`'s loop,
+    /// and `prompt`, `task` and `teammate` through `lifecycle`'s, so each keeps
     /// its row as a call path. The search once also returned
     /// `query/stop_hooks.rs`, from OUTSIDE the module.
     ///
@@ -1181,6 +1181,7 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1199,7 +1200,7 @@ mod tests {
             ),
             (
                 "teammate::execute_teammate_idle_hooks",
-                !teammate::execute_teammate_idle_hooks(&config, "ada", "alpha", None, vec![])
+                !teammate::execute_teammate_idle_hooks(&config, "ada", "alpha", None, vec![], None)
                     .await
                     .is_empty(),
             ),
@@ -1210,6 +1211,7 @@ mod tests {
                     "agent-1",
                     "general-purpose",
                     vec![],
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1880,6 +1882,7 @@ mod tests {
             None,
             None,
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(&capture.read(), &task_schema("TaskCreated"));
@@ -1893,6 +1896,7 @@ mod tests {
             None,
             None,
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(&capture.read(), &task_schema("TaskCompleted"));
@@ -1904,6 +1908,7 @@ mod tests {
             "alpha",
             Some("default"),
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(
@@ -1921,6 +1926,7 @@ mod tests {
             "agent-1",
             "general-purpose",
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(
@@ -2041,6 +2047,7 @@ mod tests {
                 "a1",
                 "explorer",
                 capture.base_env(),
+                None,
             )
             .await;
             let subagent_start = shape(capture.read());

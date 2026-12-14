@@ -124,6 +124,7 @@ fn task_id_of(input: &serde_json::Value) -> String {
 async fn run_task_completed_hooks(
     input: &serde_json::Value,
     agent_id: Option<&str>,
+    abort: Option<&crate::tool::AbortController>,
 ) -> Result<Result<(), String>, String> {
     // CC `TaskUpdateTool.ts:235-245` passes `context` as
     // `executeTaskCompletedHooks`' ninth argument, so `executeHooks` keys the
@@ -134,13 +135,14 @@ async fn run_task_completed_hooks(
         .map(str::to_string)
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
     let config = crate::services::hooks::load_hooks_config_with_session_hooks(&session_id);
-    run_task_completed_hooks_with_config(&config, input).await
+    run_task_completed_hooks_with_config(&config, input, abort).await
 }
 
 /// Config-injecting half, mirroring `handle_stop_hooks_with_config`.
 async fn run_task_completed_hooks_with_config(
     config: &crate::services::hooks::RegisteredHooks,
     input: &serde_json::Value,
+    abort: Option<&crate::tool::AbortController>,
 ) -> Result<Result<(), String>, String> {
     let Some("completed") = input.get("status").and_then(|value| value.as_str()) else {
         return Ok(Ok(()));
@@ -165,6 +167,8 @@ async fn run_task_completed_hooks_with_config(
         crate::utils::teammate::get_agent_name().as_deref(),
         crate::utils::teammate::get_team_name(None).as_deref(),
         Vec::new(),
+        // CC `context?.abortController?.signal` (`:242`).
+        abort,
     )
     .await;
     if let Some(thrown) = results.thrown {
@@ -542,7 +546,13 @@ impl crate::tool::ToolCall for TaskUpdateTool {
             // CC returns from the whole function, so a block also drops the
             // other field updates in the same call. A batch that throws
             // rejects the call instead: a tool error, nothing written.
-            match run_task_completed_hooks(args, context.agent_id.as_deref()).await {
+            match run_task_completed_hooks(
+                args,
+                context.agent_id.as_deref(),
+                Some(&context.abort_controller),
+            )
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     return crate::tool::ToolResult {
@@ -709,11 +719,13 @@ mod tests {
         let blocked = super::run_task_completed_hooks(
             &serde_json::json!({"taskId": "4", "status": "completed"}),
             Some("agent-task-update"),
+            None,
         )
         .await;
         let other_agent = super::run_task_completed_hooks(
             &serde_json::json!({"taskId": "4", "status": "completed"}),
             Some("some-other-agent"),
+            None,
         )
         .await;
         session_hooks::clear_all_session_hooks();

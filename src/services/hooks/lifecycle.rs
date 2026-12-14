@@ -6,9 +6,11 @@
 //! (`:3914`) end in `yield* executeHooks({…})`, while Notification (`:3587`),
 //! StopFailure (`:3621`) and SessionEnd (`:4119`) `await
 //! executeHooksOutsideREPL({…})`. Both mint the `toolUseID` a callback hook
-//! receives; neither can hand it `undefined`. UserPromptSubmit's builder
-//! (`prompt.rs`, `:3847`) also ends in `executeHooks` and runs through
-//! [`execute_hooks`] here.
+//! receives; neither can hand it `undefined`. The other builders that end in
+//! `executeHooks` run through [`execute_hooks`] here too: UserPromptSubmit
+//! (`prompt.rs`, `:3847`), TaskCreated and TaskCompleted (`task.rs`, `:3766`,
+//! `:3810`), TeammateIdle and SubagentStart (`teammate.rs`, `:3723`,
+//! `:3945`).
 
 use super::exec::{exec_command_hook, get_session_end_hook_timeout_ms};
 use super::matching::get_matching_hooks;
@@ -74,7 +76,9 @@ pub type HookProgressSink =
 pub(super) enum Executor<'a> {
     /// CC `executeHooks` (hooks.ts:1955-2116): ONE `toolUseID: randomUUID()`
     /// per batch, minted by the builder — Stop (`:3690`), SessionStart
-    /// (`:3886`), Setup (`:3916`), UserPromptSubmit (`:3849`) — and shared by
+    /// (`:3886`), Setup (`:3916`), UserPromptSubmit (`:3849`), TaskCreated
+    /// (`:3768`), TaskCompleted (`:3812`), TeammateIdle (`:3725`),
+    /// SubagentStart (`:3947`) — and shared by
     /// every hook in the batch, by its progress messages (`:2110-2111`) and
     /// by the messages it yields.
     /// `hook_name` is built from the matchQuery the builder passes
@@ -101,8 +105,10 @@ pub(super) struct EventExecution<'a> {
     pub(super) base_env: Vec<(String, String)>,
     pub(super) executor: Executor<'a>,
     /// CC `signal?: AbortSignal`. Only the builders CC gives one can supply
-    /// it: Stop (`:3641`), SessionStart (`:3872`), Setup (`:3904`) and
-    /// UserPromptSubmit (`:3850`, the turn's `abortController.signal`).
+    /// it: Stop (`:3641`), SessionStart (`:3872`), Setup (`:3904`),
+    /// UserPromptSubmit (`:3850`, the turn's `abortController.signal`),
+    /// TaskCreated (`:3752`), TaskCompleted (`:3796`), TeammateIdle (`:3713`)
+    /// and SubagentStart (`:3935`).
     /// `executeNotificationHooks` (`:3570-3577`) and `executeStopFailureHooks`
     /// (`:3594-3598`) have no signal parameter at all, so they pass `None` —
     /// CC's `undefined`.
@@ -870,11 +876,12 @@ async fn execute_event(
 /// settled hook into the values the generator yields (`:2744-2903`), in its
 /// order. The session hooks' `onHookSuccess` callback (`:2905-2927`) needs the
 /// app state of a `toolUseContext`, which the SessionStart and Setup builders
-/// do not pass (`:3884-3891`, `:3914-3921`), so it never runs for them. Stop
-/// and SubagentStop do pass one (`:3688-3696`), so CC runs it there — that is
-/// what removes a skill's `once: true` hook after its first success
-/// (`registerSkillHooks.ts:35-51`). Seam: not ported, so such a Stop hook runs
-/// every turn (hook executor series).
+/// do not pass (`:3884-3891`, `:3914-3921`), so it never runs for them. Stop,
+/// SubagentStop (`:3688-3696`), TaskCreated and TaskCompleted (`:3766-3772`,
+/// `:3810-3816`) do pass one, so CC runs it there — that is what removes a
+/// skill's `once: true` hook after its first success
+/// (`registerSkillHooks.ts:35-51`). Seam: not ported, so such a hook runs on
+/// every batch (hook executor series).
 pub(super) async fn execute_hooks(
     config: &RegisteredHooks,
     execution: EventExecution<'_>,
