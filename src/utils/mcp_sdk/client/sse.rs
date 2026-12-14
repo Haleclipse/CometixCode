@@ -8,7 +8,11 @@
 //! SDK's `eventSourceInit.fetch`); the POSTs and the authorization's
 //! requests through [`FetchLike`]s (`_fetch`, `_fetchWithInit`).
 //! Deviation: `EventSource` reconnects once its stream has opened and then
-//! ends; here the stream ending ends the transport.
+//! ends (`eventsource/src/EventSource.ts:410-423`), and CC's client closes
+//! only after three terminal errors (`services/mcp/client.ts:1216-1370`);
+//! here the stream ending ends the transport, and the client's own close
+//! handling reconnects. Porting the reconnect needs that error counting too
+//! (docs/research/legacy-sse-reconnect-scout-2026-12-15.md).
 
 use super::super::shared::transport::{FetchLike, FetchRequest, create_fetch_with_init};
 use super::auth::{
@@ -160,18 +164,26 @@ impl Shared {
     /// success's body is not read (`:195` `response.body?.cancel()`): it
     /// resolves with the headers, whatever the body does after them.
     async fn send(&self, message: TxJsonRpcMessage<RoleClient>) -> anyhow::Result<()> {
-        let Some(endpoint) = self
-            .endpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            anyhow::bail!("Not connected");
+        let current_endpoint = || {
+            self.endpoint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         };
         let body = serde_json::to_string(&message)?;
         loop {
+            // `:160-162`, on the call and on each 401's `return
+            // this.send(message)`.
+            if current_endpoint().is_none() {
+                anyhow::bail!("Not connected");
+            }
             let mut headers = self.common_headers().await?;
             set_header(&mut headers, "content-type", "application/json");
+            // `:173`: `this._endpoint` as it is once the headers are in, so
+            // an `endpoint` event meanwhile moves this POST too.
+            let Some(endpoint) = current_endpoint() else {
+                anyhow::bail!("Not connected");
+            };
             let response = self
                 .fetch
                 .fetch(FetchRequest {
@@ -215,6 +227,25 @@ impl Shared {
         }
     }
 
+    /// Maps to: `:100-113`, the `endpoint` listener, which stays on the
+    /// stream for its whole life: every `endpoint` event replaces the POST
+    /// target, resolved against the connection URL and held to its origin.
+    /// An error is the caller's to report; CC's then closes the transport.
+    fn accept_endpoint(&self, data: &str) -> anyhow::Result<()> {
+        let endpoint = self.url.join(data)?;
+        if endpoint.origin() != self.url.origin() {
+            anyhow::bail!(
+                "Endpoint origin does not match connection origin: {}",
+                endpoint.origin().ascii_serialization()
+            );
+        }
+        *self
+            .endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint);
+        Ok(())
+    }
+
     /// `setProtocolVersion`, which the client calls with the initialize
     /// result's version: seen here on the message the stream brings.
     fn note_protocol_version(&self, message: &RxJsonRpcMessage<RoleClient>) {
@@ -224,6 +255,17 @@ impl Shared {
             self.state().protocol_version = Some(result.protocol_version.to_string());
         }
     }
+}
+
+/// The event's type as `EventSource` dispatches it: a missing or empty
+/// `event:` is a `message` (eventsource-parser `parse.ts:146`
+/// `eventType || undefined`, `EventSource.ts:486` `event.event || 'message'`).
+fn event_type(event: &sse_stream::Sse) -> &str {
+    event
+        .event
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("message")
 }
 
 /// A message event's data as a JSON-RPC message; one that is not is
@@ -335,19 +377,14 @@ impl SseClientTransport {
                 }
                 None => return Err(SseError { message: None }.into()),
             };
-            match event.event.as_deref().unwrap_or("message") {
+            match event_type(&event) {
                 "endpoint" => {
-                    let endpoint = shared.url.join(event.data.as_deref().unwrap_or_default())?;
-                    if endpoint.origin() != shared.url.origin() {
-                        anyhow::bail!(
-                            "Endpoint origin does not match connection origin: {}",
-                            endpoint.origin().ascii_serialization()
-                        );
-                    }
-                    *shared
-                        .endpoint
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint);
+                    // eventsource-parser dispatches no event without a
+                    // `data:` line (`parse.ts:141-150`).
+                    let Some(data) = event.data.as_deref() else {
+                        continue;
+                    };
+                    shared.accept_endpoint(data)?;
                     break;
                 }
                 "message" => {
@@ -359,25 +396,47 @@ impl SseClientTransport {
                 _ => {}
             }
         }
-        let tail_shared = Arc::clone(&shared);
-        let tail = events.filter_map(move |event| {
-            let shared = Arc::clone(&tail_shared);
-            async move {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "MCP SSE stream error");
-                        return None;
+        // After the handshake the stream still carries both kinds: a later
+        // `endpoint` moves the POST target (`:100-113`), and one that fails
+        // is reported and ends this stream, which is how rmcp closes the
+        // transport here (CC's `close()`).
+        let tail = events
+            .scan(Arc::clone(&shared), |shared, event| {
+                let shared = Arc::clone(shared);
+                async move {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => {
+                            tracing::warn!(error = %error, "MCP SSE stream error");
+                            return Some(None);
+                        }
+                    };
+                    match event_type(&event) {
+                        // An event without a `data:` line is never
+                        // dispatched (`parse.ts:141-150`).
+                        "endpoint" => match event
+                            .data
+                            .as_deref()
+                            .map(|data| shared.accept_endpoint(data))
+                        {
+                            None | Some(Ok(())) => Some(None),
+                            Some(Err(error)) => {
+                                tracing::warn!(error = %error, "MCP SSE endpoint rejected");
+                                None
+                            }
+                        },
+                        "message" => {
+                            let message = event.data.as_deref().and_then(parse_message);
+                            if let Some(message) = &message {
+                                shared.note_protocol_version(message);
+                            }
+                            Some(message)
+                        }
+                        _ => Some(None),
                     }
-                };
-                if event.event.as_deref().is_some_and(|name| name != "message") {
-                    return None;
                 }
-                let message = parse_message(event.data.as_deref()?)?;
-                shared.note_protocol_version(&message);
-                Some(message)
-            }
-        });
+            })
+            .filter_map(futures::future::ready);
         Ok(Self {
             shared,
             incoming: stream::iter(early).chain(tail).boxed(),
