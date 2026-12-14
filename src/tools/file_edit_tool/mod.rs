@@ -650,12 +650,15 @@ impl crate::tool::ToolCall for FileEditTool {
                 }
                 // DEVIATION(L1): CC starts this loader without awaiting. The
                 // Rust loader is synchronous so inline loading guarantees the
-                // same set is available on the next turn.
-                crate::skills::load_skills_dir::add_skill_directories(&skill_dirs);
+                // same set is available on the next turn. The activation goes
+                // first: CC's loader emits `skillsLoaded` only after its
+                // `await`, so the activation below it always runs before the
+                // skill-change listeners clear the conditional skills.
                 crate::skills::load_skills_dir::activate_conditional_skills_for_paths(
                     &touched_paths,
                     &cwd,
                 );
+                crate::skills::load_skills_dir::add_skill_directories(&skill_dirs);
             }
 
             crate::services::diagnostic_tracking::before_file_edited(

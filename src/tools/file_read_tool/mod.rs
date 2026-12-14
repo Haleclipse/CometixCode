@@ -929,7 +929,8 @@ impl FileReadTool {
 
         // Maps to CC `FileReadTool.ts:574-591`: discovery settles first;
         // trigger insertion precedes the fire-and-forget loader invocation;
-        // conditional activation then runs synchronously. Simple mode skips
+        // conditional activation runs synchronously, before the loader's
+        // results land. Simple mode skips
         // the complete block. There is no separate dynamic-discovery gate.
         if !crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
@@ -952,6 +953,12 @@ impl FileReadTool {
                 ))
             })?;
             sink.add_dynamic_skill_dirs(&directories);
+            // CC `:590`, here ahead of the loader's start: CC's loader emits
+            // `skillsLoaded` only after its `await`, so the activation always
+            // runs before the skill-change listeners clear the conditional
+            // skills; the loader thread could emit first.
+            let _ =
+                crate::skills::load_skills_dir::activate_conditional_skills_for_paths(&paths, &cwd);
             if !directories.is_empty() {
                 let directories_to_load = directories.clone();
                 // CC `:586` `addSkillDirectories(newSkillDirs).catch(() => {})`
@@ -968,8 +975,6 @@ impl FileReadTool {
                         });
                     });
             }
-            let _ =
-                crate::skills::load_skills_dir::activate_conditional_skills_for_paths(&paths, &cwd);
         }
 
         match self

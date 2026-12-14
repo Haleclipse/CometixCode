@@ -45,6 +45,7 @@ pub mod use_scheduled_tasks;
 pub mod use_search_input;
 pub mod use_session_backgrounding;
 pub mod use_settings_change;
+pub mod use_skills_change;
 pub mod use_swarm_initialization;
 pub mod use_swarm_permission_poller;
 pub mod use_tasks_v2;

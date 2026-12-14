@@ -4546,10 +4546,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // OSC 52 transport for command-owned clipboard actions (`/copy`). The
     // handle is acquired unconditionally to preserve hook order.
     let (command_stdout, _) = hooks.use_output();
-    // Provider-less component harnesses do not have the launch snapshot that
-    // production receives from replLauncher. Keep only that fallback mount-
-    // stable; real `props.commands` must remain live for launcher/MCP updates.
-    let fallback_commands = hooks.use_const(|| {
+    // Maps to: CC `REPL.tsx:1042-1049`: the commands are state, seeded from
+    // the `commands` prop, and replaced when skill files change. CC watches
+    // no `cwd` for a remote session, which this port does not build.
+    let local_commands = hooks.use_state(|| {
+        if !props.commands.is_empty() {
+            return props.commands.clone();
+        }
+        // Provider-less component harnesses do not have the launch snapshot
+        // that production receives from replLauncher.
         #[cfg(test)]
         {
             Arc::new(crate::commands::declared_commands_for_tests())
@@ -4561,11 +4566,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             ))
         }
     });
-    let local_commands = if props.commands.is_empty() {
-        fallback_commands.clone()
-    } else {
-        props.commands.clone()
-    };
+    crate::hooks::use_skills_change::use_skills_change(
+        &mut hooks,
+        Some(crate::bootstrap::state::get_project_root()),
+        move |commands| {
+            let mut set_local_commands = local_commands;
+            set_local_commands.set(commands);
+        },
+    );
+    let local_commands = local_commands.read().clone();
     // Maps to CC REPL.tsx:1224-1231: local -> plugins -> MCP, with
     // earlier names winning each merge. Subscribe to the refreshed plugin
     // array so a reload reaches dispatch and suggestions without remounting.
@@ -5541,10 +5550,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // runs when this component drops (`_sandbox_ask_registration` precedent).
     let _diagnostic_tracker_shutdown = hooks.use_state(|| DiagnosticTrackerShutdown);
 
-    let prompt_submit = hooks.use_const({
-        let commands = commands.clone();
-        move || HandlePromptSubmit::new(commands)
-    });
+    // CC hands `handlePromptSubmit` the render's `commands`
+    // (`REPL.tsx:4673`, `:5153`), so a command list replaced mid-session —
+    // skills reloaded, plugins refreshed, MCP connected — is the one input
+    // resolves against.
+    let prompt_submit = HandlePromptSubmit::new(commands.clone());
     // Maps to: CC `REPL.tsx` `useScheduledTasks` — session cron scheduler core.
     // The mount-time gate is `useScheduledTasks.ts:61` (launch-grain): with
     // cron off the scheduler never starts, so it never reads the cron file or

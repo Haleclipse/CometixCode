@@ -175,8 +175,8 @@ pub struct HandlePromptSubmitResult {
 
 /// Rust holder for official `handlePromptSubmit(...)` dependencies.
 /// The upstream implementation is a function that closes over React setters and
-/// `QueryGuard`. Rust keeps the command list in this small value so iocraft
-/// hooks can store it with `use_const` and clone it cheaply across renders.
+/// `QueryGuard`. Rust keeps the command list in this small value, built each
+/// render from that render's commands, as CC passes them on each call.
 #[derive(Clone, Debug)]
 pub struct HandlePromptSubmit {
     /// Maps to CC `handlePromptSubmit` `BaseExecutionParams.commands`.

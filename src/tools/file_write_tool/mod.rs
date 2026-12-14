@@ -478,12 +478,15 @@ impl ToolCall for FileWriteTool {
             // DEVIATION(L1): CC starts `addSkillDirectories(...).catch(...)`
             // without awaiting it. The Rust loader is synchronous, so running
             // it inline avoids an untracked background thread while preserving
-            // the same loaded skill set before the next turn.
-            crate::skills::load_skills_dir::add_skill_directories(&skill_dirs);
+            // the same loaded skill set before the next turn. The activation
+            // goes first: CC's loader emits `skillsLoaded` only after its
+            // `await`, so the activation below it always runs before the
+            // skill-change listeners clear the conditional skills.
             crate::skills::load_skills_dir::activate_conditional_skills_for_paths(
                 &touched_paths,
                 &cwd,
             );
+            crate::skills::load_skills_dir::add_skill_directories(&skill_dirs);
 
             crate::services::diagnostic_tracking::before_file_edited(
                 &full_path.display().to_string(),
