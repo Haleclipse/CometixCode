@@ -177,7 +177,11 @@ pub struct CacheControl {
 ///
 /// @cometix offset: first-party `ttl: "1h"` is gated by `PromptCache1hConfig`.
 /// The query-source allowlist is settings.json `promptCache1h.allowlist`.
-/// Vertex / Foundry / Bedrock keep `should1hCacheTTL`.
+/// Vertex / Foundry / Bedrock keep `should1hCacheTTL`: only Bedrock's env
+/// opt-in gives them 1h, and the settings allowlist does not apply to them.
+/// Like CC's, the allowlist is latched on first evaluation for the rest of the
+/// session, so an edit to `promptCache1h.allowlist` takes effect on the next
+/// start.
 pub fn get_cache_control(scope: Option<CacheScope>, query_source: Option<&str>) -> CacheControl {
     CacheControl {
         cache_type: "ephemeral".to_string(),
@@ -186,17 +190,53 @@ pub fn get_cache_control(scope: Option<CacheScope>, query_source: Option<&str>) 
     }
 }
 
+/// Held while [`should_1h_cache_ttl`] fills the bootstrap allowlist latch.
+static PROMPT_CACHE_1H_LATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn should_1h_cache_ttl(query_source: Option<&str>) -> bool {
     // Maps to CC `services/api/claude.ts:393-434` `should1hCacheTTL(...)`.
+    use crate::utils::model::providers::ApiProvider;
     let provider = crate::utils::model::providers::get_api_provider();
     let bedrock_opt_in = crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("ENABLE_PROMPT_CACHING_1H_BEDROCK").as_deref(),
     );
+    // CC `:395-401`: Bedrock's opt-in answers before anything is latched.
+    if provider == ApiProvider::Bedrock && bedrock_opt_in {
+        return true;
+    }
+    // CC `:403-414` latches the user's eligibility
+    // (`USER_TYPE === 'ant' || (isClaudeAISubscriber() &&
+    // !currentLimits.isUsingOverage)`) and returns `false` for an ineligible
+    // user. It is not ported: the first-party offset below does not consult it,
+    // and the other providers never get the allowlist (see
+    // `should_1h_cache_ttl_with_inputs`).
+    //
+    // CC `:416-424`: the allowlist is latched in bootstrap state on first
+    // evaluation, so the TTL stays the same for the session — a settings change
+    // mid-session would otherwise switch it and bust the server-side prompt
+    // cache. The latch holds the settings allowlist whatever the provider: the
+    // provider can change mid-session (CC `state/onChangeAppState.ts:165`
+    // re-applies settings env), and an empty list latched on a third-party
+    // provider would read as "any querySource" to the first-party offset.
+    //
+    // CC's get → compute → set does not yield, so it is atomic there; here a
+    // query and a classifier can make the first request at once, each would
+    // compute, and the later write would leave the earlier request on another
+    // TTL. The latch fills under a lock (PORTING.md A7).
+    let allowlist = {
+        let _latch = PROMPT_CACHE_1H_LATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::bootstrap::state::get_prompt_cache_1h_allowlist().unwrap_or_else(|| {
+            let allowlist = prompt_cache_1h_allowlist();
+            crate::bootstrap::state::set_prompt_cache_1h_allowlist(Some(allowlist.clone()));
+            allowlist
+        })
+    };
     should_1h_cache_ttl_with_inputs(
         provider,
         bedrock_opt_in,
-        prompt_cache_1h_user_eligible(),
-        &prompt_cache_1h_allowlist(),
+        &allowlist,
         query_source,
         crate::utils::feature_flags::feature_enabled(
             crate::utils::feature_flags::FeatureFlag::PromptCache1hConfig,
@@ -204,23 +244,12 @@ fn should_1h_cache_ttl(query_source: Option<&str>) -> bool {
     )
 }
 
-/// Maps to CC `should1hCacheTTL` eligibility:
-/// `USER_TYPE === 'ant' || (isClaudeAISubscriber() && !currentLimits.isUsingOverage)`.
-fn prompt_cache_1h_user_eligible() -> bool {
-    if crate::utils::build_profile::has_internal_capability(
-        crate::utils::build_profile::InternalCapability::Api,
-    ) {
-        return true;
-    }
-    crate::utils::auth::is_claude_ai_subscriber()
-        && !crate::services::claude_ai_limits::current_limits().is_using_overage
-}
-
 /// Maps to CC `getFeatureValue_CACHED_MAY_BE_STALE('tengu_prompt_cache_1h_config', {})`
 /// then `config.allowlist ?? []`.
 ///
 /// @cometix offset: GrowthBook is not ported; the same `{ allowlist }` payload
-/// is read from settings.json via `get_prompt_cache_1h_allowlist`.
+/// is read from settings.json via `utils::settings::get_prompt_cache_1h_allowlist`
+/// (not the bootstrap latch of the same name).
 fn prompt_cache_1h_allowlist() -> Vec<String> {
     // @cometix offset: official reads GrowthBook `tengu_prompt_cache_1h_config`.
     // Users set the same `{ allowlist }` payload in settings.json.
@@ -240,7 +269,6 @@ fn prompt_cache_1h_allowlist_matches(allowlist: &[String], query_source: &str) -
 fn should_1h_cache_ttl_with_inputs(
     provider: crate::utils::model::providers::ApiProvider,
     bedrock_opt_in: bool,
-    user_eligible: bool,
     allowlist: &[String],
     query_source: Option<&str>,
     first_party_config_enabled: bool,
@@ -253,15 +281,25 @@ fn should_1h_cache_ttl_with_inputs(
     }
 
     if provider != ApiProvider::FirstParty {
-        // Official remaining path for Vertex / Foundry / Bedrock-without-opt-in:
-        // eligible user + `tengu_prompt_cache_1h_config.allowlist` match.
-        if !user_eligible {
-            return false;
-        }
-        let Some(query_source) = query_source else {
-            return false;
-        };
-        return prompt_cache_1h_allowlist_matches(allowlist, query_source);
+        // Official remaining path for Vertex / Foundry / Bedrock-without-opt-in
+        // (CC `services/api/claude.ts:403-433`): an eligible user whose
+        // querySource matches `tengu_prompt_cache_1h_config.allowlist`. That
+        // read returns its `{}` default here, because GrowthBook is off for a
+        // third-party provider: `isGrowthBookEnabled` is
+        // `is1PEventLoggingEnabled`, which is off when `isAnalyticsDisabled`,
+        // and `CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY` disable
+        // analytics (`services/analytics/config.ts:19-27`). So in an external
+        // build a session that starts on such a provider latches `[]` and
+        // nothing matches, eligible or not. The settings allowlist stands in
+        // for GrowthBook and is off here the same way.
+        //
+        // Two CC paths still match there, and this port returns `false` on
+        // both: an internal build reads the ant-only `CLAUDE_INTERNAL_FC_OVERRIDES`
+        // / `growthBookOverrides` before that check (`growthbook.ts:738-746`),
+        // which the allowlist offset never reads; and a session that latched
+        // on first-party and then switched provider mid-session keeps CC's
+        // first-party eligibility and allowlist.
+        return false;
     }
 
     // @cometix offset: first-party uses `PromptCache1hConfig` as the final

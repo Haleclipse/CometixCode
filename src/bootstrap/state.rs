@@ -155,6 +155,12 @@ static AGENT_COLOR_MAP: LazyLock<
     RwLock<HashMap<String, crate::tools::agent_tool::agent_color_manager::AgentColorName>>,
 > = LazyLock::new(|| RwLock::new(HashMap::new()));
 static HAS_DEV_CHANNELS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
+/// Maps to: CC `bootstrap/state.ts:221` `STATE.promptCache1hAllowlist`, `null`
+/// at `:410`. CC's `promptCache1hEligible` (`:225`, `:412`, `:1700-1706`) is
+/// not ported: nothing here reads it (see
+/// `services::api::claude::should_1h_cache_ttl`).
+static PROMPT_CACHE_1H_ALLOWLIST: LazyLock<RwLock<Option<Vec<String>>>> =
+    LazyLock::new(|| RwLock::new(None));
 /// Maps to: CC `bootstrap/state.ts:79` `STATE.userMsgOptIn`, `false` at
 /// `:304`.
 ///
@@ -1509,6 +1515,25 @@ pub fn set_has_dev_channels(value: bool) {
     if let Ok(mut slot) = HAS_DEV_CHANNELS.write() {
         *slot = value;
     }
+}
+
+/// The 1h prompt-cache allowlist latched for the session, `None` until first
+/// evaluated.
+///
+/// Maps to: CC `bootstrap/state.ts:1692-1694` `getPromptCache1hAllowlist`
+/// ("session-stable", `:220`).
+pub fn get_prompt_cache_1h_allowlist() -> Option<Vec<String>> {
+    PROMPT_CACHE_1H_ALLOWLIST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:1696-1698` `setPromptCache1hAllowlist`.
+pub fn set_prompt_cache_1h_allowlist(allowlist: Option<Vec<String>>) {
+    *PROMPT_CACHE_1H_ALLOWLIST
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = allowlist;
 }
 
 // Registered-hook operations join the established cross-thread synchronous

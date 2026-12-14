@@ -121,7 +121,8 @@ pub struct SettingsJson {
     /// Official GrowthBook `tengu_prompt_cache_1h_config` payload.
     ///
     /// @cometix offset: not an official settings.json key. GrowthBook is not
-    /// ported, so users set `promptCache1h.allowlist` here.
+    /// ported, so users set `promptCache1h.allowlist` here. Like GrowthBook,
+    /// it applies to the first-party API only (`services::api::claude`).
     pub prompt_cache_1h: Option<PromptCache1hSettings>,
 
     pub spinner_tips_enabled: Option<bool>,
@@ -1278,7 +1279,7 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
                 )])
                 .optional()
                 .describe(
-                    "1h prompt-cache TTL allowlist. Official Claude Code receives this from GrowthBook (`tengu_prompt_cache_1h_config`); Cometix reads it from settings.",
+                    "1h prompt-cache TTL allowlist. Official Claude Code receives this from GrowthBook (`tengu_prompt_cache_1h_config`); Cometix reads it from settings. Applies to the first-party API only, as GrowthBook does.",
                 ),
             ),
             (
