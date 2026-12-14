@@ -359,7 +359,8 @@ fn repl_on_compact_progress(
 ///    request snapshot. Closed by giving the restriction a real carrier field,
 ///    `AgentDefinitionsResult.allowed_agent_types` (CC `loadAgentsDir.ts:190`).
 /// 2. The MCP-prompt slash path built a context the definitions never reached.
-///    Closed by [`seed_deferred_query_shell_context`].
+///    Closed by [`seed_deferred_query_shell_context`]; that path now builds
+///    the full context, as every other prompt path does.
 /// 3. `ToolUseContext::with_app_store` (`tool.rs:1337`) re-read
 ///    `agent_definitions` from the store, overwriting a correctly merged value.
 ///    The store deliberately never holds the overlay — `AppStateStore.ts:505`
@@ -630,15 +631,15 @@ fn repl_render_tool_pool_deps(
 ///
 /// CC needs no such function: every prompt path receives the REPL-supplied
 /// `getToolUseContext` (`handlePromptSubmit.ts:55`, `:264`, `:423`), so
-/// `agentDefinitions` is always present. This port has one path that builds its
-/// own — `submit_processed_prompt_deferred_query`
-/// (`handle_prompt_submit.rs:110-127`) takes only a `ToolPermissionContext` and
-/// calls `ToolUseContext::with_permission_context`, so `agent_definitions`
-/// starts `Default` (EMPTY) and the read cache and `loaded_nested_memory_paths`
-/// start as fresh objects of its own instead of the REPL's (`REPL.tsx:3244`,
-/// `:3254`). Its
-/// three siblings — the typed-prompt, inbox, and scheduled-queue paths — take a
-/// caller-built context and are unaffected.
+/// `agentDefinitions` is always present. This port had one path that built its
+/// own — `submit_processed_prompt_deferred_query` takes only a
+/// `ToolPermissionContext` and calls `ToolUseContext::with_permission_context`,
+/// so `agent_definitions` starts `Default` (EMPTY) and the read cache and
+/// `loaded_nested_memory_paths` start as fresh objects of its own instead of
+/// the REPL's (`REPL.tsx:3244`, `:3254`). The REPL's MCP prompts, its only
+/// user, now build the full context like every other path, so no production
+/// path reaches this; it stays with its regression tests until they are
+/// retired.
 ///
 /// Called from exactly one place: [`apply_repl_query_turn_context`], the single
 /// owner of the per-turn refresh. It stays a named function because the
@@ -1127,8 +1128,9 @@ fn apply_repl_query_turn_context(
             .wrap_get_app_state(move |state| state.effort_value = Some(effort.clone()));
     }
     prepare_ide_integration_for_query(&params.tool_use_context.mcp_clients);
-    // The MCP-prompt path's context never met the builder, so give it the
-    // builder-once fields first; everything below is per-turn and shared.
+    // A context that never met the builder gets the builder-once fields
+    // first (no production path hands one in any more); everything below is
+    // per-turn and shared.
     if let Some(shell_context_seed) = shell_context_seed {
         seed_deferred_query_shell_context(
             &mut params.tool_use_context,
@@ -1211,8 +1213,8 @@ fn apply_repl_query_turn_context(
     // turn's `ToolUseContext`.
     params.tool_use_context.set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
     // Maps to CC `REPL.tsx:3257`, `:3272-3295` on that second builder call:
-    // whichever path built the context (the MCP prompt's shell included), the
-    // turn's compaction reports to this REPL's spinner.
+    // whichever path built the context, the turn's compaction reports to this
+    // REPL's spinner.
     params.tool_use_context.response_length_sink = response_length_sink;
     params.tool_use_context.stream_mode_sink = stream_mode_sink;
     params.tool_use_context.on_compact_progress = on_compact_progress;
@@ -8361,11 +8363,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
                 // CC `processSlashCommand.tsx:1170` awaits an MCP prompt
                 // command's `getPromptForCommand` inside `processUserInput`;
-                // the port fetches it here. Its turn context was never built
-                // by `build_repl_process_user_input_context`
-                // (`submit_processed_prompt_deferred_query` mints it from the
-                // permission context), so the builder-owned fields are seeded
-                // when the turn starts.
+                // the port fetches it here, then runs the rest of
+                // `processUserInput` on it.
                 let mcp_prompt = (queued_commands.len() == 1
                     && first_command.mode == "prompt"
                     && !first_command.skip_slash_commands)
@@ -8378,65 +8377,70 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                         .map(|command| (command.clone(), parsed.args))
                     });
-                let is_mcp_prompt = mcp_prompt.is_some();
                 let main_thread_agent_for_command = main_thread_agent_definition_for_submit.read().clone();
                 // Maps to CC `handlePromptSubmit.ts::getToolUseContext(messages, [],
                 // abortController, mainLoopModel)`, read from the store at
                 // `handlePromptSubmit` time, after the wait (MCP servers
                 // connect while the hooks run). Slash callbacks such as `/copy`
                 // and `/rename` must observe the live typed history/AppState
-                // before processUserInput dispatches them.
-                let command_context = (!is_mcp_prompt).then(|| {
-                    build_repl_process_user_input_context(
-                        (*app_store_for_submit.get().tool_permission_context).clone(),
-                        &app_store_for_submit,
-                        history_model_messages(&history_state.read()),
-                        read_file_state.read().clone(),
-                        loaded_nested_memory_paths_for_submit.clone(),
-                        content_replacement_state.read().clone(),
-                        initial_tools_for_submit.as_slice(),
-                        commands_for_submit.clone(),
-                        debug,
-                        &system_prompt_overrides,
-                        main_thread_agent_for_command.as_deref(),
-                        &can_use_tool_for_submit,
-                        thinking_config_for_submit.as_ref(),
-                        repl_response_length_sink(response_length_ref_for_submit),
-                        repl_stream_mode_sink(stream_mode),
-                        repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
-                        repl_set_local_ui(active_local_command_ui),
-                    )
-                });
+                // before processUserInput dispatches them. An MCP prompt gets
+                // it too: CC builds it before `processUserInput` awaits the
+                // prompt (`handlePromptSubmit.ts:422-424`, `:476`).
+                let command_context = build_repl_process_user_input_context(
+                    (*app_store_for_submit.get().tool_permission_context).clone(),
+                    &app_store_for_submit,
+                    history_model_messages(&history_state.read()),
+                    read_file_state.read().clone(),
+                    loaded_nested_memory_paths_for_submit.clone(),
+                    content_replacement_state.read().clone(),
+                    initial_tools_for_submit.as_slice(),
+                    commands_for_submit.clone(),
+                    debug,
+                    &system_prompt_overrides,
+                    main_thread_agent_for_command.as_deref(),
+                    &can_use_tool_for_submit,
+                    thinking_config_for_submit.as_ref(),
+                    repl_response_length_sink(response_length_ref_for_submit),
+                    repl_stream_mode_sink(stream_mode),
+                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                    repl_set_local_ui(active_local_command_ui),
+                );
+                // CC `processUserInput.ts:151`, `:184`: the mode the hooks get
+                // is read on entry, ahead of any awaited dispatch; the session
+                // the hooks key on is `agentId ?? getSessionId()`.
+                let hook_session_id = command_context
+                    .agent_id
+                    .clone()
+                    .unwrap_or_else(crate::bootstrap::state::get_session_id);
+                let dispatch_permission_mode =
+                    command_context.get_app_state().tool_permission_context.mode;
                 // CC `processTextPrompt.ts:66-88` mints ONE user message carrying the
                 // text block, the image blocks and `imagePasteIds`; the per-image rows
                 // come from `normalizeMessages` splitting that message per block (and
                 // distributing the paste ids by image position), not from separately
                 // pushed placeholder rows.
-                let continuation = command_context.as_ref().map(|command_context| {
-                    LocalCommandContinuation {
-                        input: first_command.value.clone(),
-                        hook_session_id: command_context
-                            .agent_id
-                            .clone()
-                            .unwrap_or_else(crate::bootstrap::state::get_session_id),
-                        permission_mode: command_context
-                            .get_app_state()
-                            .tool_permission_context
-                            .mode,
-                        context: command_context.clone(),
-                    }
+                let continuation = Some(LocalCommandContinuation {
+                    input: first_command.value.clone(),
+                    hook_session_id: hook_session_id.clone(),
+                    permission_mode: dispatch_permission_mode,
+                    context: command_context.clone(),
                 });
                 // CC stamps `cmd.origin ?? …` onto every command's user
                 // messages (`handlePromptSubmit.ts:503-512`); this branch does
                 // not, as no command reaching it has an origin: only channel
                 // messages carry one, and they skip slash commands.
                 let result = if let Some((mcp_command, args)) = mcp_prompt {
+                    // CC `handlePromptSubmit.ts:419-420` sets the turn's
+                    // controller before `processUserInput` (`:476`), so
+                    // Escape reaches the prompt's fetch as well as its hooks.
+                    submit_abort_for_submit.set(Some(command_context.abort_controller.clone()));
                     let turn_id = first_command
                         .uuid
                         .clone()
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
                     // `find_mcp_prompt_command` only yields bound commands.
                     let Some(binding) = mcp_command.mcp_prompt.clone() else {
+                        submit_abort_for_submit.set(None);
                         finish();
                         return;
                     };
@@ -8470,14 +8474,32 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &blocks,
                                 Vec::new(),
                             );
-                            prompt_submit_for_submit.submit_processed_prompt_deferred_query(
-                                first_command.value.clone(),
-                                turn_id,
-                                processed,
-                                (*app_store_for_submit.get().tool_permission_context).clone(),
-                            )
+                            // CC `processUserInput.ts:174-262`: the fetched
+                            // prompt takes the hook tail every prompt does,
+                            // its `UserPromptSubmit` hooks included, under
+                            // the turn's controller and with the mode read
+                            // at dispatch (`:151`, `:184`).
+                            let completed = prompt_submit_for_submit
+                                .complete_local_command_deferred_query(
+                                    first_command.value.clone(),
+                                    processed,
+                                    command_context,
+                                    dispatch_permission_mode,
+                                    &hook_session_id,
+                                )
+                                .await;
+                            submit_abort_for_submit.set(None);
+                            match completed {
+                                Ok(completed) => completed,
+                                // As for the queued submit below.
+                                Err(_) => {
+                                    finish();
+                                    return;
+                                }
+                            }
                         }
                         Err(error) => {
+                            submit_abort_for_submit.set(None);
                             // Maps to CC `processSlashCommand.tsx` prompt-command
                             // catch: the command input plus local-command
                             // stderr, which reach `onQuery` without a query.
@@ -8506,8 +8528,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 } else {
-                    let command_context =
-                        command_context.expect("built for every input that is not an MCP prompt");
                     submit_abort_for_submit.set(Some(command_context.abort_controller.clone()));
                     let result = prompt_submit_for_submit
                         .submit_queued_commands_deferred_query_with_context(
@@ -9062,17 +9082,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &has_interruptible_tool_in_progress,
                                 &set_in_progress_tool_use_ids,
                                 thinking_config_for_submit.as_ref(),
-                                // `None` when the context came from
-                                // `build_repl_process_user_input_context` above,
-                                // which already applied the builder-owned
-                                // fields; the MCP prompt's seed otherwise.
-                                is_mcp_prompt
-                                    .then(|| {
-                                        (
-                                            read_file_state.read().clone(),
-                                            loaded_nested_memory_paths_for_submit.clone(),
-                                        )
-                                    }),
+                                // `build_repl_process_user_input_context` above
+                                // already applied the builder-owned fields, an
+                                // MCP prompt's included.
+                                None,
                                 repl_response_length_sink(response_length_ref_for_submit),
                                 repl_stream_mode_sink(stream_mode),
                                 repl_on_compact_progress(

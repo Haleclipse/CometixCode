@@ -254,10 +254,10 @@ impl HandlePromptSubmit {
     /// caller-owned deferred query shape.
     ///
     /// Maps to CC `utils/handlePromptSubmit.ts` after
-    /// `processUserInput(...)`/`processSlashCommand(...)` has returned. This is
-    /// used by async prompt slash commands (notably MCP prompts) whose content
-    /// must be fetched from the official service boundary before REPL can build
-    /// `QueryParams`.
+    /// `processUserInput(...)`/`processSlashCommand(...)` has returned, minus
+    /// the `UserPromptSubmit` hook tail. No production path takes it any more:
+    /// the REPL's MCP prompts go through
+    /// [`Self::complete_local_command_deferred_query`], which runs the tail.
     pub fn submit_processed_prompt_deferred_query(
         &self,
         input: String,
@@ -299,10 +299,12 @@ impl HandlePromptSubmit {
         }
     }
 
-    /// Maps to: CC `handlePromptSubmit.ts:476-520` awaiting local-JSX
-    /// completion through `processUserInput.ts:174-262`. Native callback
-    /// continuation retains the original full context and never redispatches
-    /// the slash command or duplicates the canonical hook tail.
+    /// Maps to: CC `handlePromptSubmit.ts:476-520` awaiting a dispatch that
+    /// finished outside `processUserInput` — a local-JSX command's dialog, an
+    /// MCP prompt's fetch — then running the rest of it
+    /// (`processUserInput.ts:174-262`). The continuation retains the original
+    /// full context and never redispatches the slash command or duplicates
+    /// the canonical hook tail.
     ///
     /// `permission_mode` is the one read when the command was dispatched: CC
     /// takes `const appState = context.getAppState()` at

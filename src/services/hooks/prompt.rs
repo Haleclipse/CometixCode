@@ -4,10 +4,8 @@
 //! CC consumes this in `processUserInput.ts:182-262`, after
 //! `processUserInputBase` and only when `shouldQuery` survived; here that is
 //! `utils::process_user_input::continue_processed_user_input`, which the REPL
-//! submit, its local-command continuation and the headless QueryEngine (its
-//! MCP prompts included) reach. Seam: the REPL's MCP prompt branch submits
-//! through `submit_processed_prompt_deferred_query` and runs no hooks, where
-//! CC's runs them after the prompt is fetched. Inbox-delivered prompts run
+//! submit, its local-command continuation and MCP prompts, and the headless
+//! QueryEngine (its MCP prompts included) reach. Inbox-delivered prompts run
 //! none in CC either (`handleIncomingPrompt`, `REPL.tsx:5347-5374`, does not
 //! go through `processUserInput`).
 
