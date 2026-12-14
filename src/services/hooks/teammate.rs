@@ -83,13 +83,16 @@ pub async fn execute_teammate_idle_hooks(
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    hook_event.as_str(),
+                    &hook_name,
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     None,
+                    false,
                 )
                 .await;
 
@@ -162,13 +165,16 @@ pub async fn execute_subagent_start_hooks(
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    hook_event.as_str(),
+                    &hook_name,
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     None,
+                    false,
                 )
                 .await;
 

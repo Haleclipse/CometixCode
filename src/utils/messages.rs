@@ -2892,7 +2892,7 @@ pub fn normalize_messages_for_api_with_model(
 }
 
 /// Maps to: CC `utils/messages.ts:3097-3099#wrapInSystemReminder`.
-fn wrap_in_system_reminder(content: &str) -> String {
+pub(crate) fn wrap_in_system_reminder(content: &str) -> String {
     format!("<system-reminder>\n{content}\n</system-reminder>")
 }
 

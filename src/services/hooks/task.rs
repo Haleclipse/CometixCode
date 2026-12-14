@@ -123,13 +123,16 @@ async fn execute_task_event(
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    event.as_str(),
+                    &super::lifecycle::hook_name(event, None),
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     None,
+                    false,
                 )
                 .await;
 

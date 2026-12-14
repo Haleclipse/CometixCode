@@ -4,14 +4,23 @@
 //! User-authorized structural decomposition: CC keeps this executor in its
 //! ~5k-line hook monolith; Rust keeps the same setup/execution owner here.
 //!
-//! Partial slice: this owner currently covers the existing command/plugin/env
-//! setup, POSIX-compatible spawn, timeout, cancellation, and captured result.
-//! CC's shell selection, Windows Git Bash/PowerShell paths, skill context,
-//! async/prompt protocol, safe-cwd fallback, and diagnostics remain deferred.
+//! Partial slice: this owner covers the command/plugin/env setup, the safe
+//! cwd, the POSIX-compatible spawn, timeout, cancellation, the async protocol
+//! (config `async`/`asyncRewake` and a first line of `{"async":true}`) and the
+//! captured result. CC's shell selection, Windows Git Bash/PowerShell paths,
+//! skill context, the prompt-request protocol and diagnostics remain deferred,
+//! as do the hook events of a synchronous hook (`emitHookStarted` at the
+//! callers, `startHookProgressInterval` at `hooks.ts:1172-1177`; no executor
+//! here emits them, and only tests register a hook event handler) and the tree
+//! kill (`ShellCommand.ts:337-343`; off Windows a kill reaches the shell only).
 
 use super::CommandExecResult;
+use crate::utils::hooks::async_hook_registry::{AsyncHookJsonOutput, AsyncHookProcessHandle};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Maps to: CC `ShellCommand.ts:50` `SIGTERM`, the code a timed-out command
+/// settles with (`#handleTimeout` → `#doKill(SIGTERM)`).
+const SIGTERM_EXIT: i32 = 143;
 
 /// Default timeout for hook commands (seconds).
 /// Maps to: CC's per-hook timeout or 30s default.
@@ -45,19 +54,6 @@ pub fn get_session_end_hook_timeout_ms() -> u64 {
     }
 }
 
-/// Execute a shell command with JSON stdin and capture output.
-/// Maps to: CC `utils/hooks.ts:747-1340#execCommandHook`.
-///
-/// - `command`: shell command string
-/// - `json_input`: JSON payload piped to stdin
-/// - `timeout`: maximum execution time
-/// - `env_vars`: additional environment variables for the subprocess
-/// - `plugin_root` / `plugin_id`: configured-hook substitution and environment context
-/// - `abort_controller`: Rust carrier for CC's required `AbortSignal`; `None`
-///   is retained only for callers that do not yet carry hook cancellation
-///
-/// Returns captured stdout/stderr and exit status. Dropping the pending process
-/// future on timeout or cancellation drops a `kill_on_drop(true)` child.
 /// Maps to: CC `executeHookCallback` (hooks.ts:4840-4890) — invoke an
 /// SDK-registered callback hook and project its HookJSONOutput. The value was
 /// already validated against `hook_json_output_schema` on the print leg
@@ -223,25 +219,53 @@ pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {
     )));
 }
 
+/// Execute a hook's shell command with JSON stdin and capture its output.
+/// Maps to: CC `utils/hooks.ts:747-1340#execCommandHook`.
+///
+/// - `hook`: the command hook (CC's `hook`): its command, its own timeout and
+///   its `async`/`asyncRewake` flags
+/// - `hook_event` / `hook_name`: what a backgrounded hook is registered under
+/// - `json_input`: JSON payload piped to stdin
+/// - `timeout`: the caller's budget, which CC combines with the caller's
+///   signal (`createCombinedAbortSignal`) before it calls this
+/// - `env_vars`: additional environment variables for the subprocess
+/// - `plugin_root` / `plugin_id`: configured-hook substitution and environment context
+/// - `abort_controller`: Rust carrier for CC's required `AbortSignal`; `None`
+///   is retained only for callers that do not yet carry hook cancellation
+/// - `force_sync_execution`: CC's `forceSyncExecution` — an async hook is
+///   waited for instead of backgrounded. CC's only caller passing it is
+///   `--init-only` (`main.tsx:3643-3646`), which is not ported, so every
+///   caller here passes `false`.
+///
+/// The child is driven from threads of its own (see `spawn_hook_process`), so
+/// a hook moved to the background outlives the query runtime that started it,
+/// as CC's process outlives the generator. A timeout, an abort, or this future
+/// being dropped kills the child and returns at once; a grandchild still
+/// holding the pipes is not waited for.
+#[allow(clippy::too_many_arguments)]
 pub async fn exec_command_hook(
-    command: &str,
+    hook: &crate::schemas::hooks::HookCommand,
+    hook_event: &str,
+    hook_name: &str,
     json_input: &str,
     timeout: Duration,
     mut env_vars: Vec<(String, String)>,
     plugin_root: Option<&str>,
     plugin_id: Option<&str>,
     abort_controller: Option<&crate::tool::AbortController>,
+    force_sync_execution: bool,
 ) -> CommandExecResult {
     if abort_controller.is_some_and(crate::tool::AbortController::is_aborted) {
         return CommandExecResult {
             stdout: String::new(),
             stderr: "Hook cancelled".to_string(),
-            status: -1,
+            status: 1,
             aborted: true,
+            backgrounded: false,
         };
     }
 
-    let execution = async move {
+    {
         // CC `hooks.ts:813-816`: `CLAUDE_PROJECT_DIR` is the stable project
         // root, not the worktree path — entering a worktree never moves it —
         // read before the plugin setup.
@@ -256,7 +280,7 @@ pub async fn exec_command_hook(
         // Partial: orphaned-root preflight, Windows path conversion, and
         // `getPluginDataDir`'s mkdir side effect remain outside this read-only
         // plugin slice.
-        let mut command = command.to_string();
+        let mut command = hook.command.clone();
         if let Some(plugin_root) = plugin_root {
             command = command.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root);
             env_vars.push(("CLAUDE_PLUGIN_ROOT".to_string(), plugin_root.to_string()));
@@ -282,6 +306,7 @@ pub async fn exec_command_hook(
                             stderr: format!("Failed to run: {error}"),
                             status: 1,
                             aborted: false,
+                            backgrounded: false,
                         };
                     }
                 };
@@ -312,134 +337,497 @@ pub async fn exec_command_hook(
         // any part of `execCommandHook` setup.
         #[cfg(windows)]
         let mut shell = {
-            let mut shell = tokio::process::Command::new("cmd");
-            shell.kill_on_drop(true).args(["/C", command.as_str()]);
+            let mut shell = std::process::Command::new("cmd");
+            shell.args(["/C", command.as_str()]);
             shell
         };
         // CC spawns with `shell: true`, which is `/bin/sh` off Windows
         // (`hooks.ts:975-977`).
         #[cfg(not(windows))]
         let mut shell = {
-            let mut shell = tokio::process::Command::new("/bin/sh");
-            shell.kill_on_drop(true).args(["-c", command.as_str()]);
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", command.as_str()]);
             shell
         };
         // CC hooks.ts:882-885: `{ ...subprocessEnv(), CLAUDE_PROJECT_DIR:
         // toHookPath(projectDir) }`, set here for every caller; the caller's and
         // the plugin variables in `env_vars` go over it.
-        crate::utils::subprocess_env::apply_subprocess_env(&mut shell);
+        crate::utils::subprocess_env::apply_subprocess_env_std(&mut shell);
         // Not converted: `toHookPath`'s Windows POSIX conversion is not ported.
         shell.env("CLAUDE_PROJECT_DIR", project_dir);
-        let mut child = match shell
+
+        // CC `:927-936`: the hook runs in `getCwd()`, or in the original cwd
+        // when that directory is gone (a removed agent worktree).
+        let hook_cwd = crate::utils::cwd::get_cwd();
+        let safe_cwd = if hook_cwd.exists() {
+            hook_cwd
+        } else {
+            crate::utils::debug::log_for_debugging_with_level(
+                &format!(
+                    "Hooks: cwd {} not found, falling back to original cwd",
+                    hook_cwd.display()
+                ),
+                crate::utils::debug::DebugLogLevel::Warn,
+            );
+            crate::bootstrap::state::get_original_cwd()
+        };
+        shell
+            .current_dir(safe_cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .envs(env_vars)
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
+            .envs(env_vars);
+
+        // CC `:877-879`: the hook's own timeout, the one its `ShellCommand`
+        // holds (`:989`), apart from the caller's budget.
+        let hook_timeout_ms = hook.timeout_ms(super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS);
+        // CC's caller makes the id (`:2199`); the executors here emit no hook
+        // events of their own, so it is made where the registry needs it.
+        let hook_id = uuid::Uuid::new_v4().to_string();
+
+        // CC `child.stdin.write(jsonInput + '\n', 'utf8')` then `end()`
+        // (`hooks.ts:1006-1007`, `:1210-1213`). The newline is load-bearing
+        // (`:1001-1005`): without it a hook's `read -r line` returns 1 at EOF,
+        // so `if read -r line; then …` skips its branch.
+        let mut stdin = json_input.as_bytes().to_vec();
+        stdin.push(b'\n');
+        let process = AsyncHookProcessHandle::running();
+        let pid = match spawn_hook_process(shell, stdin, &process) {
+            Ok(pid) => pid,
+            // CC `:1286-1310`: the child's `error` event rejects the race and
+            // the catch reports it.
+            Err(error) => {
                 return CommandExecResult {
                     stdout: String::new(),
-                    stderr: format!("Failed to spawn hook command: {e}"),
-                    status: -1,
+                    stderr: format!("Error occurred while executing hook command: {error}"),
+                    status: 1,
                     aborted: false,
+                    backgrounded: false,
                 };
             }
         };
+        let process_id = format!("async_hook_{pid}");
+        // Until the hook is backgrounded, leaving this function — on a
+        // timeout, an abort, or this future being dropped (PORTING.md A6) —
+        // kills the child, as dropping the old `kill_on_drop` child did.
+        let mut foreground = ForegroundProcess(Some(process.clone()));
 
-        // CC `child.stdin.write(jsonInput + '\n', 'utf8')` (`hooks.ts:1210`),
-        // then close stdin before draining output and waiting. The newline is
-        // load-bearing (`:1001-1005`): without it a hook's `read -r line`
-        // returns 1 at EOF, so `if read -r line; then …` skips its branch.
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(json_input.as_bytes()).await;
-            let _ = stdin.write_all(b"\n").await;
-            drop(stdin);
+        // CC `:995-1031`: a config-async hook goes to the background as soon
+        // as its input is written. CC backgrounds it in the tick that spawned
+        // it, where `background()` cannot find it finished; the threads here
+        // may already have collected a fast exit, so this path does not ask.
+        let async_rewake = hook.async_rewake == Some(true);
+        if (hook.is_async == Some(true) || async_rewake) && !force_sync_execution {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Hooks: Config-based async hook, backgrounding process {process_id}"
+            ));
+            execute_in_background(BackgroundHook {
+                process_id: process_id.clone(),
+                hook_id: hook_id.clone(),
+                process: process.clone(),
+                async_response: AsyncHookJsonOutput {
+                    async_timeout: Some(hook_timeout_ms),
+                },
+                hook_event,
+                hook_name,
+                command: &hook.command,
+                async_rewake,
+                plugin_id,
+                hook_timeout_ms,
+                from_config: true,
+            });
+            foreground.0 = None;
+            return CommandExecResult {
+                backgrounded: true,
+                ..Default::default()
+            };
         }
 
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let run = async move {
-            let read_stdout = async move {
-                let mut bytes = Vec::new();
-                if let Some(stdout) = stdout.as_mut() {
-                    let _ = stdout.read_to_end(&mut bytes).await;
-                }
-                bytes
-            };
-            let read_stderr = async move {
-                let mut bytes = Vec::new();
-                if let Some(stderr) = stderr.as_mut() {
-                    let _ = stderr.read_to_end(&mut bytes).await;
-                }
-                bytes
-            };
-            let (stdout_buf, stderr_buf, status) =
-                tokio::join!(read_stdout, read_stderr, child.wait());
-            (stdout_buf, stderr_buf, status, child)
-        };
-
-        let timeout_fut = async {
-            futures_timer::Delay::new(timeout).await;
-        };
-
-        let pinned_run = std::pin::pin!(run);
-        let pinned_timeout = std::pin::pin!(timeout_fut);
-
-        match futures::future::select(pinned_run, pinned_timeout).await {
-            futures::future::Either::Left(((stdout_buf, stderr_buf, status, _child), _)) => {
-                CommandExecResult {
-                    stdout: String::from_utf8_lossy(&stdout_buf).to_string(),
-                    stderr: String::from_utf8_lossy(&stderr_buf).to_string(),
-                    status: status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1),
-                    aborted: false,
+        // CC races the output against the caller's signal combined with its
+        // budget (`:2196`, `:1262-1283`); that signal kills the child through
+        // `ShellCommand`'s abort listener (`ShellCommand.ts:186-193`).
+        let mut stopped = std::pin::pin!(combined_signal_fires(abort_controller, timeout));
+        let mut initial_response_checked = false;
+        loop {
+            let changed = process.changed();
+            // CC `:1115-1162`: only the first line is parsed, once it holds a
+            // `}`, so a hook that writes more before this sees its output is
+            // still backgrounded. The reader records the output as it stood at
+            // the chunk that completed that line, which CC's `data` handler
+            // checks synchronously; later chunks are not part of what it
+            // resolves with.
+            if !initial_response_checked {
+                use crate::utils::string_utils::JsTrim;
+                if let Some((response_stdout, first_line)) = process.first_response() {
+                    let first_line = first_line.js_trim();
+                    initial_response_checked = true;
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "Hooks: Checking first line for async: {first_line}"
+                    ));
+                    match crate::utils::json::parse_json_value(first_line) {
+                        // CC `isAsyncHookJSONOutput`: `json.async === true`.
+                        Ok(parsed)
+                            if parsed.get("async") == Some(&serde_json::Value::Bool(true)) =>
+                        {
+                            if force_sync_execution {
+                                crate::utils::debug::log_for_debugging(
+                                    "Hooks: Detected async hook but forceSyncExecution is true, waiting for completion",
+                                );
+                            } else {
+                                crate::utils::debug::log_for_debugging(&format!(
+                                    "Hooks: Detected async hook, backgrounding process {process_id}"
+                                ));
+                                // `asyncTimeout || 15000` (`AsyncHookRegistry.ts:
+                                // 51`): a zero falls back to the default.
+                                let async_timeout = parsed
+                                    .get("asyncTimeout")
+                                    .and_then(serde_json::Value::as_f64)
+                                    .filter(|timeout| *timeout != 0.0)
+                                    .map(|timeout| timeout as u64);
+                                if execute_in_background(BackgroundHook {
+                                    process_id: process_id.clone(),
+                                    hook_id: hook_id.clone(),
+                                    process: process.clone(),
+                                    async_response: AsyncHookJsonOutput { async_timeout },
+                                    hook_event,
+                                    hook_name,
+                                    command: &hook.command,
+                                    async_rewake: false,
+                                    plugin_id,
+                                    hook_timeout_ms,
+                                    from_config: false,
+                                }) {
+                                    foreground.0 = None;
+                                    // CC `asyncResolve({stdout, stderr, output,
+                                    // status: 0})`: the output so far, which
+                                    // the caller reads as the async response.
+                                    return CommandExecResult {
+                                        stdout: response_stdout,
+                                        stderr: process.raw_stderr(),
+                                        status: 0,
+                                        aborted: false,
+                                        backgrounded: false,
+                                    };
+                                }
+                            }
+                        }
+                        Ok(_) => crate::utils::debug::log_for_debugging(
+                            "Hooks: Initial response is not async, continuing normal processing",
+                        ),
+                        Err(error) => crate::utils::debug::log_for_debugging(&format!(
+                            "Hooks: Failed to parse initial response as JSON: {error}"
+                        )),
+                    }
                 }
             }
-            futures::future::Either::Right((_, run_fut)) => {
-                // Timeout: the child is inside the still-pending run future.
-                // Dropping run_fut drops the child, which sends SIGKILL on Unix.
-                drop(run_fut);
-                CommandExecResult {
+            if process.closed() {
+                break;
+            }
+            // On a timeout or an abort, `foreground` kills the child as this
+            // returns. Deviation: the output so far is not returned — CC's
+            // kill settles through `close` with it (`:1231-1258`); here the
+            // shell's grandchild may hold the pipes open, so there is no
+            // `close` to wait for. CC's outside-REPL callers report the fixed
+            // text this returns (`:3300-3307`).
+            if let futures::future::Either::Right(_) =
+                futures::future::select(changed, stopped.as_mut()).await
+            {
+                return CommandExecResult {
                     stdout: String::new(),
-                    stderr: "Hook command timed out".to_string(),
-                    status: -1,
+                    stderr: "Hook cancelled".to_string(),
+                    status: 1,
                     aborted: true,
-                }
+                    backgrounded: false,
+                };
             }
         }
-    };
 
-    let Some(abort_controller) = abort_controller else {
-        return execution.await;
-    };
-    let wait_for_abort = async {
-        while !abort_controller.is_aborted() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let execution = std::pin::pin!(execution);
-    let wait_for_abort = std::pin::pin!(wait_for_abort);
-    match futures::future::select(execution, wait_for_abort).await {
-        futures::future::Either::Left((result, _)) => result,
-        futures::future::Either::Right(((), execution)) => {
-            // The pending execution owns the child. Dropping it preserves the
-            // existing kill-on-drop cancellation behavior.
-            drop(execution);
-            CommandExecResult {
-                stdout: String::new(),
-                stderr: "Hook cancelled".to_string(),
-                status: -1,
-                aborted: true,
-            }
+        // CC `:1226-1260`: `close`, after the exit and the end of both
+        // streams, settles with `code ?? 1`.
+        CommandExecResult {
+            stdout: process.raw_stdout(),
+            stderr: process.raw_stderr(),
+            status: process.close_code().unwrap_or(1),
+            aborted: false,
+            backgrounded: false,
         }
     }
+}
+
+/// How often the exit of a hook's child is looked for, as
+/// `utils/shell_command.rs` polls its commands.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Spawns `shell` and drives the child on threads of its own: one writes
+/// `stdin` and closes it, one reads each pipe into `process`, and one collects
+/// the exit. Returns the child's pid.
+///
+/// The threads belong to no runtime, as CC's child belongs to the process: a
+/// hook moved to the background outlives the query runtime that started it,
+/// and a hook run while a runtime is being torn down (the SessionEnd hooks of
+/// print's shutdown) is not dropped with it.
+fn spawn_hook_process(
+    mut shell: std::process::Command,
+    stdin: Vec<u8>,
+    process: &AsyncHookProcessHandle,
+) -> std::io::Result<u32> {
+    let mut child = shell.spawn()?;
+    let pid = child.id();
+    process.record_spawn(pid);
+
+    // Written beside the reads, so a hook that writes before it reads is never
+    // blocked on a full pipe. A write error is dropped: CC's write promise
+    // resolves before the stream can reject it (`hooks.ts:1201-1215`).
+    if let Some(mut child_stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = child_stdin.write_all(&stdin);
+        });
+    }
+
+    let open_streams = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    spawn_pipe_reader(child.stdout.take(), process, false, &open_streams);
+    spawn_pipe_reader(child.stderr.take(), process, true, &open_streams);
+
+    let process = process.clone();
+    std::thread::spawn(move || {
+        loop {
+            if let Some(status) = process.try_reap(&mut child) {
+                let (code, close_code) = exit_codes(&status);
+                process.record_exit(code, close_code);
+                break;
+            }
+            std::thread::sleep(EXIT_POLL_INTERVAL);
+        }
+    });
+    Ok(pid)
+}
+
+/// Reads `pipe` into `process` until its end, or until the output is released;
+/// the last of the two streams to end records it.
+fn spawn_pipe_reader(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    process: &AsyncHookProcessHandle,
+    is_stderr: bool,
+    open_streams: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let process = process.clone();
+    let open_streams = std::sync::Arc::clone(open_streams);
+    let end_stream = move |process: &AsyncHookProcessHandle| {
+        if open_streams.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            process.record_streams_ended();
+        }
+    };
+    let Some(mut pipe) = pipe else {
+        end_stream(&process);
+        return;
+    };
+    std::thread::spawn(move || {
+        // libuv reads a pipe up to 64 KiB at a time, so this is the largest
+        // chunk a CC `data` event carries. The size is observable: the task
+        // output keeps lines per chunk (`TaskOutput.ts:207-254`).
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let chunk = &buffer[..read];
+                    let wanted = if is_stderr {
+                        process.append_stderr(chunk)
+                    } else {
+                        process.append_stdout(chunk)
+                    };
+                    if !wanted {
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping the pipe here closes it for a writer still holding it.
+        drop(pipe);
+        process.end_stream(is_stderr);
+        end_stream(&process);
+    });
+}
+
+/// Kills a hook's child when the caller stops waiting on it without having
+/// backgrounded it, and releases its output.
+struct ForegroundProcess(Option<AsyncHookProcessHandle>);
+
+impl Drop for ForegroundProcess {
+    fn drop(&mut self) {
+        if let Some(process) = self.0.take() {
+            process.abandon();
+        }
+    }
+}
+
+/// CC's two readings of an exit: `ShellCommand`'s `#exitHandler`
+/// (`code ?? (signal === 'SIGTERM' ? 144 : 1)`, `ShellCommand.ts:195-203`; `1`
+/// on an `error`) and the executor's `close` handler (`code ?? 1`,
+/// `hooks.ts:1232`).
+fn exit_codes(status: &std::io::Result<std::process::ExitStatus>) -> (i32, i32) {
+    let Ok(status) = status else {
+        return (1, 1);
+    };
+    if let Some(code) = status.code() {
+        return (code, code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() == Some(libc::SIGTERM) {
+            return (144, 1);
+        }
+    }
+    (1, 1)
+}
+
+/// CC `executeInBackground`'s parameters (`hooks.ts:184-204`).
+struct BackgroundHook<'a> {
+    process_id: String,
+    hook_id: String,
+    process: AsyncHookProcessHandle,
+    async_response: AsyncHookJsonOutput,
+    hook_event: &'a str,
+    hook_name: &'a str,
+    command: &'a str,
+    async_rewake: bool,
+    plugin_id: Option<&'a str>,
+    /// The hook's own timeout (`hooks.ts:877-879`), which an `asyncRewake`
+    /// hook keeps.
+    hook_timeout_ms: u64,
+    /// Backgrounded for its configuration rather than for its first line;
+    /// see the registry branch below.
+    from_config: bool,
+}
+
+/// Maps to: CC `executeInBackground` (`utils/hooks.ts:184-260`).
+fn execute_in_background(background: BackgroundHook<'_>) -> bool {
+    use crate::utils::hooks::async_hook_registry::{
+        RegisterPendingAsyncHookParams, register_pending_async_hook,
+    };
+    let BackgroundHook {
+        process_id,
+        hook_id,
+        process,
+        async_response,
+        hook_event,
+        hook_name,
+        command,
+        async_rewake,
+        plugin_id,
+        hook_timeout_ms,
+        from_config,
+    } = background;
+
+    if async_rewake {
+        // CC `:205-243`: an `asyncRewake` hook bypasses the registry. It is
+        // not backgrounded, so its `ShellCommand` keeps its own timeout
+        // (`ShellCommand.ts:274-278`; only `background()` clears it). The
+        // caller's combined signal is detached once this returns (`cleanup()`
+        // at `hooks.ts:2462`, `:3299`), so an abort no longer reaches it —
+        // CC's comment says Escape kills it, its code does not. On exit code
+        // 2 the hook wakes the model through a task notification. Watched
+        // from a thread of its own, like the child, so no runtime's teardown
+        // drops the notification.
+        let hook_name = hook_name.to_string();
+        let hook_event = hook_event.to_string();
+        std::thread::spawn(move || {
+            let timeout = Duration::from_millis(hook_timeout_ms);
+            let started = std::time::Instant::now();
+            let code = loop {
+                if let Some(code) = process.exit_code() {
+                    break code;
+                }
+                if started.elapsed() >= timeout {
+                    process.kill_with_code(SIGTERM_EXIT);
+                    continue;
+                }
+                std::thread::sleep(EXIT_POLL_INTERVAL);
+            };
+            // CC `:216-219`: the result settles on the exit while output may
+            // still be pending, so it yields to I/O once before reading. Here
+            // the streams get up to 200 ms to end, as `utils/shell_command.rs`
+            // drains after an exit.
+            let drain_deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while !process.closed() && std::time::Instant::now() < drain_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let stdout = process.stdout();
+            let stderr = process.stderr();
+            process.cleanup();
+            crate::utils::hooks::hook_events::emit_hook_response(
+                crate::utils::hooks::hook_events::HookResponseEvent {
+                    hook_id,
+                    hook_name: hook_name.clone(),
+                    hook_event,
+                    output: format!("{stdout}{stderr}"),
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                    exit_code: Some(code),
+                    outcome: if code == 0 {
+                        crate::utils::hooks::hook_events::HookResponseOutcome::Success
+                    } else {
+                        crate::utils::hooks::hook_events::HookResponseOutcome::Error
+                    },
+                },
+            );
+            if code == 2 {
+                // CC `${stderr || stdout}`.
+                let detail = if stderr.is_empty() { &stdout } else { &stderr };
+                let mut notification = crate::utils::message_queue_manager::QueuedCommand::new(
+                    crate::utils::messages::wrap_in_system_reminder(&format!(
+                        "Stop hook blocking error from command \"{hook_name}\": {detail}"
+                    )),
+                    "task-notification",
+                );
+                // `enqueuePendingNotification`'s `priority ?? 'later'`.
+                notification.priority = crate::utils::message_queue_manager::QueuePriority::Later;
+                crate::utils::message_queue_manager::enqueue_pending_notification(notification);
+            }
+        });
+        return true;
+    }
+
+    // CC `:246-249`: `shellCommand.background(processId)` fails unless the
+    // command is still running. Backgrounding also drops its timeout and its
+    // abort listener (`ShellCommand.ts:349-353`) — nothing watches this one
+    // any more but the registry — and sends its output to disk. A
+    // config-async hook reaches this in the tick that spawned it in CC, where
+    // it is always running; one the threads here already saw exit is
+    // registered all the same, its output sent to disk as CC's would be.
+    if !process.background() {
+        if !from_config {
+            return false;
+        }
+        process.spill_output();
+    }
+    register_pending_async_hook(RegisterPendingAsyncHookParams {
+        process_id,
+        hook_id,
+        async_response,
+        hook_name: hook_name.to_string(),
+        hook_event: hook_event.to_string(),
+        command: command.to_string(),
+        shell_command: Some(process),
+        tool_name: None,
+        plugin_id: plugin_id.map(str::to_string),
+    });
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    fn hook(command: &str) -> crate::schemas::hooks::HookCommand {
+        crate::schemas::hooks::HookCommand {
+            command: command.to_string(),
+            ..Default::default()
+        }
+    }
 
     /// CC `getSessionEndHookTimeoutMs()` (`utils/hooks.ts:176-182`):
     /// `parseInt(raw, 10)` of a truthy value, kept when finite and positive.
@@ -474,13 +862,16 @@ mod tests {
         // timeout instead of racing a product timer.
         eprintln!("hook drain: waiting for the hook's 40000 lines");
         let result = exec_command_hook(
-            "i=0; while [ $i -lt 20000 ]; do echo stdout; echo stderr >&2; i=$((i+1)); done",
+            &hook("i=0; while [ $i -lt 20000 ]; do echo stdout; echo stderr >&2; i=$((i+1)); done"),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(24 * 60 * 60),
             vec![],
             None,
             None,
             None,
+            false,
         )
         .await;
         assert_eq!(result.status, 0);
@@ -491,17 +882,20 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_process() {
         let result = exec_command_hook(
-            "sleep 60",
+            &hook("sleep 60"),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_millis(100),
             vec![],
             None,
             None,
             None,
+            false,
         )
         .await;
         assert!(result.aborted);
-        assert_eq!(result.status, -1);
+        assert_eq!(result.status, 1);
     }
 
     // The command is POSIX shell; Windows hooks run under `cmd`.
@@ -529,13 +923,16 @@ mod tests {
         // left by a regression ends on its own. `exec` makes the sleep the
         // process the abort kills.
         let result = exec_command_hook(
-            &format!("touch '{}'; exec sleep 600", marker.display()),
+            &hook(&format!("touch '{}'; exec sleep 600", marker.display())),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(24 * 60 * 60),
             vec![],
             None,
             None,
             Some(&controller),
+            false,
         )
         .await;
         let _ = std::fs::remove_file(&marker);
@@ -548,13 +945,16 @@ mod tests {
     async fn json_input_piped_to_stdin_as_exact_bytes() {
         let json_input = r#"{"key":"value"}"#;
         let result = exec_command_hook(
-            "cat",
+            &hook("cat"),
+            "Stop",
+            "Stop",
             json_input,
             Duration::from_secs(5),
             vec![],
             None,
             None,
             None,
+            false,
         )
         .await;
         assert_eq!(result.status, 0);
@@ -564,13 +964,16 @@ mod tests {
     #[tokio::test]
     async fn env_vars_passed_to_subprocess() {
         let result = exec_command_hook(
-            "echo $HOOK_TEST_VAR",
+            &hook("echo $HOOK_TEST_VAR"),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(5),
             vec![("HOOK_TEST_VAR".to_string(), "works".to_string())],
             None,
             None,
             None,
+            false,
         )
         .await;
         assert_eq!(result.status, 0);
@@ -585,20 +988,31 @@ mod tests {
     async fn claude_project_dir_is_the_project_root_inside_a_worktree() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _project = PinnedProjectDir::at("/workspace/project");
-        crate::bootstrap::state::set_original_cwd("/workspace/project/.claude/worktrees/feature");
-        crate::bootstrap::state::set_cwd_state("/workspace/project/.claude/worktrees/feature/src");
+        // The hook runs in the cwd (`:927-936`), so the worktree and the
+        // directory inside it exist; the project root need not.
+        let worktree = std::env::temp_dir().join(format!(
+            "cometix-hook-worktree-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(worktree.join("src"));
 
         let result = exec_command_hook(
-            r#"printf '%s' "$CLAUDE_PROJECT_DIR""#,
+            &hook(r#"printf '%s' "$CLAUDE_PROJECT_DIR""#),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(5),
             vec![],
             None,
             None,
             None,
+            false,
         )
         .await;
 
+        let _ = std::fs::remove_dir_all(&worktree);
         assert_eq!(result.status, 0, "{}", result.stderr);
         assert_eq!(result.stdout, "/workspace/project");
     }
@@ -619,7 +1033,11 @@ mod tests {
                 .display()
                 .to_string();
         let result = exec_command_hook(
-            r#"printf '%s\n%s\n%s\n%s\n' '${CLAUDE_PLUGIN_ROOT}' "$CLAUDE_PLUGIN_ROOT" '${CLAUDE_PLUGIN_DATA}' "$CLAUDE_PLUGIN_DATA""#,
+            &hook(
+                r#"printf '%s\n%s\n%s\n%s\n' '${CLAUDE_PLUGIN_ROOT}' "$CLAUDE_PLUGIN_ROOT" '${CLAUDE_PLUGIN_DATA}' "$CLAUDE_PLUGIN_DATA""#,
+            ),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(5),
             vec![
@@ -629,6 +1047,7 @@ mod tests {
             Some(&plugin_root),
             Some(&plugin_id),
             None,
+            false,
         )
         .await;
 
@@ -674,7 +1093,11 @@ mod tests {
 
         let plugin_root = std::env::temp_dir().display().to_string();
         let result = exec_command_hook(
-            r#"printf '%s\n%s\n%s\n' '${user_config.opaque}' "$CLAUDE_PLUGIN_OPTION_OPAQUE" "$CLAUDE_PLUGIN_OPTION_COUNT""#,
+            &hook(
+                r#"printf '%s\n%s\n%s\n' '${user_config.opaque}' "$CLAUDE_PLUGIN_OPTION_OPAQUE" "$CLAUDE_PLUGIN_OPTION_COUNT""#,
+            ),
+            "Stop",
+            "Stop",
             "{}",
             Duration::from_secs(5),
             vec![(
@@ -684,6 +1107,7 @@ mod tests {
             Some(&plugin_root),
             Some(&plugin_id),
             None,
+            false,
         )
         .await;
 

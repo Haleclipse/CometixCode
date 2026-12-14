@@ -531,12 +531,16 @@ pub enum PermissionBehavior {
 
 /// Raw result of spawning and waiting for a shell command.
 /// Maps to: CC `execCommandHook` return value.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommandExecResult {
     pub stdout: String,
     pub stderr: String,
     pub status: i32,
     pub aborted: bool,
+    /// CC `backgrounded: true` (`hooks.ts:1021-1028`): a config-`async` or
+    /// `asyncRewake` hook was moved to the background before it produced
+    /// anything, so there is no output to read.
+    pub backgrounded: bool,
 }
 
 // ════════════════════════════════════════════════════════════

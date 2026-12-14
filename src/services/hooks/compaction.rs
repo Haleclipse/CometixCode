@@ -10,11 +10,14 @@ const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 
 async fn execute_compact_hooks_in_parallel(
     event: HookEvent,
+    match_query: &str,
     matched: &[MatchedHook],
     input: &str,
     base_env: &[(String, String)],
     abort_controller: &crate::tool::AbortController,
 ) -> Vec<(String, super::CommandExecResult)> {
+    // CC `hooks.ts:3021`: `matchQuery ? `${hookEvent}:${matchQuery}` : hookEvent`.
+    let hook_name = &super::lifecycle::hook_name(event, Some(match_query));
     futures::future::join_all(matched.iter().map(|hook| {
         async move {
             // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
@@ -30,6 +33,7 @@ async fn execute_compact_hooks_in_parallel(
                             stderr: String::new(),
                             status: 1,
                             aborted: false,
+                            backgrounded: false,
                         },
                     )
                 }
@@ -44,23 +48,26 @@ async fn execute_compact_hooks_in_parallel(
                             stderr: String::new(),
                             status: 0,
                             aborted: false,
+                            backgrounded: false,
                         },
                     )
                 }
                 crate::schemas::hooks::RegisteredHook::Command(command) => {
                     let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
-                    let command = command.command.clone();
                     let result = exec_command_hook(
-                        &command,
+                        command,
+                        event.as_str(),
+                        hook_name,
                         input,
                         Duration::from_millis(timeout),
                         base_env.to_vec(),
                         hook.plugin_root.as_deref(),
                         hook.plugin_id.as_deref(),
                         Some(abort_controller),
+                        false,
                     )
                     .await;
-                    (command, result)
+                    (command.command.clone(), result)
                 }
             }
         }
@@ -112,6 +119,7 @@ pub async fn execute_pre_compact_hooks(
     let mut display_messages = Vec::new();
     for (command, result) in execute_compact_hooks_in_parallel(
         HookEvent::PreCompact,
+        trigger,
         &matched,
         &input_str,
         &base_env,
@@ -180,6 +188,7 @@ pub async fn execute_post_compact_hooks(
 
     for (command, result) in execute_compact_hooks_in_parallel(
         HookEvent::PostCompact,
+        trigger,
         &matched,
         &input_str,
         &base_env,

@@ -103,13 +103,16 @@ pub async fn execute_worktree_create_hook(
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    HookEvent::WorktreeCreate.as_str(),
+                    HookEvent::WorktreeCreate.as_str(),
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     None,
+                    false,
                 )
                 .await;
 
@@ -199,13 +202,16 @@ pub async fn execute_worktree_remove_hook(
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let _ = exec_command_hook(
-                    &command.command,
+                    command,
+                    HookEvent::WorktreeRemove.as_str(),
+                    HookEvent::WorktreeRemove.as_str(),
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     None,
+                    false,
                 )
                 .await;
             }

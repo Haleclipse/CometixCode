@@ -2,10 +2,14 @@
 //! Maps to: CC `utils/hooks/AsyncHookRegistry.ts`.
 //!
 //! CC stores backgrounded `ShellCommand` objects and polls them for completed
-//! sync JSON responses. Cometix has not ported the `ShellCommand` wrapper yet,
-//! so this module stores an equivalent observable process handle (status,
-//! stdout/stderr, exit code, kill/cleanup state). Hook orchestration can replace
-//! that handle with a real process wrapper without changing the registry API.
+//! sync JSON responses. A hook's `ShellCommand` here is
+//! [`AsyncHookProcessHandle`]: the hook executor (`services/hooks/exec.rs`)
+//! spawns every command hook with one and drives the child through it on
+//! threads of its own, so a hook it backgrounds is registered with the handle
+//! it already has. The port's `utils/shell_command.rs` is not used: it
+//! settles on the shell's exit and owns the pipes, where a synchronous hook
+//! waits for its pipes to close and the executor reads the first line as it
+//! arrives (`hooks.ts:1055-1162`).
 
 use super::hook_events::{
     HookProgressInterval, HookProgressIntervalParams, HookProgressOutput, HookResponseEvent,
@@ -19,20 +23,60 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Maps to: CC async hook default timeout in `registerPendingAsyncHook`.
 pub const DEFAULT_ASYNC_HOOK_TIMEOUT_MS: u64 = 15_000;
 
-/// Maps to: CC `ShellCommand.status` values consumed by AsyncHookRegistry.
+/// Maps to: CC `ShellCommand.status` (`ShellCommand.ts:36`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncHookProcessStatus {
     Running,
+    Backgrounded,
     Completed,
     Killed,
 }
 
+/// Maps to: CC `ShellCommand.ts:49` `SIGKILL`, the code `kill()` settles with.
+pub(crate) const SIGKILL_EXIT: i32 = 137;
+
 #[derive(Clone, Debug)]
 struct AsyncHookProcessState {
     status: AsyncHookProcessStatus,
-    stdout: String,
-    stderr: String,
+    /// The executor's own `stdout` / `stderr` (`hooks.ts:1032-1033`), bytes
+    /// as read; decoded when read out, so a character split across two reads
+    /// decodes whole (CC sets `utf8` encoding on the streams).
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// CC `shellCommand.taskOutput` (`hooks.ts:988`), fed the same chunks;
+    /// what the registry and an `asyncRewake` hook read (see
+    /// [`AsyncHookProcessHandle::stdout`]). Made once the pid is known, as CC
+    /// names it `hook_${child.pid}`.
+    task_output: Option<crate::utils::task::task_output::TaskOutput>,
+    /// The bytes of a character a chunk ended inside, held back from
+    /// `task_output` until the next chunk completes it (CC's streams decode
+    /// with a `StringDecoder`, `ShellCommand.ts:79`).
+    stdout_partial: Vec<u8>,
+    stderr_partial: Vec<u8>,
+    /// CC `ShellCommand.result.code`: the first of the exit and a kill wins
+    /// (`#resolveExitCode`).
     exit_code: Option<i32>,
+    /// The code the executor's own `close` handler reads: `code ?? 1`
+    /// (`hooks.ts:1232`), where `ShellCommand` reads a SIGTERM as 144.
+    close_code: Option<i32>,
+    /// Both pipes reached end of file. With the exit, this is CC's `close`.
+    streams_ended: bool,
+    /// The child's pid while it can be signalled: cleared when its exit is
+    /// collected, under the same lock, so a kill never reaches a reused pid.
+    pid: Option<u32>,
+    /// The stdout length when its first line first held a `}`: where CC's
+    /// `data` handler, which runs per chunk, looks for `{"async":true}`
+    /// (`hooks.ts:1115-1121`) and what it resolves with if it backgrounds.
+    first_response_len: Option<usize>,
+    /// The output is no longer kept (CC `cleanup()` drops the stream
+    /// listeners and clears the buffers, `ShellCommand.ts:367-371`): the
+    /// readers go on draining the pipes, so a grandchild still writing to them
+    /// keeps running, as in CC.
+    discarding: bool,
+    /// The command was killed. The readers stop at their next chunk and close
+    /// the pipes, so a grandchild still writing to them gets `EPIPE`: CC's
+    /// tree kill takes the grandchild, the kill here takes the shell only.
+    released: bool,
     cleanup_called: bool,
 }
 
@@ -40,18 +84,76 @@ impl Default for AsyncHookProcessState {
     fn default() -> Self {
         Self {
             status: AsyncHookProcessStatus::Running,
-            stdout: String::new(),
-            stderr: String::new(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            task_output: None,
+            stdout_partial: Vec::new(),
+            stderr_partial: Vec::new(),
             exit_code: None,
+            close_code: None,
+            streams_ended: false,
+            pid: None,
+            first_response_len: None,
+            discarding: false,
+            released: false,
             cleanup_called: false,
         }
     }
 }
 
-/// Rust equivalent of the subset of CC `ShellCommand` consumed here.
+impl AsyncHookProcessState {
+    /// CC `StreamWrapper#dataHandler` (`ShellCommand.ts:83-91`): the chunk,
+    /// decoded as its stream's `StringDecoder` would, into the task output.
+    fn feed_task_output(&mut self, chunk: &[u8], is_stderr: bool) {
+        let Some(task_output) = self.task_output.clone() else {
+            return;
+        };
+        let partial = if is_stderr {
+            &mut self.stderr_partial
+        } else {
+            &mut self.stdout_partial
+        };
+        partial.extend_from_slice(chunk);
+        let complete = complete_utf8_len(partial);
+        let rest = partial.split_off(complete);
+        let text = std::mem::replace(partial, rest);
+        if text.is_empty() {
+            return;
+        }
+        if is_stderr {
+            task_output.write_stderr(&text);
+        } else {
+            task_output.write_stdout(&text);
+        }
+    }
+}
+
+/// The length of `bytes` up to a character the end cuts off; invalid
+/// sequences before it stay in (decoded as replacement characters).
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    let mut start = 0;
+    loop {
+        match std::str::from_utf8(&bytes[start..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => match error.error_len() {
+                Some(invalid) => start += error.valid_up_to() + invalid,
+                None => return start + error.valid_up_to(),
+            },
+        }
+    }
+}
+
+/// Rust equivalent of the subset of CC `ShellCommand` and its `TaskOutput`
+/// that a hook uses (`hooks.ts:988-989`, `ShellCommand.ts`).
+///
+/// The hook executor's threads are the only writers of output, exit and end
+/// of streams; [`Self::kill`] signals the child from the calling thread, as
+/// CC's `#doKill` does.
 #[derive(Clone, Debug, Default)]
 pub struct AsyncHookProcessHandle {
     state: Arc<Mutex<AsyncHookProcessState>>,
+    /// Woken on every output chunk, on the exit and on the end of the streams.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl AsyncHookProcessHandle {
@@ -66,72 +168,291 @@ impl AsyncHookProcessHandle {
     }
 
     pub fn complete(&self, stdout: impl Into<String>, stderr: impl Into<String>, exit_code: i32) {
-        let mut state = self.state.lock().expect("async hook process poisoned");
-        state.status = AsyncHookProcessStatus::Completed;
-        state.stdout = stdout.into();
-        state.stderr = stderr.into();
-        state.exit_code = Some(exit_code);
+        {
+            let mut state = self.lock();
+            state.status = AsyncHookProcessStatus::Completed;
+            state.stdout = stdout.into().into_bytes();
+            state.stderr = stderr.into().into_bytes();
+            state.exit_code = Some(exit_code);
+            state.close_code = Some(exit_code);
+            state.streams_ended = true;
+        }
+        self.changed.notify_waiters();
     }
 
-    pub fn append_stdout(&self, value: &str) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AsyncHookProcessState> {
         self.state
             .lock()
-            .expect("async hook process poisoned")
-            .stdout
-            .push_str(value);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn append_stderr(&self, value: &str) {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .stderr
-            .push_str(value);
+    /// Appends to stdout; `false` once the output is released, which tells a
+    /// reader to stop.
+    pub fn append_stdout(&self, value: impl AsRef<[u8]>) -> bool {
+        {
+            let mut state = self.lock();
+            if state.released {
+                return false;
+            }
+            if state.discarding {
+                return true;
+            }
+            state.stdout.extend_from_slice(value.as_ref());
+            state.feed_task_output(value.as_ref(), false);
+            if state.first_response_len.is_none() {
+                let first_line_end = state
+                    .stdout
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .unwrap_or(state.stdout.len());
+                if state.stdout[..first_line_end].contains(&b'}') {
+                    state.first_response_len = Some(state.stdout.len());
+                }
+            }
+        }
+        self.changed.notify_waiters();
+        true
     }
 
-    pub fn status(&self) -> AsyncHookProcessStatus {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .status
+    /// Appends to stderr; see [`Self::append_stdout`].
+    pub fn append_stderr(&self, value: impl AsRef<[u8]>) -> bool {
+        {
+            let mut state = self.lock();
+            if state.released {
+                return false;
+            }
+            if state.discarding {
+                return true;
+            }
+            state.stderr.extend_from_slice(value.as_ref());
+            state.feed_task_output(value.as_ref(), true);
+        }
+        self.changed.notify_waiters();
+        true
     }
 
-    pub fn stdout(&self) -> String {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .stdout
-            .clone()
-    }
-
-    pub fn stderr(&self) -> String {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .stderr
-            .clone()
-    }
-
-    pub fn exit_code(&self) -> Option<i32> {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .exit_code
-    }
-
-    pub fn kill(&self) {
-        let mut state = self.state.lock().expect("async hook process poisoned");
-        if state.status != AsyncHookProcessStatus::Killed {
-            state.status = AsyncHookProcessStatus::Killed;
-            state.exit_code.get_or_insert(1);
+    /// A stream ended: a character left incomplete in it goes to the task
+    /// output as decoded (`StringDecoder.end()`, a replacement character).
+    pub(crate) fn end_stream(&self, is_stderr: bool) {
+        let mut state = self.lock();
+        let partial = std::mem::take(if is_stderr {
+            &mut state.stderr_partial
+        } else {
+            &mut state.stdout_partial
+        });
+        if partial.is_empty() || state.discarding || state.released {
+            return;
+        }
+        if let Some(task_output) = &state.task_output {
+            if is_stderr {
+                task_output.write_stderr(&partial);
+            } else {
+                task_output.write_stdout(&partial);
+            }
         }
     }
 
+    /// The stdout as it was when its first line first held a `}`, and that
+    /// first line: CC's `stdout` and `firstLineOf(stdout)` in the `data`
+    /// handler that checks it (`hooks.ts:1115-1121`). `None` until then.
+    pub(crate) fn first_response(&self) -> Option<(String, String)> {
+        let state = self.lock();
+        let len = state.first_response_len?;
+        let stdout = &state.stdout[..len];
+        let first_line_end = stdout
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(stdout.len());
+        Some((
+            String::from_utf8_lossy(stdout).into_owned(),
+            String::from_utf8_lossy(&stdout[..first_line_end]).into_owned(),
+        ))
+    }
+
+    pub fn status(&self) -> AsyncHookProcessStatus {
+        self.lock().status
+    }
+
+    /// CC `shellCommand.taskOutput.getStdout()` (`TaskOutput.ts:282-295`):
+    /// once backgrounded, the five most recent lines and where the full
+    /// output went. A handle made without a spawn reads its own buffer.
+    pub fn stdout(&self) -> String {
+        let state = self.lock();
+        match &state.task_output {
+            Some(task_output) => task_output.get_stdout(),
+            None => String::from_utf8_lossy(&state.stdout).into_owned(),
+        }
+    }
+
+    /// CC `shellCommand.taskOutput.getStderr()` (`TaskOutput.ts:329-334`):
+    /// empty once backgrounded.
+    pub fn stderr(&self) -> String {
+        let state = self.lock();
+        match &state.task_output {
+            Some(task_output) => task_output.get_stderr(),
+            None => String::from_utf8_lossy(&state.stderr).into_owned(),
+        }
+    }
+
+    /// The executor's own `stdout` (`hooks.ts:1032`), all of it.
+    pub(crate) fn raw_stdout(&self) -> String {
+        String::from_utf8_lossy(&self.lock().stdout).into_owned()
+    }
+
+    /// The executor's own `stderr` (`hooks.ts:1033`), all of it.
+    pub(crate) fn raw_stderr(&self) -> String {
+        String::from_utf8_lossy(&self.lock().stderr).into_owned()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.lock().exit_code
+    }
+
+    /// See the `close_code` field.
+    pub(crate) fn close_code(&self) -> Option<i32> {
+        self.lock().close_code
+    }
+
+    /// Whether the child exited and both pipes ended: CC's `close`
+    /// (`hooks.ts:1226-1260`).
+    pub(crate) fn closed(&self) -> bool {
+        let state = self.lock();
+        state.close_code.is_some() && state.streams_ended
+    }
+
+    /// Maps to CC `kill()` → `#doKill()` (`ShellCommand.ts:337-347`).
+    pub fn kill(&self) {
+        self.kill_with_code(SIGKILL_EXIT);
+    }
+
+    /// Maps to CC `#doKill(code)` (`ShellCommand.ts:337-347`): the command is
+    /// killed and settles with `code` unless it already settled, and the
+    /// child is signalled before this returns.
+    ///
+    /// Not a tree kill: CC's `treeKill(pid, 'SIGKILL')` takes the descendants
+    /// too. Off Windows only the shell is signalled, so a grandchild it
+    /// started survives (its pipes are released instead, see `released`);
+    /// Windows runs `taskkill /T`, which is what tree-kill runs there.
+    pub(crate) fn kill_with_code(&self, code: i32) {
+        {
+            let mut state = self.lock();
+            state.status = AsyncHookProcessStatus::Killed;
+            state.exit_code.get_or_insert(code);
+            state.released = true;
+            if let Some(pid) = state.pid {
+                signal_kill(pid);
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// The child was spawned with `pid`; its task output is
+    /// `new TaskOutput(`hook_${child.pid}`, null)` (`hooks.ts:988`).
+    pub(crate) fn record_spawn(&self, pid: u32) {
+        let mut state = self.lock();
+        state.pid = Some(pid);
+        state.task_output = Some(crate::utils::task::task_output::TaskOutput::new(
+            format!("hook_{pid}"),
+            false,
+        ));
+    }
+
+    /// Maps to CC `background(taskId)` (`ShellCommand.ts:349-366`): a
+    /// running command becomes backgrounded and its output goes to disk
+    /// (`taskOutput.spillToDisk()`); anything else refuses.
+    pub(crate) fn background(&self) -> bool {
+        let mut state = self.lock();
+        if state.status != AsyncHookProcessStatus::Running {
+            return false;
+        }
+        state.status = AsyncHookProcessStatus::Backgrounded;
+        if let Some(task_output) = &state.task_output {
+            task_output.spill_to_disk();
+        }
+        true
+    }
+
+    /// The disk half of [`Self::background`] for a command that already
+    /// finished. See `services/hooks/exec.rs` `execute_in_background`.
+    pub(crate) fn spill_output(&self) {
+        if let Some(task_output) = &self.lock().task_output {
+            task_output.spill_to_disk();
+        }
+    }
+
+    /// `try_wait` under the lock [`Self::kill_with_code`] signals under, so
+    /// the pid is never signalled once its exit is collected. `Some` once the
+    /// child exited (or cannot be waited on).
+    pub(crate) fn try_reap(
+        &self,
+        child: &mut std::process::Child,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
+        let mut state = self.lock();
+        match child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                state.pid = None;
+                Some(Ok(status))
+            }
+            Err(error) => {
+                state.pid = None;
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// Maps to CC `#handleExit` (`ShellCommand.ts:290-295`) and
+    /// `#resolveExitCode`: a running command completes, a killed one stays
+    /// killed, and the first code settled stays. `close_code` is the
+    /// executor's reading of the same exit.
+    pub(crate) fn record_exit(&self, code: i32, close_code: i32) {
+        {
+            let mut state = self.lock();
+            state.exit_code.get_or_insert(code);
+            state.close_code = Some(close_code);
+            if matches!(
+                state.status,
+                AsyncHookProcessStatus::Running | AsyncHookProcessStatus::Backgrounded
+            ) {
+                state.status = AsyncHookProcessStatus::Completed;
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn record_streams_ended(&self) {
+        self.lock().streams_ended = true;
+        self.changed.notify_waiters();
+    }
+
+    /// The caller stopped waiting on a command it did not background: a
+    /// running child is killed. One that already closed is left alone.
+    pub(crate) fn abandon(&self) {
+        if self.status() == AsyncHookProcessStatus::Running {
+            self.kill();
+        }
+    }
+
+    /// Resolves at the next change of output, exit or end of streams. The
+    /// returned future is registered before it is returned, so a change
+    /// between this call and its first poll still wakes it.
+    pub(crate) fn changed(&self) -> impl std::future::Future<Output = ()> + Send + Unpin + 'static {
+        let mut notified = Box::pin(Arc::clone(&self.changed).notified_owned());
+        notified.as_mut().enable();
+        notified
+    }
+
+    /// Maps to CC `cleanup()` (`ShellCommand.ts:367-381`): the output is
+    /// cleared and no longer kept; the pipes stay open (see `discarding`).
     pub fn cleanup(&self) {
-        self.state
-            .lock()
-            .expect("async hook process poisoned")
-            .cleanup_called = true;
+        let mut state = self.lock();
+        state.cleanup_called = true;
+        state.discarding = true;
+        state.stdout = Vec::new();
+        state.stderr = Vec::new();
+        if let Some(task_output) = &state.task_output {
+            task_output.clear();
+        }
     }
 
     #[cfg(test)]
@@ -140,6 +461,26 @@ impl AsyncHookProcessHandle {
             .lock()
             .expect("async hook process poisoned")
             .cleanup_called
+    }
+}
+
+/// CC `treeKill(pid, 'SIGKILL')` as `utils/shell_command.rs` sends it, minus
+/// the process group: a hook is not spawned detached (`hooks.ts:975-981`), so
+/// it leads no group and only the shell is signalled off Windows.
+fn signal_kill(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("taskkill");
+        crate::utils::subprocess_env::apply_process_env_std(&mut command);
+        let _ = command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }
 
@@ -328,6 +669,7 @@ pub async fn check_for_async_hook_responses() -> Vec<AsyncHookResponse> {
     let mut registry = PENDING_HOOKS.lock().expect("async hook registry poisoned");
     let process_ids = registry.keys().cloned().collect::<Vec<_>>();
     let mut remove_ids = Vec::new();
+    let mut session_start_completed = false;
 
     for process_id in process_ids {
         let Some(entry) = registry.get_mut(&process_id) else {
@@ -347,12 +689,17 @@ pub async fn check_for_async_hook_responses() -> Vec<AsyncHookResponse> {
                 remove_ids.push(process_id);
                 continue;
             }
-            AsyncHookProcessStatus::Running => continue,
+            // CC `:171-173`: anything not completed waits.
+            AsyncHookProcessStatus::Running | AsyncHookProcessStatus::Backgrounded => continue,
             AsyncHookProcessStatus::Completed => {}
         }
 
+        // A backgrounded hook's stdout is its task output's: the recent lines
+        // and the truncation notice (`TaskOutput.ts:287-293`), never empty.
         let stdout = process.stdout();
-        if entry.snapshot.response_attachment_sent || stdout.trim().is_empty() {
+        if entry.snapshot.response_attachment_sent
+            || crate::utils::string_utils::JsTrim::js_trim(stdout.as_str()).is_empty()
+        {
             stop_interval(entry);
             remove_ids.push(process_id);
             continue;
@@ -381,6 +728,7 @@ pub async fn check_for_async_hook_responses() -> Vec<AsyncHookResponse> {
             stderr,
             exit_code: Some(exit_code),
         });
+        session_start_completed |= entry.snapshot.hook_event == "SessionStart";
         remove_ids.push(process_id);
     }
 
@@ -388,9 +736,11 @@ pub async fn check_for_async_hook_responses() -> Vec<AsyncHookResponse> {
         registry.remove(&process_id);
     }
 
-    // CC invalidates the session env cache when a SessionStart async hook
-    // completes. Cometix has not ported sessionEnvironment yet; Cwd/File env
-    // hook support remains tracked by the fileChangedWatcher/session-env slice.
+    // CC `AsyncHookRegistry.ts:257-262`: a SessionStart hook that delivered
+    // may have written the session's env file.
+    if session_start_completed {
+        crate::utils::session_environment::invalidate_session_env_cache();
+    }
     responses
 }
 

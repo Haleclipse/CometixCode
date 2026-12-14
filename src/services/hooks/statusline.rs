@@ -88,14 +88,23 @@ pub async fn execute_status_line_command_with_command(
     }
 
     let input_json = serde_json::to_string(status_line_input).ok()?;
+    // CC `hooks.ts:4624-4631`: the `statusLine` setting under the event
+    // `StatusLine` and the name `statusLine`.
+    let hook = crate::schemas::hooks::HookCommand {
+        command: command.clone(),
+        ..Default::default()
+    };
     let result = super::exec::exec_command_hook(
-        &command,
+        &hook,
+        "StatusLine",
+        "statusLine",
         &input_json,
         Duration::from_millis(STATUS_LINE_TIMEOUT_MS),
         vec![],
         None,
         None,
         None,
+        false,
     )
     .await;
 

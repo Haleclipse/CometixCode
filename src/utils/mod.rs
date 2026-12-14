@@ -27,6 +27,7 @@ pub mod build_profile;
 pub mod ca_certs;
 pub mod ca_certs_config;
 pub mod cache_paths;
+pub mod circular_buffer;
 pub mod classifier_approvals;
 pub mod classifier_approvals_hook;
 pub mod claude_code_hints;

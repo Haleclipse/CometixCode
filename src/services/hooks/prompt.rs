@@ -55,9 +55,7 @@ pub fn get_user_prompt_submit_hook_blocking_message(blocking_error: &HookBlockin
 ///
 /// Seams shared with the other in-REPL builders: the `onHookSuccess`
 /// callback `executeHooks` runs when a `toolUseContext` is passed
-/// (`:2905-2927`, `:3852`) is not ported; a configured `async`/`asyncRewake`
-/// hook, or one whose first line is `{"async":true}`, runs to completion
-/// instead of backgrounding (`:991-1027`, `:1104-1146`); hooks run one after
+/// (`:2905-2927`, `:3852`) is not ported; hooks run one after
 /// another rather than all at once (`:2143`), so with several hooks the
 /// first decisive result in configuration order wins, not the first to
 /// finish; prompt, agent and http hooks are not run.

@@ -173,6 +173,10 @@ pub async fn execute_hooks_outside_repl_with_config(
     }
 
     let json_input = hook_input.to_string();
+    // CC `:3021`: from the caller's `matchQuery` only — `getMatchingHooks`
+    // derives its own query from the input (`:1615-1671`), the name does not,
+    // so a FileChanged hook is named `FileChanged`.
+    let hook_name = &super::lifecycle::hook_name(event, match_query);
     // CC `:3083-3084`, `:3379`: the hooks run at once (`Promise.all`), their
     // results in the hooks' order.
     let runs = matched
@@ -234,13 +238,16 @@ pub async fn execute_hooks_outside_repl_with_config(
                             }
                         }
                         let exec_result = exec_command_hook(
-                            &command.command,
+                            command,
+                            event.as_str(),
+                            hook_name,
                             json_input,
                             Duration::from_millis(command_timeout_ms),
                             env,
                             matched_hook.plugin_root.as_deref(),
                             matched_hook.plugin_id.as_deref(),
                             signal,
+                            false,
                         )
                         .await;
                         outside_result_from_exec(&command.command, &exec_result)

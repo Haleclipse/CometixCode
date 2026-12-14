@@ -25,10 +25,16 @@ struct TaskOutputInner {
     stdout_to_file: bool,
     stdout_buffer: Mutex<String>,
     stderr_buffer: Mutex<String>,
+    /// CC `#recentLines` (`TaskOutput.ts:40`): the pipe-mode lines
+    /// `#updateProgress` keeps, read back once the output went to disk.
+    recent_lines: Mutex<crate::utils::circular_buffer::CircularBuffer<String>>,
     total_lines: AtomicUsize,
     total_bytes: AtomicU64,
     max_memory: usize,
     overflowed: AtomicBool,
+    /// The overflow is CC's `#disk`: the buffers went to the output file,
+    /// rather than the no-write seam keeping a bounded prefix of them.
+    spilled: AtomicBool,
     output_file_redundant: AtomicBool,
     output_file_size: AtomicU64,
 }
@@ -52,10 +58,12 @@ impl TaskOutput {
                 stdout_to_file,
                 stdout_buffer: Mutex::new(String::new()),
                 stderr_buffer: Mutex::new(String::new()),
+                recent_lines: Mutex::new(crate::utils::circular_buffer::CircularBuffer::new(1000)),
                 total_lines: AtomicUsize::new(0),
                 total_bytes: AtomicU64::new(0),
                 max_memory: DEFAULT_MAX_MEMORY,
                 overflowed: AtomicBool::new(false),
+                spilled: AtomicBool::new(false),
                 output_file_redundant: AtomicBool::new(false),
                 output_file_size: AtomicU64::new(0),
             }),
@@ -84,15 +92,17 @@ impl TaskOutput {
         self.write_buffered(data, true);
     }
 
+    /// Maps to CC `#writeBuffered(data, isStderr)` (`TaskOutput.ts:176-199`).
+    /// `data` is decoded here; a caller feeding it a stream passes whole
+    /// characters, as CC's `setEncoding('utf-8')` streams do
+    /// (`ShellCommand.ts:79`).
     fn write_buffered(&self, data: &[u8], is_stderr: bool) {
         let text = String::from_utf8_lossy(data);
+        // CC `#totalBytes += data.length`: the string's UTF-16 length.
         self.inner
             .total_bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.inner.total_lines.fetch_add(
-            text.bytes().filter(|byte| *byte == b'\n').count(),
-            Ordering::Relaxed,
-        );
+            .fetch_add(text.encode_utf16().count() as u64, Ordering::Relaxed);
+        self.update_progress(&text);
 
         if self.inner.overflowed.load(Ordering::Acquire) {
             if crate::utils::session_storage::is_session_write_enabled() {
@@ -121,8 +131,17 @@ impl TaskOutput {
             .unwrap_or_default();
         if stdout_len + stderr_len + text.len() > self.inner.max_memory {
             if crate::utils::session_storage::is_session_write_enabled() {
+                // CC `#spillToDisk(stderrChunk, stdoutChunk)` (`:256-277`):
+                // the buffers, then the chunk that overflowed them, which is
+                // already counted above.
                 self.spill_to_disk();
-                self.write_buffered(data, is_stderr);
+                let content = if is_stderr {
+                    format!("[stderr] {text}")
+                } else {
+                    text.into_owned()
+                };
+                let _ =
+                    crate::utils::task::disk_output::append_task_output(self.task_id(), &content);
                 return;
             }
 
@@ -159,11 +178,58 @@ impl TaskOutput {
         }
     }
 
+    /// Maps to CC `#updateProgress(data)` (`TaskOutput.ts:207-254`), pipe
+    /// mode: one backward pass counts every newline and keeps, newest last,
+    /// up to 100 non-blank lines of at most 4096 UTF-16 units in all. Only a
+    /// segment closed by a newline on its left counts, so the text before the
+    /// chunk's first newline is never kept, a line split across two chunks
+    /// is kept by its second half only, and a chunk's unterminated tail is.
+    /// CC's progress callback is null for hooks (`hooks.ts:988`).
+    fn update_progress(&self, data: &str) {
+        use crate::utils::string_utils::JsTrim;
+        const MAX_PROGRESS_BYTES: usize = 4096;
+        const MAX_PROGRESS_LINES: usize = 100;
+
+        let mut line_count = 0usize;
+        let mut lines: Vec<&str> = Vec::new();
+        let mut extracted_bytes = 0usize;
+        let mut pos = data.len();
+        while pos > 0 {
+            // `data.lastIndexOf('\n', pos - 1)`.
+            let Some(prev) = data[..pos].rfind('\n') else {
+                break;
+            };
+            line_count += 1;
+            if lines.len() < MAX_PROGRESS_LINES && extracted_bytes < MAX_PROGRESS_BYTES {
+                let line = &data[prev + 1..pos];
+                let line_len = line.encode_utf16().count();
+                if line_len > 0
+                    && line_len <= MAX_PROGRESS_BYTES - extracted_bytes
+                    && !line.js_trim().is_empty()
+                {
+                    lines.push(line);
+                    extracted_bytes += line_len;
+                }
+            }
+            pos = prev;
+        }
+
+        self.inner
+            .total_lines
+            .fetch_add(line_count, Ordering::Relaxed);
+        if let Ok(mut recent_lines) = self.inner.recent_lines.lock() {
+            for line in lines.into_iter().rev() {
+                recent_lines.add(line.to_string());
+            }
+        }
+    }
+
     /// Maps to CC `spillToDisk()`.
     pub fn spill_to_disk(&self) {
         if self.inner.overflowed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.inner.spilled.store(true, Ordering::Release);
         let stdout = self
             .inner
             .stdout_buffer
@@ -255,12 +321,34 @@ impl TaskOutput {
             return self.read_stdout_from_file();
         }
         if self.inner.overflowed.load(Ordering::Acquire) {
-            let size_kb = self
-                .inner
-                .total_bytes
-                .load(Ordering::Relaxed)
-                .div_ceil(1024);
+            // CC `Math.round(this.#totalBytes / 1024)`.
+            let size_kb =
+                (self.inner.total_bytes.load(Ordering::Relaxed) as f64 / 1024.0).round() as u64;
+            let tail = || {
+                self.inner
+                    .recent_lines
+                    .lock()
+                    .map(|recent_lines| recent_lines.get_recent(5).join("\n"))
+                    .unwrap_or_default()
+            };
+            let with_tail = |notice: String| {
+                let tail = tail();
+                if tail.is_empty() {
+                    notice.trim_start().to_string()
+                } else {
+                    format!("{tail}{notice}")
+                }
+            };
+            // Rust-only: with session writes off nothing reaches the disk. A
+            // spill (a hook moved to the background) still reads back as CC's
+            // does, from the recent lines, without naming a file that was not
+            // written; the no-write seam's own overflow keeps its prefix.
             if !crate::utils::session_storage::is_session_write_enabled() {
+                if self.inner.spilled.load(Ordering::Acquire) {
+                    return with_tail(format!(
+                        "\nOutput truncated ({size_kb}KB total; persistence is disabled)."
+                    ));
+                }
                 let stdout = self
                     .inner
                     .stdout_buffer
@@ -277,16 +365,14 @@ impl TaskOutput {
                     "{stdout}{stderr}\nOutput truncated ({size_kb}KB total; persistence is disabled)."
                 );
             }
-            let output = crate::utils::task::disk_output::get_task_output(self.task_id(), 4096);
-            let notice = format!(
+            // CC `:287-293`: the five most recent lines `#updateProgress`
+            // kept, then where the full output is. `safeJoinLines` caps the
+            // join at `MAX_STRING_LENGTH`, which five lines of at most 4096
+            // units never reach.
+            return with_tail(format!(
                 "\nOutput truncated ({size_kb}KB total). Full output saved to: {}",
                 self.path().display()
-            );
-            return if output.is_empty() {
-                notice.trim_start().to_string()
-            } else {
-                format!("{output}{notice}")
-            };
+            ));
         }
         self.inner
             .stdout_buffer
@@ -373,6 +459,9 @@ impl TaskOutput {
         }
         if let Ok(mut stderr) = self.inner.stderr_buffer.lock() {
             stderr.clear();
+        }
+        if let Ok(mut recent_lines) = self.inner.recent_lines.lock() {
+            recent_lines.clear();
         }
     }
 }

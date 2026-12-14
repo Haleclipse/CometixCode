@@ -1959,6 +1959,62 @@ pub async fn get_attachments(
         tool_use_context,
         query_source,
     ));
+    // CC `:964-966`, among the main thread's (`isMainThread = !agentId`,
+    // `:770`), after `unified_tasks` (not ported).
+    if tool_use_context.agent_id.is_none() {
+        attachments.extend(get_async_hook_response_attachments().await);
+    }
+    attachments
+}
+
+/// Maps to: CC `utils/attachments.ts:3464-3519`
+/// `getAsyncHookResponseAttachments`: the responses of the background hooks
+/// that finished, each as an `async_hook_response`, then removed from the
+/// registry so none is delivered twice.
+async fn get_async_hook_response_attachments() -> Vec<AttachmentContinuation> {
+    use crate::utils::hooks::async_hook_registry::{
+        check_for_async_hook_responses, remove_delivered_async_hooks,
+    };
+    let responses = check_for_async_hook_responses().await;
+    if responses.is_empty() {
+        return Vec::new();
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "Hooks: getAsyncHookResponseAttachments found {} responses",
+        responses.len()
+    ));
+    let process_ids = responses
+        .iter()
+        .map(|response| response.process_id.clone())
+        .collect::<Vec<_>>();
+    let attachments = responses
+        .into_iter()
+        .map(|response| {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Hooks: Creating attachment for {} ({}): {}",
+                response.process_id, response.hook_name, response.response
+            ));
+            attachment_continuation(AttachmentMessage::new(Attachment::AsyncHookResponse {
+                process_id: response.process_id,
+                hook_name: response.hook_name,
+                hook_event: response.hook_event,
+                tool_name: response.tool_name,
+                response: response.response,
+                stdout: response.stdout,
+                stderr: response.stderr,
+                exit_code: response.exit_code.map(i64::from),
+            }))
+        })
+        .collect::<Vec<_>>();
+    remove_delivered_async_hooks(&process_ids);
+    crate::utils::debug::log_for_debugging(&format!(
+        "Hooks: Removed {} delivered hooks from registry",
+        process_ids.len()
+    ));
+    crate::utils::debug::log_for_debugging(&format!(
+        "Hooks: getAsyncHookResponseAttachments found {} attachments",
+        attachments.len()
+    ));
     attachments
 }
 

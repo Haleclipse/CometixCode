@@ -24,7 +24,7 @@ use crate::utils::zod::{self, Schema};
 ///
 /// Maps to: CC `HookCommand` (`schemas/hooks.ts:217`). The serde shape covers
 /// the `command` arm's fields — the arm the execution chain consumes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookCommand {
     /// Shell command string to execute.
     pub command: String,

@@ -243,11 +243,13 @@ impl HookProgressInterval {
         }
     }
 
+    /// Maps to CC `clearInterval(interval)` (`hookEvents.ts:150`), which does
+    /// not wait for a tick in flight: the thread is told to stop and left to
+    /// finish its sleep on its own. A tick already reading the output may
+    /// still emit once, as CC's pending `getOutput()` promise may.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        drop(self.handle.take());
     }
 }
 

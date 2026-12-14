@@ -441,6 +441,8 @@ pub async fn execute_session_end_hooks(
     // `:3380`): one slow hook does not use up the budget of the others.
     let input_str = &input_str;
     let base_env = &base_env;
+    // CC `:3021`.
+    let session_end_hook_name = &hook_name(HookEvent::SessionEnd, Some(reason));
     let outcomes = futures::future::join_all(matched.iter().map(|hook| async move {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         match &hook.hook {
@@ -503,13 +505,16 @@ pub async fn execute_session_end_hooks(
                 let timeout = command.timeout_ms(get_session_end_hook_timeout_ms());
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    HookEvent::SessionEnd.as_str(),
+                    session_end_hook_name,
                     input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     signal,
+                    false,
                 )
                 .await;
 
@@ -607,6 +612,11 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         Executor::InRepl { tool_use_id, .. } => tool_use_id.to_string(),
         Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
     };
+    // CC `:1987`, `:3021`: the name a backgrounded hook is registered under.
+    let batch_hook_name = match executor {
+        Executor::InRepl { hook_name, .. } => hook_name.to_string(),
+        Executor::OutsideRepl => hook_name(event, Some(match_query)),
+    };
 
     // Maps to: CC `hooks.ts:2094-2116` — "Yield progress messages for each hook
     // before execution". The position is load-bearing: every matched hook is
@@ -696,13 +706,16 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                 // to `execCommandHook` (`:2196`, `:2453`), so an abort kills a
                 // running hook, which reports as `cancelled` (`:2473-2497`).
                 let exec_result = exec_command_hook(
-                    &command.command,
+                    command,
+                    event.as_str(),
+                    &batch_hook_name,
                     &input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
                     abort,
+                    false,
                 )
                 .await;
 
@@ -756,13 +769,11 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         // matched hook at once (`:2143`) and yields every result.
         //
         // The REPL counts a hook done when its attachment arrives
-        // (`REPL.tsx:5517-5528`). A function hook yields one only when it
-        // could not run (`:2165-2179`): its success, block and cancellation
-        // carry none (`:4792-4819`).
-        let counted_done = !matches!(
-            hook.hook,
-            crate::schemas::hooks::RegisteredHook::Function(_)
-        ) || result.message.is_some();
+        // (`REPL.tsx:5517-5528`), so one that yields none is never counted: a
+        // function hook that ran (`:4792-4819`; it yields one only when it
+        // could not, `:2165-2179`), a command hook moved to the background
+        // (`:2465-2471`) or answering `{"async":true}` (`:2534-2541`).
+        let counted_done = result.message.is_some();
         results.push(result);
 
         if let Some(progress) = progress.filter(|_| counted_done) {
@@ -1040,6 +1051,12 @@ fn in_repl_command_hook_result(
             duration_ms: Some(duration_ms),
         })
     };
+
+    // `:2465-2471`: a hook moved to the background yields its success alone;
+    // its response arrives later as an `async_hook_response` attachment.
+    if exec_result.backgrounded {
+        return result;
+    }
 
     // `:2473-2497`.
     if exec_result.aborted {

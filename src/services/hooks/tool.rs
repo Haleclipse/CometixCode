@@ -219,13 +219,16 @@ pub(super) async fn execute_hooks(
                     let start = Instant::now();
                     let timeout = Duration::from_millis(command.timeout_ms(TOOL_HOOK_TIMEOUT_MS));
                     let exec_result = exec_command_hook(
-                        &command.command,
+                        command,
+                        event.as_str(),
+                        &super::lifecycle::hook_name(event, Some(tool_name)),
                         input_str,
                         timeout,
                         base_env.to_vec(),
                         hook.plugin_root.as_deref(),
                         hook.plugin_id.as_deref(),
                         abort_controller,
+                        false,
                     )
                     .await;
 
