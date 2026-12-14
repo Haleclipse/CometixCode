@@ -6,19 +6,20 @@
 //! while a task is unfinished, and hides — then clears — a list whose tasks
 //! have all been completed for 5s.
 //!
-//! The directory watch (`#rewatch`, `fs.watch`, `:90-105`) is a seam, as the
-//! port's other chokidar/`fs.watch` sources are (`utils/cron_scheduler.rs`,
-//! `utils/settings/change_detector.rs`): the port has no file-watch
-//! dependency. Writes in this process (in-process teammates included) still
-//! arrive at once through `onTasksUpdated`; a write from another process (a
-//! pane teammate) arrives through the 5s fallback poll while a task is
-//! unfinished, and otherwise only with this process's next write.
+//! Each fetch points the directory watch (`#rewatch`, `fs.watch`, `:90-105`,
+//! `utils/fs_watch.rs`) at the current task directory, so a write from
+//! another process (a pane teammate) arrives once its burst has been quiet
+//! for 50ms. A directory that is not there yet is watched from the next
+//! fetch on; until then, with no unfinished task to poll for, another
+//! process's first write arrives only with this process's next write, as
+//! in CC. The watch's listener runs on its own thread.
 //!
 //! Not replicated: CC's timers inherit the async context of whoever called
 //! `notifyTasksUpdated`, so a fetch an in-process teammate triggered reads
 //! `getTaskListId()` under that teammate's context — its unsanitized team
-//! name, a different directory only when sanitizing changes the name. The
-//! port's fetch always reads the session's own list.
+//! name, a different directory only when sanitizing changes the name — and
+//! the watch it opens keeps that context. The port's fetch always reads and
+//! watches the session's own list.
 //!
 //! JS runs a timer's callback on its one thread or not at all; here a timer's
 //! work runs on the blocking pool, so the port adds what that thread gave for
@@ -61,6 +62,8 @@ struct StoreState {
     /// the list is empty. Starts false, so a resumed session's completed
     /// tasks show briefly before they hide.
     hidden: bool,
+    watcher: Option<crate::utils::fs_watch::FsWatch>,
+    watched_dir: Option<std::path::PathBuf>,
     hide_timer: Option<Timer>,
     debounce_timer: Option<Timer>,
     poll_timer: Option<Timer>,
@@ -209,6 +212,47 @@ impl TasksV2Store {
         self.changed.emit(&());
     }
 
+    /// Maps to: CC `#rewatch` (`:90-105`): the watch follows the current task
+    /// directory; one that failed (the directory not there yet) is tried
+    /// again on the next fetch, and an established one on the same directory
+    /// is kept. A stopped store keeps no watch, as it schedules no poll
+    /// (see `fetch`); in CC a fetch that outlives `#stop` sets the poll, whose
+    /// fetch rewatches. The replaced watch is closed outside the state lock.
+    fn rewatch(self: &Arc<Self>, dir: std::path::PathBuf) {
+        let previous = {
+            let mut state = self.lock_state();
+            if !state.started
+                || (state.watched_dir.as_ref() == Some(&dir) && state.watcher.is_some())
+            {
+                return;
+            }
+            state.watched_dir = Some(dir.clone());
+            state.watcher.take()
+        };
+        drop(previous);
+        let store = Arc::downgrade(self);
+        // `watch` throws for a directory the writers have not made yet
+        // (`ensureTasksDir`); `onTasksUpdated` and the poll cover the gap.
+        let Ok(watcher) = crate::utils::fs_watch::watch(&dir, move || {
+            if let Some(store) = store.upgrade() {
+                store.debounced_fetch();
+            }
+        }) else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let rejected =
+            if state.started && state.watched_dir.as_ref() == Some(&dir) && state.watcher.is_none()
+            {
+                state.watcher = Some(watcher);
+                None
+            } else {
+                Some(watcher)
+            };
+        drop(state);
+        drop(rejected);
+    }
+
     /// Maps to: CC `#debouncedFetch` (`:107-111`). A stopped store has
     /// unsubscribed from the update signal; a call another thread had
     /// already begun is dropped here.
@@ -223,11 +267,13 @@ impl TasksV2Store {
         });
     }
 
-    /// Maps to: CC `#fetch` (`:113-152`). The `#rewatch` of the task
-    /// directory is the module's file-watch seam.
+    /// Maps to: CC `#fetch` (`:113-152`).
     fn fetch(self: &Arc<Self>) {
         let _fetching = self.fetching.lock().unwrap_or_else(PoisonError::into_inner);
         let task_list_id = crate::utils::tasks::get_task_list_id();
+        // The task list ID can change mid-session (TeamCreateTool sets
+        // `leaderTeamName`): the watch follows it.
+        self.rewatch(crate::utils::tasks::get_tasks_dir(&task_list_id));
         let current = crate::utils::tasks::list_tasks(&task_list_id)
             .into_iter()
             // `!t.metadata?._internal` is JS truthiness.
@@ -294,24 +340,27 @@ impl TasksV2Store {
     }
 
     /// One subscription gone; the last one stops the store — CC `#stop`
-    /// (`:186-198`): the update listener and the timers go, the cached list
-    /// stays so a later subscriber renders the last known state at once.
+    /// (`:186-198`): the watch, the update listener and the timers go, the
+    /// cached list stays so a later subscriber renders the last known state
+    /// at once.
     fn unsubscribed(&self) {
-        let unsubscribe_tasks_updated = {
+        let (watcher, unsubscribe_tasks_updated) = {
             let mut state = self.lock_state();
             state.subscriber_count = state.subscriber_count.saturating_sub(1);
             if state.subscriber_count > 0 {
                 return;
             }
             state.started = false;
+            state.watched_dir = None;
             state.clear_timeout(TimerSlot::Hide);
             state.clear_timeout(TimerSlot::Debounce);
             state.clear_timeout(TimerSlot::Poll);
-            state.unsubscribe_tasks_updated.take()
+            (state.watcher.take(), state.unsubscribe_tasks_updated.take())
         };
         if let Some(unsubscribe) = unsubscribe_tasks_updated {
             unsubscribe();
         }
+        drop(watcher);
     }
 }
 

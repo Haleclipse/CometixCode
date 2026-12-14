@@ -5,8 +5,10 @@
 //! crate; the listener runs on a thread of its own, so it may drop the watch
 //! it belongs to.
 //!
-//! As Node's, `watch` fails at once when the directory cannot be watched
-//! (missing, unreadable); the callers retry on their next fetch.
+//! As Node's, `watch` fails at once for a missing directory, and the callers
+//! retry on their next fetch. An unreadable one fails on Linux, as Node's
+//! does everywhere; notify's FSEvents and Windows backends watch it anyway,
+//! and the fetch then reads an empty list just the same.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
