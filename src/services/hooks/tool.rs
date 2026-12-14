@@ -276,11 +276,18 @@ pub(super) async fn execute_hooks(
                     result.stdout = Some(exec_result.stdout.clone());
                     result.stderr = Some(exec_result.stderr.clone());
                     if exec_result.aborted {
-                        result.outcome = HookOutcome::Cancelled;
-                        result.system_message = None;
-                        result.permission_behavior = None;
-                        result.updated_input = None;
-                        result.prevent_continuation = true;
+                        // `hooks.ts:2473-2496`: a cancelled hook returns
+                        // before its output is parsed, with its
+                        // `hook_cancelled` and nothing else; whether the
+                        // call stops is the consumer's, off the run's signal.
+                        result = HookResult {
+                            outcome: HookOutcome::Cancelled,
+                            command: result.command.take(),
+                            duration_ms: result.duration_ms,
+                            stdout: result.stdout.take(),
+                            stderr: result.stderr.take(),
+                            ..HookResult::default()
+                        };
                     } else if !parsed_json
                         && exec_result.status == 2
                         && result.outcome == HookOutcome::Success

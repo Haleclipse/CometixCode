@@ -28,9 +28,14 @@ pub struct ToolHookSeamResult {
     pub prevent_continuation: bool,
     /// Last `stopReason` yielded with a PreToolUse `preventContinuation` item.
     pub stop_reason: Option<String>,
-    /// Maps to the distinct `stop` generator item emitted when hook execution
-    /// itself is cancelled. This is not the same as `continue: false`, which
-    /// allows an approved tool to run before stopping the query continuation.
+    /// Maps to the distinct `stop` generator item emitted when the run's
+    /// signal aborted during the hooks (`toolHooks.ts:581-601`) or the batch
+    /// throws (`:645-649`); the per-result catch's (`:604-643`) has no
+    /// counterpart here. This
+    /// is not the same as `continue: false`, which allows an approved tool to
+    /// run before stopping the query continuation. The caller ends the call
+    /// with `tool_execution::pre_tool_use_stop_result` and reads nothing else
+    /// of this result but the messages and `stop_reason`.
     pub stop_execution: bool,
     /// Maps to CC `runPreToolUseHooks(...)` `hookUpdatedInput` stream item.
     pub updated_input: Option<serde_json::Value>,
@@ -91,8 +96,12 @@ pub async fn run_pre_tool_use_hooks(
     let mut processed_input_update = None;
     let mut permission_updated_input = None;
     for result in &results {
+        // CC `toolHooks.ts:477-479` yields the hook's own message first; for
+        // a hook its timeout or the run's signal killed, that is
+        // `executeHooks`' `hook_cancelled` (`hooks.ts:2473-2496`). It stops
+        // nothing by itself: a hook's timeout aborts only its own signal
+        // (`:2196`).
         if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
-            output.stop_execution = true;
             output
                 .model_messages
                 .push(Message::Attachment(AttachmentMessage::new(
@@ -101,6 +110,8 @@ pub async fn run_pre_tool_use_hooks(
                         "hookName": hook_name,
                         "toolUseID": request.tool_use_id,
                         "hookEvent": "PreToolUse",
+                        "command": result.command,
+                        "durationMs": result.duration_ms,
                     }),
                 )));
         }
@@ -188,10 +199,29 @@ pub async fn run_pre_tool_use_hooks(
                 )));
         }
     }
-    // CC `toolHooks.ts:645-649`: the batch threw out of the `for await`, past
-    // its per-result try; the outer catch logs it and yields the `stop` that
-    // ends the tool call (`toolExecution.ts:848-860`).
-    if let Some(thrown) = results.thrown.as_ref() {
+    // CC `toolHooks.ts:581-601`: after a value, a run whose signal aborted
+    // yields `hook_cancelled` and the `stop` that ends the tool call
+    // (`toolExecution.ts:848-860`). The batch reaches this port once it has
+    // settled, so the check runs once, after the last value, and only if a
+    // hook yielded one, as in CC; the throw a batch ends with is then never
+    // reached.
+    let aborted = abort_controller.is_some_and(crate::tool::AbortController::is_aborted);
+    if aborted && !results.is_empty() {
+        output
+            .model_messages
+            .push(Message::Attachment(AttachmentMessage::new(
+                serde_json::json!({
+                    "type": "hook_cancelled",
+                    "hookName": hook_name,
+                    "toolUseID": request.tool_use_id,
+                    "hookEvent": "PreToolUse",
+                }),
+            )));
+        output.stop_execution = true;
+    } else if let Some(thrown) = results.thrown.as_ref() {
+        // CC `toolHooks.ts:645-649`: the batch threw out of the `for await`,
+        // past its per-result try; the outer catch logs it and yields the
+        // `stop`.
         log_thrown_hook_error(thrown);
         output.stop_execution = true;
     }

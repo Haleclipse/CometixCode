@@ -144,6 +144,12 @@ pub struct PreToolUsePrepareResult {
     /// `interactionSatisfied`). False for deny/ask/no-decision and for the
     /// passthrough `hookUpdatedInput` case (no permission decision).
     pub hook_supplied_updated_input: bool,
+    /// Maps to CC's `case 'stop'` (`toolExecution.ts:848-860`): a PreToolUse
+    /// hook stopped the call, which ends there, before the permission check.
+    /// The caller answers the tool use with [`pre_tool_use_stop_result`]
+    /// after the hook messages, from `stop_reason`; nothing else here
+    /// applies.
+    pub stop_execution: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1199,6 +1205,33 @@ fn run_tool_use_error_result(
     (message, tool_result)
 }
 
+/// Maps to CC `toolExecution.ts:848-860`, `case 'stop'`: the tool use a
+/// PreToolUse hook stopped is answered with `createToolResultStopMessage`
+/// (`utils/messages.ts:622-631`: the bare `CANCEL_MESSAGE`, `is_error`) and
+/// `toolUseResult: \`Error: ${stopReason}\``, where `stopReason` is the last
+/// one the hooks gave with `continue: false` and an unset one prints
+/// `undefined`.
+pub(crate) fn pre_tool_use_stop_result(
+    tool_use_id: &str,
+    tool_name: &str,
+    stop_reason: Option<&str>,
+    assistant_message: Option<&AssistantMessage>,
+) -> (RenderableMessage, Option<UserMessage>) {
+    let message = RenderableMessage::user_tool_result(
+        uuid::Uuid::new_v4().to_string(),
+        tool_use_id.to_string(),
+        crate::utils::messages::CANCEL_MESSAGE.to_string(),
+        true,
+    )
+    .with_tool_use_result(Some(serde_json::Value::String(format!(
+        "Error: {}",
+        stop_reason.unwrap_or("undefined")
+    ))));
+    let mut tool_result = transcript_tool_result_to_model_message(&message, tool_name);
+    stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
+    (message, tool_result)
+}
+
 /// Maps to CC `toolExecution.ts:668-676`: `toolUseResult` is the unformatted
 /// zod message, while `content` carries the formatted one.
 fn input_validation_error_result(
@@ -2082,6 +2115,7 @@ pub async fn prepare_permission_request_before_prompt_with_config(
             stop_reason: None,
             permission_updates: Vec::new(),
             hook_supplied_updated_input: false,
+            stop_execution: false,
         };
     };
     let hook_result = run_pre_tool_use_hooks(
@@ -2094,6 +2128,24 @@ pub async fn prepare_permission_request_before_prompt_with_config(
     .await;
     let hook_model_messages = hook_result.model_messages.clone();
     let hook_messages = hook_result.messages;
+    // CC `toolExecution.ts:848-860`: `case 'stop'` returns with what the hook
+    // loop gathered. The permission result and updated input the hooks gave
+    // before it, and the `shouldPreventContinuation` that would have become a
+    // `hook_stopped_continuation` after the tool ran, go with it.
+    if hook_result.stop_execution {
+        return PreToolUsePrepareResult {
+            request: request.clone(),
+            hook_messages,
+            hook_model_messages,
+            forced_choice: None,
+            force_ask: false,
+            prevent_continuation: false,
+            stop_reason: hook_result.stop_reason,
+            permission_updates: Vec::new(),
+            hook_supplied_updated_input: false,
+            stop_execution: true,
+        };
+    }
     let mut prepared_request = request.clone();
     // CC toolExecution.ts:831-837 retains the full hookPermissionResult;
     // toolHooks.ts:412-437 passes deny through or uses ask as forceDecision.
@@ -2133,12 +2185,10 @@ pub async fn prepare_permission_request_before_prompt_with_config(
     let mut forced_choice = None;
     let mut force_ask = false;
     let permission_updates = Vec::new();
-    if hook_result.stop_execution
-        || matches!(
-            hook_result.permission_behavior,
-            Some(crate::services::hooks::PermissionBehavior::Deny)
-        )
-    {
+    if matches!(
+        hook_result.permission_behavior,
+        Some(crate::services::hooks::PermissionBehavior::Deny)
+    ) {
         forced_choice = Some(PermissionPromptChoice::Deny);
     } else if matches!(
         hook_result.permission_behavior,
@@ -2187,6 +2237,7 @@ pub async fn prepare_permission_request_before_prompt_with_config(
             hook_result.permission_behavior,
             Some(crate::services::hooks::PermissionBehavior::Allow)
         ) && hook_result.updated_input.is_some(),
+        stop_execution: false,
     }
 }
 
@@ -2208,6 +2259,7 @@ async fn prepare_permission_prompt_hooks_with_config(
             stop_reason: None,
             permission_updates: Vec::new(),
             hook_supplied_updated_input: false,
+            stop_execution: false,
         };
     };
     let result = run_permission_request_hooks_with_config(
@@ -2254,6 +2306,7 @@ async fn prepare_permission_prompt_hooks_with_config(
                 stop_reason: None,
                 permission_updates: Vec::new(),
                 hook_supplied_updated_input: false,
+                stop_execution: false,
             };
         }
         // buildAllow has no message and replaces the earlier Ask's reason.
@@ -2356,6 +2409,7 @@ async fn prepare_permission_prompt_hooks_with_config(
             result.permission_behavior,
             Some(crate::services::hooks::PermissionBehavior::Allow)
         ) && result.updated_input.is_some(),
+        stop_execution: false,
     }
 }
 
@@ -2385,6 +2439,7 @@ pub async fn prepare_permission_prompt_hooks(
             stop_reason: None,
             permission_updates: Vec::new(),
             hook_supplied_updated_input: false,
+            stop_execution: false,
         };
     }
     match load_tool_hooks_config_and_env(context) {
@@ -3050,12 +3105,11 @@ pub async fn check_permissions_and_call_tool_with_response_async(
         .as_deref()
         .or(stop_reason)
         .map(str::to_string);
-    if pre_hook_result.stop_execution
-        || matches!(
-            pre_hook_result.permission_behavior,
-            Some(crate::services::hooks::PermissionBehavior::Deny)
-        )
-    {
+    // No hooks run on this path, so none can stop it (CC `case 'stop'`).
+    if matches!(
+        pre_hook_result.permission_behavior,
+        Some(crate::services::hooks::PermissionBehavior::Deny)
+    ) {
         effective_response.choice = PermissionPromptChoice::Deny;
         effective_response.permission_updates.clear();
     } else if matches!(
@@ -3269,6 +3323,37 @@ async fn check_permissions_and_call_tool_with_config_inner(
     let mut pre_tool_messages = pre_hook_result.messages;
     hook_messages.extend(pre_tool_messages.clone());
 
+    // CC `toolExecution.ts:848-860`: `case 'stop'` returns the hook loop's
+    // messages and the stop result, before the permission check.
+    if pre_hook_result.stop_execution {
+        let (message, tool_result) = pre_tool_use_stop_result(
+            &request.tool_use_id,
+            &request.tool_name,
+            pre_hook_result.stop_reason.as_deref(),
+            assistant_message,
+        );
+        return ToolExecutionResult {
+            message: Some(message),
+            hook_messages,
+            pre_tool_messages,
+            pre_tool_model_messages,
+            post_tool_messages: Vec::new(),
+            post_tool_model_messages: Vec::new(),
+            new_messages: Vec::new(),
+            continuation_messages: Vec::new(),
+            new_context: context.clone(),
+            // No permission decision was made; Rust structural glue with no
+            // production reader, as on the abort gate of
+            // `check_permissions_and_call_tool_with_response_async`.
+            permission_decision: crate::utils::permissions::permissions::decision_for_choice(
+                request,
+                PermissionPromptChoice::Deny,
+            ),
+            tool_result,
+            context_modifier: None,
+        };
+    }
+
     let should_prevent_continuation =
         prepared_prevent_continuation || pre_hook_result.prevent_continuation;
     let continuation_stop_reason = pre_hook_result
@@ -3276,12 +3361,10 @@ async fn check_permissions_and_call_tool_with_config_inner(
         .as_deref()
         .or(prepared_stop_reason)
         .map(str::to_string);
-    if pre_hook_result.stop_execution
-        || matches!(
-            pre_hook_result.permission_behavior,
-            Some(crate::services::hooks::PermissionBehavior::Deny)
-        )
-    {
+    if matches!(
+        pre_hook_result.permission_behavior,
+        Some(crate::services::hooks::PermissionBehavior::Deny)
+    ) {
         response.choice = PermissionPromptChoice::Deny;
         response.permission_updates.clear();
     } else if matches!(

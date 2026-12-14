@@ -731,6 +731,50 @@ async fn execute_tool_worker(
             context_modifier: None,
         });
     }
+    // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the tool use
+    // before any permission check. The `is_error` result of a batch that
+    // threw counts for the Bash sibling cascade like any other
+    // (`StreamingToolExecutor.ts:347-364`). One an abort caused never gets
+    // there: `getAbortReason` (`:335-345`) takes an aborted tool's update
+    // first. Seam: its synthetic message is not ported, so that tool keeps
+    // the stop result; it only stays out of the cascade.
+    if pre_tool_prepare.stop_execution {
+        let aborted = context.abort_controller.is_aborted();
+        let (message, tool_result) =
+            crate::services::tools::tool_execution::pre_tool_use_stop_result(
+                &id,
+                &block.name,
+                pre_tool_prepare.stop_reason.as_deref(),
+                Some(&assistant_message),
+            );
+        let modifier = ToolContextModifier::mark_complete(id.clone());
+        context = modifier.modify_context(context);
+        context_modifiers.push(modifier.clone());
+        let update = MessageUpdate {
+            message: Some(message),
+            model_message: None,
+            progress: None,
+            tool_result,
+            new_context: context,
+            permission_request: None,
+            blocked_on_permission: false,
+            forced_choice: None,
+            context_modifier: Some(modifier),
+        };
+        let bash_error_description = (!aborted
+            && block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
+            && is_error_tool_result(update.tool_result.as_ref()))
+        .then(|| StreamingToolExecutor::get_tool_description(&block));
+        results.push(update);
+        return ToolCompletion {
+            id,
+            results,
+            context_modifiers,
+            bash_error_description,
+            pre_tool_prevent_continuation: false,
+            pre_tool_stop_reason: None,
+        };
+    }
     let mut request = pre_tool_prepare.request;
     let hook_choice = crate::services::tools::tool_execution::merge_forced_permission_choices(
         pre_tool_prepare.forced_choice,

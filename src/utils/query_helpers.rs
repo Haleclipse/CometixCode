@@ -856,6 +856,18 @@ async fn run_orphaned_tool_use(
         )
         .await;
         messages.extend(prepared.hook_model_messages);
+        // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the tool
+        // use before any permission check.
+        if prepared.stop_execution {
+            let (_, tool_result) = tool_execution::pre_tool_use_stop_result(
+                &prepared.request.tool_use_id,
+                &prepared.request.tool_name,
+                prepared.stop_reason.as_deref(),
+                Some(&assistant),
+            );
+            messages.extend(tool_result.map(Message::User));
+            continue;
+        }
         let hook_choice = tool_execution::merge_forced_permission_choices(
             prepared.forced_choice,
             update.forced_choice,

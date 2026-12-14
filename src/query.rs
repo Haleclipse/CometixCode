@@ -2843,6 +2843,41 @@ where
                     }
                     append_tool_update_to_tool_results(model_message, &mut tool_results);
                 }
+                // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the
+                // tool use before any permission check.
+                if pre_tool_prepare.stop_execution {
+                    let (message, tool_result) =
+                        crate::services::tools::tool_execution::pre_tool_use_stop_result(
+                            &permission_request.tool_use_id,
+                            &permission_request.tool_name,
+                            pre_tool_stop_reason.as_deref(),
+                            assistant_message_for_tool_use(
+                                &assistant_messages,
+                                &permission_request.tool_use_id,
+                            ),
+                        );
+                    tool_use_context.mark_complete(&permission_request.tool_use_id);
+                    if emit_tool_result_renderable_message(&event_tx, message)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(transitions::Terminal::new("aborted_tools"));
+                    }
+                    if let Some(user_message) = tool_result {
+                        processed_tool_use_ids.insert(permission_request.tool_use_id.clone());
+                        if event_tx
+                            .send(QueryEvent::ModelMessage(Message::User(
+                                user_message.clone(),
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_tools"));
+                        }
+                        tool_results.push(user_message);
+                    }
+                    continue;
+                }
                 permission_request = pre_tool_prepare.request;
                 let hook_choice =
                     crate::services::tools::tool_execution::merge_forced_permission_choices(
