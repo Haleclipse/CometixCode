@@ -204,7 +204,7 @@ pub fn initialize() {
             WatchEvent::Error(error) => {
                 crate::utils::debug::log_for_debugging(&format!("Settings watcher error: {error}"))
             }
-            WatchEvent::AddDir(_) | WatchEvent::UnlinkDir(_) => {}
+            WatchEvent::AddDir(_) | WatchEvent::UnlinkDir(_) | WatchEvent::Ready => {}
         },
     );
     let mut state = detector();

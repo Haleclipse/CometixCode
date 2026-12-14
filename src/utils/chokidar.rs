@@ -43,8 +43,9 @@
 //! no `ready` (readdirp's `_onError`, `handler.js:489-515`).
 //!
 //! Not ported, as no CC watcher uses them: `cwd`, `followSymlinks: false`,
-//! `alwaysStat`, globs, `add`/`unwatch` after start, and the `ready`/`raw`/
-//! `all` events. Events carry no stats; no CC listener reads them.
+//! `alwaysStat`, globs, `add`/`unwatch` after start, and the `raw`/`all`
+//! events. Events carry no stats; no CC listener reads them. `ready` is
+//! ported for tests, which must not write before the watch is in.
 //! `persistent` has no counterpart: the thread never keeps the process
 //! alive, and the broadcast it turns off only repeats what a file's own
 //! notifications deliver here. Polling follows libuv and Node; Bun's
@@ -133,6 +134,10 @@ pub enum WatchEvent {
     Unlink(PathBuf),
     UnlinkDir(PathBuf),
     Error(String),
+    /// Maps to: `ready` (`index.js:275-283` `_emitReady`): every path, and
+    /// all found under it, is in and watched. Never comes after an initial
+    /// read that did not end. No CC watcher listens to it.
+    Ready,
 }
 
 /// Maps to: chokidar's `FSWatcher`. Dropping it is `close()`.
@@ -735,6 +740,9 @@ impl Worker {
         self.settle();
         // `_emitReady` fires once every path, and all found under it, is in.
         self.ready_emitted = !self.ready_blocked;
+        if self.ready_emitted {
+            self.deliver_event(WatchEvent::Ready);
+        }
 
         loop {
             let first = match self.timers.iter().map(|(deadline, _)| *deadline).min() {
@@ -1730,7 +1738,7 @@ impl Worker {
             | WatchEvent::Change(path)
             | WatchEvent::Unlink(path)
             | WatchEvent::UnlinkDir(path) => path.clone(),
-            WatchEvent::Error(_) => {
+            WatchEvent::Error(_) | WatchEvent::Ready => {
                 self.deliver_event(event);
                 return;
             }
