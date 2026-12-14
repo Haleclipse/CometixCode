@@ -380,11 +380,12 @@ async fn yield_message(
 ///
 /// Seam: the port's executor hands the batch over once it has settled, so
 /// CC's abort check after every yield (`:283-294`) can only run once, after
-/// the last one — and only if a hook yielded one, as in CC. An abort while a hook
-/// runs still drops the blocking errors, yields the interruption and skips
-/// the summary; the hooks that settled before it are all delivered, as in
-/// CC, and so is everything the aborted hook yielded (CC stops after its
-/// first value).
+/// the last one — and only if a hook yielded one, as in CC. An abort while the
+/// hooks run still drops the blocking errors, yields the interruption and
+/// skips the summary. The hooks run at once (`hooks.ts:2143`), so by then each
+/// has settled — a command or function hook the abort caught as cancelled, a
+/// callback with `{}` — and all their values are delivered; CC stops after the
+/// first value it reads once aborted.
 ///
 /// Seam: the teammate branch (`:331-450`, TaskCompleted and TeammateIdle
 /// hooks after a passing Stop) is not ported; its executors still run their

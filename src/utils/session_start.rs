@@ -168,39 +168,43 @@ mod tests {
         );
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
 
-        let kinds = hook_messages
+        // The two hooks run at once and yield as they finish (`hooks.ts:2143`),
+        // so only the collected additional context has a fixed place: last.
+        let mut kinds = hook_messages
             .iter()
             .map(|message| message.attachment_type())
             .collect::<Vec<_>>();
+        assert_eq!(kinds.last(), Some(&"hook_additional_context"));
+        kinds.sort_unstable();
         assert_eq!(
             kinds,
             [
+                "hook_additional_context",
                 "hook_success",
                 "hook_success",
                 "hook_system_message",
-                "hook_additional_context"
             ]
         );
-        assert!(matches!(
-            &hook_messages[0].attachment,
+        assert!(hook_messages.iter().any(|message| matches!(
+            &message.attachment,
             Attachment::HookSuccess { content, hook_name, .. }
                 if content == "plain context" && hook_name == "SessionStart:startup"
-        ));
-        let batch_ids = hook_messages[..3]
+        )));
+        let batch_ids = hook_messages
             .iter()
-            .map(|message| match &message.attachment {
+            .filter_map(|message| match &message.attachment {
                 Attachment::HookSuccess { tool_use_id, .. }
-                | Attachment::HookSystemMessage { tool_use_id, .. } => tool_use_id.clone(),
-                other => panic!("unexpected {other:?}"),
+                | Attachment::HookSystemMessage { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
             })
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(batch_ids.len(), 1, "one toolUseID per batch");
         assert!(uuid::Uuid::parse_str(batch_ids.iter().next().unwrap()).is_ok());
-        assert!(matches!(
-            &hook_messages[2].attachment,
+        assert!(hook_messages.iter().any(|message| matches!(
+            &message.attachment,
             Attachment::HookSystemMessage { content, hook_name, .. }
                 if content == "note" && hook_name == "SessionStart:startup"
-        ));
+        )));
 
         let messages = hook_messages
             .into_iter()

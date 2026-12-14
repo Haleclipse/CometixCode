@@ -55,10 +55,12 @@ pub fn get_user_prompt_submit_hook_blocking_message(blocking_error: &HookBlockin
 ///
 /// Seams shared with the other in-REPL builders: the `onHookSuccess`
 /// callback `executeHooks` runs when a `toolUseContext` is passed
-/// (`:2905-2927`, `:3852`) is not ported; hooks run one after
-/// another rather than all at once (`:2143`), so with several hooks the
-/// first decisive result in configuration order wins, not the first to
-/// finish; prompt, agent and http hooks are not run.
+/// (`:2905-2927`, `:3852`) is not ported; prompt, agent and http hooks are
+/// not run; and the batch reaches `processUserInput`'s loop only once every
+/// hook has settled, so a fast blocking hook waits for the slowest one,
+/// where CC's loop returns on it (`processUserInput.ts:193-224`) and leaves
+/// the rest running unobserved. The outcome is the same: the results come in
+/// the order the hooks finished.
 pub async fn execute_user_prompt_submit_hooks(
     config: &RegisteredHooks,
     prompt: &str,
