@@ -1885,6 +1885,14 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         }
     }
 
+    // Maps to: CC `setup.ts:163-172`: the hooks snapshot is captured once the
+    // cwd is set — here, unless something already has — and the FileChanged
+    // watcher starts from it.
+    let _ = crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
+        &crate::utils::cwd::get_cwd().to_string_lossy(),
+    );
+
     let startup_settings = Arc::new(get_settings_with_errors());
     let (mcp_startup, mcp_warnings) = match resolve_mcp_startup_config(&config) {
         Ok(result) => result,

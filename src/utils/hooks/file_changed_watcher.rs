@@ -1,12 +1,18 @@
 //! FileChanged/CwdChanged hook watcher state.
 //! Maps to: CC `utils/hooks/fileChangedWatcher.ts`.
 //!
-//! CC uses chokidar to subscribe to matcher-derived files and dynamic
-//! `watchPaths` returned by env hooks. Cometix has not added a cross-platform
-//! file watcher dependency yet, so this module ports the official state machine
-//! (path resolution, dynamic watch updates, cwd-change hook dispatch, notifier
-//! behavior) and exposes `handle_file_event_with_config` for the future watcher
-//! backend to call. No background filesystem subscription is started here.
+//! A chokidar watch (`utils/chokidar.rs`) on the files the FileChanged
+//! matchers name in the cwd and the `watchPaths` env hooks return; each
+//! event runs the FileChanged hooks, detached, whose new `watchPaths` restart
+//! the watch and whose messages reach the notifier. A cwd change re-resolves
+//! the matchers against the new cwd. The watch's events arrive on its own
+//! thread.
+//!
+//! As in CC, a matcher file that does not exist yet is watched from its
+//! directory, and of two such files in one directory only the first is ever
+//! found; a file that existed at the start is watched for its return after a
+//! delete only while it is the one file watched
+//! (docs/research/file-watch-carrier-scout-2026-12-15.md).
 
 use super::hooks_config_snapshot::get_hooks_config_from_snapshot;
 use crate::services::hooks::env::{
@@ -16,8 +22,12 @@ use crate::services::hooks::env::{
 use crate::services::hooks::{HookEvent, RegisteredHooks};
 
 /// Fold the settings-sourced snapshot into the execution-facing table (the
-/// same `from_config_entry` merge the loading chain performs).
+/// same `from_config_entry` merge the loading chain performs). As CC's
+/// `getHooksConfigFromSnapshot()`, a missing snapshot is captured first.
 fn registered_snapshot() -> Option<RegisteredHooks> {
+    if get_hooks_config_from_snapshot().is_none() {
+        let _ = super::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    }
     get_hooks_config_from_snapshot().map(|config| {
         config
             .iter()
@@ -41,6 +51,11 @@ type EnvHookNotifier = Arc<dyn Fn(String, bool) + Send + Sync + 'static>;
 
 #[derive(Default)]
 struct FileChangedWatcherState {
+    /// CC `watcher`.
+    watcher: Option<crate::utils::chokidar::FsWatcher>,
+    /// Which watch the handler's events belong to: CC's `close()` drops the
+    /// listeners at once, where a closed watch here may still run one call.
+    watch_generation: u64,
     current_cwd: String,
     dynamic_watch_paths: Vec<String>,
     dynamic_watch_paths_sorted: Vec<String>,
@@ -106,14 +121,17 @@ pub fn resolve_watch_paths(
         };
         for name in pattern
             .split('|')
-            .map(str::trim)
+            .map(|name| crate::utils::string_utils::JsTrim::js_trim(name))
             .filter(|name| !name.is_empty())
         {
             let path = Path::new(name);
-            let resolved = if path.is_absolute() {
+            // `isAbsolute(name) ? name : join(currentCwd, name)`; `join`
+            // normalizes.
+            let resolved = if crate::utils::fs_operations::native::is_absolute(path) {
                 name.to_string()
             } else {
-                path_to_string(cwd.join(path))
+                use crate::utils::fs_operations::path::SugarPath as _;
+                path_to_string(cwd.join(path).normalize().into_owned())
             };
             push_unique(&mut paths, resolved);
         }
@@ -126,9 +144,105 @@ pub fn resolve_watch_paths(
     paths
 }
 
+/// Maps to: CC `restartWatching()` (`fileChangedWatcher.ts:122-131`): the old
+/// watch closes, and a new one starts on the paths resolved now.
 fn restart_watching_locked(state: &mut FileChangedWatcherState, config: Option<&RegisteredHooks>) {
+    close_watcher_locked(state);
     state.watched_paths =
         resolve_watch_paths(config, &state.current_cwd, &state.dynamic_watch_paths);
+    if !state.watched_paths.is_empty() {
+        let paths = state.watched_paths.clone();
+        start_watching_locked(state, &paths);
+    }
+}
+
+/// `watcher.close()`; a late event of the closed watch does nothing.
+fn close_watcher_locked(state: &mut FileChangedWatcherState) {
+    state.watch_generation += 1;
+    drop(state.watcher.take());
+}
+
+fn is_current_watch(generation: u64) -> bool {
+    FILE_CHANGED_WATCHER_STATE
+        .lock()
+        .expect("file changed watcher poisoned")
+        .watch_generation
+        == generation
+}
+
+/// Maps to: CC `startWatching(paths)` (`fileChangedWatcher.ts:67-78`).
+fn start_watching_locked(state: &mut FileChangedWatcherState, paths: &[String]) {
+    crate::utils::debug::log_for_debugging(&format!("FileChanged: watching {} paths", paths.len()));
+    state.watch_generation += 1;
+    let generation = state.watch_generation;
+    state.watcher = Some(crate::utils::chokidar::watch(
+        paths.iter().map(PathBuf::from).collect(),
+        crate::utils::chokidar::WatchOptions {
+            ignore_initial: true,
+            await_write_finish: Some(crate::utils::chokidar::AwaitWriteFinish {
+                stability_threshold: std::time::Duration::from_millis(500),
+                poll_interval: std::time::Duration::from_millis(200),
+            }),
+            ignore_permission_errors: true,
+            ..crate::utils::chokidar::WatchOptions::default()
+        },
+        move |event| match event {
+            crate::utils::chokidar::WatchEvent::Change(path) => {
+                handle_file_event(generation, &path, "change")
+            }
+            crate::utils::chokidar::WatchEvent::Add(path) => {
+                handle_file_event(generation, &path, "add")
+            }
+            crate::utils::chokidar::WatchEvent::Unlink(path) => {
+                handle_file_event(generation, &path, "unlink")
+            }
+            // No CC listener for `error`, which its `EventEmitter` throws.
+            crate::utils::chokidar::WatchEvent::Error(error) => {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "FileChanged: watcher error: {error}"
+                ))
+            }
+            crate::utils::chokidar::WatchEvent::AddDir(_)
+            | crate::utils::chokidar::WatchEvent::UnlinkDir(_)
+            | crate::utils::chokidar::WatchEvent::Ready => {}
+        },
+    ));
+}
+
+/// Maps to: CC `handleFileEvent(path, event)` (`fileChangedWatcher.ts:80-106`):
+/// the FileChanged hooks run detached; their `watchPaths` update the watch
+/// and their messages and failures reach the notifier.
+fn handle_file_event(generation: u64, path: &Path, event: &'static str) {
+    if !is_current_watch(generation) {
+        return;
+    }
+    let path = path.to_string_lossy().into_owned();
+    crate::utils::debug::log_for_debugging(&format!("FileChanged: {event} {path}"));
+    spawn_detached(async move {
+        let result = crate::services::hooks::env::execute_file_changed_hooks(&path, event).await;
+        if !result.watch_paths.is_empty() {
+            update_watch_paths(result.watch_paths.clone());
+        }
+        notify_results(&result);
+    });
+}
+
+/// CC's `void promise` on its one event loop: the process runtime, or, with
+/// none published (direct SDK adapters, tests), a one-shot runtime of its
+/// own, as `utils/shell` does for the cwd hooks.
+fn spawn_detached(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        runtime.spawn(work);
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            runtime.block_on(work);
+        }
+    });
 }
 
 fn notify(text: String, is_error: bool) {
@@ -153,12 +267,52 @@ fn notify_results(result: &EnvHookExecutionResult) {
     }
 }
 
-/// Maps to: CC `setEnvHookNotifier(cb)`.
+/// Maps to: CC `setEnvHookNotifier(cb)`. The replaced callback drops outside
+/// the lock.
 pub fn set_env_hook_notifier(callback: Option<EnvHookNotifier>) {
-    FILE_CHANGED_WATCHER_STATE
-        .lock()
-        .expect("file changed watcher poisoned")
-        .notify_callback = callback;
+    let previous = std::mem::replace(
+        &mut FILE_CHANGED_WATCHER_STATE
+            .lock()
+            .expect("file changed watcher poisoned")
+            .notify_callback,
+        callback,
+    );
+    drop(previous);
+}
+
+/// A mounted footer's env hook notifier: set on mount, and cleared when it
+/// drops, as CC's effect cleanup `setEnvHookNotifier(null)` does
+/// (`Notifications.tsx:98-110`). React runs the old mount's cleanup before
+/// the new mount's effect; iocraft builds the new component before it drops
+/// the old one, so a drop clears only its own callback.
+pub struct EnvHookNotifierRegistration {
+    callback: EnvHookNotifier,
+}
+
+impl EnvHookNotifierRegistration {
+    pub fn register(callback: EnvHookNotifier) -> Self {
+        set_env_hook_notifier(Some(Arc::clone(&callback)));
+        Self { callback }
+    }
+}
+
+impl Drop for EnvHookNotifierRegistration {
+    fn drop(&mut self) {
+        let previous = {
+            let mut state = FILE_CHANGED_WATCHER_STATE
+                .lock()
+                .expect("file changed watcher poisoned");
+            if !state
+                .notify_callback
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.callback))
+            {
+                return;
+            }
+            state.notify_callback.take()
+        };
+        drop(previous);
+    }
 }
 
 /// Testable form of CC `initializeFileChangedWatcher(cwd)`.
@@ -172,8 +326,18 @@ pub fn initialize_file_changed_watcher_with_config(cwd: &str, config: Option<&Re
     state.initialized = true;
     state.current_cwd = cwd.to_string();
     state.has_env_hooks = has_env_hooks(config);
+    if state.has_env_hooks {
+        let _ = crate::utils::cleanup_registry::register_cleanup(|| async {
+            dispose_file_changed_watcher()
+        });
+    }
     state.watched_paths =
         resolve_watch_paths(config, &state.current_cwd, &state.dynamic_watch_paths);
+    if state.watched_paths.is_empty() {
+        return;
+    }
+    let paths = state.watched_paths.clone();
+    start_watching_locked(&mut state, &paths);
 }
 
 /// Maps to: CC `initializeFileChangedWatcher(cwd)`.
@@ -231,10 +395,16 @@ pub async fn handle_file_event_with_config(
 }
 
 /// Maps to: CC `onCwdChangedForHooks(oldCwd, newCwd)` with explicit config.
+/// `config` is the settings snapshot, which decides whether env hooks exist
+/// and names the files to watch (`fileChangedWatcher.ts:140-144`, `:51`);
+/// `execution_config` is what `executeCwdChangedHooks` runs from, plugin
+/// hooks included, so a plugin's CwdChanged hook alone does not fire on a cd,
+/// as in CC.
 pub async fn on_cwd_changed_for_hooks_with_config(
     old_cwd: &str,
     new_cwd: &str,
     config: &RegisteredHooks,
+    execution_config: &RegisteredHooks,
     base_input: Value,
     base_env: Vec<(String, String)>,
 ) -> EnvHookExecutionResult {
@@ -252,13 +422,19 @@ pub async fn on_cwd_changed_for_hooks_with_config(
         state.current_cwd = new_cwd.to_string();
     }
 
-    // SEAM: CC calls `clearCwdEnvFiles()` here (`fileChangedWatcher.ts:147`).
-    // `session_environment::clear_cwd_env_files` exists but is not called yet;
-    // it is wired together with the rest of this module, which has no
-    // production caller — `utils/shell/mod.rs` runs the cwd hooks directly
-    // instead of going through `on_cwd_changed_for_hooks`.
+    // `clearCwdEnvFiles()` (`fileChangedWatcher.ts:147`), which catches its
+    // own errors and logs all but a missing directory
+    // (`sessionEnvironment.ts:33-53`).
+    // With session writes off, a gate CC does not have, no env file was ever
+    // written, so there is nothing to clear and nothing to log.
+    if crate::utils::session_storage::is_session_write_enabled()
+        && let Err(error) = crate::utils::session_environment::clear_cwd_env_files()
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::utils::debug::log_for_debugging(&format!("Failed to clear cwd env files: {error}"));
+    }
     let result = execute_cwd_changed_hooks_with_config(
-        config,
+        execution_config,
         old_cwd,
         new_cwd,
         base_input,
@@ -288,6 +464,10 @@ pub async fn on_cwd_changed_for_hooks(old_cwd: &str, new_cwd: &str) -> EnvHookEx
     let Some(config) = registered_snapshot() else {
         return EnvHookExecutionResult::default();
     };
+    // CC returns before it reads anything else (`:137`, `:140-144`).
+    if old_cwd == new_cwd || !has_env_hooks(Some(&config)) {
+        return EnvHookExecutionResult::default();
+    }
     // CC `fileChangedWatcher.ts:148` → `hooks.ts:4270` → `:323`: `getCwd()`,
     // which `setCwd` has already moved to `new_cwd`.
     let context = crate::services::hooks::HookContext {
@@ -298,6 +478,7 @@ pub async fn on_cwd_changed_for_hooks(old_cwd: &str, new_cwd: &str) -> EnvHookEx
         old_cwd,
         new_cwd,
         &config,
+        &crate::services::hooks::load_hooks_config().config,
         crate::services::hooks::create_base_hook_input(&context),
         Vec::new(),
     )
@@ -309,13 +490,16 @@ pub fn dispose_file_changed_watcher() {
     let mut state = FILE_CHANGED_WATCHER_STATE
         .lock()
         .expect("file changed watcher poisoned");
+    close_watcher_locked(&mut state);
     state.current_cwd.clear();
     state.dynamic_watch_paths.clear();
     state.dynamic_watch_paths_sorted.clear();
     state.watched_paths.clear();
     state.initialized = false;
     state.has_env_hooks = false;
-    state.notify_callback = None;
+    let callback = state.notify_callback.take();
+    drop(state);
+    drop(callback);
 }
 
 /// Maps to: CC `resetFileChangedWatcherForTesting()`.
@@ -375,6 +559,7 @@ mod tests {
         let result = on_cwd_changed_for_hooks_with_config(
             "/old",
             "/new",
+            &config,
             &config,
             Value::Object(Map::new()),
             vec![],

@@ -260,6 +260,13 @@ pub fn run(config: &CliConfig) -> i32 {
     // PowerShellTool's module-level constant, evaluated where CC first
     // requires the module, as in `main::run`.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
+    // Maps to CC `setup.ts:163-172`, as in `main::run`: the hooks snapshot,
+    // captured here unless something already has, and the FileChanged
+    // watcher started from it.
+    let _ = crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
+        &crate::utils::cwd::get_cwd().to_string_lossy(),
+    );
     // Maps to CC main.tsx:1273-1274 / setup.ts:371. This headless launcher
     // bypasses main::run, so it must attach the same sink before tool work.
     if let Err(error) = crate::utils::sinks::init_sinks() {

@@ -61,21 +61,25 @@ pub fn get_hook_env_file_path(hook_event: &str, hook_index: usize) -> std::io::R
     Ok(get_session_env_dir_path()?.join(format!("{prefix}-hook-{hook_index}.sh")))
 }
 
-/// Maps to CC `clearCwdEnvFiles()`.
+/// Maps to CC `clearCwdEnvFiles()` (`sessionEnvironment.ts:33-53`): every
+/// FileChanged/CwdChanged env file is emptied, one failed write not stopping
+/// the rest (`Promise.all` has started them all), and the first error comes
+/// back for the caller to log.
 pub fn clear_cwd_env_files() -> std::io::Result<()> {
     let dir = get_session_env_dir_path()?;
-    for entry in std::fs::read_dir(dir)? {
+    let mut first_error = None;
+    for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if (name.starts_with("filechanged-hook-") || name.starts_with("cwdchanged-hook-"))
             && is_hook_env_file(&name).is_some()
+            && let Err(error) = std::fs::write(entry.path(), "")
         {
-            std::fs::write(entry.path(), "")?;
+            first_error.get_or_insert(error);
         }
     }
-    invalidate_session_env_cache();
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Maps to CC `invalidateSessionEnvCache()`.

@@ -226,6 +226,35 @@ pub fn footer_height_for(
 
 #[component]
 pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // Maps to: CC `Notifications.tsx:98-110`: CwdChanged/FileChanged hook
+    // feedback shows as the `env-hook` notification, the notifier set while
+    // `Notifications` is mounted. CC mounts it with every footer body
+    // (`PromptInputFooter.tsx:205-206`); this port mounts `Notifications`
+    // only while it has a row to show, so the notifier lives here, set on
+    // this footer's mount and cleared on its unmount.
+    let notifications = crate::context::notifications::use_notifications(&mut hooks);
+    let _env_hook_notifier = hooks.use_state(move || {
+        crate::utils::hooks::file_changed_watcher::EnvHookNotifierRegistration::register(
+            std::sync::Arc::new(move |text: String, is_error: bool| {
+                let notification = crate::context::notifications::Notification::text(
+                    "env-hook",
+                    text,
+                    if is_error {
+                        crate::context::notifications::NotificationPriority::Medium
+                    } else {
+                        crate::context::notifications::NotificationPriority::Low
+                    },
+                )
+                .with_timeout_ms(if is_error { 8000 } else { 5000 });
+                let notification = if is_error {
+                    notification.with_color(crate::context::notifications::NotificationColor::Error)
+                } else {
+                    notification
+                };
+                notifications.clone().add_notification(notification);
+            }),
+        )
+    });
     // Maps to: CC StatusLine.tsx:195 `useAppState(s => s.statusLineText)` +
     // PromptInputFooter.tsx:136 `statusLineShouldDisplay(settings)` — both
     // re-derived from live AppState per render, never snapshotted.

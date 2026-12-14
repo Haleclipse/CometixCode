@@ -503,7 +503,7 @@ pub fn exec(
                         crate::utils::session_environment::invalidate_session_env_cache();
                         let old_cwd = cwd.display().to_string();
                         let run_hooks = move || async move {
-                            let _ = crate::services::hooks::env::execute_cwd_changed_hooks(
+                            let _ = crate::utils::hooks::file_changed_watcher::on_cwd_changed_for_hooks(
                                 &old_cwd, &new_cwd,
                             )
                             .await;
@@ -512,14 +512,6 @@ pub fn exec(
                         // detaches onto Node's one process event loop, so the
                         // hook run lives as long as the process, not the tool
                         // turn (PORTING.md § "Node-async → tokio" A3).
-                        //
-                        // SEAM: this calls `executeCwdChangedHooks` directly.
-                        // The rest of `onCwdChangedForHooks`
-                        // (`fileChangedWatcher.ts:133-175`) — the old == new
-                        // early return, the env-hook check, `clearCwdEnvFiles`,
-                        // the dynamic watch paths and the notifications — is
-                        // not here; it belongs to the file-changed watcher
-                        // (see the SEAM in `utils/hooks/file_changed_watcher.rs`).
                         if let Some(runtime) =
                             crate::utils::process_runtime::runtime_handle_for_detached_work()
                         {
