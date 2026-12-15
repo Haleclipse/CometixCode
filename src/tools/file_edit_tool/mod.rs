@@ -118,6 +118,9 @@ pub fn file_edit_tool_schema() -> crate::types::tools::Tool {
 pub(crate) struct EditValidationError {
     pub(crate) message: String,
     pub(crate) error_code: i32,
+    /// `validateInput` threw rather than returned (`FileEditTool.ts:198`,
+    /// `:219`): the outer `Error calling tool (Edit): …` boundary answers it.
+    pub(crate) thrown: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +132,17 @@ fn validation_error(message: impl Into<String>, error_code: i32) -> EditValidati
     EditValidationError {
         message: message.into(),
         error_code,
+        thrown: false,
+    }
+}
+
+/// An error `validateInput` throws. The filesystem implementation's errors
+/// already read as Node's.
+fn thrown_error(message: impl Into<String>) -> EditValidationError {
+    EditValidationError {
+        message: message.into(),
+        error_code: 0,
+        thrown: true,
     }
 }
 
@@ -155,9 +169,10 @@ pub(crate) fn validate_edit_input(
     input: &FileEditInput,
     context: &crate::tool::ToolUseContext,
 ) -> Result<EditValidationOk, EditValidationError> {
-    // CC `FileEditTool.ts:141` `expandPath(file_path)`, against `getCwd()`.
-    let full_path = crate::utils::path::expand_path(&input.file_path, None)
-        .map_err(|error| validation_error(error, 2))?;
+    // CC `FileEditTool.ts:141` `expandPath(file_path)`, against `getCwd()`;
+    // what it throws leaves `validateInput`.
+    let full_path =
+        crate::utils::path::expand_path(&input.file_path, None).map_err(thrown_error)?;
     let full_path_string = full_path.display().to_string();
 
     if let Err(error) =
@@ -216,7 +231,8 @@ pub(crate) fn validate_edit_input(
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(validation_error(error.to_string(), 2)),
+        // CC `:196-200`: anything but ENOENT is rethrown.
+        Err(error) => return Err(thrown_error(error.to_string())),
     }
 
     let file_content = match futures::executor::block_on(fs.read_file_bytes(&full_path, None)) {
@@ -234,7 +250,8 @@ pub(crate) fn validate_edit_input(
             Some(decoded.replace("\r\n", "\n"))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(validation_error(error.to_string(), 2)),
+        // CC `:215-220`: anything but ENOENT is rethrown.
+        Err(error) => return Err(thrown_error(error.to_string())),
     };
 
     let Some(file_content) = file_content else {
@@ -295,8 +312,10 @@ pub(crate) fn validate_edit_input(
         ));
     }
 
+    // CC `:291` `getFileModificationTime` is a bare `statSync`: its failure
+    // is thrown out of validateInput.
     let last_write_time = crate::utils::file::get_file_modification_time_result(&full_path)
-        .map_err(|error| validation_error(error.to_string(), 7))?;
+        .map_err(|error| thrown_error(error.to_string()))?;
     if last_write_time > read_state.timestamp_ms.unwrap_or(0) {
         // Windows timestamps can change without content changes, so full reads
         // fall back to a content comparison. Ranged reads always fail closed.
@@ -542,6 +561,9 @@ impl crate::tool::ToolCall for FileEditTool {
             .and_then(|input| validate_edit_input(&input, context))
         {
             Ok(_) => crate::tool::ValidationResult::Ok,
+            Err(error) if error.thrown => crate::tool::ValidationResult::Fatal {
+                message: error.message,
+            },
             Err(error) => crate::tool::ValidationResult::Error {
                 message: error.message,
                 error_code: error.error_code,

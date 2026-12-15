@@ -119,28 +119,53 @@ fn attachment_raw_paths(input: &serde_json::Value) -> impl Iterator<Item = &str>
 
 /// Maps to: CC `tools/BriefTool/attachments.ts:26-61`
 /// `validateAttachmentPaths`, run by `validateInput` before the call.
-fn validate_attachment_paths(input: &serde_json::Value) -> Result<(), String> {
+fn validate_attachment_paths(input: &serde_json::Value) -> crate::tool::ValidationResult {
+    use crate::tool::ValidationResult;
     // CC `:29` `const cwd = getCwd()`, once before the loop, for the
     // not-found message.
     let cwd = crate::utils::cwd::get_cwd();
     for raw_path in attachment_raw_paths(input) {
-        // CC `:31` `expandPath(rawPath)`, against `getCwd()`.
-        let full_path = crate::utils::path::expand_path(raw_path, None)?;
-        let metadata = std::fs::metadata(&full_path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!(
-                "Attachment \"{raw_path}\" does not exist. Current working directory: {}.",
-                cwd.display()
-            ),
-            std::io::ErrorKind::PermissionDenied => {
-                format!("Attachment \"{raw_path}\" is not accessible (permission denied).")
+        // CC `:31` `expandPath(rawPath)`, against `getCwd()`, outside the
+        // try: what it throws leaves `validateInput`.
+        let full_path = match crate::utils::path::expand_path(raw_path, None) {
+            Ok(full_path) => full_path,
+            Err(message) => return ValidationResult::Fatal { message },
+        };
+        let metadata = match std::fs::metadata(&full_path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // `:41-57`: ENOENT and EACCES/EPERM answer; anything else is
+                // rethrown, as Node's `stat` words it.
+                return match crate::utils::errors::io_errno_code(&error) {
+                    Some("ENOENT") => ValidationResult::error(
+                        format!(
+                            "Attachment \"{raw_path}\" does not exist. Current working directory: {}.",
+                            cwd.display()
+                        ),
+                        1,
+                    ),
+                    Some("EACCES" | "EPERM") => ValidationResult::error(
+                        format!("Attachment \"{raw_path}\" is not accessible (permission denied)."),
+                        1,
+                    ),
+                    _ => ValidationResult::Fatal {
+                        message: crate::utils::errors::format_native_file_error(
+                            &error,
+                            "stat",
+                            Some(&full_path),
+                        ),
+                    },
+                };
             }
-            _ => format!("Unable to access attachment \"{raw_path}\": {error}"),
-        })?;
+        };
         if !metadata.is_file() {
-            return Err(format!("Attachment \"{raw_path}\" is not a regular file."));
+            return ValidationResult::error(
+                format!("Attachment \"{raw_path}\" is not a regular file."),
+                1,
+            );
         }
     }
-    Ok(())
+    ValidationResult::Ok
 }
 
 /// Maps to: CC `tools/BriefTool/attachments.ts:69-80`, the stat half of
@@ -295,10 +320,7 @@ impl crate::tool::ToolCall for BriefTool {
         args: &serde_json::Value,
         _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
-        match validate_attachment_paths(args) {
-            Ok(()) => crate::tool::ValidationResult::ok(),
-            Err(error) => crate::tool::ValidationResult::error(error, 1),
-        }
+        validate_attachment_paths(args)
     }
 
     fn aliases(&self) -> &'static [&'static str] {

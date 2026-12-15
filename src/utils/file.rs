@@ -100,6 +100,9 @@ fn sync_write_new(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> st
     write_and_flush(file, bytes)
 }
 
+/// The direct write CC falls back to (`file.ts:452-476`), whose failure it
+/// throws: `writeFileSync`'s `open` with the path, or its `write`, as the
+/// filesystem implementation words them.
 fn sync_write_no_follow(
     path: &std::path::Path,
     bytes: &[u8],
@@ -113,13 +116,16 @@ fn sync_write_no_follow(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    let file = options
+        .open(path)
+        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "open", path))?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other(
             "refusing to write to a non-regular file",
         ));
     }
     write_and_flush(file, bytes)
+        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "write", path))
 }
 
 /// The mode the temporary file is created with: CC's `options.mode` for a
@@ -197,6 +203,7 @@ pub fn write_file_sync_and_flush_to_target(
         uuid::Uuid::new_v4().simple()
     ));
 
+    // CC `file.ts:391-404`: anything but ENOENT is thrown.
     let existing_permissions = match fs.stat_sync(target_path) {
         Ok(metadata) => Some(metadata.mode),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

@@ -551,20 +551,17 @@ fn validate_notebook_input(
             9,
         );
     };
-    // DEVIATION(SAFETY): CC `:230` calls `getFileModificationTime`
-    // (`file.ts:66-69` = bare `statSync().mtimeMs`), so a file deleted
-    // between the read-state check and here throws the raw ENOENT out of
-    // validateInput — which also makes CC's own code 1 branch (`:243-248`)
-    // unreachable. This port keeps the failure inside the validation result
-    // (code 1, the branch CC intended) rather than propagating a raw IO
-    // error; the copy differs from Node's message by construction.
+    // CC `:230` calls `getFileModificationTime` (`file.ts:66-69` = bare
+    // `statSync().mtimeMs`), so any stat failure — a file deleted since the
+    // read-state check included — is thrown out of validateInput, in Node's
+    // words (the filesystem implementation's); CC's own code 1 branch below
+    // is reached only by a file deleted between this stat and the read.
     let current_mtime_ms = match crate::utils::file::get_file_modification_time_result(&full_path) {
         Ok(timestamp) => timestamp,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return crate::tool::ValidationResult::error("Notebook file does not exist.", 1);
-        }
         Err(error) => {
-            return crate::tool::ValidationResult::error(error.to_string(), 1);
+            return crate::tool::ValidationResult::Fatal {
+                message: error.to_string(),
+            };
         }
     };
     if current_mtime_ms > read_timestamp_ms {
@@ -579,8 +576,12 @@ fn validate_notebook_input(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return crate::tool::ValidationResult::error("Notebook file does not exist.", 1);
         }
+        // `:249-250`: anything else is rethrown, as the read of the resolved
+        // path words it (`fileRead.ts:75-88`).
         Err(error) => {
-            return crate::tool::ValidationResult::error(error.to_string(), 1);
+            return crate::tool::ValidationResult::Fatal {
+                message: error.to_string(),
+            };
         }
     };
     // `safeParseJSON` strips one leading BOM; the non-memoized call path below

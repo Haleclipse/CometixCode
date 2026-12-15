@@ -144,9 +144,10 @@ fn validation_error(message: impl Into<String>, error_code: i32) -> ValidationRe
 
 /// Maps to CC `FileWriteTool.validateInput(...)`.
 fn validate_write_input(input: &FileWriteInput, context: &ToolUseContext) -> ValidationResult {
+    // What `expandPath` throws (`:154`) leaves `validateInput`.
     let full_path = match input.full_path() {
         Ok(path) => path,
-        Err(error) => return validation_error(error, 1),
+        Err(error) => return ValidationResult::Fatal { message: error },
     };
 
     if let Err(error) =
@@ -186,8 +187,9 @@ fn validate_write_input(input: &FileWriteInput, context: &ToolUseContext) -> Val
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ValidationResult::Ok;
         }
-        // CC rethrows a non-ENOENT stat failure to the outer tool-call error
-        // boundary instead of returning a semantic error code.
+        // CC rethrows a non-ENOENT stat failure (`:189-196`) to the outer
+        // tool-call error boundary instead of returning a semantic error
+        // code; the filesystem implementation's error reads as Node's.
         Err(error) => {
             return ValidationResult::Fatal {
                 message: error.to_string(),

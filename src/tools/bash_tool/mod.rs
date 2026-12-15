@@ -532,7 +532,9 @@ async fn apply_simulated_sed_edit(
                 ..Default::default()
             });
         }
-        Err(error) => return Err(format!("Error running command: {error}")),
+        // `:601`: anything else is rethrown; the filesystem implementation's
+        // error reads as Node's.
+        Err(error) => return Err(error.to_string()),
     };
 
     // CC `BashTool.tsx:571`, `:608`: the context's `updateFileHistoryState`,
@@ -553,8 +555,9 @@ async fn apply_simulated_sed_edit(
         }
     }
     let endings = crate::utils::file::detect_line_endings(&path, encoding);
+    // `:616`: what `writeTextContent` throws, in Node's words.
     crate::utils::file::write_text_content(&path, &simulated.new_content, encoding, endings)
-        .map_err(|error| format!("Error running command: {error}"))?;
+        .map_err(|error| error.to_string())?;
 
     let _ = crate::services::mcp::vscode_sdk_mcp::notify_vscode_file_updated(
         &path.display().to_string(),

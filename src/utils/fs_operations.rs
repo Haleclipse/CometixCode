@@ -14,6 +14,17 @@ mod eager;
 mod error;
 mod handle;
 pub use error::FsError;
+
+/// `error`, from a std call made outside the implementation, as the
+/// implementation's own: Node's message for `syscall` on `path` (none for a
+/// `read`/`write`), its code kept.
+pub(crate) fn native_fs_error(
+    error: std::io::Error,
+    syscall: &'static str,
+    path: &Path,
+) -> std::io::Error {
+    error::native(error, syscall, path, None)
+}
 mod encoding;
 mod interface;
 mod types;

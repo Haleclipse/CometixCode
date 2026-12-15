@@ -703,11 +703,17 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                     }
                     crate::tool::ValidationResult::Fatal {
                         message: validation_message,
-                    } => Some(fatal_input_validation_error_result(
-                        tool_use,
-                        &tool.name,
-                        &validation_message,
-                    )),
+                    } => {
+                        // `runToolUse`'s catch logs what was thrown (`:470`).
+                        crate::utils::log::log_error(crate::utils::log::LogError::new(
+                            validation_message.clone(),
+                        ));
+                        Some(fatal_input_validation_error_result(
+                            tool_use,
+                            &tool.name,
+                            &validation_message,
+                        ))
+                    }
                 };
                 if let Some(message) = validation_message {
                     let mut tool_result =
