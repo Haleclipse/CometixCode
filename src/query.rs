@@ -3788,8 +3788,9 @@ fn append_tool_update_to_tool_results(
         }
         // CC's `.filter(_ => _.type === 'user')` drops everything else: an
         // assistant/system message a hook or tool yields is display-only and
-        // never reaches the next request. (Today every hook model message is
-        // an Attachment — this keeps the contract if that changes.)
+        // never reaches the next request. (Hook model messages are attachments
+        // and PermissionDenied's meta user message; this keeps the contract
+        // for anything else.)
         _ => {}
     }
 }

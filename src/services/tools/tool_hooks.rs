@@ -15,15 +15,14 @@ use crate::types::message::{
     AttachmentMessage, Message, RenderableMessage, RenderableMessageKind, StopHookInfo,
     SystemMessage,
 };
-use crate::types::permissions::{
-    PermissionDecisionReason, PermissionPromptChoice, PermissionRequest, PermissionUpdate,
-};
+use crate::types::permissions::{PermissionDecisionReason, PermissionRequest, PermissionUpdate};
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolHookSeamResult {
     pub messages: Vec<RenderableMessage>,
-    /// Model-visible hook attachment messages, kept separate from UI summaries
-    /// so execution can preserve their source ordering.
+    /// Model-visible hook messages — attachments, and PermissionDenied's meta
+    /// retry message — kept separate from UI summaries so execution can
+    /// preserve their source ordering.
     pub model_messages: Vec<Message>,
     pub prevent_continuation: bool,
     /// Last `stopReason` yielded with a PreToolUse `preventContinuation` item.
@@ -51,12 +50,13 @@ pub struct ToolHookSeamResult {
     /// including the deny message that is distinct from a blocking hook error.
     pub permission_request_result: Option<crate::types::hooks::PermissionRequestResult>,
     /// The error the hook batch threw after the values above
-    /// (`HookBatch::thrown`), set only by [`run_permission_denied_hooks`]:
-    /// PermissionDenied's catch is the tool call's own
-    /// (`toolExecution.ts:469-489`), so its caller reads this. The other run
-    /// functions handle a throw as their CC counterparts' catches do
-    /// (PreToolUse logs and stops, PermissionRequest logs and leaves the
-    /// dialog to follow, PostToolUse and PostToolUseFailure log).
+    /// (`HookBatch::thrown`), set only by
+    /// [`run_permission_denied_hooks_with_config`]: PermissionDenied's catch is
+    /// the tool call's own (`toolExecution.ts:469-489`), so its caller reads
+    /// this. The other run functions handle a throw as their CC counterparts'
+    /// catches do (PreToolUse logs and stops, PermissionRequest logs and
+    /// leaves the dialog to follow, PostToolUseFailure logs, PostToolUse logs
+    /// unless a hook stopped before it).
     pub thrown: Option<String>,
 }
 
@@ -268,10 +268,14 @@ pub async fn run_post_tool_use_hooks(
     .await;
     let hook_name = format!("PostToolUse:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
-    for result in &results {
+    // CC `executeHooks` yields a hook's `preventContinuation` before
+    // anything else of it (`hooks.ts:2747-2756`), and `runPostToolUseHooks`
+    // returns on it (`toolHooks.ts:118-130`): that hook's blocking error,
+    // messages and context, and every hook settled after it, are dropped.
+    let mut stopped_at = None;
+    for (index, result) in results.iter().enumerate() {
         let cancelled = result.outcome == crate::services::hooks::HookOutcome::Cancelled;
         if cancelled {
-            output.prevent_continuation = true;
             output
                 .model_messages
                 .push(Message::Attachment(AttachmentMessage::new(
@@ -282,6 +286,25 @@ pub async fn run_post_tool_use_hooks(
                         "hookEvent": "PostToolUse",
                     }),
                 )));
+            // CC `:67-86` `continue`.
+            continue;
+        }
+        if result.prevent_continuation {
+            output
+                .model_messages
+                .push(Message::Attachment(AttachmentMessage::new(
+                    serde_json::json!({
+                        "type": "hook_stopped_continuation",
+                        "message": result.stop_reason.clone().unwrap_or_else(||
+                            "Execution stopped by PostToolUse hook".to_string()),
+                        "hookName": hook_name,
+                        "toolUseID": request.tool_use_id,
+                        "hookEvent": "PostToolUse",
+                    }),
+                )));
+            output.prevent_continuation = true;
+            stopped_at = Some(index);
+            break;
         }
         if let Some(blocking_error) = result.blocking_error.as_ref() {
             output
@@ -297,22 +320,6 @@ pub async fn run_post_tool_use_hooks(
                         "blockingError": blocking_error,
                     }),
                 )));
-            output.prevent_continuation = true;
-        }
-        if result.prevent_continuation && !cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_stopped_continuation",
-                        "message": result.stop_reason.clone().unwrap_or_else(||
-                            "Execution stopped by PostToolUse hook".to_string()),
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUse",
-                    }),
-                )));
-            output.prevent_continuation = true;
         }
         if let Some(additional_context) = result.additional_context.as_ref() {
             output
@@ -329,14 +336,22 @@ pub async fn run_post_tool_use_hooks(
         }
     }
     // CC `toolHooks.ts:188-190`: the outer catch logs it and the generator
-    // ends; what was yielded stands, and nothing reaches the tool call.
-    if let Some(thrown) = results.thrown.as_ref() {
+    // ends; what was yielded stands, and nothing reaches the tool call. A
+    // generator that returned on a stop never reads the batch's throw.
+    if stopped_at.is_none()
+        && let Some(thrown) = results.thrown.as_ref()
+    {
         log_thrown_hook_error(thrown);
     }
+    // The rows of the hooks settled before a stop: CC never yields the
+    // stopping hook's `hook_success`, system message or blocking error, so it
+    // counts in no summary (`toolExecution.ts:1500-1525` reads the yielded
+    // attachments); the stop row itself is the attachment above.
+    let rendered = &results[..stopped_at.unwrap_or(results.len())];
     output.messages = render_tool_hook_results(
         "post-tool-use",
         "PostToolUse",
-        &results,
+        rendered,
         output.prevent_continuation,
     );
     output
@@ -376,7 +391,6 @@ pub async fn run_post_tool_use_failure_hooks(
     for result in &results {
         let cancelled = result.outcome == crate::services::hooks::HookOutcome::Cancelled;
         if cancelled {
-            output.prevent_continuation = true;
             output
                 .model_messages
                 .push(Message::Attachment(AttachmentMessage::new(
@@ -387,6 +401,7 @@ pub async fn run_post_tool_use_failure_hooks(
                         "hookEvent": "PostToolUseFailure",
                     }),
                 )));
+            continue;
         }
         if let Some(blocking_error) = result.blocking_error.as_ref() {
             output
@@ -401,23 +416,10 @@ pub async fn run_post_tool_use_failure_hooks(
                         "blockingError": blocking_error,
                     }),
                 )));
-            output.prevent_continuation = true;
         }
-        if result.prevent_continuation && !cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_stopped_continuation",
-                        "message": result.stop_reason.clone().unwrap_or_else(||
-                            "Execution stopped by PostToolUseFailure hook".to_string()),
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUseFailure",
-                    }),
-                )));
-            output.prevent_continuation = true;
-        }
+        // CC `runPostToolUseFailureHooks` (`toolHooks.ts:193-321`) has no
+        // `preventContinuation` branch: a failure hook's `continue: false`
+        // stops nothing, and the rest of its output is read.
         if let Some(additional_context) = result.additional_context.as_ref() {
             output
                 .model_messages
@@ -446,19 +448,27 @@ pub async fn run_post_tool_use_failure_hooks(
     output
 }
 
-/// Maps to: CC `services/tools/toolExecution.ts:1081` PermissionDenied loop.
+/// Maps to: CC `services/tools/toolExecution.ts:1075-1099` PermissionDenied
+/// loop, after an auto-mode classifier denial (the caller's gate).
 /// Rust execution-seam extraction; no same-named upstream helper exists.
+///
+/// The hooks get the classifier's reason (`decisionReason.reason ??
+/// 'Permission denied'`), and CC reads nothing of their results but `retry`:
+/// any hook asking for one adds a meta message telling the model it may
+/// retry. Their messages, blocking errors, context and `continue: false` go
+/// nowhere, and nothing of them shows.
 pub async fn run_permission_denied_hooks_with_config(
     request: &PermissionRequest,
-    choice: PermissionPromptChoice,
+    // The resolving decision's reason, as the caller's gate reads it.
+    decision_reason: Option<&PermissionDecisionReason>,
     config: &RegisteredHooks,
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
 ) -> ToolHookSeamResult {
-    let reason = match choice {
-        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow => "allowed",
-        PermissionPromptChoice::Deny => "Permission denied",
+    let reason = match decision_reason {
+        Some(PermissionDecisionReason::Classifier { reason, .. }) => reason.as_str(),
+        _ => "Permission denied",
     };
     let results = crate::services::hooks::tool::execute_permission_denied_hooks(
         config,
@@ -471,76 +481,19 @@ pub async fn run_permission_denied_hooks_with_config(
         abort_controller,
     )
     .await;
-    let hook_name = format!("PermissionDenied:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
-    for result in &results {
-        let cancelled = result.outcome == crate::services::hooks::HookOutcome::Cancelled;
-        if cancelled {
-            output.prevent_continuation = true;
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_cancelled",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PermissionDenied",
-                    }),
-                )));
-        }
-        if let Some(blocking_error) = result.blocking_error.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_blocking_error",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PermissionDenied",
-                        // CC hooks.ts:712-719: whole HookBlockingError object.
-                        "blockingError": blocking_error,
-                    }),
-                )));
-            output.prevent_continuation = true;
-        }
-        if result.prevent_continuation && !cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_stopped_continuation",
-                        "message": result.stop_reason.clone().unwrap_or_else(||
-                            "Execution stopped by PermissionDenied hook".to_string()),
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PermissionDenied",
-                    }),
-                )));
-            output.prevent_continuation = true;
-        }
-        if let Some(additional_context) = result.additional_context.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_additional_context",
-                        "content": [additional_context],
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PermissionDenied",
-                    }),
-                )));
-        }
+    if results.iter().any(|result| result.retry == Some(true)) {
+        output.model_messages.push(Message::User(
+            crate::utils::messages::create_user_message_with_meta(
+                "The PermissionDenied hook indicated this command is now approved. You may retry it if you would like."
+                    .to_string(),
+                true,
+            ),
+        ));
     }
     // CC `toolExecution.ts:1081` has no try: the throw rejects the tool call,
     // and `runToolUse`'s catch (`:469-489`) answers it — the caller does that.
     output.thrown = results.thrown.clone();
-    output.messages = render_tool_hook_results(
-        "permission-denied",
-        "PermissionDenied",
-        &results,
-        output.prevent_continuation,
-    );
     output
 }
 
@@ -900,7 +853,7 @@ mod tests {
                     "PermissionDenied",
                     run_permission_denied_hooks_with_config(
                         &request,
-                        PermissionPromptChoice::Deny,
+                        None,
                         &config("PermissionDenied"),
                         &context,
                         Vec::new(),

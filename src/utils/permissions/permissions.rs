@@ -814,7 +814,14 @@ pub async fn check_rule_based_permissions(
         Ok(parsed) => parsed,
         Err(error) => {
             log_tool_permission_parse_error(&error);
-            return None;
+            // DEVIATION(SECURITY): CC passes an input its schema rejects
+            // through with no content rule checked (`permissions.ts:1118-1126`
+            // swallows the parse error), so a hook's allow on one — an extra
+            // key, a string for a boolean — ran a Grep on `.env` past a
+            // `Read(./.env)` deny. The tool's own check reads the raw value
+            // here; as for a parsed input, only its deny and bypass-immune ask
+            // are kept, so this can only stop a call.
+            input.clone()
         }
     };
     let result = implementation.check_permissions(&parsed, context);

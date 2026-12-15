@@ -1816,34 +1816,41 @@ pub(crate) fn parse_request_input(request: &PermissionRequest) -> serde_json::Va
 /// restoration after observable path backfill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HookInputRevalidation {
-    Passthrough,
     Accepted(serde_json::Value),
     Ask(serde_json::Value),
     Denied(serde_json::Value),
 }
 
 /// Existing typed Rust adapter for the already-ported Glob/Grep tools.
+///
+/// CC calls with a hook's `updatedInput` whatever it is (`toolHooks.ts:348`,
+/// `toolExecution.ts:834-838`, `:1203-1205`); its rule recheck parses it only
+/// to check, swallowing a parse failure (`permissions.ts:1118-1126`). So the
+/// hook's value as given goes on here when it does not parse or validate,
+/// for the tool to fail on, and for a tool outside the typed registry (MCP);
+/// keeping the original input let the hook's allow run a call it never
+/// approved. The call site does the same (`check_permissions_and_call_tool`).
 fn revalidate_glob_grep_hook_input(
     request: &PermissionRequest,
     updated_input: &serde_json::Value,
     context: &ToolUseContext,
 ) -> HookInputRevalidation {
     let Some(tool) = find_tool_call(&request.tool_name) else {
-        return HookInputRevalidation::Passthrough;
+        return HookInputRevalidation::Accepted(updated_input.clone());
     };
     if !matches!(tool.name(), "Glob" | "Grep") {
         return HookInputRevalidation::Accepted(updated_input.clone());
     }
     let normalized = tool.normalize_input_with_context(updated_input, context);
     if crate::utils::zod::safe_parse(tool.input_schema(), &normalized).is_err() {
-        return HookInputRevalidation::Passthrough;
+        return HookInputRevalidation::Accepted(updated_input.clone());
     }
     let observable = tool.backfill_observable_input(&normalized, context);
     if !matches!(
         tool.validate_input(&observable, context),
         crate::tool::ValidationResult::Ok
     ) {
-        return HookInputRevalidation::Passthrough;
+        return HookInputRevalidation::Accepted(updated_input.clone());
     }
     match tool.check_permissions(&observable, context) {
         crate::utils::permissions::permission_result::PermissionResult::Allow { .. }
@@ -2165,7 +2172,6 @@ pub async fn prepare_permission_request_before_prompt_with_config(
             revalidate_glob_grep_hook_input(&prepared_request, updated_input, context)
         };
         match adapted_input {
-            HookInputRevalidation::Passthrough => {}
             HookInputRevalidation::Accepted(updated_input) => {
                 prepared_request =
                     permission_request_with_updated_input(prepared_request, updated_input);
@@ -2345,7 +2351,6 @@ async fn prepare_permission_prompt_hooks_with_config(
             revalidate_glob_grep_hook_input(&prepared_request, updated_input, context)
         };
         match adapted_input {
-            HookInputRevalidation::Passthrough => {}
             HookInputRevalidation::Accepted(updated_input) => {
                 prepared_request =
                     permission_request_with_updated_input(prepared_request, updated_input);
@@ -3084,7 +3089,6 @@ pub async fn check_permissions_and_call_tool_with_response_async(
             revalidate_glob_grep_hook_input(&effective_request, updated_input, context)
         };
         match adapted_input {
-            HookInputRevalidation::Passthrough => {}
             HookInputRevalidation::Accepted(updated_input) => {
                 effective_request =
                     permission_request_with_updated_input(effective_request, updated_input);
@@ -3394,7 +3398,6 @@ async fn check_permissions_and_call_tool_with_config_inner(
             revalidate_glob_grep_hook_input(&effective_request, updated_input, context)
         };
         match adapted_input {
-            HookInputRevalidation::Passthrough => {}
             HookInputRevalidation::Accepted(updated_input) => {
                 effective_request =
                     permission_request_with_updated_input(effective_request, updated_input);
@@ -3495,7 +3498,10 @@ async fn check_permissions_and_call_tool_with_config_inner(
                 .await
             }
         }
-    } else if permission_denied_hook_is_applicable(&effective_request, effective_choice) {
+    } else if permission_denied_hook_is_applicable(
+        response.decision_reason.as_ref(),
+        effective_choice,
+    ) {
         // CC `toolExecution.ts:1087` hands PermissionDenied the SAME
         // `permissionMode` const it captured at `:918`, before the decision
         // — unlike the two post-tool events above, which re-read. The request
@@ -3510,7 +3516,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
         );
         run_permission_denied_hooks_with_config(
             &effective_request,
-            effective_choice,
+            response.decision_reason.as_ref(),
             hooks_config,
             &hook_context,
             base_env.clone(),
@@ -3530,8 +3536,9 @@ async fn check_permissions_and_call_tool_with_config_inner(
     //
     // The attachment rows are `resultingMessages` entries in CC (the pre-tool
     // attachments, the `hook_permission_decision` one) and go with it. The
-    // hook summary rows are this port's display adapter
-    // (`tool_hooks.rs#render_tool_hook_results`) and stay, as on every path.
+    // pre-tool hook summary rows are this port's display adapter
+    // (`tool_hooks.rs#render_tool_hook_results`) and stay, as on every path;
+    // PermissionDenied renders none.
     if let Some(thrown) = post_hook_result.thrown.as_ref() {
         crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
         let (message, tool_result) = run_tool_use_error_result(
@@ -3680,8 +3687,16 @@ async fn append_inline_skill_attachments(
 /// This used to sniff a `"[ClassifierBlocked] "` prefix on `description`, a
 /// string invented in `permissions.rs` because the classifier's `decisionReason`
 /// was being dropped. With the producer restored, the real predicate is back.
+///
+/// `decision_reason` is the resolving decision's (`permissionDecision
+/// .decisionReason`, CC `:1077`), the answer's, not the request's: a dialog
+/// that rejects the ask the denial limit raised resolves with no reason
+/// (`PermissionContext.ts:172`), so no PermissionDenied hook runs, though the
+/// request still carries the classifier's.
 fn permission_denied_hook_is_applicable(
-    request: &PermissionRequest,
+    decision_reason: Option<
+        &crate::utils::permissions::permission_result::PermissionDecisionReason,
+    >,
     choice: PermissionPromptChoice,
 ) -> bool {
     if choice != PermissionPromptChoice::Deny {
@@ -3691,7 +3706,7 @@ fn permission_denied_hook_is_applicable(
         return false;
     }
     matches!(
-        &request.decision_reason,
+        decision_reason,
         Some(crate::utils::permissions::permission_result::PermissionDecisionReason::Classifier {
             classifier,
             ..
@@ -4303,26 +4318,32 @@ mod tests {
         crate::utils::process_env::remove("COMETIX_TRANSCRIPT_CLASSIFIER");
 
         assert!(permission_denied_hook_is_applicable(
-            &auto_mode_denied,
+            auto_mode_denied.decision_reason.as_ref(),
             PermissionPromptChoice::Deny
         ));
         assert!(
             !permission_denied_hook_is_applicable(
-                &auto_mode_denied,
+                auto_mode_denied.decision_reason.as_ref(),
                 PermissionPromptChoice::AllowOnce
             ),
             "CC :995 only reaches this block when the decision was not an allow"
         );
         assert!(
-            !permission_denied_hook_is_applicable(&other_classifier, PermissionPromptChoice::Deny),
+            !permission_denied_hook_is_applicable(
+                other_classifier.decision_reason.as_ref(),
+                PermissionPromptChoice::Deny
+            ),
             "CC :1078 pins classifier === 'auto-mode'"
         );
         assert!(!permission_denied_hook_is_applicable(
-            &no_reason,
+            no_reason.decision_reason.as_ref(),
             PermissionPromptChoice::Deny
         ));
         assert!(
-            !permission_denied_hook_is_applicable(&prefixed, PermissionPromptChoice::Deny),
+            !permission_denied_hook_is_applicable(
+                prefixed.decision_reason.as_ref(),
+                PermissionPromptChoice::Deny
+            ),
             "the description prefix is no longer the carrier"
         );
     }
@@ -8318,12 +8339,15 @@ impl LocalToolExecutor {
                                                 != observable_input.get(path_key);
                                             let mut observable_updated =
                                                 tool.backfill_observable_input(&input, context);
+                                            // CC `:1203-1205` calls with the
+                                            // replaced input whatever it is: an
+                                            // invalid one fails in the tool, and
+                                            // never falls back to the model's.
                                             if !matches!(
                                                 tool.validate_input(&observable_updated, context),
                                                 crate::tool::ValidationResult::Ok
                                             ) {
-                                                break 'call_input tool
-                                                    .normalize_input(initial_input);
+                                                break 'call_input input;
                                             }
                                             if !path_rerouted {
                                                 restore_original_path(
