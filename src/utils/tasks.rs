@@ -288,7 +288,14 @@ fn write_task(task_list_id: &str, task: &TaskRecord) -> std::io::Result<()> {
     let path = get_task_path(task_list_id, &task.id);
     let json = serde_json::to_string_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)?;
+    // A failed write reads as Node's `writeFile` error, which is what CC's
+    // callers throw.
+    std::fs::write(&path, json).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            crate::utils::errors::format_native_file_error(&error, "open", Some(&path)),
+        )
+    })?;
     notify_tasks_updated();
     Ok(())
 }
@@ -360,27 +367,29 @@ pub(crate) fn delete_task(task_list_id: &str, task_id: &str) -> bool {
 }
 
 /// Maps to: CC `utils/tasks.ts#blockTask`.
-pub(crate) fn block_task(task_list_id: &str, from_task_id: &str, to_task_id: &str) -> bool {
+/// `Ok(false)` when either task does not exist (CC's `false`, `:467-469`);
+/// `Err` is a write that failed, which CC's `updateTask` throws.
+pub(crate) fn block_task(
+    task_list_id: &str,
+    from_task_id: &str,
+    to_task_id: &str,
+) -> std::io::Result<bool> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
     let Some(mut from_task) = get_task(task_list_id, from_task_id) else {
-        return false;
+        return Ok(false);
     };
     let Some(mut to_task) = get_task(task_list_id, to_task_id) else {
-        return false;
+        return Ok(false);
     };
     if !from_task.blocks.iter().any(|id| id == to_task_id) {
         from_task.blocks.push(to_task_id.to_string());
-        if write_task(task_list_id, &from_task).is_err() {
-            return false;
-        }
+        write_task(task_list_id, &from_task)?;
     }
     if !to_task.blocked_by.iter().any(|id| id == from_task_id) {
         to_task.blocked_by.push(from_task_id.to_string());
-        if write_task(task_list_id, &to_task).is_err() {
-            return false;
-        }
+        write_task(task_list_id, &to_task)?;
     }
-    true
+    Ok(true)
 }
 
 /// Maps to: CC `utils/tasks.ts#ClaimTaskResult`.
@@ -474,14 +483,18 @@ pub(crate) struct TaskUpdatePatch {
     pub(crate) metadata: Option<Option<serde_json::Map<String, serde_json::Value>>>,
 }
 
-/// Maps to: CC `utils/tasks.ts#updateTask`.
+/// Maps to: CC `utils/tasks.ts#updateTask` (`:370-391`): `Ok(None)` for a
+/// task that does not exist (CC's `null`), `Err` for a write that failed
+/// (CC throws).
 pub(crate) fn update_task(
     task_list_id: &str,
     task_id: &str,
     patch: TaskUpdatePatch,
-) -> Option<TaskRecord> {
+) -> std::io::Result<Option<TaskRecord>> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
-    let mut task = get_task(task_list_id, task_id)?;
+    let Some(mut task) = get_task(task_list_id, task_id) else {
+        return Ok(None);
+    };
     if let Some(subject) = patch.subject {
         task.subject = subject;
     }
@@ -506,8 +519,8 @@ pub(crate) fn update_task(
     if let Some(metadata) = patch.metadata {
         task.metadata = metadata;
     }
-    write_task(task_list_id, &task).ok()?;
-    Some(task)
+    write_task(task_list_id, &task)?;
+    Ok(Some(task))
 }
 
 /// Maps to: CC `utils/tasks.ts:800-807` `UnassignTasksResult`.
@@ -542,9 +555,13 @@ pub(crate) fn unassign_teammate_tasks(
                     || task.owner.as_deref() == Some(teammate_name))
         })
         .collect::<Vec<_>>();
-    // CC `:832-834`.
+    // CC `:832-834`. Cometix-specific deviation: a failed write throws out of
+    // CC's function (and so out of the inbox poller's teammate cleanup,
+    // `useInboxPoller.ts:733-741`); here it is passed over, and the task
+    // still shows as unassigned. Registered in
+    // `docs/research/tool-failure-path-census-2026-12-15.md`.
     for task in &unresolved_assigned_tasks {
-        update_task(
+        let _ = update_task(
             team_name,
             &task.id,
             TaskUpdatePatch {

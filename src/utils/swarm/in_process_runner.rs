@@ -643,14 +643,21 @@ pub(crate) fn try_claim_next_task(task_list_id: &str, agent_name: &str) -> Optio
         );
         return None;
     }
-    let _ = crate::utils::tasks::update_task(
+    // CC `:646`, `:653-656`: a write that throws lands in the catch, which
+    // logs it and hands out no task.
+    if let Err(error) = crate::utils::tasks::update_task(
         task_list_id,
         &available_task.id,
         crate::utils::tasks::TaskUpdatePatch {
             status: Some("in_progress".to_string()),
             ..Default::default()
         },
-    );
+    ) {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[inProcessRunner] Error checking task list: {error}"
+        ));
+        return None;
+    }
     Some(format_task_as_prompt(&available_task))
 }
 

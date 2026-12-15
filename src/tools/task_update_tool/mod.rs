@@ -186,7 +186,10 @@ async fn run_task_completed_hooks_with_config(
     }
 }
 
-pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput {
+/// The update `TaskUpdateTool.call` makes after its hooks (CC
+/// `TaskUpdateTool.ts:145-361`). `Err` is a task file that could not be
+/// written, which CC's `updateTask`/`blockTask` throw (`utils/tasks.ts:354-391`).
+pub(crate) fn task_update_output(input: &serde_json::Value) -> Result<TaskUpdateOutput, String> {
     use crate::utils::tasks::{
         TaskUpdatePatch, block_task, delete_task, get_task, get_task_list_id, update_task,
     };
@@ -194,14 +197,14 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
     let task_id = task_id_of(input);
     let list_id = get_task_list_id();
     let Some(existing) = get_task(&list_id, &task_id) else {
-        return TaskUpdateOutput {
+        return Ok(TaskUpdateOutput {
             success: false,
             task_id,
             updated_fields: Vec::new(),
             error: Some("Task not found".to_string()),
             status_change: None,
             verification_nudge_needed: None,
-        };
+        });
     };
 
     let mut updated_fields = Vec::new();
@@ -266,15 +269,18 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
     if let Some(status) = input.get("status").and_then(|value| value.as_str()) {
         if status == "deleted" {
             let from = existing.status.clone();
+            // CC `:216-224`: no fields and no status change.
             if !delete_task(&list_id, &task_id) {
-                return task_update_failure(
+                return Ok(TaskUpdateOutput {
+                    success: false,
                     task_id,
-                    updated_fields,
-                    status_change,
-                    "Failed to delete task",
-                );
+                    updated_fields: Vec::new(),
+                    error: Some("Failed to delete task".to_string()),
+                    status_change: None,
+                    verification_nudge_needed: None,
+                });
             }
-            return TaskUpdateOutput {
+            return Ok(TaskUpdateOutput {
                 success: true,
                 task_id,
                 updated_fields: vec!["deleted".to_string()],
@@ -284,7 +290,7 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
                     to: "deleted".to_string(),
                 }),
                 verification_nudge_needed: None,
-            };
+            });
         } else if status != existing.status {
             let from = existing.status.clone();
             patch.status = Some(status.to_string());
@@ -304,21 +310,21 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
         || patch.status.is_some()
         || patch.metadata.is_some()
     {
-        if update_task(&list_id, &task_id, patch).is_none() {
-            return task_update_failure(
-                task_id,
-                updated_fields,
-                status_change,
-                "Failed to persist task update",
-            );
-        }
+        // CC `:273` awaits `updateTask` and ignores its result: a task gone
+        // since the read above (`null`) changes nothing, a failed write
+        // throws.
+        update_task(&list_id, &task_id, patch).map_err(|error| error.to_string())?;
     }
 
     // Maps to: CC `TaskUpdateTool.ts:276-298` — an ownership change notifies
-    // the new owner's mailbox with a `task_assignment` message. CC passes
-    // `taskListId` as the mailbox team argument; delivery is best-effort
-    // there (void await), so a failed write does not fail the update.
-    if let Some(new_owner) = owner_update.as_deref() {
+    // the new owner's mailbox with a `task_assignment` message; CC passes
+    // `taskListId` as the mailbox team argument. `updates.owner &&` skips an
+    // empty owner. CC awaits the write, and `writeToMailbox` throws only when
+    // the inbox directory cannot be made (`teammateMailbox.ts:71-77`, `:139`).
+    // Cometix-specific deviation: every mailbox failure comes back as one
+    // error here (see `write_to_mailbox`), so none can be told apart to throw;
+    // the update stands whatever the notification did.
+    if let Some(new_owner) = owner_update.as_deref().filter(|owner| !owner.is_empty()) {
         if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
             let sender_name =
                 crate::utils::teammate::get_agent_name().unwrap_or_else(|| "team-lead".to_string());
@@ -356,15 +362,10 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
             .filter_map(|value| value.as_str())
             .filter(|id| !existing.blocks.iter().any(|existing_id| existing_id == id))
             .collect::<Vec<_>>();
+        // CC `:306` ignores `blockTask`'s `false` (a task that does not
+        // exist); a failed write throws.
         for block in &new_blocks {
-            if !block_task(&list_id, &task_id, block) {
-                return task_update_failure(
-                    task_id,
-                    updated_fields,
-                    status_change,
-                    format!("Failed to add blocked task {block}"),
-                );
-            }
+            block_task(&list_id, &task_id, block).map_err(|error| error.to_string())?;
         }
         if !new_blocks.is_empty() {
             updated_fields.push("blocks".to_string());
@@ -383,15 +384,9 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
                     .any(|existing_id| existing_id == id)
             })
             .collect::<Vec<_>>();
+        // CC `:319`, as above.
         for blocker in &new_blocked_by {
-            if !block_task(&list_id, blocker, &task_id) {
-                return task_update_failure(
-                    task_id,
-                    updated_fields,
-                    status_change,
-                    format!("Failed to add blocker task {blocker}"),
-                );
-            }
+            block_task(&list_id, blocker, &task_id).map_err(|error| error.to_string())?;
         }
         if !new_blocked_by.is_empty() {
             updated_fields.push("blockedBy".to_string());
@@ -407,30 +402,14 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> TaskUpdateOutput 
     // false` OUTSIDE the gate (:333) and always writes it into this success
     // data (:360), so the persisted toolUseResult carries the key with
     // `false` on the non-delete success path (delete/failure paths omit it).
-    TaskUpdateOutput {
+    Ok(TaskUpdateOutput {
         success: true,
         task_id,
         updated_fields,
         error: None,
         status_change,
         verification_nudge_needed: Some(false),
-    }
-}
-
-fn task_update_failure(
-    task_id: String,
-    updated_fields: Vec<String>,
-    status_change: Option<TaskUpdateStatusChange>,
-    error: impl Into<String>,
-) -> TaskUpdateOutput {
-    TaskUpdateOutput {
-        success: false,
-        task_id,
-        updated_fields,
-        error: Some(error.into()),
-        status_change,
-        verification_nudge_needed: None,
-    }
+    })
 }
 
 fn task_update_view(output: &TaskUpdateOutput) -> ui::TaskUpdateResultView {
@@ -582,7 +561,13 @@ impl crate::tool::ToolCall for TaskUpdateTool {
                 }
             }
             crate::tool::ToolResult {
-                data: crate::tool::ToolOutput::TaskUpdate(task_update_output(args)),
+                data: match task_update_output(args) {
+                    Ok(output) => crate::tool::ToolOutput::TaskUpdate(output),
+                    Err(error) => crate::tool::ToolOutput::Composed {
+                        content: error,
+                        status: crate::types::message::ToolResultStatus::Error,
+                    },
+                },
                 new_messages: Vec::new(),
             }
         })

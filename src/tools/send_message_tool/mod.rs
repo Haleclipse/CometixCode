@@ -129,14 +129,15 @@ pub struct SendMessageOutput {
 pub(crate) fn send_message_output(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
-) -> SendMessageOutput {
+) -> Result<SendMessageOutput, String> {
     send_message_output_for_context(input, context)
 }
 
+/// `Err` is what CC's handlers throw (`:199-208`, `:442-446`, `:487-491`).
 async fn send_message_output_for_tool_call(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
-) -> SendMessageOutput {
+) -> Result<SendMessageOutput, String> {
     let recipient = input
         .get("to")
         .and_then(|value| value.as_str())
@@ -178,7 +179,7 @@ async fn send_message_output_for_tool_call(
             };
             match queued {
                 crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
-                    return SendMessageOutput {
+                    return Ok(SendMessageOutput {
                         success: true,
                         message: format!(
                             "Message queued for delivery to {recipient} at its next tool round."
@@ -187,27 +188,27 @@ async fn send_message_output_for_tool_call(
                         request_id: None,
                         target: None,
                         routing: None,
-                    };
+                    });
                 }
                 crate::tasks::local_agent_task::QueuePendingMessageResult::NotRunning {
                     status,
                 } => {
-                    return resume_stopped_or_evicted_agent(
+                    return Ok(resume_stopped_or_evicted_agent(
                         &agent_id,
                         &recipient,
                         prompt,
                         context,
                         Some(status.as_str()),
                     )
-                    .await;
+                    .await);
                 }
                 // CC `:846-849` — evicted from state: resume from the disk
                 // transcript, for a registered name or a raw agent id alike.
                 crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound => {
-                    return resume_stopped_or_evicted_agent(
+                    return Ok(resume_stopped_or_evicted_agent(
                         &agent_id, &recipient, prompt, context, None,
                     )
-                    .await;
+                    .await);
                 }
             }
         }
@@ -341,10 +342,12 @@ fn mailbox_delivery_error(target: &str, error: String) -> SendMessageOutput {
     }
 }
 
+/// The team handlers; `Err` is what CC's throw (`:199-208`, `:442-446`,
+/// `:487-491`).
 fn send_message_output_for_context(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
-) -> SendMessageOutput {
+) -> Result<SendMessageOutput, String> {
     use crate::utils::semantic_boolean::parse_json_bool;
 
     let recipient = input
@@ -383,7 +386,7 @@ fn send_message_output_for_context(
     .filter(|team_name| !team_name.is_empty());
     let sender_color = crate::utils::teammate::get_teammate_color();
 
-    match structured_type {
+    Ok(match structured_type {
         Some("shutdown_response") => {
             let request_id = message_value
                 .and_then(|value| value.get("request_id"))
@@ -439,10 +442,10 @@ fn send_message_output_for_context(
                 sender_color.clone(),
                 team_name.as_deref(),
             ) {
-                return mailbox_delivery_error(
+                return Ok(mailbox_delivery_error(
                     crate::utils::swarm::constants::TEAM_LEAD_NAME,
                     error,
-                );
+                ));
             }
             let mut reply = if approved {
                 format!(
@@ -518,7 +521,7 @@ fn send_message_output_for_context(
                 .and_then(parse_json_bool)
                 .unwrap_or(false);
             // `:439-446`, `:484-491`: the team context's name, and only its
-            // lead may answer — each answer refused in its own words.
+            // lead may answer — anyone else's answer throws, in its own words.
             let team_name = team_context
                 .as_ref()
                 .map(|team_context| team_context.team_name.clone());
@@ -527,19 +530,12 @@ fn send_message_output_for_context(
                     .as_ref()
                     .map(|team_context| team_context.lead_agent_id.as_str()),
             ) {
-                return SendMessageOutput {
-                    success: false,
-                    message: if approved {
-                        "Only the team lead can approve plans. Teammates cannot approve their own or other plans."
-                    } else {
-                        "Only the team lead can reject plans. Teammates cannot reject their own or other plans."
-                    }
-                    .to_string(),
-                    recipients: Vec::new(),
-                    request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
-                    target: Some(recipient),
-                    routing: None,
-                };
+                return Err(if approved {
+                    "Only the team lead can approve plans. Teammates cannot approve their own or other plans."
+                } else {
+                    "Only the team lead can reject plans. Teammates cannot reject their own or other plans."
+                }
+                .to_string());
             }
             // CC defaults once at the dispatch site (:909 `feedback ??
             // 'Plan needs revision'`); the same value flows into both the
@@ -592,7 +588,7 @@ fn send_message_output_for_context(
                 None,
                 team_name.as_deref(),
             ) {
-                return mailbox_delivery_error(&recipient, error);
+                return Ok(mailbox_delivery_error(&recipient, error));
             }
             SendMessageOutput {
                 success: true,
@@ -630,7 +626,7 @@ fn send_message_output_for_context(
                 sender_color.clone(),
                 team_name.as_deref(),
             ) {
-                return mailbox_delivery_error(&recipient, error);
+                return Ok(mailbox_delivery_error(&recipient, error));
             }
             SendMessageOutput {
                 success: true,
@@ -644,27 +640,14 @@ fn send_message_output_for_context(
         _ if recipient == "*" => {
             // `:197-218`.
             let sender = message_sender_name();
+            // CC throws both refusals (`:199-208`).
             let Some(team) = context_team_name.as_deref() else {
-                return SendMessageOutput {
-                    success: false,
-                    message: "Not in a team context. Create a team with Teammate spawnTeam first, or set CLAUDE_CODE_TEAM_NAME.".to_string(),
-                    recipients: Vec::new(),
-                    request_id: None,
-                    target: None,
-                    routing: None,
-                };
+                return Err("Not in a team context. Create a team with Teammate spawnTeam first, or set CLAUDE_CODE_TEAM_NAME.".to_string());
             };
             // CC :205 `readTeamFileAsync` — the broadcast roster comes from
             // disk, where teammate processes register themselves.
             let Some(record) = crate::utils::swarm::team_helpers::read_team_file(team) else {
-                return SendMessageOutput {
-                    success: false,
-                    message: format!("Team \"{team}\" does not exist"),
-                    recipients: Vec::new(),
-                    request_id: None,
-                    target: None,
-                    routing: None,
-                };
+                return Err(format!("Team \"{team}\" does not exist"));
             };
             let content = plain_text.unwrap_or_default();
             let recipients = record
@@ -674,7 +657,7 @@ fn send_message_output_for_context(
                 .map(|member| member.name.clone())
                 .collect::<Vec<_>>();
             if recipients.is_empty() {
-                return SendMessageOutput {
+                return Ok(SendMessageOutput {
                     success: true,
                     message: "No teammates to broadcast to (you are the only team member)"
                         .to_string(),
@@ -682,7 +665,7 @@ fn send_message_output_for_context(
                     request_id: None,
                     target: None,
                     routing: None,
-                };
+                });
             }
             for recipient_name in &recipients {
                 if let Err(error) = write_teammate_mailbox(
@@ -693,7 +676,7 @@ fn send_message_output_for_context(
                     sender_color.clone(),
                     Some(team),
                 ) {
-                    return mailbox_delivery_error(recipient_name, error);
+                    return Ok(mailbox_delivery_error(recipient_name, error));
                 }
             }
             SendMessageOutput {
@@ -728,7 +711,7 @@ fn send_message_output_for_context(
                 sender_color.clone(),
                 context_team_name.as_deref(),
             ) {
-                return mailbox_delivery_error(&recipient, error);
+                return Ok(mailbox_delivery_error(&recipient, error));
             }
             SendMessageOutput {
                 success: true,
@@ -746,7 +729,7 @@ fn send_message_output_for_context(
                 }),
             }
         }
-    }
+    })
 }
 
 pub(crate) fn send_message_output_json(output: &SendMessageOutput) -> serde_json::Value {
@@ -1119,9 +1102,13 @@ impl crate::tool::ToolCall for SendMessageTool {
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
             crate::tool::ToolResult {
-                data: crate::tool::ToolOutput::SendMessage(
-                    send_message_output_for_tool_call(args, _context).await,
-                ),
+                data: match send_message_output_for_tool_call(args, _context).await {
+                    Ok(output) => crate::tool::ToolOutput::SendMessage(output),
+                    Err(error) => crate::tool::ToolOutput::Composed {
+                        content: error,
+                        status: crate::types::message::ToolResultStatus::Error,
+                    },
+                },
                 new_messages: Vec::new(),
             }
         })
@@ -1213,6 +1200,7 @@ mod tests {
             }),
             context,
         ))
+        .unwrap()
     }
 
     #[test]
@@ -1407,7 +1395,8 @@ mod tests {
                 "message": "please review this patch"
             }),
             &leader_context("alpha"),
-        );
+        )
+        .unwrap();
 
         assert!(output.success);
         assert_eq!(output.message, "Message sent to reviewer's inbox");
@@ -1454,13 +1443,16 @@ mod tests {
         let approve_refusal = "Only the team lead can approve plans. Teammates cannot approve their own or other plans.";
         let reject_refusal = "Only the team lead can reject plans. Teammates cannot reject their own or other plans.";
 
+        // CC throws both refusals (`:442-446`, `:487-491`).
         let no_team = crate::tool::ToolUseContext::default();
-        let output = super::send_message_output(&answer(true), &no_team);
-        assert!(!output.success);
-        assert_eq!(output.message, approve_refusal);
-        let output = super::send_message_output(&answer(false), &no_team);
-        assert!(!output.success);
-        assert_eq!(output.message, reject_refusal);
+        assert_eq!(
+            super::send_message_output(&answer(true), &no_team).unwrap_err(),
+            approve_refusal
+        );
+        assert_eq!(
+            super::send_message_output(&answer(false), &no_team).unwrap_err(),
+            reject_refusal
+        );
 
         let teammate = crate::utils::teammate_context::create_teammate_context(
             crate::utils::teammate_context::CreateTeammateContextConfig {
@@ -1478,8 +1470,7 @@ mod tests {
             super::send_message_output(&answer(false), &leader)
         })
         .await;
-        assert!(!output.success);
-        assert_eq!(output.message, reject_refusal);
+        assert_eq!(output.unwrap_err(), reject_refusal);
 
         assert!(crate::utils::teammate_mailbox::read_mailbox("reviewer", Some("alpha")).is_empty());
     }
@@ -1517,7 +1508,8 @@ mod tests {
                 "message": "I found the failing test"
             }),
             &crate::tool::ToolUseContext::default(),
-        );
+        )
+        .unwrap();
 
         assert!(output.success);
         assert_eq!(
@@ -1588,7 +1580,8 @@ mod tests {
                 "message": {"type":"shutdown_response", "request_id":"shutdown-1", "approve": true}
             }),
             context,
-        );
+        )
+        .unwrap();
         let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
         crate::utils::teammate::clear_dynamic_team_context();
         (output, inbox)
