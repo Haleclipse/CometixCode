@@ -1071,12 +1071,6 @@ const NULL_BEARING_GLOBAL_CONFIG_KEYS: &[&str] = &[
     "claudeCodeFirstTokenDate",
 ];
 
-fn merge_disk_config_with_official_defaults(
-    disk_value: serde_json::Value,
-) -> anyhow::Result<GlobalConfig> {
-    typed_global_config_from_disk(disk_value).map(|(config, _)| config)
-}
-
 /// A path into the disk config (a key, an entry under it, a field of that
 /// entry) whose value no typed field can hold.
 type UntypedPath = Vec<String>;
@@ -1097,17 +1091,18 @@ static UNTYPED_PATHS_MEMO: std::sync::Mutex<
 /// is. The port's typed parse fails on one such value as a whole, and a
 /// whole-config failure used to fall back to the defaults, which the next
 /// save then wrote over every known key of the file CC shares. Instead, the
-/// smallest paths the parse fails on fall back to their defaults alone, and
-/// are returned so a save can write their disk values back.
-fn typed_global_config_from_disk(
+/// smallest paths the parse fails on fall back to their defaults alone; a
+/// save keeps their disk values, as it keeps everything it did not change
+/// ([`merge_changes_into_disk_value`]).
+fn merge_disk_config_with_official_defaults(
     mut disk_value: serde_json::Value,
-) -> anyhow::Result<(GlobalConfig, Vec<UntypedPath>)> {
+) -> anyhow::Result<GlobalConfig> {
     migrate_config_fields_value(&mut disk_value);
     let mut merged_value = create_official_default_global_config_value()?;
     remove_null_object_fields_recursively(&mut merged_value);
 
     let Some(disk_object) = disk_value.as_object() else {
-        return Ok((serde_json::from_value(disk_value)?, Vec::new()));
+        return Ok(serde_json::from_value(disk_value)?);
     };
     let mut disk_object: serde_json::Map<String, serde_json::Value> = disk_object
         .iter()
@@ -1128,7 +1123,7 @@ fn typed_global_config_from_disk(
     let defaults = merged_value.clone();
     merge(&mut merged_value, &disk_object);
     if let Ok(config) = GlobalConfig::deserialize(&merged_value) {
-        return Ok((config, Vec::new()));
+        return Ok(config);
     }
 
     let remembered = UNTYPED_PATHS_MEMO.lock().ok().and_then(|memo| {
@@ -1164,7 +1159,7 @@ fn typed_global_config_from_disk(
     }
     let mut merged_value = defaults;
     merge(&mut merged_value, &disk_object);
-    Ok((serde_json::from_value(merged_value)?, untyped))
+    Ok(serde_json::from_value(merged_value)?)
 }
 
 /// Whether `GlobalConfig` takes `value` at `path` with every other field
@@ -1250,59 +1245,87 @@ impl ConfigForms {
     }
 }
 
-/// Maps to: CC `config.ts:1235-1239`: the save writes back every value it
-/// read, a wrongly typed one too, filtering only those equal to a default.
-/// A path the typed parse fell back from takes its disk value again unless
-/// this save changed it. CC spreads a project it updates (`:1648-1654`), so a
-/// project field survives its siblings' changes, but not the project's
-/// removal; elsewhere a nested value goes back only when what holds it is
-/// unchanged, as CC replaces a record such as `oauthAccount` whole
-/// (`services/oauth/client.ts:564`).
-fn restore_untyped_disk_values(
-    output: &mut serde_json::Value,
+/// Maps to: CC `config.ts:1227-1239`: the update spread over the config the
+/// save re-read, and that whole object written, less the values equal to a
+/// default. The disk object is the base, so what the update left alone keeps
+/// the value read — one of a type the port cannot hold, a field newer than
+/// the port, a number in its own notation — and what it changed takes the
+/// typed value. A change is followed down to a project's field, or to an
+/// entry of any other object, as CC's updates spread
+/// (`{...current.projects, [path]: newProjectConfig}`, `:1652-1658`); an
+/// array, a value at that depth, or the `oauthAccount` of another account
+/// is written whole.
+fn merge_changes_into_disk_value(
     disk: &serde_json::Value,
     before: &ConfigForms,
     after: &ConfigForms,
-    untyped: &[UntypedPath],
-) {
-    let unchanged = |path: &[String]| {
-        value_at(&before.typed, path) == value_at(&after.typed, path)
-            && value_at(&before.disk, path) == value_at(&after.disk, path)
+) -> serde_json::Value {
+    let mut output = match disk {
+        serde_json::Value::Object(object) => object.clone(),
+        _ => serde_json::Map::new(),
     };
-    let present = |forms: &ConfigForms, path: &[String]| value_at(&forms.disk, path).is_some();
-    for path in untyped {
-        let Some((last, parent)) = path.split_last() else {
-            continue;
-        };
-        let Some(raw) = value_at(disk, path) else {
-            continue;
-        };
-        let in_projects = path.first().is_some_and(|key| key == "projects");
-        let keep = if parent.is_empty() || in_projects {
-            unchanged(path) && present(before, parent) == present(after, parent)
-        } else {
-            unchanged(parent)
-        };
-        if keep && let Some(object) = object_at_mut(output, parent) {
-            object.insert(last.clone(), raw.clone());
+    merge_changes_at(&mut output, &mut Vec::new(), before, after);
+    serde_json::Value::Object(output)
+}
+
+fn merge_changes_at(
+    output: &mut serde_json::Map<String, serde_json::Value>,
+    path: &mut Vec<String>,
+    before: &ConfigForms,
+    after: &ConfigForms,
+) {
+    let mut keys: Vec<String> = output.keys().cloned().collect();
+    for value in [&before.typed, &before.disk, &after.typed, &after.disk] {
+        if let Some(object) = value_at(value, path).and_then(serde_json::Value::as_object) {
+            keys.extend(object.keys().cloned());
         }
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
+
+    for key in keys {
+        path.push(key.clone());
+        let unchanged = value_at(&before.typed, path) == value_at(&after.typed, path)
+            && value_at(&before.disk, path) == value_at(&after.disk, path);
+        if !unchanged {
+            let written = value_at(&after.disk, path);
+            let depth = if path[0] == "projects" { 3 } else { 2 };
+            let descend = path.len() < depth
+                && written.is_some_and(serde_json::Value::is_object)
+                && output.get(&key).is_some_and(serde_json::Value::is_object)
+                && same_oauth_account(path, before, after);
+            match (descend, output.get_mut(&key)) {
+                (true, Some(serde_json::Value::Object(child))) => {
+                    merge_changes_at(child, path, before, after);
+                }
+                _ => match written {
+                    Some(value) => {
+                        output.insert(key, value.clone());
+                    }
+                    None => {
+                        output.shift_remove(&key);
+                    }
+                },
+            }
+        }
+        path.pop();
     }
 }
 
-/// The object at `path`, with any missing one on the way created; `None`
-/// when something on the way is not an object.
-fn object_at_mut<'a>(
-    value: &'a mut serde_json::Value,
-    path: &[String],
-) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
-    let mut object = value.as_object_mut()?;
-    for key in path {
-        object = object
-            .entry(key.clone())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-            .as_object_mut()?;
+/// CC replaces `oauthAccount` whole when it stores an account
+/// (`services/oauth/client.ts:564`), and spreads it to update the account
+/// it holds (`:232-236`): an entry-wise merge only for the same account in
+/// the same organization, so another's fields newer than the port go.
+fn same_oauth_account(path: &[String], before: &ConfigForms, after: &ConfigForms) -> bool {
+    if path.len() != 1 || path[0] != "oauthAccount" {
+        return true;
     }
-    Some(object)
+    let identity = |forms: &ConfigForms| {
+        ["accountUuid", "emailAddress", "organizationUuid"].map(|key| {
+            value_at(&forms.typed, &["oauthAccount".to_string(), key.to_string()]).cloned()
+        })
+    };
+    identity(before) == identity(after)
 }
 
 fn migrate_config_fields_value(value: &mut serde_json::Value) {
@@ -1354,17 +1377,33 @@ fn remove_project_history_from_value(value: &mut serde_json::Value) {
     };
     for project in projects.values_mut() {
         if let Some(project_object) = project.as_object_mut() {
-            project_object.remove("history");
+            project_object.shift_remove("history");
         }
     }
 }
 
+/// The config as an object to spread a key over and parse back, every state
+/// kept: a field left unset is absent, not null, so the keys whose null is a
+/// state of its own (`teammateDefaultModel`, `cachedExtraUsageDisabledReason`
+/// …) read back as they were. CC's ConfigTool spreads the config it read
+/// (`ConfigTool.ts:326-329`).
+pub(crate) fn global_config_spreadable_object(
+    config: &GlobalConfig,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let disk = global_config_disk_value(config)?;
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::to_value(config)?)?;
+    object.retain(|key, value| !value.is_null() || disk.get(key).is_some());
+    Ok(object)
+}
+
+/// The config as the file holds it: nulls left out, but for the keys whose
+/// null is a state of its own. Values equal to a default stay — the save
+/// filters those at the end ([`remove_default_values`]), so a container an
+/// update leaves at its default still merges entry by entry.
 fn global_config_disk_value(config: &GlobalConfig) -> anyhow::Result<serde_json::Value> {
     let mut config_value = serde_json::to_value(config)?;
-    let mut default_value = create_official_default_global_config_value()?;
-
     remove_null_object_fields_recursively(&mut config_value);
-    remove_null_object_fields_recursively(&mut default_value);
 
     // These two source-owned slots are already raw JSON, not typed Option
     // fields. Restore their current values after the legacy typed-field
@@ -1387,11 +1426,7 @@ fn global_config_disk_value(config: &GlobalConfig) -> anyhow::Result<serde_json:
         }
     }
 
-    if let (Some(config_object), Some(default_object)) =
-        (config_value.as_object_mut(), default_value.as_object())
-    {
-        config_object.retain(|key, value| default_object.get(key) != Some(value));
-
+    if let Some(config_object) = config_value.as_object_mut() {
         // `teammateDefaultModel` intentionally uses JSON null as a distinct
         // persisted state. Missing = hardcoded default; null = follow leader.
         if config.teammate_default_model == Some(None) {
@@ -1420,98 +1455,18 @@ fn global_config_disk_value(config: &GlobalConfig) -> anyhow::Result<serde_json:
     Ok(config_value)
 }
 
-fn known_global_config_keys() -> anyhow::Result<Vec<String>> {
-    let known_value = serde_json::to_value(GlobalConfig::default())?;
+/// Maps to: CC `config.ts:1235-1239` `pickBy(mergedConfig, value !==
+/// defaultConfig[key])`: a top-level value equal to its default is not
+/// written, whether this save changed it or read it so.
+fn remove_default_values(output_value: &mut serde_json::Value) -> anyhow::Result<()> {
     let mut default_value = create_official_default_global_config_value()?;
     remove_null_object_fields_recursively(&mut default_value);
-
-    let mut keys = Vec::new();
-    if let Some(object) = known_value.as_object() {
-        keys.extend(object.keys().cloned());
+    if let (Some(output_object), Some(default_object)) =
+        (output_value.as_object_mut(), default_value.as_object())
+    {
+        output_object.retain(|key, value| default_object.get(key) != Some(value));
     }
-    if let Some(object) = default_value.as_object() {
-        for key in object.keys() {
-            if !keys.contains(key) {
-                keys.push(key.clone());
-            }
-        }
-    }
-    Ok(keys)
-}
-
-fn known_project_config_keys() -> anyhow::Result<Vec<String>> {
-    let value = serde_json::to_value(ProjectConfig::default())?;
-    Ok(value
-        .as_object()
-        .map(|object| object.keys().cloned().collect())
-        .unwrap_or_default())
-}
-
-fn preserve_unknown_project_fields(
-    output_value: &mut serde_json::Value,
-    original_projects: Option<serde_json::Value>,
-) -> anyhow::Result<()> {
-    let Some(original_projects) = original_projects.and_then(|value| value.as_object().cloned())
-    else {
-        return Ok(());
-    };
-    let Some(output_projects) = output_value
-        .get_mut("projects")
-        .and_then(|value| value.as_object_mut())
-    else {
-        return Ok(());
-    };
-
-    let known_project_keys = known_project_config_keys()?;
-    for (project_key, output_project_value) in output_projects.iter_mut() {
-        let Some(original_project_object) = original_projects
-            .get(project_key)
-            .and_then(|value| value.as_object())
-        else {
-            continue;
-        };
-        let Some(output_project_object) = output_project_value.as_object_mut() else {
-            continue;
-        };
-
-        for (field_key, field_value) in original_project_object {
-            if !known_project_keys.contains(field_key) && field_key != "history" {
-                output_project_object
-                    .entry(field_key.clone())
-                    .or_insert_with(|| field_value.clone());
-            }
-        }
-    }
-
     Ok(())
-}
-
-fn filtered_config_value_preserving_unknown_fields(
-    original_disk_value: serde_json::Value,
-    config: &GlobalConfig,
-) -> anyhow::Result<serde_json::Value> {
-    let original_projects = original_disk_value.get("projects").cloned();
-    let mut output_value = match original_disk_value {
-        serde_json::Value::Object(object) => serde_json::Value::Object(object),
-        _ => serde_json::json!({}),
-    };
-
-    if let Some(output_object) = output_value.as_object_mut() {
-        for key in known_global_config_keys()? {
-            output_object.remove(&key);
-        }
-
-        if let Some(filtered_object) = global_config_disk_value(config)?.as_object() {
-            for (key, value) in filtered_object {
-                output_object.insert(key.clone(), value.clone());
-            }
-        }
-    }
-
-    preserve_unknown_project_fields(&mut output_value, original_projects)?;
-    remove_project_history_from_value(&mut output_value);
-
-    Ok(output_value)
 }
 
 fn current_time_millis() -> u128 {
@@ -1811,6 +1766,7 @@ fn create_config_backup(path: &Path) {
 fn save_config_with_lock(
     path: &Path,
     cached: &GlobalConfig,
+    kind: SaveKind,
     updater: &mut impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     let start_time = current_time_millis();
@@ -1864,7 +1820,7 @@ fn save_config_with_lock(
     // momentarily corrupted (concurrent writes, kill-during-write), this
     // returns defaults -- we must not write those back over good config.
     let original_disk_value = read_global_config_value_or_default(path);
-    let Some((mut current_config, untyped)) = reread_config_for_save(&original_disk_value) else {
+    let Some(mut current_config) = reread_config_for_save(&original_disk_value) else {
         return Ok(());
     };
     if would_lose_auth_state(cached, &current_config) {
@@ -1879,9 +1835,15 @@ fn save_config_with_lock(
         return Ok(());
     }
 
-    let output_value =
-        updated_config_value(&original_disk_value, &mut current_config, &untyped, updater)?;
+    let Some(output_value) =
+        updated_config_value(&original_disk_value, &mut current_config, kind, updater)?
+    else {
+        return Ok(());
+    };
     if output_value == original_disk_value {
+        // CC writes the same content again and takes the update into its
+        // cache (`:827-833`); only the write is spared.
+        write_through_global_config_cache(path, current_config);
         return Ok(());
     }
 
@@ -1899,11 +1861,9 @@ fn save_config_with_lock(
 /// that is no object is CC's spread of nothing and reads as the defaults; an
 /// object parses once its untyped paths are set aside, so one failing anyway
 /// is not saved as the defaults over every known key of the file.
-fn reread_config_for_save(
-    original_disk_value: &serde_json::Value,
-) -> Option<(GlobalConfig, Vec<UntypedPath>)> {
-    match typed_global_config_from_disk(original_disk_value.clone()) {
-        Ok(read) => Some(read),
+fn reread_config_for_save(original_disk_value: &serde_json::Value) -> Option<GlobalConfig> {
+    match merge_disk_config_with_official_defaults(original_disk_value.clone()) {
+        Ok(config) => Some(config),
         Err(error) if original_disk_value.is_object() => {
             crate::utils::debug::log_for_debugging_with_level(
                 &format!("Global config save skipped: its re-read failed: {error}"),
@@ -1911,39 +1871,40 @@ fn reread_config_for_save(
             );
             None
         }
-        Err(_) => Some((create_official_default_global_config(), Vec::new())),
+        Err(_) => Some(create_official_default_global_config()),
     }
 }
 
 /// CC's `mergeFn(currentConfig)` then the default filter (`config.ts:1227-
 /// 1239`): the update applied to the config the save re-read, and the value
-/// it writes — with the disk values of the paths that re-read fell back from.
+/// it writes; `None` when the update changed nothing, as CC writes nothing
+/// when its updater returns `current` itself (`:1230-1233`).
 fn updated_config_value(
     original_disk_value: &serde_json::Value,
     current_config: &mut GlobalConfig,
-    untyped: &[UntypedPath],
+    kind: SaveKind,
     updater: &mut impl FnMut(&mut GlobalConfig),
-) -> anyhow::Result<serde_json::Value> {
-    let before = if untyped.is_empty() {
-        None
-    } else {
-        Some(ConfigForms::of(current_config)?)
-    };
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let before_config = current_config.clone();
     updater(current_config);
-    let mut output_value = filtered_config_value_preserving_unknown_fields(
-        original_disk_value.clone(),
-        current_config,
-    )?;
-    if let Some(before) = before {
-        restore_untyped_disk_values(
-            &mut output_value,
-            original_disk_value,
-            &before,
-            &ConfigForms::of(current_config)?,
-            untyped,
-        );
+    if kind == SaveKind::Global {
+        current_config.projects = before_config.projects.clone();
     }
-    Ok(output_value)
+    let before = ConfigForms::of(&before_config)?;
+    let after = ConfigForms::of(current_config)?;
+    if before.typed == after.typed && before.disk == after.disk {
+        return Ok(None);
+    }
+
+    let mut output_value = merge_changes_into_disk_value(original_disk_value, &before, &after);
+    if kind == SaveKind::Global {
+        remove_project_history_from_value(&mut output_value);
+        for project in current_config.projects.values_mut() {
+            project.other_project_fields.remove("history");
+        }
+    }
+    remove_default_values(&mut output_value)?;
+    Ok(Some(output_value))
 }
 
 /// Cometix-specific deviation, no CC counterpart: earlier builds of the port
@@ -2016,14 +1977,14 @@ fn stale_write_event(
 }
 
 /// Maps to: the unlocked fallback of CC `saveGlobalConfig` (`:834-865`) and
-/// `saveCurrentProjectConfig` (`:1665-1690`), which `caller` names in the
+/// `saveCurrentProjectConfig` (`:1665-1690`), which `kind` names in the
 /// log, with `saveConfig` (`:1116-1145`): the file read again, nothing written
 /// when that would lose the cached auth state, the update, and the write — no
 /// backup and no stale check.
 fn save_config_without_lock(
     path: &Path,
     cached: &GlobalConfig,
-    caller: &str,
+    kind: SaveKind,
     mut updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     // Fall back to non-locked version on error. This fallback is a race
@@ -2031,13 +1992,14 @@ fn save_config_without_lock(
     // getConfig returns defaults. Refuse to write those over a good cached
     // config to avoid wiping auth. See GH #3117.
     let original_disk_value = read_global_config_value_or_default(path);
-    let Some((mut current_config, untyped)) = reread_config_for_save(&original_disk_value) else {
+    let Some(mut current_config) = reread_config_for_save(&original_disk_value) else {
         return Ok(());
     };
     if would_lose_auth_state(cached, &current_config) {
         crate::utils::debug::log_for_debugging_with_level(
             &format!(
-                "{caller} fallback: re-read config is missing auth that cache has; refusing to write. See GH #3117."
+                "{} fallback: re-read config is missing auth that cache has; refusing to write. See GH #3117.",
+                kind.caller()
             ),
             crate::utils::debug::DebugLogLevel::Error,
         );
@@ -2047,13 +2009,17 @@ fn save_config_without_lock(
         );
         return Ok(());
     }
-    let output_value = updated_config_value(
+    let Some(output_value) = updated_config_value(
         &original_disk_value,
         &mut current_config,
-        &untyped,
+        kind,
         &mut updater,
-    )?;
+    )?
+    else {
+        return Ok(());
+    };
     if output_value == original_disk_value {
+        write_through_global_config_cache(path, current_config);
         return Ok(());
     }
     write_config_value(path, &output_value)?;
@@ -2199,17 +2165,40 @@ pub fn clear_global_config_cache_for_testing() {
 /// CC's `(current) => GlobalConfig`, which may run twice: once in the locked
 /// save and again in the fallback, over the config read again.
 pub fn save_global_config(updater: impl FnMut(&mut GlobalConfig)) -> anyhow::Result<()> {
-    save_global_config_as("saveGlobalConfig", updater)
+    save_global_config_as(SaveKind::Global, updater)
+}
+
+/// Which of CC's two saves runs: they differ in the name the fallback logs
+/// and in what they write under `projects`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKind {
+    /// CC `saveGlobalConfig` (`config.ts:797-866`) writes
+    /// `projects: removeProjectHistory(current.projects)` (`:822-823`,
+    /// `:861`): the projects the save read, history removed, whatever the
+    /// update did to them.
+    Global,
+    /// CC `saveCurrentProjectConfig` (`:1625-1698`) spreads the projects it
+    /// read, history and all, with the current one updated (`:1652-1658`).
+    CurrentProject,
+}
+
+impl SaveKind {
+    fn caller(self) -> &'static str {
+        match self {
+            SaveKind::Global => "saveGlobalConfig",
+            SaveKind::CurrentProject => "saveCurrentProjectConfig",
+        }
+    }
 }
 
 /// `saveGlobalConfig`'s shape, which `saveCurrentProjectConfig` repeats
-/// (`:1625-1690`) with its own name in the fallback's log: the locked save
+/// (`:1625-1698`) with its own name in the fallback's log: the locked save
 /// ([`save_config_with_lock`]), and when that fails — a held lock, a file not
 /// created yet, a write that fails after the update — the error logged and
 /// the unlocked one ([`save_config_without_lock`]), which reads the file
 /// again and runs the updater over it again (`:834-865`).
 fn save_global_config_as(
-    caller: &str,
+    kind: SaveKind,
     updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     if !is_write_enabled() {
@@ -2226,7 +2215,7 @@ fn save_global_config_as(
 
     let _section = enter_save_section();
     let cached_config = load_global_config();
-    save_global_config_from(&path, &cached_config, caller, updater)
+    save_global_config_from(&path, &cached_config, kind, updater)
 }
 
 /// Rust-only (PORTING.md A7): CC's save is one synchronous section of a
@@ -2289,10 +2278,10 @@ static SAVE_SECTION_WAITING_FOR_TEST: std::sync::Mutex<Option<std::sync::mpsc::S
 fn save_global_config_from(
     path: &Path,
     cached_config: &GlobalConfig,
-    caller: &str,
+    kind: SaveKind,
     mut updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
-    let error = match save_config_with_lock(path, cached_config, &mut updater) {
+    let error = match save_config_with_lock(path, cached_config, kind, &mut updater) {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
@@ -2303,7 +2292,7 @@ fn save_global_config_from(
         ),
         crate::utils::debug::DebugLogLevel::Error,
     );
-    save_config_without_lock(path, cached_config, caller, updater)
+    save_config_without_lock(path, cached_config, kind, updater)
 }
 
 /// Fails the next locked save's write after its update, once, so a test
@@ -2319,15 +2308,26 @@ pub fn get_current_project_config() -> ProjectConfig {
     config.projects.get(&key).cloned().unwrap_or_default()
 }
 
-/// Maps to CC `utils/config.ts:1625-1690` `saveCurrentProjectConfig`.
+/// Maps to CC `utils/config.ts:1625-1698` `saveCurrentProjectConfig`.
 pub fn save_current_project_config(
     mut updater: impl FnMut(&mut ProjectConfig),
 ) -> anyhow::Result<()> {
     let key = get_project_path_for_config();
 
-    save_global_config_as("saveCurrentProjectConfig", |config| {
+    save_global_config_as(SaveKind::CurrentProject, |config| {
+        let existed = config.projects.contains_key(&key);
         let project = config.projects.entry(key.clone()).or_default();
         updater(project);
+        // CC `:1645-1651`: `DEFAULT_PROJECT_CONFIG` the updater returns as it
+        // is writes nothing — no default entry for a project not saved yet.
+        if !existed
+            && config.projects.get(&key).is_some_and(|project| {
+                serde_json::to_value(project).ok()
+                    == serde_json::to_value(ProjectConfig::default()).ok()
+            })
+        {
+            config.projects.remove(&key);
+        }
     })
 }
 
@@ -3293,7 +3293,7 @@ mod tests {
             save_global_config_from(
                 &fixture.file,
                 &cached,
-                "saveGlobalConfig",
+                SaveKind::Global,
                 set_theme("light-ansi"),
             )
             .unwrap();
@@ -3304,7 +3304,7 @@ mod tests {
             save_global_config_from(
                 &fixture.file,
                 &unchanged,
-                "saveGlobalConfig",
+                SaveKind::Global,
                 set_theme("light-ansi"),
             )
             .unwrap();
@@ -3325,7 +3325,7 @@ mod tests {
         save_global_config_from(
             &fixture.file,
             &onboarded,
-            "saveGlobalConfig",
+            SaveKind::Global,
             set_theme("light-ansi"),
         )
         .unwrap();
@@ -3401,7 +3401,7 @@ mod tests {
         save_global_config_from(
             &fixture.file,
             &cached,
-            "saveGlobalConfig",
+            SaveKind::Global,
             set_theme("light-ansi"),
         )
         .unwrap();
@@ -3412,13 +3412,8 @@ mod tests {
         let read_size = fs::metadata(&fixture.file).unwrap().len();
         let changed = r#"{"theme":"light-ansi","numStartups":3}"#;
         fs::write(&fixture.file, changed).unwrap();
-        save_global_config_from(
-            &fixture.file,
-            &cached,
-            "saveGlobalConfig",
-            set_theme("light"),
-        )
-        .unwrap();
+        save_global_config_from(&fixture.file, &cached, SaveKind::Global, set_theme("light"))
+            .unwrap();
         let events = stale();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["read_size"], read_size);

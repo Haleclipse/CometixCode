@@ -3256,8 +3256,11 @@ mod tests {
     /// session's (or the trust dialog's) write while /config is open.
     const PROBE_PROJECT: &str = "/probe/other-project";
 
-    /// Writes a trusted project entry to the global config when F11 arrives:
-    /// a write made while the dialog is open, by code other than Config.
+    /// Writes a trusted project entry to the global config file when F11
+    /// arrives: a write made while the dialog is open, by code other than
+    /// Config. It goes to disk as another session's `saveCurrentProjectConfig`
+    /// would; this process's `saveGlobalConfig` writes the projects it read,
+    /// whatever its update does to them (`config.ts:822-823`).
     #[component]
     fn ProjectEntryWriter(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         hooks.use_terminal_events(|event| {
@@ -3267,14 +3270,14 @@ mod tests {
                 ..
             }) = event
             {
-                crate::utils::config::save_global_config(|config| {
-                    config
-                        .projects
-                        .entry(PROBE_PROJECT.to_string())
-                        .or_default()
-                        .has_trust_dialog_accepted = Some(true);
-                })
-                .unwrap();
+                let file = crate::utils::env::get_global_claude_file();
+                let mut config: serde_json::Value = std::fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                config["projects"][PROBE_PROJECT] =
+                    serde_json::json!({ "hasTrustDialogAccepted": true });
+                std::fs::write(&file, config.to_string()).unwrap();
             }
         });
         element!(View)

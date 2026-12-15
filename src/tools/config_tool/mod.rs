@@ -505,23 +505,28 @@ fn write_config_setting_value(
             // CC `:326-329` — `saveGlobalConfig(prev => ({...prev, [key]:
             // finalValue}))`. The Rust updater takes a typed struct, so the
             // spread runs on the serialized object and is deserialized back.
-            // That round trip is lossless for the same reason CC's object
-            // literal is: `GlobalConfig` carries a `#[serde(flatten)]
-            // other_global_fields` catch-all (`config.rs:729-732`), so a key
-            // the struct does not model is preserved rather than dropped. A
-            // value that contradicts a modeled field's type is the one real
-            // failure, and it surfaces as serde's own message below.
+            // A key the struct does not model survives it in the
+            // `#[serde(flatten)] other_global_fields` catch-all, and an unset
+            // field is left out rather than serialized as null, which would
+            // read back as the null states of `teammateDefaultModel`,
+            // `cachedExtraUsageDisabledReason`, `claudeCodeFirstTokenDate` and
+            // `mcpServers` ([`global_config_spreadable_object`]). A value that
+            // contradicts a modeled field's type is the one real failure, and
+            // it surfaces as serde's own message below.
             //
             // The spread is over `prev`, the config the save reads (again, in
             // its fallback), so another writer's keys and the projects stay;
             // the value is first checked against the config as it is now, so
             // that failure is the tool's.
-            let spread = |config: &crate::utils::config::GlobalConfig| {
-                let mut object: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_value(serde_json::to_value(config)?)?;
+            //
+            // [`global_config_spreadable_object`]: crate::utils::config::global_config_spreadable_object
+            let spread = |config: &crate::utils::config::GlobalConfig| -> anyhow::Result<_> {
+                let mut object = crate::utils::config::global_config_spreadable_object(config)?;
                 object.insert(key.clone(), value.clone());
-                serde_json::from_value::<crate::utils::config::GlobalConfig>(
-                    serde_json::Value::Object(object),
+                Ok(
+                    serde_json::from_value::<crate::utils::config::GlobalConfig>(
+                        serde_json::Value::Object(object),
+                    )?,
                 )
             };
             spread(&crate::utils::config::load_global_config())
