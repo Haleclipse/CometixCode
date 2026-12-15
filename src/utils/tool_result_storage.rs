@@ -146,10 +146,7 @@ pub fn content_replacement_records_from_values(
             if kind != "tool-result" {
                 return None;
             }
-            let tool_use_id = value
-                .get("toolUseId")
-                .or_else(|| value.get("tool_use_id"))?
-                .as_str()?;
+            let tool_use_id = value.get("toolUseId")?.as_str()?;
             let replacement = value.get("replacement")?.as_str()?;
             Some(ContentReplacementRecord::tool_result(
                 tool_use_id.to_string(),

@@ -1100,7 +1100,6 @@ fn agent_transcript_entry_to_message(
                     // CC spreads one uuid per message (`sessionStorage.ts:1048`).
                     request_id: entry
                         .get("requestId")
-                        .or_else(|| entry.get("request_id"))
                         .and_then(|value| value.as_str())
                         .map(str::to_string),
                     api_message_id: entry

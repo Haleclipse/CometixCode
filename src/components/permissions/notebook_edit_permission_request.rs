@@ -52,7 +52,6 @@ fn default_request() -> PermissionRequestData {
 pub fn notebook_edit_permission_path(input: &serde_json::Value) -> String {
     input
         .get("notebook_path")
-        .or_else(|| input.get("notebookPath"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
@@ -61,7 +60,6 @@ pub fn notebook_edit_permission_path(input: &serde_json::Value) -> String {
 pub fn notebook_edit_permission_mode(input: &serde_json::Value) -> String {
     input
         .get("edit_mode")
-        .or_else(|| input.get("editMode"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("replace")
         .to_string()
@@ -90,18 +88,15 @@ pub fn notebook_edit_permission_diff_input(
     let notebook_path = notebook_edit_permission_path(input);
     let cell_id = input
         .get("cell_id")
-        .or_else(|| input.get("cellId"))
         .and_then(serde_json::Value::as_str)
         .map(ToString::to_string);
     let cell_type = input
         .get("cell_type")
-        .or_else(|| input.get("cellType"))
         .and_then(serde_json::Value::as_str)
         .map(ToString::to_string);
     let edit_mode = notebook_edit_permission_mode(input);
     let new_source = input
         .get("new_source")
-        .or_else(|| input.get("newSource"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();

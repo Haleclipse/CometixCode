@@ -684,7 +684,6 @@ fn value_to_message(value: serde_json::Value) -> Option<Message> {
                     // CC has one uuid per message.
                     request_id: value
                         .get("requestId")
-                        .or_else(|| value.get("request_id"))
                         .and_then(|value| value.as_str())
                         .map(str::to_string),
                     api_message_id: value
@@ -920,20 +919,16 @@ pub(crate) fn user_content_from_input_blocks(
 fn parse_assistant_stop_reason(value: &serde_json::Value) -> Option<StopReason> {
     let raw = value
         .get("message")
-        .and_then(|message| {
-            message
-                .get("stop_reason")
-                .or_else(|| message.get("stopReason"))
-        })
+        .and_then(|message| message.get("stop_reason"))
         .and_then(|value| value.as_str())?;
     match raw {
-        "end_turn" | "EndTurn" => Some(StopReason::EndTurn),
-        "tool_use" | "ToolUse" => Some(StopReason::ToolUse),
-        "max_tokens" | "MaxTokens" => Some(StopReason::MaxTokens),
-        "stop_sequence" | "StopSequence" => Some(StopReason::StopSequence),
-        "pause_turn" | "PauseTurn" => Some(StopReason::PauseTurn),
+        "end_turn" => Some(StopReason::EndTurn),
+        "tool_use" => Some(StopReason::ToolUse),
+        "max_tokens" => Some(StopReason::MaxTokens),
+        "stop_sequence" => Some(StopReason::StopSequence),
+        "pause_turn" => Some(StopReason::PauseTurn),
         "compaction" => Some(StopReason::Compaction),
-        "refusal" | "Refusal" => Some(StopReason::Refusal),
+        "refusal" => Some(StopReason::Refusal),
         "model_context_window_exceeded" => Some(StopReason::ModelContextWindowExceeded),
         // CC keeps the message's `stop_reason` as written.
         other => Some(StopReason::Other(other.to_string())),
@@ -953,19 +948,9 @@ fn parse_assistant_usage(value: &serde_json::Value) -> Option<TokenUsage> {
     })
 }
 
+/// The API's snake_case usage keys, as the transcript holds them.
 fn usage_u64(usage: &serde_json::Value, key: &str) -> u64 {
-    usage
-        .get(key)
-        .or_else(|| match key {
-            "input_tokens" => usage.get("inputTokens"),
-            "output_tokens" => usage.get("outputTokens"),
-            "cache_creation_input_tokens" => usage.get("cacheCreationInputTokens"),
-            "cache_read_input_tokens" => usage.get("cacheReadInputTokens"),
-            "cache_deleted_input_tokens" => usage.get("cacheDeletedInputTokens"),
-            _ => None,
-        })
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0)
+    usage.get(key).and_then(|value| value.as_u64()).unwrap_or(0)
 }
 
 fn parse_assistant_content(value: &serde_json::Value) -> Vec<AssistantContent> {
@@ -1002,7 +987,6 @@ fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantC
         "redacted_thinking" => {
             let data = block
                 .get("data")
-                .or_else(|| block.get("redacted_thinking"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();

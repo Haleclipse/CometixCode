@@ -94,7 +94,6 @@ pub fn parse_lsp_tool_input(input: &serde_json::Value) -> Result<LspToolInput, S
         .and_then(LspOperation::try_from)?;
     let file_path = input
         .get("filePath")
-        .or_else(|| input.get("file_path"))
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Missing required field: filePath".to_string())?

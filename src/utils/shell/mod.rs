@@ -612,7 +612,6 @@ pub fn shell_timeout_ms(input: &serde_json::Value) -> u64 {
     let default_timeout = crate::tools::bash_tool::prompt::get_default_timeout_ms();
     input
         .get("timeout")
-        .or_else(|| input.get("timeout_ms"))
         .and_then(serde_json::Value::as_f64)
         .filter(|value| value.is_finite() && *value != 0.0)
         // CC passes the schema's number directly to Node setTimeout. Negative

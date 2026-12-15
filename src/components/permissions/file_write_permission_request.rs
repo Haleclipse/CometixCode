@@ -51,8 +51,6 @@ fn default_request() -> PermissionRequestData {
 pub fn file_write_permission_path(input: &serde_json::Value) -> String {
     input
         .get("file_path")
-        .or_else(|| input.get("filePath"))
-        .or_else(|| input.get("path"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()

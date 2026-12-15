@@ -217,10 +217,7 @@ pub fn user_facing_name(input: Option<&serde_json::Value>) -> String {
     if input.get("edits").is_some_and(|edits| !edits.is_null()) {
         return "Update".to_string();
     }
-    let old_string = input
-        .get("old_string")
-        .or_else(|| input.get("oldString"))
-        .and_then(|value| value.as_str());
+    let old_string = input.get("old_string").and_then(|value| value.as_str());
     if old_string == Some("") {
         "Create".to_string()
     } else {

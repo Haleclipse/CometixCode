@@ -132,7 +132,13 @@ pub enum PermissionUpdateDestination {
     CliArg,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Maps to CC `types/permissions.ts:98-131` `PermissionUpdate`. Its serde
+/// form is CC's (`{ type: 'addRules', destination, rules, behavior }`, …),
+/// through the one pair that owns that shape
+/// (`utils/permissions/permission_update_schema.rs`), not a derived
+/// externally tagged `{"AddRules": …}`. A `SetMode` writes its external mode,
+/// as CC's type allows only those: `auto` and `bubble` go out as `default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionUpdate {
     SetMode {
         destination: PermissionUpdateDestination,
@@ -165,6 +171,25 @@ pub enum PermissionUpdate {
         destination: PermissionUpdateDestination,
         directories: Vec<String>,
     },
+}
+
+impl Serialize for PermissionUpdate {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::utils::permissions::permission_update_schema::permission_update_to_official_json(
+            self,
+        )
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PermissionUpdate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        crate::utils::permissions::permission_update_schema::permission_update_from_official_json(
+            &value,
+        )
+        .ok_or_else(|| serde::de::Error::custom("not a valid PermissionUpdate"))
+    }
 }
 
 /// Maps to CC `types/permissions.ts#AdditionalWorkingDirectory`.
@@ -983,8 +1008,14 @@ pub struct PendingClassifierCheck {
 /// hands to `PermissionRuleExplanation`
 /// (`components/permissions/FallbackPermissionRequest.tsx:183-186`).
 /// `serde_json::Value` is `Eq`, so nothing here blocks it.
+/// The variants' fields carry CC's camelCase keys too
+/// (`permissionPromptToolName`, `hookName`, `classifierApprovable`, …).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum PermissionDecisionReason {
     Rule {
         rule: PermissionRule,

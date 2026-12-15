@@ -31,23 +31,17 @@ impl Default for DesktopUpsellConfig {
     }
 }
 
-fn bool_field(value: &serde_json::Value, snake_case: &str, camel_case: &str) -> Option<bool> {
-    value
-        .get(snake_case)
-        .or_else(|| value.get(camel_case))
-        .and_then(serde_json::Value::as_bool)
-}
-
-/// Maps to CC `getDesktopUpsellConfig()` default/dynamic-config value parsing.
+/// Maps to CC `getDesktopUpsellConfig()` default/dynamic-config value parsing:
+/// the config's keys are `enable_shortcut_tip` and `enable_startup_dialog`
+/// (`DesktopUpsellStartup.tsx:12-13`).
 pub fn desktop_upsell_config_from_value(value: Option<&serde_json::Value>) -> DesktopUpsellConfig {
     let Some(value) = value else {
         return DesktopUpsellConfig::default();
     };
+    let bool_field = |key: &str| value.get(key).and_then(serde_json::Value::as_bool);
     DesktopUpsellConfig {
-        enable_shortcut_tip: bool_field(value, "enable_shortcut_tip", "enableShortcutTip")
-            .unwrap_or(false),
-        enable_startup_dialog: bool_field(value, "enable_startup_dialog", "enableStartupDialog")
-            .unwrap_or(false),
+        enable_shortcut_tip: bool_field("enable_shortcut_tip").unwrap_or(false),
+        enable_startup_dialog: bool_field("enable_startup_dialog").unwrap_or(false),
     }
 }
 

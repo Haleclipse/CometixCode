@@ -249,16 +249,34 @@ pub fn create_fallback_title(description: &str) -> String {
     }
 }
 
+/// Maps to CC `components/Feedback.tsx:66-78` `FeedbackData`, whose keys mix
+/// camelCase with one snake_case `message_count`. `transcript`,
+/// `subagentTranscripts` and what the submission adds (`terminal`, `errors`,
+/// `lastApiRequest`, `:238-254`) are not carried: the submission is not
+/// ported.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackData {
+    #[serde(rename = "latestAssistantMessageId")]
     pub latest_assistant_message_id: Option<String>,
     pub message_count: usize,
     pub datetime: String,
     pub description: String,
     pub platform: String,
+    #[serde(rename = "gitRepo")]
     pub git_repo: bool,
     pub version: Option<String>,
+    /// CC `...(rawTranscriptJsonl && { rawTranscriptJsonl })`: an empty one
+    /// is left out too.
+    #[serde(
+        rename = "rawTranscriptJsonl",
+        default,
+        skip_serializing_if = "is_none_or_empty"
+    )]
     pub raw_transcript_jsonl: Option<String>,
+}
+
+fn is_none_or_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

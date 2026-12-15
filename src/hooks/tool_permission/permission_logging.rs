@@ -93,20 +93,18 @@ fn decision_and_source(args: &PermissionDecisionLogArgs) -> (&'static str, &'sta
     }
 }
 
+/// CC `tool.getPath(parseResult.data)` (`permissionLogging.ts:49-52`): Edit
+/// and Write read `file_path`, NotebookEdit `notebook_path`.
 fn file_path_from_code_edit_input(tool_name: &str, input: &serde_json::Value) -> Option<String> {
-    match tool_name {
-        "Edit" | "Write" => input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        "NotebookEdit" => input
-            .get("notebook_path")
-            .or_else(|| input.get("file_path"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        _ => None,
-    }
+    let key = match tool_name {
+        "Edit" | "Write" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        _ => return None,
+    };
+    input
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 /// Maps to: CC `buildCodeEditToolAttributes(...)`.

@@ -232,18 +232,15 @@ pub fn parse_result_view(value: &serde_json::Value) -> Option<PowerShellResultVi
             .unwrap_or(false),
         is_image: map
             .get("isImage")
-            .or_else(|| map.get("is_image"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false),
         background_task_id: map
             .get("backgroundTaskId")
-            .or_else(|| map.get("background_task_id"))
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .map(ToString::to_string),
         return_code_interpretation: map
             .get("returnCodeInterpretation")
-            .or_else(|| map.get("return_code_interpretation"))
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .map(ToString::to_string),

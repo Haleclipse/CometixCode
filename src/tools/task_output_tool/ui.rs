@@ -19,16 +19,14 @@ pub fn render_tool_use_message(block: Option<bool>) -> String {
 ///
 /// The guard is plain truthiness, so a whitespace-only id renders in CC; the
 /// earlier `.trim()` here dropped it. The leading space belongs to the JSX
-/// literal and is applied by the renderer, not stored in the tag.
-///
-/// Seam: CC reads `input.task_id` only. The alias set is this port's existing
-/// tolerance for the `taskId`/`shell_id` spellings the BashOutput alias carries.
+/// literal and is applied by the renderer, not stored in the tag. CC's
+/// `aliases` (`:176`) rename the tool, not its input: `task_id` alone.
 pub fn render_tool_use_tag(input: &serde_json::Value) -> Option<String> {
-    crate::components::messages::user_tool_result_message::utils::first_string(
-        input,
-        &["task_id", "taskId", "shell_id", "shellId"],
-    )
-    .filter(|value| !value.is_empty())
+    input
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// The renderer's view of the raw `toolUseResult`. TaskOutputTool defines no
@@ -298,17 +296,11 @@ fn render_local_agent_lines(
 ///   `render_tool_use_message` (`message.rs`, `grouped_tool_use_content.rs`)
 ///   have no gate, matching the CC sites they map to;
 /// - the gate is keyed on names CC resolves to a tool, so the invented
-///   `bashoutput` alias reaches this function ungated;
-/// - `first_string` also accepts the `taskId` / `shell_id` / `shellId`
-///   spellings, which CC's strict schema rejects outright.
+///   `bashoutput` alias reaches this function ungated.
 ///
-/// `first_string` accepts `""` and rejects a missing or non-string value, which
-/// is exactly `z.string()`'s boundary.
+/// A string `task_id`, `""` included, is exactly `z.string()`'s boundary.
 pub(crate) fn task_output_tool_use_summary(input: &serde_json::Value) -> Option<String> {
-    crate::components::messages::user_tool_result_message::utils::first_string(
-        input,
-        &["task_id", "taskId", "shell_id", "shellId"],
-    )?;
+    input.get("task_id")?.as_str()?;
     Some(render_tool_use_message(
         crate::components::messages::user_tool_result_message::utils::first_bool(input, &["block"]),
     ))

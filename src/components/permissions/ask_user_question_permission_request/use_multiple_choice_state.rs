@@ -241,7 +241,6 @@ fn question_from_value(value: &Value) -> Option<Question> {
         .unwrap_or_default();
     let multi_select = object
         .get("multiSelect")
-        .or_else(|| object.get("multi_select"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Some(Question {

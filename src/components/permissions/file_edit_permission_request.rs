@@ -52,8 +52,6 @@ fn default_request() -> PermissionRequestData {
 pub fn file_edit_permission_path(input: &serde_json::Value) -> String {
     input
         .get("file_path")
-        .or_else(|| input.get("filePath"))
-        .or_else(|| input.get("path"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
@@ -63,19 +61,16 @@ pub fn file_edit_permission_edit(input: &serde_json::Value) -> FileEdit {
     FileEdit {
         old_string: input
             .get("old_string")
-            .or_else(|| input.get("oldString"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
         new_string: input
             .get("new_string")
-            .or_else(|| input.get("newString"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
         replace_all: input
             .get("replace_all")
-            .or_else(|| input.get("replaceAll"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
     }
