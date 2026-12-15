@@ -2105,13 +2105,17 @@ pub struct ToolResult {
 }
 
 /// What CC's `tool.call` threw, as far as the catch at
-/// `toolExecution.ts:1589-1737` tells errors apart: it `logError`s anything
+/// `toolExecution.ts:1589-1737` tells errors apart: it turns an
+/// `McpAuthError`'s server needs-auth (`:1601-1628`) and `logError`s anything
 /// but a `ShellError` (`:1635-1637`). Rust tools return either way, so
 /// [`ToolCall::thrown_error`] reads it off the output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThrownError {
     /// CC `utils/errors.ts` `ShellError`: a shell command that failed.
     ShellError,
+    /// CC `services/mcp/client.ts` `McpAuthError`: an MCP tool call refused
+    /// for authentication, with its `serverName`.
+    McpAuthError { server_name: String },
     /// Any other `Error`.
     Error,
 }

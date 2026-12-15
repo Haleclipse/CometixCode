@@ -23,18 +23,25 @@ pub struct LogError {
 
 impl LogError {
     pub fn new(message: impl Into<String>) -> Self {
+        Self::named("Error", message)
+    }
+
+    /// An error of a class that sets its own `name`: its stack opens with
+    /// `${name}: ${message}`.
+    pub fn named(name: impl Into<String>, message: impl Into<String>) -> Self {
+        let name = name.into();
         let message = message.into();
         let header = if message.is_empty() {
-            "Error".to_owned()
+            name.clone()
         } else {
-            format!("Error: {message}")
+            format!("{name}: {message}")
         };
         let stack = Some(format!(
             "{header}\n{}",
             std::backtrace::Backtrace::force_capture()
         ));
         Self {
-            name: "Error".into(),
+            name,
             message,
             stack,
             axios: None,

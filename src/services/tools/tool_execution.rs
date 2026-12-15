@@ -1886,12 +1886,18 @@ pub(crate) fn tool_error_result(request: &PermissionRequest, content: String) ->
     .with_tool_use_result(Some(serde_json::Value::String(tool_use_result)))
 }
 
-/// A dynamic MCP tool's call: its result row and, on success, its `data`,
-/// which CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`).
+/// A dynamic MCP tool's call: its result row, on success its `data`, which
+/// CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`), and
+/// otherwise what the call threw — an MCP tool's `call` returns only its
+/// content, every failure is thrown (`services/mcp/client.ts:1908-1968`).
 async fn dynamic_mcp_tool_result(
     request: &PermissionRequest,
     context: &crate::tool::ToolUseContext,
-) -> Option<(RenderableMessage, Option<serde_json::Value>)> {
+) -> Option<(
+    RenderableMessage,
+    Option<serde_json::Value>,
+    Option<crate::tool::ThrownError>,
+)> {
     // CC `findToolByName(toolUseContext.options.tools, name)`
     // (`toolExecution.ts:345`): the tool comes from the turn's tool pool, and
     // its `call` uses what it closed over.
@@ -1911,6 +1917,7 @@ async fn dynamic_mcp_tool_result(
             return Some((
                 mcp_tool_result_message(request, tool, data.clone(), context),
                 Some(data),
+                None,
             ));
         }
         crate::types::tools::McpToolConnection::Connected(client) => client.clone(),
@@ -1932,7 +1939,11 @@ async fn dynamic_mcp_tool_result(
     // connection, and the call is retried once on a fresh one.
     const MAX_SESSION_RETRIES: usize = 1;
     let mut attempt = 0;
+    // CC `callMCPTool`'s `toolStartTime` (`client.ts:3048`), for its catch's
+    // line on the failures thrown below (`:3187-3191`).
+    let mut tool_start_time: std::time::Instant;
     let call_result = loop {
+        tool_start_time = std::time::Instant::now();
         let result = match crate::services::mcp::client::ensure_connected_client(&client).await {
             Ok(connected) => {
                 crate::services::mcp::client::call_mcp_tool_with_elicitation(
@@ -1953,7 +1964,10 @@ async fn dynamic_mcp_tool_result(
                 if error.is::<crate::services::mcp::client::McpSessionExpiredError>()
                     && attempt < MAX_SESSION_RETRIES =>
             {
-                tracing::debug!(server = %server_name, tool = %tool_name, "retrying MCP tool after session recovery");
+                crate::utils::log::log_mcp_debug(
+                    &server_name,
+                    &format!("Retrying tool '{tool_name}' after session recovery"),
+                );
                 attempt += 1;
             }
             result => break result,
@@ -1994,7 +2008,17 @@ async fn dynamic_mcp_tool_result(
                     &server_name,
                     serde_json::Value::String(error_details.clone()),
                 );
-                return Some((tool_error_result(request, error_details), None));
+                crate::services::mcp::client::log_mcp_tool_call_failed(
+                    &server_name,
+                    &tool_name,
+                    tool_start_time,
+                    &error_details,
+                );
+                return Some((
+                    tool_error_result(request, error_details),
+                    None,
+                    Some(crate::tool::ThrownError::Error),
+                ));
             }
 
             let transformed = match crate::services::mcp::client::process_mcp_result(
@@ -2005,15 +2029,40 @@ async fn dynamic_mcp_tool_result(
             .await
             {
                 Ok(transformed) => transformed,
-                Err(error) => return Some((tool_error_result(request, error.to_string()), None)),
+                Err(error) => {
+                    crate::services::mcp::client::log_mcp_tool_call_failed(
+                        &server_name,
+                        &tool_name,
+                        tool_start_time,
+                        &error.to_string(),
+                    );
+                    return Some((
+                        tool_error_result(request, error.to_string()),
+                        None,
+                        Some(crate::tool::ThrownError::Error),
+                    ));
+                }
             };
             Some((
                 mcp_tool_result_message(request, tool, transformed.content.clone(), context),
                 Some(transformed.content),
+                None,
             ))
         }
         // What the call threw, its message alone.
-        Err(error) => Some((tool_error_result(request, error.to_string()), None)),
+        Err(error) => {
+            let thrown = match error.downcast_ref::<crate::services::mcp::client::McpAuthError>() {
+                Some(auth_error) => crate::tool::ThrownError::McpAuthError {
+                    server_name: auth_error.server_name.clone(),
+                },
+                None => crate::tool::ThrownError::Error,
+            };
+            Some((
+                tool_error_result(request, error.to_string()),
+                None,
+                Some(thrown),
+            ))
+        }
     }
 }
 
@@ -2051,16 +2100,16 @@ fn mcp_tool_result_message(
 }
 
 /// CC's `error instanceof AbortError` (`toolExecution.ts:1694`) for what a
-/// tool call threw. A `ShellError` never is one. Every `AbortError` that
-/// reaches the catch is thrown right after a signal check
+/// tool call threw. A `ShellError` or an `McpAuthError` never is one. Every
+/// `AbortError` that reaches the catch is thrown right after a signal check
 /// (`bashPermissions.ts:1900`/`:1946`/`:2400`, `TaskOutputTool.tsx:146`,
 /// `WebFetchTool/utils.ts:519`, `runAgent.ts:809`, `AgentTool.tsx:1612`), so
 /// any other error counts as one when the controller is aborted. Deviation:
 /// CC keys on the error's identity, so a plain error thrown while the signal
 /// happens to be set is still `isInterrupt: false`; telling them apart needs
 /// [`crate::tool::ThrownError`] to carry an abort.
-fn thrown_error_is_interrupt(thrown: crate::tool::ThrownError, context: &ToolUseContext) -> bool {
-    thrown != crate::tool::ThrownError::ShellError && context.abort_controller.is_aborted()
+fn thrown_error_is_interrupt(thrown: &crate::tool::ThrownError, context: &ToolUseContext) -> bool {
+    *thrown == crate::tool::ThrownError::Error && context.abort_controller.is_aborted()
 }
 
 /// Maps to: CC `toolExecution.ts:1589-1737`, the catch of
@@ -2097,20 +2146,57 @@ async fn tool_call_threw_result(
 ) -> ToolExecutionResult {
     let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::bootstrap::state::add_to_tool_duration(duration_ms);
+    // `:1599-1628`: an MCP auth error turns its server's client needs-auth,
+    // so `/mcp` shows it needs re-authorization — only a connected one.
+    if let crate::tool::ThrownError::McpAuthError { server_name } = &thrown {
+        new_context.set_app_state_decided(|prev| {
+            let Some(index) = prev
+                .mcp
+                .clients
+                .iter()
+                .position(|client| client.name() == server_name)
+            else {
+                return crate::state::store::UpdateDecision::Same(());
+            };
+            let crate::services::mcp::types::McpServerConnection::Connected(existing) =
+                &prev.mcp.clients[index]
+            else {
+                return crate::state::store::UpdateDecision::Same(());
+            };
+            let needs_auth = crate::services::mcp::types::McpServerConnection::needs_auth(
+                server_name.clone(),
+                existing.config.clone(),
+            );
+            let mut next = (**prev).clone();
+            std::sync::Arc::make_mut(&mut next.mcp).clients[index] = needs_auth;
+            crate::state::store::UpdateDecision::Replace {
+                next: std::sync::Arc::new(next),
+                result: (),
+            }
+        });
+    }
     if !is_interrupt {
         // `errorMessage(error)`: a `ShellError`'s own message
         // (`utils/errors.ts:58`), anything else's text.
-        let error_message = match thrown {
+        let error_message = match &thrown {
             crate::tool::ThrownError::ShellError => "Shell command failed",
-            crate::tool::ThrownError::Error => error,
+            crate::tool::ThrownError::McpAuthError { .. } | crate::tool::ThrownError::Error => {
+                error
+            }
         };
         crate::utils::debug::log_for_debugging(&format!(
             "{} tool error ({duration_ms}ms): {}",
             request.tool_name,
             error_message.chars().take(200).collect::<String>()
         ));
-        if thrown != crate::tool::ThrownError::ShellError {
-            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+        match &thrown {
+            crate::tool::ThrownError::ShellError => {}
+            crate::tool::ThrownError::McpAuthError { .. } => crate::utils::log::log_error(
+                crate::utils::log::LogError::named("McpAuthError", error.to_string()),
+            ),
+            crate::tool::ThrownError::Error => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()))
+            }
         }
     }
     // Some tools already render their error through `formatError`; a second
@@ -3343,7 +3429,7 @@ pub async fn check_permissions_and_call_tool_with_response_async(
                 .and_then(user_tool_result_block)
                 .map(|block| block.content.clone())
                 .unwrap_or_default();
-            let is_interrupt = thrown_error_is_interrupt(thrown, &new_context);
+            let is_interrupt = thrown_error_is_interrupt(&thrown, &new_context);
             return tool_call_threw_result(
                 &effective_request,
                 &error,
@@ -3661,7 +3747,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
                 .and_then(user_tool_result_block)
                 .map(|block| block.content.clone())
                 .unwrap_or_default();
-            let is_interrupt = thrown_error_is_interrupt(thrown, &new_context);
+            let is_interrupt = thrown_error_is_interrupt(&thrown, &new_context);
             return tool_call_threw_result(
                 &effective_request,
                 &error,
@@ -8040,7 +8126,7 @@ pub struct LocalToolExecutionMessageResult {
 
 /// How CC's `checkPermissionsAndCallTool` leaves a tool use, which the port's
 /// tools cannot say by throwing (see `crate::tool::ToolCall::thrown_error`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CallOutcome {
     /// `tool.call` returned (`toolExecution.ts:1396-1588`), its row an error
     /// or not: PostToolUse and the rest of the call.
@@ -8775,23 +8861,14 @@ impl LocalToolExecutor {
                         // tool-execution flow, found in the turn's tool pool and
                         // called through the connection they carry.
                         None => {
-                            if let Some((message, hook_tool_response)) =
+                            if let Some((message, hook_tool_response, thrown)) =
                                 dynamic_mcp_tool_result(request, context).await
                             {
-                                // An MCP tool's `call` returns only its
-                                // content; every failure is thrown
-                                // (`services/mcp/client.ts:1908-1968`).
-                                let outcome = if user_tool_result_block(&message)
-                                    .is_some_and(|block| block.is_error)
-                                {
-                                    CallOutcome::Threw(crate::tool::ThrownError::Error)
-                                } else {
-                                    CallOutcome::Returned
-                                };
                                 LocalToolExecutionMessageResult {
                                     message: Some(message),
                                     hook_tool_response,
-                                    outcome,
+                                    outcome: thrown
+                                        .map_or(CallOutcome::Returned, CallOutcome::Threw),
                                     ..Default::default()
                                 }
                             } else {

@@ -301,11 +301,20 @@ impl std::error::Error for TelemetrySafeError {}
 ///   what the SDK rejects a timed-out request (-32001, `Request timed out`)
 ///   and a closed connection (-32000, `Connection closed`) with
 ///   (`shared/protocol.js` `timeoutHandler`, `_onclose`).
-/// - [`TelemetrySafeError`] and `ImageResizeError` (`imageResizer.ts:37-42`)
-///   set their own names.
+/// - [`TelemetrySafeError`], `ImageResizeError` (`imageResizer.ts:37-42`),
+///   and the MCP client's `McpAuthError` and `McpSessionExpiredError`
+///   (`services/mcp/client.ts:152-170`) set their own names.
 pub fn js_error_string(error: &anyhow::Error) -> String {
     if let Some(message) = mcp_error_message(error) {
         return format!("McpError: {message}");
+    }
+    if let Some(error) = error.downcast_ref::<crate::services::mcp::client::McpAuthError>() {
+        return format!("McpAuthError: {error}");
+    }
+    if let Some(error) =
+        error.downcast_ref::<crate::services::mcp::client::McpSessionExpiredError>()
+    {
+        return format!("McpSessionExpiredError: {error}");
     }
     if let Some(error) = error.downcast_ref::<TelemetrySafeError>() {
         return format!("TelemetrySafeError: {error}");

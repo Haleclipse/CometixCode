@@ -672,6 +672,53 @@ pub fn find_mcp_prompt_command<'a>(
         .filter(|command| command.mcp_prompt.is_some())
 }
 
+/// Maps to: CC `client.ts:147-159` `McpAuthError` — a tool call failed for
+/// authentication (an expired or invalid OAuth token answering 401). The
+/// tool execution's catch turns the server's AppState client needs-auth
+/// (`toolExecution.ts:1601-1628`).
+#[derive(Debug)]
+pub struct McpAuthError {
+    pub server_name: String,
+    message: String,
+}
+
+impl McpAuthError {
+    pub fn new(server_name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            server_name: server_name.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for McpAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpAuthError {}
+
+/// Maps to: CC `callMCPTool`'s catch line (`client.ts:3187-3191`) for what
+/// its try threw: the request's failure, the `isError` result's
+/// `McpToolCallError`, or `processMCPResult`'s — the port checks the latter
+/// two after [`call_mcp_tool`] returns. Never for an `AbortError`; no MCP
+/// request here takes a signal.
+pub fn log_mcp_tool_call_failed(
+    server_name: &str,
+    tool_name: &str,
+    tool_start_time: std::time::Instant,
+    message: &str,
+) {
+    crate::utils::log::log_mcp_debug(
+        server_name,
+        &format!(
+            "Tool '{tool_name}' failed after {}s: {message}",
+            tool_start_time.elapsed().as_secs()
+        ),
+    );
+}
+
 /// Maps to: CC `client.ts:161-170` `McpSessionExpiredError` — the server
 /// dropped the session and the connection cache was cleared; the caller gets
 /// a fresh client through `ensureConnectedClient` and retries.
@@ -2081,7 +2128,13 @@ mod runtime {
             read_access_token().ok_or_else(|| anyhow::anyhow!("No claude.ai OAuth token found"))?;
         match serve_claude_ai_proxy_http_with_token(name, proxy_url, sent_token.clone()).await {
             Ok(service) => Ok(service),
-            Err(error) if is_auth_error(&error) => {
+            // `:394`: the fetch reads the response's status alone.
+            Err(error)
+                if matches!(
+                    fetch_http_error(&error),
+                    Some(FetchHttpError::Status { status: 401, .. })
+                ) =>
+            {
                 let token_changed =
                     match crate::utils::auth::handle_oauth_401_error(&sent_token).await {
                         Ok(changed) => changed,
@@ -2094,6 +2147,11 @@ mod runtime {
                         }
                         Err(_) => false,
                     };
+                // `:403-406`.
+                crate::services::analytics::log_event(
+                    "tengu_mcp_claudeai_proxy_401",
+                    serde_json::json!({ "tokenChanged": token_changed }),
+                );
                 let current_token =
                     match crate::utils::auth::check_and_refresh_oauth_token_if_needed(false).await {
                         Ok(_) => read_access_token(),
@@ -2427,46 +2485,42 @@ mod runtime {
             || sse_transport_error(error).is_some_and(unauthorized)
     }
 
-    pub(super) fn is_auth_error(error: &anyhow::Error) -> bool {
-        // CC `errorCode === 401 || e instanceof UnauthorizedError`
-        // (`client.ts:3197-3199`) for the Streamable HTTP transports'
-        // errors: the `StreamableHTTPError` code — the claude.ai proxy's
-        // included, a 401 its fetch's retry still got — or the redirect an
-        // authorizing transport could not follow.
-        match authorized_http_error(error) {
-            Some(AuthorizedHttpError::Unauthorized(_)) => return true,
-            Some(AuthorizedHttpError::Status { status, .. }) => return *status == 401,
+    /// CC `'code' in e ? e.code : undefined` for the numeric codes an MCP
+    /// request's error can carry: the `StreamableHTTPError`'s HTTP status
+    /// (`streamableHttp.js:12-16`), and the `McpError`'s JSON-RPC code —
+    /// a server's error response, the -32000 of a closed connection, the
+    /// -32001 of a timed-out request (`protocol.js:259`, `:705`). Node's own
+    /// errors carry string codes, which no numeric test matches.
+    fn error_code(error: &anyhow::Error) -> Option<i64> {
+        match (authorized_http_error(error), fetch_http_error(error)) {
+            (Some(AuthorizedHttpError::Status { status, .. }), _)
+            | (_, Some(FetchHttpError::Status { status, .. })) => return Some(i64::from(*status)),
             _ => {}
         }
-        if let Some(FetchHttpError::Status { status, .. }) = fetch_http_error(error) {
-            return *status == 401;
+        if let Some(error) = mcp_error_from_anyhow(error) {
+            return Some(i64::from(error.code.0));
         }
-        if is_unauthorized_error(error) {
-            return true;
-        }
-        for cause in error.chain() {
-            if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
-                if error
-                    .status()
-                    .is_some_and(|status| matches!(status.as_u16(), 401 | 403))
-                {
-                    return true;
-                }
+        // The initialize request's own, at connect.
+        match error.downcast_ref::<ClientInitializeError>() {
+            Some(ClientInitializeError::JsonRpcError(error)) => {
+                return Some(i64::from(error.code.0));
             }
+            Some(ClientInitializeError::ConnectionClosed(_)) => return Some(-32000),
+            _ => {}
         }
-        // A JSON-RPC error response carries a JSON-RPC code, never an HTTP
-        // status: CC's `errorCode === 401 || e instanceof UnauthorizedError`
-        // (`client.ts:3197-3199`) cannot match one, whatever its message or
-        // data say — a URL elicitation's URL included.
-        if mcp_error_from_anyhow(error).is_some() {
-            return false;
+        match error.downcast_ref::<ServiceError>()? {
+            ServiceError::TransportClosed => Some(-32000),
+            ServiceError::Timeout { .. } => Some(-32001),
+            _ => None,
         }
-        let message = error.to_string().to_ascii_lowercase();
-        message.contains("401")
-            || message.contains("unauthorized")
-            || message.contains("authrequired")
-            || message.contains("auth required")
-            || message.contains("insufficient scope")
+    }
+
+    /// CC `callMCPTool`'s auth test (`client.ts:3195-3198`): `errorCode ===
+    /// 401 || e instanceof UnauthorizedError` — a `StreamableHTTPError` of
+    /// 401, a JSON-RPC error response of code 401, or the authorization a
+    /// transport could not complete.
+    pub(super) fn is_auth_error(error: &anyhow::Error) -> bool {
+        error_code(error) == Some(401) || is_unauthorized_error(error)
     }
 
     /// Maps to: CC `client.ts:193-206` `isMcpSessionExpiredError`: a
@@ -2486,22 +2540,18 @@ mod runtime {
         message.contains(r#""code":-32001"#) || message.contains(r#""code": -32001"#)
     }
 
-    /// Maps to: CC `callMCPTool`'s session-expiry test (`client.ts:3210-3223`):
-    /// [`is_mcp_session_expired_error`], or the SDK's -32000 "Connection
-    /// closed" — rmcp's `ServiceError::TransportClosed` — for a call whose
-    /// `http` or `claudeai-proxy` transport closed under it.
-    fn is_tool_call_session_expired_error(
-        error: &anyhow::Error,
-        config: &ScopedMcpServerConfig,
-    ) -> bool {
-        is_mcp_session_expired_error(error)
-            || (matches!(config.transport, Transport::Http | Transport::ClaudeAiProxy)
-                && error.chain().any(|cause| {
-                    matches!(
-                        cause.downcast_ref::<ServiceError>(),
-                        Some(ServiceError::TransportClosed)
-                    )
-                }))
+    /// Maps to: CC `callMCPTool`'s `isConnectionClosedOnHttp`
+    /// (`client.ts:3218-3222`): an error of code -32000 whose message holds
+    /// `Connection closed` — the SDK's own for a transport that closed under
+    /// the call (rmcp's `ServiceError::TransportClosed`), or a server's
+    /// JSON-RPC error saying so — on an `http` or `claudeai-proxy` server.
+    /// The only errors of that code are `McpError`s, whose message is
+    /// `MCP error <code>: <message>`.
+    fn is_connection_closed_on_http(error: &anyhow::Error, config: &ScopedMcpServerConfig) -> bool {
+        error_code(error) == Some(-32000)
+            && crate::utils::errors::mcp_error_message(error)
+                .is_some_and(|message| message.contains("Connection closed"))
+            && matches!(config.transport, Transport::Http | Transport::ClaudeAiProxy)
     }
 
     /// Maps to: CC the connection's `onerror` session-expiry branch
@@ -2509,18 +2559,21 @@ mod runtime {
     /// failed on an expired session closes its transport, whose `onclose`
     /// drops the connection from the memo and the fetch caches — whatever the
     /// request was, so the next `ensureConnectedClient` reconnects.
-    fn close_on_expired_session(client: &McpClient, error: &anyhow::Error) {
+    /// Whether it closed the connection.
+    fn close_on_expired_session(client: &McpClient, error: &anyhow::Error) -> bool {
         if matches!(
             client.config().transport,
             Transport::Http | Transport::ClaudeAiProxy
         ) && is_mcp_session_expired_error(error)
         {
-            tracing::debug!(
-                server = client.name(),
-                "MCP session expired (server returned 404 with session-not-found), triggering reconnection"
+            crate::utils::log::log_mcp_debug(
+                client.name(),
+                "MCP session expired (server returned 404 with session-not-found), triggering reconnection",
             );
             close_connection(client);
+            return true;
         }
+        false
     }
 
     fn mcp_error_from_anyhow(error: &anyhow::Error) -> Option<&McpError> {
@@ -3353,7 +3406,11 @@ mod runtime {
                 };
                 return handle_remote_auth_failure(name, config, transport_type);
             }
-            Err(error) if config.transport == Transport::ClaudeAiProxy && is_auth_error(&error) => {
+            // `:1124-1138`: a claude.ai proxy server by its error's `code`.
+            Err(error)
+                if config.transport == Transport::ClaudeAiProxy
+                    && error_code(&error) == Some(401) =>
+            {
                 return handle_remote_auth_failure(name, config, "claudeai-proxy");
             }
             Err(error) => {
@@ -3630,7 +3687,14 @@ mod runtime {
     /// `protocol.js:259`, `:705`), which CC's tools throw with that message;
     /// rmcp's own wording is put behind it, still there to downcast.
     fn request_failed(client: &McpClient, error: anyhow::Error) -> anyhow::Error {
-        close_on_expired_session(client, &error);
+        // The close rejects every pending request with the connection's
+        // `Connection closed` (`protocol.js:259-263`) before the send's own
+        // rejection lands, so the request sees that, not the 404.
+        let error = if close_on_expired_session(client, &error) {
+            anyhow::Error::new(ServiceError::TransportClosed)
+        } else {
+            error
+        };
         match crate::utils::errors::mcp_error_message(&error) {
             Some(message) => error.context(message),
             None => error,
@@ -3662,30 +3726,41 @@ mod runtime {
         Ok(serde_json::to_value(result)?)
     }
 
-    /// Maps to: CC `client.ts:3224-3230`: the expired session's connection
+    /// Maps to: CC `client.ts:3223-3231`: the expired session's connection
     /// goes, so the next tool call creates a fresh session, then
     /// `McpSessionExpiredError`. CC clears by key — `clearServerCache(name,
     /// config)` — which also takes a connection another failed call has just
-    /// made under that key through `ensureConnectedClient`; here only the
-    /// failed call's own connection is closed.
-    fn session_expired(client: &McpClient) -> super::McpSessionExpiredError {
-        tracing::debug!(
-            server = client.name(),
-            "MCP session expired during tool call, clearing connection cache for re-initialization"
+    /// made under that key through `ensureConnectedClient`, and, when the
+    /// close has already dropped the memo, connects anew only to clean that
+    /// connection up (`:1648-1673`); here only the failed call's own
+    /// connection is closed.
+    fn session_expired(
+        client: &McpClient,
+        is_session_expired: bool,
+    ) -> super::McpSessionExpiredError {
+        crate::utils::log::log_mcp_debug(
+            client.name(),
+            &format!(
+                "MCP session expired during tool call ({}), clearing connection cache for re-initialization",
+                if is_session_expired {
+                    "404/-32001"
+                } else {
+                    "connection closed"
+                }
+            ),
         );
+        crate::services::analytics::log_event("tengu_mcp_session_expired", serde_json::json!({}));
         close_connection(client);
         super::McpSessionExpiredError::new(client.name())
     }
 
     /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`) on `client`: the
-    /// request, then its error handling — an expired session clears the
-    /// connection and throws `McpSessionExpiredError` (`:3210-3231`). A 401
-    /// the transport authorizes itself, as the SDK's do. Deviation: one it
-    /// cannot sets the needs-auth cache entry, which CC writes only at
-    /// connect (`:359`) — CC throws `McpAuthError` (`:3198-3208`), which turns
-    /// the AppState client needs-auth (`toolExecution.ts:1601`), not yet
-    /// ported. The result is the raw `CallToolResult`; `isError` and
-    /// `processMCPResult` are the caller's.
+    /// request, then its catch (`:3179-3237`) — a 401 throws `McpAuthError`,
+    /// which the tool execution's catch answers by turning the AppState client
+    /// needs-auth; an expired session clears the connection and throws
+    /// `McpSessionExpiredError`. A 401 the transport can authorize itself it
+    /// does, as the SDK's do. The result is the raw `CallToolResult`;
+    /// `isError` and `processMCPResult` are the caller's.
     pub async fn call_mcp_tool(
         client: &McpClient,
         tool_name: &str,
@@ -3694,15 +3769,35 @@ mod runtime {
     ) -> anyhow::Result<Value> {
         let server_name = client.name();
         let config = client.config();
+        let tool_start_time = std::time::Instant::now();
         let error = match call_mcp_tool_once(client, tool_name, args, meta).await {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
+        super::log_mcp_tool_call_failed(
+            server_name,
+            tool_name,
+            tool_start_time,
+            &error.to_string(),
+        );
         if is_auth_error(&error) {
-            set_mcp_auth_cache_entry(server_name);
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                "Tool call returned 401 Unauthorized - token may have expired",
+            );
+            crate::services::analytics::log_event(
+                "tengu_mcp_tool_call_auth_error",
+                serde_json::json!({}),
+            );
+            return Err(super::McpAuthError::new(
+                server_name,
+                format!("MCP server \"{server_name}\" requires re-authorization (token expired)"),
+            )
+            .into());
         }
-        if is_tool_call_session_expired_error(&error, config) {
-            return Err(session_expired(client).into());
+        let is_session_expired = is_mcp_session_expired_error(&error);
+        if is_session_expired || is_connection_closed_on_http(&error, config) {
+            return Err(session_expired(client, is_session_expired).into());
         }
         Err(error)
     }
@@ -3762,6 +3857,7 @@ mod runtime {
         args: Map<String, Value>,
         client: &ConnectedMcpServer,
     ) -> anyhow::Result<Value> {
+        let tool_start_time = std::time::Instant::now();
         let result = call_mcp_tool(&client.client, tool_name, args, None).await?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             // A non-empty `content` decides, even when its first block has
@@ -3773,15 +3869,30 @@ mod runtime {
             {
                 Some(content) => content[0].get("text").map(js_string),
                 None => result.get("error").map(js_string),
-            };
-            anyhow::bail!(
-                "{}",
-                error_details.unwrap_or_else(|| "Unknown error".to_owned())
+            }
+            .unwrap_or_else(|| "Unknown error".to_owned());
+            // `:3140`, then the catch's line.
+            crate::utils::log::log_mcp_error(&client.name, Value::String(error_details.clone()));
+            super::log_mcp_tool_call_failed(
+                &client.name,
+                tool_name,
+                tool_start_time,
+                &error_details,
             );
+            anyhow::bail!("{error_details}");
         }
-        Ok(super::process_mcp_result(&result, tool_name, &client.name)
-            .await?
-            .content)
+        match super::process_mcp_result(&result, tool_name, &client.name).await {
+            Ok(processed) => Ok(processed.content),
+            Err(error) => {
+                super::log_mcp_tool_call_failed(
+                    &client.name,
+                    tool_name,
+                    tool_start_time,
+                    &error.to_string(),
+                );
+                Err(error)
+            }
+        }
     }
 
     async fn get_mcp_prompt_once(
@@ -5805,15 +5916,15 @@ rl.on('line', line => {
                     .expect("the retry's onWaitingDismiss"))(
                     ElicitationWaitingDismissAction::Retry,
                 );
+                // CC judges auth by the error's code 401 or `UnauthorizedError`
+                // (`client.ts:3195-3198`); the elicitation's "401" and
+                // "Unauthorized" text is no auth failure, which would have
+                // thrown `McpAuthError` instead of reaching the retry.
                 let value = call.await.unwrap().expect("tool call should retry");
                 assert_eq!(
                     value["content"][0]["text"].as_str(),
                     Some("retried after url")
                 );
-                // CC judges auth by a 401 status or `UnauthorizedError`
-                // (`client.ts:3197-3199`); the elicitation's "401" and
-                // "Unauthorized" text is no auth failure.
-                assert!(!runtime::is_mcp_auth_cached(SERVER));
                 runtime::clear_server_cache(SERVER, None).await;
             });
         let _ = std::fs::remove_file(script_path);
@@ -9126,10 +9237,10 @@ rl.on('line', line => {
         );
     }
 
-    /// The claude.ai proxy's fetch retries on a 401 by its status alone
-    /// (`client.ts:393-420`): a 401 whose body is a JSON-RPC error fails the
-    /// proxy's connect as an auth error, so the retry is reached. The error's
-    /// message names nothing of auth, so only the status can say so.
+    /// A 401 from the claude.ai proxy whose body is a JSON-RPC error is a
+    /// `StreamableHTTPError` of code 401: an auth error by CC's
+    /// `errorCode === 401` (`client.ts:3195-3198`), though its message names
+    /// nothing of auth, so only the status can say so.
     #[test]
     fn a_claude_ai_proxy_401_with_a_json_rpc_error_body_is_an_auth_error() {
         use http_auth_fixture::*;
@@ -9153,9 +9264,9 @@ rl.on('line', line => {
     }
 
     /// The proxy's transport has no auth provider, so the SDK reads no 403
-    /// challenge (`send`, `:336`) and throws the status; CC's needs-auth test
-    /// is the 401 code alone (`client.ts:3197-3199`): a 403 asking for more
-    /// scope is no auth error, and no token is refreshed for it.
+    /// challenge (`send`, `:336`) and throws the status; CC's auth test is the
+    /// 401 code (`client.ts:3195-3198`): a 403 asking for more scope is no
+    /// auth error.
     #[test]
     fn a_claude_ai_proxy_403_with_a_scope_challenge_is_not_an_auth_error() {
         use http_auth_fixture::*;
