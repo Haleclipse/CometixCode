@@ -374,7 +374,13 @@ async fn query_web_search_model_with_streaming(
         options,
     )
     .await?;
-    let mut final_assistant = None;
+    // CC `WebSearchTool.ts:293-302`: `allContentBlocks` gathers the content
+    // of every assistant message the stream yields — on the streaming path
+    // one per completed block (`claude.ts:2171-2210`), the search results
+    // sitting between the text blocks; the non-streaming fallback's whole
+    // message on top of any blocks already sent, as CC does.
+    let mut all_content_blocks = Vec::new();
+    let mut saw_assistant = false;
     let mut last_error = None;
     let mut tool_use_queries = std::collections::HashMap::<String, String>::new();
     let outer_tool_use_id = crate::types::ids::ToolUseId(outer_tool_use_id.to_string());
@@ -400,17 +406,11 @@ async fn query_web_search_model_with_streaming(
                 }
             }
             crate::services::api::claude::QueryModelStreamItem::Assistant(message) => {
-                final_assistant = Some(message);
+                all_content_blocks.extend(message.content);
+                saw_assistant = true;
             }
-            crate::services::api::claude::QueryModelStreamItem::AssistantDelta {
-                stop_reason,
-                usage,
-            } => {
-                if let Some(assistant) = final_assistant.as_mut() {
-                    assistant.stop_reason = stop_reason;
-                    assistant.usage = usage;
-                }
-            }
+            // The output reads content only.
+            crate::services::api::claude::QueryModelStreamItem::AssistantDelta { .. } => {}
             crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
                 last_error = Some(error);
             }
@@ -434,9 +434,9 @@ async fn query_web_search_model_with_streaming(
         }
     }
 
-    if let Some(assistant) = final_assistant {
+    if saw_assistant {
         return Ok(make_output_from_search_response(
-            &assistant.content,
+            &all_content_blocks,
             query,
             started_at.elapsed().as_secs_f64(),
         ));

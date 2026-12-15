@@ -1160,20 +1160,23 @@ async fn stream_compact_summary(
     let options = compact_fork_params(summary_request.clone(), context, cache_safe_params);
     match crate::utils::forked_agent::run_forked_agent(options).await {
         Ok(result) if result.api_errors.is_empty() => {
-            if let Some(assistant) =
-                result
-                    .messages
-                    .iter()
-                    .rev()
-                    .find_map(|message| match message {
-                        Message::Assistant(assistant)
-                            if crate::utils::messages::get_assistant_message_text(message)
-                                .is_some() =>
-                        {
-                            Some(assistant.clone())
-                        }
-                        _ => None,
-                    })
+            // CC `compact.ts:1201-1210`: the LAST assistant message
+            // (`getLastAssistantMessage`), and only if it has text. Each
+            // content block is its own message, so a reply that ends in a
+            // tool use falls back to streaming rather than taking the text
+            // before it.
+            if let Some(assistant) = result
+                .messages
+                .iter()
+                .rev()
+                .find(|message| matches!(message, Message::Assistant(_)))
+                .filter(|message| {
+                    crate::utils::messages::get_assistant_message_text(message).is_some()
+                })
+                .and_then(|message| match message {
+                    Message::Assistant(assistant) => Some(assistant.clone()),
+                    _ => None,
+                })
             {
                 let usage = &result.total_usage;
                 let total = usage
