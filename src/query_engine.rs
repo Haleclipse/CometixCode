@@ -499,8 +499,7 @@ impl QueryEngine {
     }
 
     /// CC `this.config.userSpecifiedModel`.
-    #[cfg(test)]
-    pub(crate) fn user_specified_model_for_test(&self) -> Option<&str> {
+    pub(crate) fn user_specified_model(&self) -> Option<&str> {
         self.overrides.model.as_deref()
     }
 

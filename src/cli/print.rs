@@ -3709,7 +3709,21 @@ async fn handle_control_request(
             }
             // Maps to print.ts:2880 await handleInitializeRequest, followed
             // by initialized=true: the response completes before that flag.
-            match initialize_control_response(engine.commands().clone()).await {
+            // CC `:4483-4489`: `getFastModeState(options.userSpecifiedModel
+            // ?? null, appState.fastMode)` where fast mode is enabled and
+            // available.
+            let fast_mode_state = (crate::utils::fast_mode::is_fast_mode_enabled()
+                && crate::utils::fast_mode::is_fast_mode_available())
+            .then(|| {
+                let fast_mode = engine
+                    .app_store()
+                    .is_some_and(|store| store.get().fast_mode);
+                crate::utils::fast_mode::get_fast_mode_state(
+                    engine.user_specified_model(),
+                    fast_mode,
+                )
+            });
+            match initialize_control_response(engine.commands().clone(), fast_mode_state).await {
                 Ok(response) => {
                     control_success(&control.request_id, Some(response));
                     *initialized = true;
@@ -4740,12 +4754,24 @@ fn build_mcp_server_statuses(
             // `config` undefined.
             let config = server.config();
             let config_status = match config.transport {
-                Transport::Sse | Transport::Http => Some(serde_json::json!({
-                    "type": config.transport.as_str(),
-                    "url": config.url,
-                    "headers": config.headers,
-                    "oauth": config.oauth,
-                })),
+                Transport::Sse | Transport::Http => {
+                    let mut status = serde_json::json!({
+                        "type": config.transport.as_str(),
+                        "url": config.url,
+                    });
+                    // CC's `headers` and `oauth` are `undefined` when the
+                    // config has none, and `JSON.stringify` leaves them out.
+                    // The port's headers map cannot tell an explicit `{}`
+                    // from none, nor keep their order; both wait on the
+                    // ordered headers map.
+                    if !config.headers.is_empty() {
+                        status["headers"] = serde_json::json!(config.headers);
+                    }
+                    if let Some(oauth) = &config.oauth {
+                        status["oauth"] = oauth.clone();
+                    }
+                    Some(status)
+                }
                 Transport::ClaudeAiProxy => Some(serde_json::json!({
                     "type": Transport::ClaudeAiProxy.as_str(),
                     "url": config.url,
@@ -4914,8 +4940,11 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
 /// Maps to print.ts#handleInitializeRequest's awaited response construction.
 /// A4: keep the print executor running while existing sync command/agent
 /// readers await plugin promises scheduled on that same executor.
+/// `fast_mode_state` is CC's `:4483-4489`, which the caller decides from the
+/// engine's model and AppState.
 async fn initialize_control_response(
     commands: std::sync::Arc<Vec<crate::commands::Command>>,
+    fast_mode_state: Option<&'static str>,
 ) -> Result<serde_json::Value, tokio::task::JoinError> {
     // CC `print.ts:4431` `getAllOutputStyles(getCwd())`. The commands are
     // `runHeadlessStreaming`'s `commands` (`print.ts:867`, `:4453-4460`): the
@@ -4940,11 +4969,16 @@ async fn initialize_control_response(
                 .active_agents
                 .into_iter()
                 .map(|agent| {
-                    serde_json::json!({
+                    // CC `:4461-4465`: `model` is `undefined` for `inherit`
+                    // or none, so `JSON.stringify` leaves the key out.
+                    let mut entry = serde_json::json!({
                         "name": agent.agent_type,
                         "description": agent.when_to_use,
-                        "model": agent.model.filter(|model| model != "inherit"),
-                    })
+                    });
+                    if let Some(model) = agent.model.filter(|model| model != "inherit") {
+                        entry["model"] = model.into();
+                    }
+                    entry
                 })
                 .collect::<Vec<_>>();
         let settings = crate::utils::settings::get_initial_settings();
@@ -4953,12 +4987,14 @@ async fn initialize_control_response(
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>();
-        serde_json::json!({
+        let mut response = serde_json::json!({
             "commands": commands,
             "agents": agents,
-            "output_style": settings.output_style.as_deref().unwrap_or(
-                crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME
-            ),
+            // CC `:4430` `settings?.outputStyle || DEFAULT_OUTPUT_STYLE_NAME`.
+            "output_style": crate::utils::process_env::JsTruthy::truthy(
+                settings.output_style.as_deref()
+            )
+            .unwrap_or(crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME),
             "available_output_styles": available_output_styles,
             "models": sdk_model_infos(),
             "account": sdk_account(
@@ -4966,7 +5002,11 @@ async fn initialize_control_response(
                 crate::utils::model::providers::get_api_provider().as_str(),
             ),
             "pid": std::process::id(),
-        })
+        });
+        if let Some(fast_mode_state) = fast_mode_state {
+            response["fast_mode_state"] = fast_mode_state.into();
+        }
+        response
     })
     .await
 }
@@ -14758,7 +14798,7 @@ mod tests {
             user_specified_model,
             commands: crate::query_engine::headless_commands_for_tests(),
         });
-        assert_eq!(engine.user_specified_model_for_test(), Some("haiku"));
+        assert_eq!(engine.user_specified_model(), Some("haiku"));
         let bridge = SdkControlBridge::default();
         let mut initialized = true;
         let control = |request| ControlInput {
@@ -14773,7 +14813,7 @@ mod tests {
             &bridge,
         )
         .await;
-        assert_eq!(engine.user_specified_model_for_test(), Some("opus"));
+        assert_eq!(engine.user_specified_model(), Some("opus"));
         assert_eq!(get_main_loop_model(), "custom-opus");
 
         handle_control_request_for_test(
@@ -14784,10 +14824,7 @@ mod tests {
         )
         .await;
         assert_eq!(get_main_loop_model(), "custom-sonnet");
-        assert_eq!(
-            engine.user_specified_model_for_test(),
-            Some("custom-sonnet")
-        );
+        assert_eq!(engine.user_specified_model(), Some("custom-sonnet"));
 
         // No switch: `activeUserSpecifiedModel` stays.
         engine.set_model("kept".to_string());
@@ -14798,7 +14835,7 @@ mod tests {
             &bridge,
         )
         .await;
-        assert_eq!(engine.user_specified_model_for_test(), Some("kept"));
+        assert_eq!(engine.user_specified_model(), Some("kept"));
 
         // `null` clears the override; on a switch the new model is adopted.
         engine.set_model("custom-sonnet".to_string());
@@ -14816,7 +14853,7 @@ mod tests {
             None
         );
         assert_eq!(
-            engine.user_specified_model_for_test(),
+            engine.user_specified_model(),
             Some(get_main_loop_model().as_str())
         );
 
@@ -15115,7 +15152,7 @@ mod sdk_mapper_tests {
                 )
                 .await
                 .expect("launch commands");
-                initialize_control_response(commands)
+                initialize_control_response(commands, None)
                     .await
                     .expect("response worker")
             });
