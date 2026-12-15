@@ -1480,23 +1480,27 @@ fn selected_agent_definition(
         return Ok((agent, false));
     }
 
+    // CC `:518-530`: an agent that exists among all of them but was filtered
+    // out — by a deny rule, or by `allowedAgentTypes` — is "denied", with
+    // the rule's raw `source`, or `settings` when no rule matched.
     if active_agents
         .iter()
         .any(|agent| agent.agent_type == requested)
     {
-        if let Some(rule) = crate::utils::permissions::permissions::get_deny_rule_for_agent(
+        let deny_rule = crate::utils::permissions::permissions::get_deny_rule_for_agent(
             &permission_context,
             constants::AGENT_TOOL_NAME,
             requested,
-        ) {
-            return Err(format!(
-                "Agent type '{requested}' has been denied by permission rule '{}({requested})' from {}.",
-                constants::AGENT_TOOL_NAME,
-                crate::utils::permissions::permissions::permission_rule_source_display_string(
+        );
+        return Err(format!(
+            "Agent type '{requested}' has been denied by permission rule '{}({requested})' from {}.",
+            constants::AGENT_TOOL_NAME,
+            deny_rule.map_or("settings", |rule| {
+                crate::utils::permissions::permission_rule::permission_rule_source_to_official_str(
                     rule.source,
-                ),
-            ));
-        }
+                )
+            }),
+        ));
     }
     let available = agents
         .iter()
@@ -3311,9 +3315,11 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(error.contains("Agent type 'general-purpose' has been denied"));
-        assert!(error.contains("Agent(general-purpose)"));
-        assert!(error.contains("from current session"));
+        // CC `AgentTool.tsx:529`: the rule's raw `source`.
+        assert_eq!(
+            error,
+            "Agent type 'general-purpose' has been denied by permission rule 'Agent(general-purpose)' from session."
+        );
     }
 
     fn assistant_text_message(text: &str) -> crate::types::message::Message {
@@ -4757,7 +4763,8 @@ mod tests {
             .agent_type,
             "reviewer"
         );
-        // CC `:533-536` lists the RESTRICTED set in the error.
+        // CC `:518-530`: the agent exists among all of them, so it was
+        // filtered out — "denied", from `settings` when no deny rule matched.
         let error = selected_agent_definition(
             &serde_json::json!({"description": "d", "prompt": "p", "subagent_type": "auditor"}),
             &context,
@@ -4765,7 +4772,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            "Agent type 'auditor' not found. Available agents: reviewer"
+            "Agent type 'auditor' has been denied by permission rule 'Agent(auditor)' from settings."
+        );
+        // `:533-536` lists the RESTRICTED set for an agent that does not exist.
+        let error = selected_agent_definition(
+            &serde_json::json!({"description": "d", "prompt": "p", "subagent_type": "missing"}),
+            &context,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Agent type 'missing' not found. Available agents: reviewer"
         );
 
         // Absent field → CC's ternary at `:509` takes `allAgents` as-is.
@@ -4830,7 +4847,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            "Agent type 'auditor' not found. Available agents: reviewer"
+            "Agent type 'auditor' has been denied by permission rule 'Agent(auditor)' from settings."
         );
     }
 

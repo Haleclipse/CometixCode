@@ -214,19 +214,27 @@ pub fn has_cron_tasks_sync() -> bool {
         .is_some_and(|tasks| !tasks.is_empty())
 }
 
+/// Maps to: CC `utils/cronTasks.ts:165-182` `writeCronTasks`: `mkdir` of
+/// `.claude/` (recursive), then `writeFile` straight to the file, the body
+/// `jsonStringify(body, null, 2)` and a newline. A failure throws Node's own
+/// error: `open` with the path when the file cannot be opened, `write`
+/// without one when the writing fails.
 fn write_durable_cron_tasks(tasks: &[CronTask]) -> Result<(), String> {
+    use std::io::Write;
     if !crate::utils::session_storage::is_session_write_enabled() {
         return Err(crate::tools::shared::write_gate::CRON_PERSISTENCE_DISABLED_ERROR.to_string());
     }
-    // CC `cronTasks.ts:169`: `const root = dir ?? getProjectRoot()`, read once
-    // for both the `.claude/` mkdir and the file.
+    // CC `:169`: `const root = dir ?? getProjectRoot()`, read once for both
+    // the `.claude/` mkdir and the file.
     let path = get_cron_file_path();
     let dir = path
         .parent()
         .ok_or_else(|| "Invalid scheduled task path".to_string())?;
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;
-    let body = serde_json::to_string_pretty(&CronFile {
+    std::fs::create_dir_all(dir).map_err(|error| {
+        crate::utils::errors::format_native_file_error(&error, "mkdir", Some(dir))
+    })?;
+    // `:174-176`: the runtime-only `durable` flag stripped.
+    let body = serde_json::to_value(CronFile {
         tasks: tasks
             .iter()
             .cloned()
@@ -237,17 +245,12 @@ fn write_durable_cron_tasks(tasks: &[CronTask]) -> Result<(), String> {
             .collect(),
     })
     .map_err(|error| format!("Failed to serialize scheduled tasks: {error}"))?;
-    let temporary = dir.join(format!(
-        ".scheduled_tasks.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&temporary, format!("{body}\n"))
-        .map_err(|error| format!("Failed to write {}: {error}", temporary.display()))?;
-    if let Err(error) = std::fs::rename(&temporary, &path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Failed to replace {}: {error}", path.display()));
-    }
-    Ok(())
+    let body = crate::utils::slow_operations::json_stringify(&body, 2) + "\n";
+    let mut file = std::fs::File::create(&path).map_err(|error| {
+        crate::utils::errors::format_native_file_error(&error, "open", Some(&path))
+    })?;
+    file.write_all(body.as_bytes())
+        .map_err(|error| crate::utils::errors::format_native_file_error(&error, "write", None))
 }
 
 /// Maps to: CC `utils/cronTasks.ts` `addCronTask`.
