@@ -1699,13 +1699,16 @@ pub fn strip_advisor_blocks(
                 return Message::Assistant(assistant);
             }
             changed = true;
+            // CC `messages.ts:5476-5483`: only thinking, redacted thinking and
+            // text JS `trim()` empties; a web search result is content.
             let only_invisible_or_blank = !assistant.has_model_content()
                 || assistant.content.iter().all(|content| match content {
                     AssistantContent::Thinking { .. }
                     | AssistantContent::RedactedThinking { .. }
-                    | AssistantContent::WebSearchToolResult { .. }
                     | AssistantContent::MessageIdentity(_) => true,
-                    AssistantContent::Text(text) => text.trim().is_empty(),
+                    AssistantContent::Text(text) => {
+                        crate::utils::string_utils::JsTrim::js_trim(text.as_str()).is_empty()
+                    }
                     _ => false,
                 });
             if only_invisible_or_blank {

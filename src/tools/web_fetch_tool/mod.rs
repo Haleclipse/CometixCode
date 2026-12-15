@@ -105,10 +105,13 @@ fn preapproved_markdown_direct_result(
     content_type: &str,
     content: &str,
 ) -> Option<String> {
-    // Maps to CC `WebFetchTool.call` preapproved text/markdown fast path.
+    // Maps to CC `WebFetchTool.call` preapproved text/markdown fast path
+    // (`WebFetchTool.ts:264-268`): `content.length`, in UTF-16 code units,
+    // which the UTF-8 length bounds.
     if utils::is_preapproved_url(url)
         && content_type.contains("text/markdown")
-        && content.len() < utils::MAX_MARKDOWN_LENGTH
+        && (content.len() < utils::MAX_MARKDOWN_LENGTH
+            || content.encode_utf16().count() < utils::MAX_MARKDOWN_LENGTH)
     {
         Some(content.to_string())
     } else {

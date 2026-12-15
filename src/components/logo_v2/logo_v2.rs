@@ -178,15 +178,11 @@ impl LogoDisplayData {
             global_config.num_startups,
             stable_entropy(&session_id),
         );
-        let now_ms = current_time_millis();
         // Maps to CC `components/LogoV2/OverageCreditUpsell.tsx`
         // `useShowOverageCreditUpsell()`. Cache refresh and impression writes
         // remain deferred; this reads only fresh cached grant data.
         let overage_grant_info =
-            crate::services::api::overage_credit_grant::ui_grant_info_from_cached_readonly(
-                &global_config,
-                now_ms,
-            );
+            crate::services::api::overage_credit_grant::ui_grant_info_from_cached();
         let overage_credit_amount = overage_grant_info
             .as_ref()
             .and_then(|info| info.amount.clone());
@@ -663,13 +659,6 @@ fn stable_entropy(value: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
-}
-
-fn current_time_millis() -> i64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis().min(i64::MAX as u128) as i64,
-        Err(error) => -(error.duration().as_millis().min(i64::MAX as u128) as i64),
-    }
 }
 
 fn calculate_layout_dimensions(

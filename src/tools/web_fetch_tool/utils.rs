@@ -624,11 +624,23 @@ pub(crate) async fn apply_prompt_to_markdown(
     is_preapproved_domain: bool,
 ) -> anyhow::Result<String> {
     ensure_not_aborted(abort_controller)?;
-    let truncated_content = if markdown_content.len() > MAX_MARKDOWN_LENGTH {
-        let mut end = MAX_MARKDOWN_LENGTH;
-        while end > 0 && !markdown_content.is_char_boundary(end) {
-            end -= 1;
-        }
+    // CC `:492-496` measures and slices in UTF-16 code units (a string's
+    // `length`); the UTF-8 length bounds that count, so it settles short
+    // strings. Deviation: where `slice` splits a surrogate pair, CC keeps the
+    // lone high surrogate, which the SDK's `JSON.stringify` sends as a
+    // `\ud83d` escape; a Rust string cannot hold one, so the cut falls before
+    // that character, one code unit short of CC's.
+    let truncated_content = if markdown_content.len() > MAX_MARKDOWN_LENGTH
+        && markdown_content.encode_utf16().count() > MAX_MARKDOWN_LENGTH
+    {
+        let mut units = 0usize;
+        let end = markdown_content
+            .char_indices()
+            .find_map(|(index, character)| {
+                units += character.len_utf16();
+                (units > MAX_MARKDOWN_LENGTH).then_some(index)
+            })
+            .unwrap_or(markdown_content.len());
         format!(
             "{}\n\n[Content truncated due to length...]",
             &markdown_content[..end]
