@@ -399,11 +399,12 @@ impl crate::tool::ToolCall for LspTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let cwd = crate::utils::cwd::get_cwd();
+        // CC `LSPTool.ts:152-154` `getPath`: `expandPath(filePath)`.
         let file_path = args
             .get("filePath")
             .and_then(serde_json::Value::as_str)
             .filter(|path| !path.is_empty())
-            .map(str::to_string)
+            .map(|file_path| expand_lsp_file_path(file_path, &cwd))
             .unwrap_or_else(|| cwd.display().to_string());
         crate::utils::permissions::filesystem::check_read_permission_for_tool(
             &file_path,

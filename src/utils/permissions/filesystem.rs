@@ -632,10 +632,6 @@ pub fn path_in_allowed_working_path(
     })
 }
 
-fn contains_vulnerable_unc_path(path: &str) -> bool {
-    path.starts_with("\\\\") || path.starts_with("//")
-}
-
 fn has_suspicious_windows_path_pattern(path: &str) -> bool {
     use crate::utils::platform::{Platform, get_platform};
     if matches!(get_platform(), Platform::Windows | Platform::Wsl)
@@ -651,7 +647,9 @@ fn has_suspicious_windows_path_pattern(path: &str) -> bool {
         || TRAILING_DOT_SPACE_REGEX.is_match(path)
         || DOS_DEVICE_REGEX.is_match(path)
         || THREE_DOTS_COMPONENT_REGEX.is_match(path)
-        || contains_vulnerable_unc_path(path)
+        // CC `:597`: `readOnlyCommandValidation`'s, Windows only — on POSIX a
+        // leading `//` is left to the sensitive-file check (`:442`).
+        || crate::utils::shell::read_only_command_validation::contains_vulnerable_unc_path(path)
 }
 
 /// Maps to CC `isClaudeSettingsPath(filePath)`.
@@ -722,38 +720,8 @@ pub fn check_path_safety_for_auto_edit(
     let paths = if let Some(paths) = precomputed_paths_to_check {
         paths
     } else {
-        // CC `filesystem.ts:627-628` checks `getPathsForPermissionCheck(path)`, which
-        // always keeps the path as given, only `~` and `~/` expanded
-        // (`fsOperations.ts:291-302`). `hasSuspiciousWindowsPathPattern`
-        // reads that form, so the trailing space of `<cwd>/a ` is seen;
-        // `expandPath` would trim it. CC's other checks resolve a relative
-        // path against `getCwd()` themselves (`isClaudeSettingsPath`,
-        // `pathInWorkingPath`, `isDangerousFilePathToAutoEdit`, each through
-        // `expandPath`), which the forms expanded against it carry.
-        let home = || {
-            PathBuf::from(
-                crate::utils::node_os::homedir()
-                    .to_string_lossy()
-                    .nfc()
-                    .collect::<String>(),
-            )
-        };
-        let as_given = if path == "~" {
-            home().display().to_string()
-        } else if let Some(rest) = path.strip_prefix("~/") {
-            crate::utils::fs_operations::native::join_path(&home(), Path::new(rest))
-                .display()
-                .to_string()
-        } else {
-            path.to_string()
-        };
-        let mut forms = vec![as_given];
-        for form in paths_to_check(path, &crate::utils::cwd::get_cwd()) {
-            if !forms.contains(&form) {
-                forms.push(form);
-            }
-        }
-        owned_paths = forms;
+        // CC `filesystem.ts:627-628` `getPathsForPermissionCheck(path)`.
+        owned_paths = paths_to_check(path, &crate::utils::cwd::get_cwd());
         &owned_paths
     };
     if paths
@@ -1216,13 +1184,56 @@ pub(crate) fn current_uid() -> u32 {
     0
 }
 
+/// Maps to: CC `getPathsForPermissionCheck(path)` (`fsOperations.ts:288-382`)
+/// as the permission checks call it, on `tool.getPath(input)`.
+///
+/// CC keeps the path as given first, only `~` and `~/` expanded
+/// (`:291-302`), and returns just that for a UNC path (`:306-308`; here a
+/// narrower stop, below). The checks read that form: a leading `//` is a UNC read or a sensitive
+/// file (`filesystem.ts:442`, `:1054-1063`), `hasSuspiciousWindowsPathPattern`
+/// sees the trailing space of `<cwd>/a ` that `expandPath` would trim. CC's
+/// other checks resolve a relative path against `getCwd()` themselves, each
+/// through `expandPath`. CC follows the symlinks of a relative path from the
+/// process cwd, as any relative `fs` call does; here the path is expanded
+/// against `cwd` first and followed from there, and those forms come after
+/// the given one.
 pub(crate) fn paths_to_check(path: &str, cwd: &Path) -> Vec<String> {
+    let home = || {
+        PathBuf::from(
+            crate::utils::node_os::homedir()
+                .to_string_lossy()
+                .nfc()
+                .collect::<String>(),
+        )
+    };
+    let as_given = if path == "~" {
+        home().display().to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        crate::utils::fs_operations::native::join_path(&home(), Path::new(rest))
+            .display()
+            .to_string()
+    } else {
+        path.to_string()
+    };
     let expanded = crate::utils::path::expand_path(path, Some(cwd))
         .unwrap_or_else(|_| std::path::PathBuf::from(path));
-    crate::utils::fs_operations::get_paths_for_permission_check(&expanded)
-        .into_iter()
-        .map(|path| path.display().to_string())
-        .collect()
+    // DEVIATION(SECURITY): CC stops at the given form of any `//` or `\\`
+    // path. Here only while the expanded path still names one (Windows),
+    // where the stop keeps the check off the network. On POSIX `//proj/x` is
+    // `/proj/x`, and its symlinks are followed as any other path's, so a deny
+    // on what it links to still holds.
+    let unc = |form: &str| form.starts_with("//") || form.starts_with("\\\\");
+    if unc(&as_given) && unc(&expanded.display().to_string()) {
+        return vec![as_given];
+    }
+    let mut forms = vec![as_given];
+    for form in crate::utils::fs_operations::get_paths_for_permission_check(&expanded) {
+        let form = form.display().to_string();
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
 }
 
 fn claude_folder_session_allow_rule(
@@ -1359,7 +1370,10 @@ pub fn generate_suggestions(
 /// Maps to: CC `utils/permissions/filesystem.ts#checkReadPermissionForTool`.
 ///
 /// Rust adaptation: callers pass the path already derived from the Tool's
-/// `getPath(input)` together with the exact async-context cwd.
+/// `getPath(input)` together with the exact async-context cwd. The path is
+/// used as given, as CC uses it (`:1041-1048`): Grep's `path || getCwd()` is
+/// not expanded, so a `//` it starts with is asked about as a UNC read, and
+/// the messages name the path the way the tool was given it.
 pub fn check_read_permission_for_tool(
     path: &str,
     input: &serde_json::Value,
@@ -1369,16 +1383,59 @@ pub fn check_read_permission_for_tool(
     // CC filesystem.ts:667-674: only original cwd and explicit additional
     // working directories authorize reads. Async-context cwd resolves paths;
     // carrying that value does not grant access to an additional root.
-    let expanded =
-        crate::utils::path::expand_path(path, Some(cwd)).unwrap_or_else(|_| PathBuf::from(path));
-    let expanded_path = expanded.display().to_string();
-    let paths_to_check = paths_to_check(&expanded_path, cwd);
+    let paths_to_check = paths_to_check(path, cwd);
 
+    // DEVIATION(SECURITY): CC asks about a UNC path and a suspicious Windows
+    // pattern (`:1050-1079`) before it looks at the deny and ask rules
+    // (`:1081-1122`). Those two asks are not rule asks, so bypass mode
+    // allows them, and auto mode allows Grep and Glob without the
+    // classifier: a path spelled to trip them — `/proj/.env/.`, a trailing
+    // space, a leading `//` — read what a rule denies. The rules come first.
     for candidate in &paths_to_check {
-        if contains_vulnerable_unc_path(candidate) {
+        if let Some(rule) = matching_rule_for_input(
+            candidate,
+            context,
+            FilePermissionType::Read,
+            PermissionBehavior::Deny,
+            cwd,
+        ) {
+            return PermissionResult::Deny {
+                message: format!("Permission to read {path} has been denied."),
+                decision_reason: PermissionDecisionReason::Rule { rule },
+                tool_use_id: None,
+            };
+        }
+    }
+    for candidate in &paths_to_check {
+        if let Some(rule) = matching_rule_for_input(
+            candidate,
+            context,
+            FilePermissionType::Read,
+            PermissionBehavior::Ask,
+            cwd,
+        ) {
             return PermissionResult::Ask {
                 message: format!(
-                    "Claude requested permissions to read from {expanded_path}, which appears to be a UNC path that could access network resources."
+                    "Claude requested permissions to read from {path}, but you haven't granted it yet."
+                ),
+                updated_input: None,
+                suggestions: Vec::new(),
+                decision_reason: Some(PermissionDecisionReason::Rule { rule }),
+                blocked_path: None,
+                metadata: None,
+                is_bash_security_check_for_misparsing: false,
+                pending_classifier_check: None,
+                content_blocks: Vec::new(),
+            };
+        }
+    }
+
+    // CC `:1054`: the prefix itself, on every platform.
+    for candidate in &paths_to_check {
+        if candidate.starts_with("\\\\") || candidate.starts_with("//") {
+            return PermissionResult::Ask {
+                message: format!(
+                    "Claude requested permissions to read from {path}, which appears to be a UNC path that could access network resources."
                 ),
                 updated_input: None,
                 suggestions: Vec::new(),
@@ -1397,7 +1454,7 @@ pub fn check_read_permission_for_tool(
         if has_suspicious_windows_path_pattern(candidate) {
             return PermissionResult::Ask {
                 message: format!(
-                    "Claude requested permissions to read from {expanded_path}, which contains a suspicious Windows path pattern that requires manual approval."
+                    "Claude requested permissions to read from {path}, which contains a suspicious Windows path pattern that requires manual approval."
                 ),
                 updated_input: None,
                 suggestions: Vec::new(),
@@ -1413,51 +1470,12 @@ pub fn check_read_permission_for_tool(
         }
     }
 
-    for candidate in &paths_to_check {
-        if let Some(rule) = matching_rule_for_input(
-            candidate,
-            context,
-            FilePermissionType::Read,
-            PermissionBehavior::Deny,
-            cwd,
-        ) {
-            return PermissionResult::Deny {
-                message: format!("Permission to read {expanded_path} has been denied."),
-                decision_reason: PermissionDecisionReason::Rule { rule },
-                tool_use_id: None,
-            };
-        }
-    }
-    for candidate in &paths_to_check {
-        if let Some(rule) = matching_rule_for_input(
-            candidate,
-            context,
-            FilePermissionType::Read,
-            PermissionBehavior::Ask,
-            cwd,
-        ) {
-            return PermissionResult::Ask {
-                message: format!(
-                    "Claude requested permissions to read from {expanded_path}, but you haven't granted it yet."
-                ),
-                updated_input: None,
-                suggestions: Vec::new(),
-                decision_reason: Some(PermissionDecisionReason::Rule { rule }),
-                blocked_path: None,
-                metadata: None,
-                is_bash_security_check_for_misparsing: false,
-                pending_classifier_check: None,
-                content_blocks: Vec::new(),
-            };
-        }
-    }
-
-    let edit_result = check_write_permission_for_tool(&expanded_path, input, context, cwd);
+    let edit_result = check_write_permission_for_tool(path, input, context, cwd);
     if matches!(edit_result, PermissionResult::Allow { .. }) {
         return edit_result;
     }
 
-    if path_in_allowed_working_path(&expanded_path, context, Some(&paths_to_check)) {
+    if path_in_allowed_working_path(path, context, Some(&paths_to_check)) {
         return PermissionResult::Allow {
             updated_input: Some(input.clone()),
             user_modified: None,
@@ -1470,7 +1488,10 @@ pub fn check_read_permission_for_tool(
         };
     }
 
-    if let Some(decision_reason) = check_readable_internal_path(&expanded_path, cwd) {
+    // CC `:1154` `expandPath(path)`.
+    let absolute_path = crate::utils::path::expand_path(path, Some(cwd))
+        .map_or_else(|_| path.to_string(), |path| path.display().to_string());
+    if let Some(decision_reason) = check_readable_internal_path(&absolute_path, cwd) {
         return PermissionResult::Allow {
             updated_input: Some(input.clone()),
             user_modified: None,
@@ -1482,7 +1503,7 @@ pub fn check_read_permission_for_tool(
     }
 
     if let Some(rule) = matching_rule_for_input(
-        &expanded_path,
+        path,
         context,
         FilePermissionType::Read,
         PermissionBehavior::Allow,
@@ -1500,11 +1521,11 @@ pub fn check_read_permission_for_tool(
 
     PermissionResult::Ask {
         message: format!(
-            "Claude requested permissions to read from {expanded_path}, but you haven't granted it yet."
+            "Claude requested permissions to read from {path}, but you haven't granted it yet."
         ),
         updated_input: None,
         suggestions: generate_suggestions(
-            &expanded_path,
+            path,
             FilesystemOperationType::Read,
             context,
             Some(&paths_to_check),

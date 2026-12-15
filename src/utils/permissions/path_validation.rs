@@ -358,7 +358,10 @@ pub fn validate_path(
 ) -> ResolvedPathCheckResult {
     let clean_path = expand_tilde(&strip_surrounding_quotes(path));
 
-    if contains_vulnerable_unc_path(&clean_path) {
+    // CC `:383` `containsVulnerableUncPath`: Windows only, any UNC form
+    // anywhere in the path.
+    if crate::utils::shell::read_only_command_validation::contains_vulnerable_unc_path(&clean_path)
+    {
         return ResolvedPathCheckResult {
             allowed: false,
             resolved_path: clean_path,
@@ -424,10 +427,6 @@ pub fn validate_path(
         resolved_path,
         decision_reason: result.decision_reason,
     }
-}
-
-fn contains_vulnerable_unc_path(path: &str) -> bool {
-    path.starts_with("\\\\") || path.starts_with("//")
 }
 
 fn contains_path_traversal(path: &str) -> bool {
@@ -543,11 +542,12 @@ mod tests {
     #[test]
     fn validate_path_blocks_shell_expansion_tilde_variants_unc_and_write_globs() {
         let cwd = crate::utils::cwd::get_cwd();
-        for (raw, reason) in [
-            (
-                "//server/share",
-                "UNC network paths require manual approval",
-            ),
+        // CC's `containsVulnerableUncPath` answers only on Windows.
+        let unc = cfg!(windows).then_some((
+            "//server/share",
+            "UNC network paths require manual approval",
+        ));
+        for (raw, reason) in unc.into_iter().chain([
             (
                 "~root/.ssh/id_rsa",
                 "Tilde expansion variants (~user, ~+, ~-) in paths require manual approval",
@@ -560,7 +560,7 @@ mod tests {
                 "src/*.rs",
                 "Glob patterns are not allowed in write operations. Please specify an exact file path.",
             ),
-        ] {
+        ]) {
             let result = validate_path(
                 raw,
                 &cwd.display().to_string(),

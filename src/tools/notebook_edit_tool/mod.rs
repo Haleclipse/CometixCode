@@ -964,20 +964,23 @@ impl crate::tool::ToolCall for NotebookEditTool {
         validate_notebook_input(args, context)
     }
 
-    /// Maps to CC `NotebookEditTool.checkPermissions(...)`.
+    /// Maps to CC `NotebookEditTool.checkPermissions(...)` (`:125-132`): the
+    /// write check gets `getPath(input)`, the `notebook_path` as written —
+    /// the tool has no `backfillObservableInput` to expand it. Its safety
+    /// step (`filesystem.ts:620-665`) therefore sees a leading `//` (`:442`)
+    /// and asks even in acceptEdits; a path normalized first lost it and was
+    /// allowed.
     fn check_permissions(
         &self,
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let raw_path = self.get_path(args).unwrap_or_default();
-        let cwd = crate::utils::cwd::get_cwd();
-        let full_path = resolve_notebook_path(&raw_path, &cwd);
         crate::utils::permissions::filesystem::check_write_permission_for_tool(
-            &full_path.display().to_string(),
+            &raw_path,
             args,
             &context.get_app_state().tool_permission_context,
-            &cwd,
+            &crate::utils::cwd::get_cwd(),
         )
     }
 
