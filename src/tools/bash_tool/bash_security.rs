@@ -1,8 +1,9 @@
 //! Maps to: CC `tools/BashTool/bashSecurity.ts`.
 //!
-//! Legacy regex security checks for Bash commands. The internal primary gate
-//! lives in `utils/bash/ast.rs`; external/parser-unavailable paths use this
-//! source-compatible fallback. The deprecated async wrapper still delegates to
+//! Legacy regex security checks for Bash commands. Where the tree decides
+//! (CC's `TREE_SITTER_BASH` on, its shadow off) the primary gate lives in
+//! `utils/bash/ast.rs`; the official build and parser-unavailable paths use
+//! this source-compatible fallback. The deprecated async wrapper still delegates to
 //! this function because tree-sitter quote-context divergence telemetry is
 //! intentionally omitted by project policy.
 
@@ -381,7 +382,7 @@ pub fn bash_command_is_safe_deprecated(command: &str) -> PermissionResult {
 
 /// Maps to CC `bashCommandIsSafeAsync_DEPRECATED(command)`
 /// (`tools/BashTool/bashSecurity.ts:2426-2592`): with a tree from
-/// `ParsedCommand.parse` (the internal build only), the validators run on the
+/// `ParsedCommand.parse` (only with `TREE_SITTER_BASH`), the validators run on the
 /// tree's quote context; otherwise this is [`bash_command_is_safe_deprecated`].
 /// CC awaits only `ParsedCommand.parse`, which is synchronous here, so this
 /// is too. The quote-context divergence telemetry is omitted (analytics is
@@ -2793,8 +2794,9 @@ mod tests {
     /// `bashCommandIsSafeAsync_DEPRECATED` (behavior, message and
     /// `isBashSecurityCheckForMisparsing`) under Node 24.12 and Bun 1.4.2,
     /// which agree on every row; the async one with `TREE_SITTER_BASH` and the
-    /// parser deviations applied (`CC_PATCH=dev`), as the internal build runs
-    /// it; without the parser it is the sync one. The rows are a pick of
+    /// parser deviations applied (`CC_PATCH=dev`), as the internal pass runs
+    /// it under the oracle's build ([`crate::utils::test_env::tree_sitter_build`]);
+    /// without the parser, as in the official build, it is the sync one. The rows are a pick of
     /// 1,814,615 commands (the T10b-2 security corpus,
     /// `tests/fixtures/oracles/generators/t10b2_security_corpus.py`, and the
     /// earlier corpora): every 600th, and the three shortest of each pair of
@@ -2810,6 +2812,7 @@ mod tests {
     /// CR LF, a second newline, quotes).
     fn legacy_security_matches_cc_2_1_88_oracle_corpus(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let cell = |result: PermissionResult| match result {
             PermissionResult::Passthrough { message, .. } => {
                 serde_json::json!(["passthrough", message, false])
@@ -2854,6 +2857,7 @@ mod tests {
 
     fn async_path_lets_tree_sitter_clear_regex_only_false_positives(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         // Regex-only path asks on the escaped `;` of an `-exec` clause.
         assert!(matches!(
             bash_command_is_safe_deprecated("find . -name '*.rs' -exec cat {} \\;"),

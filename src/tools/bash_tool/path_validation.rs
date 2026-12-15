@@ -4,9 +4,11 @@
 //! safety rules remain in `utils/permissions/path_validation.rs`, matching the
 //! official split between Bash command parsing and generic path policy.
 //!
-//! Internal builds (CC's `TREE_SITTER_BASH`) consume AST-derived `Redirect[]` /
-//! `SimpleCommand[]` inputs directly; parser-unavailable external builds retain
-//! the official legacy `splitCommand_DEPRECATED` fallback.
+//! A build whose permission check decides on the tree (CC's `TREE_SITTER_BASH`
+//! on, `TREE_SITTER_BASH_SHADOW` off) consumes AST-derived `Redirect[]` /
+//! `SimpleCommand[]` inputs directly; the official build, where the shadow
+//! forces `parse-unavailable`, retains the legacy `splitCommand_DEPRECATED`
+//! fallback.
 
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::{PermissionMode, PermissionUpdate, PermissionUpdateDestination};

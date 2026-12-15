@@ -124,6 +124,26 @@ impl Drop for FeatureOverrideGuard {
     }
 }
 
+/// When `enabled`, the build the Bash corpus oracles' tree-sitter column was
+/// generated with: CC with `TREE_SITTER_BASH` on and
+/// `TREE_SITTER_BASH_SHADOW` off (`generators/harness/run_perm.sh`
+/// `features=TREE_SITTER_BASH`), which no `build.ts` build is — the shadow is
+/// on in all of them. In the official build the tree decides no Bash
+/// permission and `ParsedCommand` reads the regex, for either audience; a
+/// test that checks both columns runs its internal-audience pass with this
+/// set.
+#[must_use = "the build lasts only while the guards are held"]
+pub fn tree_sitter_build(enabled: bool) -> Vec<FeatureOverrideGuard> {
+    use crate::utils::feature_flags::FeatureFlag;
+    if !enabled {
+        return Vec::new();
+    }
+    vec![
+        FeatureOverrideGuard::set(FeatureFlag::TreeSitterBash, true),
+        FeatureOverrideGuard::set(FeatureFlag::TreeSitterBashShadow, false),
+    ]
+}
+
 /// Overrides of the compiled build audience, which
 /// `build_profile::build_audience` reads first in tests: `(guard id,
 /// audience)`, the latest set last.

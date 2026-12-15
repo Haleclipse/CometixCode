@@ -199,7 +199,8 @@ fn is_static_redirect_target(target: &str) -> bool {
 }
 
 /// Maps to CC `splitCommand_DEPRECATED(command)` for the legacy consumers that
-/// remain active when the internal AST path (CC's `TREE_SITTER_BASH`) is unavailable.
+/// remain active when the AST path (CC's `TREE_SITTER_BASH` with its shadow
+/// off) is unavailable, as in the official build.
 pub fn split_command_deprecated(command: &str) -> Vec<String> {
     deprecated_parts_of(split_command_with_operators(command))
 }

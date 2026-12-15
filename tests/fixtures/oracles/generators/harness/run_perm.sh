@@ -5,7 +5,9 @@
 #   out.jsonl: per input line, a JSON array of 15 labels from perm_driver.mjs.
 # Env: CC_REBUILD_ROOT (default: ../rebuild next to the checkout);
 #      SANDBOX=1 turns on sandboxing with autoAllowBashIfSandboxed.
-# "int" is the internal build: TREE_SITTER_BASH on, USER_TYPE=ant after import.
+# "int" is TREE_SITTER_BASH on (its shadow off) with USER_TYPE=ant after import:
+# no build.ts build, but what the Rust tests set with test_env::tree_sitter_build
+# for their internal-audience pass. The official build keeps the shadow on.
 set -euo pipefail
 rt=$1; build=$2; jobs=${5:-8}
 in=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")

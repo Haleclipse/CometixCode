@@ -8,8 +8,8 @@
 //! (`:286-299`), the editable prefix (`:211-243`), the suggestions, the debug
 //! view's permission result — and answers the row itself (`onSelect`,
 //! `:363-487`). The prefix's async refinement (`:244-266`) is not ported: it
-//! needs tree-sitter, gated to internal builds, so external builds keep the
-//! initial value as here. The classifier status, the debug-option toggle and
+//! needs `parseCommand`, which parses only with `TREE_SITTER_BASH`, off in
+//! the official build, so both audiences keep the initial value as here. The classifier status, the debug-option toggle and
 //! the input modes are still props: their sources (`toolUseConfirm.classifier*`
 //! and the like) are not ported.
 

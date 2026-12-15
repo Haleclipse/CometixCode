@@ -187,7 +187,7 @@ pub fn build_segment_without_redirections(segment_command: &str) -> String {
 /// `ast_root` is CC's `astRoot` (`bashPermissions.ts:1981`): the tree the AST
 /// path walked to a simple result, which gives the parsed command without a
 /// second parse, or `None` for CC's `null` (no tree: the legacy path, the
-/// external build, or the injection check switched off), where
+/// official build, or the injection check switched off), where
 /// `ParsedCommand` parses. CC's `PARSE_ABORTED` never gets here, as its
 /// too-complex result returns first.
 pub fn check_command_operator_permissions<F>(

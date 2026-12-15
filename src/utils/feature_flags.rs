@@ -108,6 +108,10 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('HISTORY_SNIP')` build feature (`query.ts:401`,
     /// `utils/collapseReadSearch.ts:37/:181`).
     HistorySnip,
+    /// Maps to CC `feature('TREE_SITTER_BASH')` build feature
+    /// (`utils/bash/parser.ts:51/:65/:108`); the Bash permission check reads
+    /// it through `parseCommandRaw`.
+    TreeSitterBash,
     /// Maps to CC `feature('TREE_SITTER_BASH_SHADOW')` build feature
     /// (`utils/bash/parser.ts:51/:108`, `tools/BashTool/bashPermissions.ts:1683`).
     TreeSitterBashShadow,
@@ -548,12 +552,21 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "Build feature: SrcRef scripts/build.ts:51, off in the official 2.1.88 build. Where on, the query loop runs snipCompactIfNeeded before microcompact (query.ts:401-409) and a collapsed read/search group absorbs the Snip tool silently (collapseReadSearch.ts:181). snipCompact.ts and the Snip tool are generated stubs in 2.1.88, and the port's snip compaction is a no-op.",
     },
     FeatureSwitch {
+        flag: FeatureFlag::TreeSitterBash,
+        cc_growthbook_name: "TREE_SITTER_BASH",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:134`
+        // `TREE_SITTER_BASH: isDev`, so production CC evaluates
+        // `feature(...)` to false for both audiences.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:134, on only in a dev build. Where on, parseCommand parses (parser.ts:65), so ParsedCommand reads the tree instead of the regex (ParsedCommand.ts:240-248), and with TREE_SITTER_BASH_SHADOW off the Bash permission check decides on the AST (bashPermissions.ts:1688-1696). The corpus oracles' second column is CC built that way. Not ported: the permission dialog's async prefix refinement (prefix.ts:35 via BashPermissionRequest.tsx:254), which parses only with this on and keeps the initial prefix in the official build, as the port does.",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::TreeSitterBashShadow,
         cc_growthbook_name: "TREE_SITTER_BASH_SHADOW",
         // Build feature, not GrowthBook: SrcRef `scripts/build.ts:135`
         // `TREE_SITTER_BASH_SHADOW: true`.
         enabled: true,
-        note: "Build feature: SrcRef scripts/build.ts:135, on in the official 2.1.88 build. With it, parseCommandRaw parses even where TREE_SITTER_BASH is off (parser.ts:108), so a Bash hook's `if` condition matches the command's real subcommands (BashTool.tsx:663-681). The permission check only shadows the parse and keeps the legacy path authoritative (bashPermissions.ts:1683-1740), which the external audience already takes; the internal audience is CC with TREE_SITTER_BASH and without the shadow, as the corpus oracle was built.",
+        note: "Build feature: SrcRef scripts/build.ts:135, on in the official 2.1.88 build. With it, parseCommandRaw parses even where TREE_SITTER_BASH is off (parser.ts:108), so a Bash hook's `if` condition matches the command's real subcommands (BashTool.tsx:663-681). The permission check only shadows the parse and keeps the legacy path authoritative for both audiences (bashPermissions.ts:1683-1740).",
     },
     FeatureSwitch {
         flag: FeatureFlag::TeamMem,
@@ -979,6 +992,7 @@ mod tests {
             "CONTEXT_COLLAPSE",
             "SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED",
             "HISTORY_SNIP",
+            "TREE_SITTER_BASH",
             "TREE_SITTER_BASH_SHADOW",
             "TEAMMEM",
             "CHICAGO_MCP",
@@ -1026,9 +1040,7 @@ mod tests {
     /// `build.ts` does not have is a typo. Build features decided outside
     /// this table are not covered: the `voice_mode` Cargo feature,
     /// `NATIVE_CLIENT_ATTESTATION` (on in `build.ts:118`; Cometix sends no
-    /// `cch=` placeholder, `constants/system.rs`), `TREE_SITTER_BASH`
-    /// (`build.ts:134`), whose readers decide it by the build audience, and
-    /// module-local constants.
+    /// `cch=` placeholder, `constants/system.rs`) and module-local constants.
     #[test]
     fn build_feature_switches_match_the_official_production_build() {
         const REGISTERED_DEVIATIONS: &[(&str, &str)] = &[(

@@ -310,13 +310,12 @@ fn is_auto_backgrounding_allowed(command: &str) -> bool {
 /// `too-complex` fail safe by running the hook; an empty command is simple
 /// with no subcommands (`ast.ts:387`) and matches nothing.
 fn prepare_bash_permission_matcher(command: &str) -> crate::tool::PermissionPatternMatcher {
-    // `parseCommandRaw`'s gate, decided here as its other callers decide
-    // TREE_SITTER_BASH: by the build audience. `parseForSecurity` answers an
-    // empty command before it would parse (`ast.ts:387`).
-    let parses = crate::utils::build_profile::build_audience().is_internal()
-        || crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::TreeSitterBashShadow,
-        );
+    // `parseCommandRaw`'s gate (`parser.ts:108`), which the port's
+    // `parse_command_raw` leaves to its callers. `parseForSecurity` answers
+    // an empty command before it would parse (`ast.ts:387`).
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let parses = feature_enabled(FeatureFlag::TreeSitterBash)
+        || feature_enabled(FeatureFlag::TreeSitterBashShadow);
     if !parses && !command.is_empty() {
         return Box::new(|_| true);
     }
@@ -1628,8 +1627,9 @@ mod tests {
     }
 
     #[test]
-    fn internal_permission_path_uses_ast_and_preserves_deny_precedence() {
+    fn tree_sitter_permission_path_uses_ast_and_preserves_deny_precedence() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
 
         let tool = BashTool;
@@ -1677,6 +1677,7 @@ mod tests {
     #[test]
     fn sandbox_permission_precedence_resists_control_flow_dynamic_names_and_override_bypass() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
         use crate::utils::permissions::permission_result::{
             PermissionDecisionReason, PermissionResult,

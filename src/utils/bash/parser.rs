@@ -1,9 +1,9 @@
 //! Maps to: CC `utils/bash/parser.ts:1-230`. CC's build-feature checks inside
 //! `parseCommand` (`TREE_SITTER_BASH`, `:65`) and `parseCommandRaw`
 //! (`TREE_SITTER_BASH || TREE_SITTER_BASH_SHADOW`, `:108`) are left to the
-//! callers: `TREE_SITTER_BASH` is the internal build audience
-//! (`bash_permissions.rs`, `parsed_command.rs`), and the Bash hook matcher
-//! (`bash_tool/mod.rs`) also reads `FeatureFlag::TreeSitterBashShadow`.
+//! callers, which read `FeatureFlag::TreeSitterBash` and
+//! `FeatureFlag::TreeSitterBashShadow` (`bash_permissions.rs`,
+//! `parsed_command.rs`, the Bash hook matcher in `bash_tool/mod.rs`).
 
 use super::bash_parser::{ParseAbort, TsNode, ensure_parser_initialized, get_parser_module};
 
@@ -106,8 +106,9 @@ pub fn parse_command(command: &str) -> Option<ParsedCommandData<'_>> {
 
 /// Maps to: CC `parser.ts:107-148` `parseCommandRaw`. CC also returns `null`
 /// when both `TREE_SITTER_BASH` and `TREE_SITTER_BASH_SHADOW` are off;
-/// Cometix's callers decide that before calling (`bash_permissions.rs` by the
-/// build audience, `bash_tool/mod.rs` by the audience or the shadow). The
+/// Cometix's callers decide that before calling, on the two build features
+/// (`bash_permissions.rs`, which also leaves the tree out under the shadow,
+/// and `bash_tool/mod.rs`). The
 /// module's `parse` returns `Err` where CC's returns `null` (a node budget,
 /// deadline or depth abort); CC's `catch` (`panic: true`) has no counterpart,
 /// as the port's parse does not throw.

@@ -2020,7 +2020,7 @@ fn is_redirect_literal_start(p: &ParseState) -> bool {
 /// of the body can match it, and the heredoc runs to the end of the command.
 /// `cat <<'😀'`, a body line, `😀`, then `rm -rf /tmp/x` gives CC a
 /// `heredoc_body` that swallows the `rm`; bash 3.2.57 and zsh 5.9 end the
-/// heredoc at the `😀` line and run it. CC's internal build then allows that
+/// heredoc at the `😀` line and run it. CC's `TREE_SITTER_BASH` build then allows that
 /// command where a `Bash(rm:*)` deny should apply. Rust appends the whole
 /// character, so the body ends where bash's does and the `rm` is a command of
 /// its own. The `delimLen` that `scanHeredocBodies` advances by is counted to

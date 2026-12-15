@@ -298,8 +298,8 @@ pub fn build_parsed_command_from_root(command: &str, root: &Node<'_>) -> Box<dyn
 /// depth bound (`bash_parser.rs` `MAX_PARSE_DEPTH`) stops every recursive
 /// nesting; the deep trees that reach here are the ones the parser builds in
 /// a loop (`a && b && …`, `a>b&&…`, `a 2>b | …`, `$((1+1+…))`), up to about
-/// 3,300 levels within the 10,000-character limit. The internal build's
-/// permission check parses such a command here to match deny and ask rules on
+/// 3,300 levels within the 10,000-character limit. A `TREE_SITTER_BASH`
+/// build's permission check parses such a command here to match deny and ask rules on
 /// its text without redirections (`bash_permissions.rs`). The walks take
 /// about 0.6 KB per tree level in a debug build (240,352 bytes for a 404-deep
 /// `&&` list); the permission check over 157 deep commands, each at its
@@ -325,13 +325,15 @@ pub(crate) fn exceeds_tree_depth(root: &Node<'_>) -> bool {
 
 /// Maps to: CC `ParsedCommand.ts:240-248` `getTreeSitterAvailable`, which
 /// is `parseCommand('echo test') !== null`, memoized. CC's `parseCommand`
-/// returns `null` without `TREE_SITTER_BASH`; Cometix's is the build
-/// audience.
+/// returns `null` without `TREE_SITTER_BASH` (`parser.ts:65`), off in the
+/// official build for both audiences; the port's `parse_command` has no gate
+/// of its own, so it is decided here.
 fn get_tree_sitter_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        crate::utils::build_profile::build_audience().is_internal()
-            && parse_command("echo test").is_some()
+        crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::TreeSitterBash,
+        ) && parse_command("echo test").is_some()
     })
 }
 
@@ -495,14 +497,16 @@ mod tests {
     /// run for each output feature, samples of that run and of the 40,000
     /// 844-class inputs, the shortest of each deviation, and commands written
     /// for the pipe segments, redirections, quote context, compound structure
-    /// and `parseCommand`. `ParsedCommand.parse` takes the tree only in the
-    /// internal build, as CC's does only with `TREE_SITTER_BASH`, so the
-    /// external build checks it against the regex values and checks the tree
-    /// implementation through [`build_parsed_command_from_root`]. They run on
+    /// and `parseCommand`. `ParsedCommand.parse` takes the tree only with
+    /// `TREE_SITTER_BASH`, off in the official build, so the external pass
+    /// checks it against the regex values and checks the tree implementation
+    /// through [`build_parsed_command_from_root`]; the internal pass sets the
+    /// oracle's build ([`crate::utils::test_env::tree_sitter_build`]). They run on
     /// a large stack, so that a broken depth bound fails a row instead of
     /// overflowing.
     fn parsed_command_matches_cc_2_1_88_oracle_corpus(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let corpus = include_str!(
             "../../../tests/fixtures/oracles/bash-parsed-command-2.1.88/parsed-command.jsonl"
         );
@@ -633,6 +637,8 @@ mod tests {
 
     #[test]
     fn trees_past_the_depth_bound_take_the_regex_fallback() {
+        // `ParsedCommand` reads the tree only with `TREE_SITTER_BASH`.
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         let chain = |n: usize| format!("{}a", "a&&".repeat(n));
         let within = chain(MAX_TREE_DEPTH - 4);
         let past = chain(MAX_TREE_DEPTH - 3);
@@ -649,6 +655,11 @@ mod tests {
         assert!(!tree(&past));
         assert!(super::super::parser::parse_command(&within).is_some());
         assert!(super::super::parser::parse_command(&past).is_none());
+        assert!(
+            ParsedCommand::parse(&within)
+                .and_then(|p| p.get_tree_sitter_analysis().cloned())
+                .is_some()
+        );
         assert_eq!(
             ParsedCommand::parse(&past).and_then(|p| p.get_tree_sitter_analysis().cloned()),
             None

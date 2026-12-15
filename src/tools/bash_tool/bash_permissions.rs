@@ -1031,7 +1031,7 @@ fn segment_rules(
         return None;
     }
     // The AST path's tree, or a parse of the command where that path did not
-    // parse (external builds, the injection check switched off). A command
+    // parse (the official build, the injection check switched off). A command
     // over `MAX_COMMAND_LENGTH`, and one the parser stopped on, have no tree.
     let parsed_here;
     let tree = match ast_root {
@@ -1747,10 +1747,10 @@ fn filter_cd_cwd_subcommands<'a>(
 /// (`modeValidation.ts:44`). `command` is
 /// `input.command` as the tool received it: CC trims nowhere on the way in, so
 /// the security validators see the leading and trailing characters too. The
-/// AST parse (CC's `bashParser.ts`, `utils/bash/bash_parser.rs`) runs in
-/// internal builds only (CC `TREE_SITTER_BASH`);
-/// external builds take the legacy path. The Bash prompt-rule classifiers
-/// (`:1859-1971`) are disabled in both.
+/// AST parse (CC's `bashParser.ts`, `utils/bash/bash_parser.rs`) decides
+/// only with CC's `TREE_SITTER_BASH` on and `TREE_SITTER_BASH_SHADOW` off;
+/// the official build takes the legacy path. The Bash prompt-rule classifiers
+/// (`:1859-1971`) are disabled for both audiences.
 pub fn bash_tool_has_permission(
     input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
@@ -1770,16 +1770,19 @@ pub fn bash_tool_has_permission(
     // `parse-unavailable`, the legacy path. The tree also feeds the operator
     // check below (`astRoot`, `:1981`).
     //
-    // CC: under TREE_SITTER_BASH_SHADOW (on in the production build) the
-    // shadow block (`:1683-1740`) also parses here, records
-    // `tengu_tree_sitter_shadow`, then forces `parse-unavailable` — joins
-    // with analytics; the decision is the legacy path the external audience
-    // takes. The internal audience is CC with TREE_SITTER_BASH and without
-    // the shadow (the corpus oracle's build), so the shadow override does
-    // not reach this path.
+    // CC `:1683-1740`: under TREE_SITTER_BASH_SHADOW, on in the official
+    // build for both audiences, the parse only feeds
+    // `tengu_tree_sitter_shadow` and is then forced to `parse-unavailable`
+    // (with its killswitch off it is not made at all), so the tree decides
+    // only where TREE_SITTER_BASH is on and the shadow off — no `build.ts`
+    // build, but the one the corpus oracles were generated with.
+    // `parseCommandRaw` parses under either feature (`parser.ts:108`); the
+    // shadow's event joins with analytics.
     use crate::utils::bash::parser::{ParseCommandRawResult, parse_command_raw};
-    let ast_root = if crate::utils::build_profile::build_audience().is_internal()
-        && !injection_check_disabled
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let ast_root = if !injection_check_disabled
+        && feature_enabled(FeatureFlag::TreeSitterBash)
+        && !feature_enabled(FeatureFlag::TreeSitterBashShadow)
     {
         parse_command_raw(command)
     } else {
@@ -2647,7 +2650,7 @@ mod tests {
     /// its safe heredoc stripped, the protected write no longer misparses
     /// and the path check's `safetyCheck` answers.
     ///
-    /// External build only: internal builds take the AST path first.
+    /// The legacy path only: a build with `TREE_SITTER_BASH` on and its shadow off takes the AST path first.
     #[test]
     fn legacy_gate_answers_misparsing_with_the_validator_message() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::External);
@@ -2719,8 +2722,8 @@ mod tests {
     /// are CC 2.1.88's `bashToolHasPermission` and `checkReadOnlyConstraints`
     /// run under Bun with an empty permission context (`ls\u{85}` is not a
     /// read-only command there, so it is a plain prompt). The asks are the
-    /// legacy gate's, with `other`. External build only: internal builds take
-    /// the AST path first.
+    /// legacy gate's, with `other`. The legacy path only: a build with
+    /// `TREE_SITTER_BASH` on and its shadow off takes the AST path first.
     #[test]
     fn untrimmed_input_reaches_security_checks_as_official() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::External);
@@ -2792,7 +2795,7 @@ mod tests {
     /// a trailing NBSP still match `Bash(npm test)` and the untouched input
     /// runs; a trailing NEL is not trimmed, so it is a plain prompt. Expected
     /// values are CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
-    /// path; internal builds take the AST path first).
+    /// path; a build with `TREE_SITTER_BASH` on and its shadow off takes the AST path first).
     #[test]
     fn exact_allow_rule_matches_js_trimmed_input_as_official() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::External);
@@ -3097,10 +3100,11 @@ mod tests {
     /// The AST path checks each extracted command: CC 2.1.88 with
     /// `TREE_SITTER_BASH` under Bun allows `if true; then echo hi; fi`, asks
     /// for `cat "$P"` with the blocked path, and denies with `Bash(echo:*)`.
-    /// Internal build only, where the AST parse runs.
+    /// Under that build, where the AST parse decides.
     #[test]
     fn ast_permission_path_checks_extracted_control_flow_without_legacy_resplit() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
@@ -3142,10 +3146,11 @@ mod tests {
     /// subcommand (`bashPermissions.ts:1217-1220`, `astParseSucceeded`), so
     /// the escaped `;` of `-exec` is no ask: CC 2.1.88 with
     /// `TREE_SITTER_BASH` under Bun gives the plain passthrough, where the
-    /// legacy path asks about the backslash. Internal build only.
+    /// legacy path asks about the backslash. Under that build only.
     #[test]
     fn ast_path_skips_the_legacy_security_recheck_as_official() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
@@ -3266,6 +3271,9 @@ mod tests {
     /// `TREE_SITTER_BASH` path.
     #[test]
     fn compound_checks_and_merge_match_official() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let cwd = crate::utils::cwd::get_cwd();
         let plain = ToolPermissionContext::default();
         let mut publish_asked = ToolPermissionContext::default();
@@ -3468,7 +3476,7 @@ mod tests {
     /// subcommand allowed and one needing a prompt and no subcommand asking,
     /// the result is a `passthrough` carrying `subcommandResults`. Expected
     /// value is CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
-    /// path; internal builds take the AST path first).
+    /// path; a build with `TREE_SITTER_BASH` on and its shadow off takes the AST path first).
     #[test]
     fn bash_tool_has_permission_shapes_compound_and_security_results() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::External);

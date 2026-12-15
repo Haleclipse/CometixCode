@@ -4957,7 +4957,7 @@ mod tests {
     /// Where CC's validators pass them to the path check, that check's
     /// `safetyCheck` stands in bypassPermissions.
     ///
-    /// External build only: internal builds parse with CC's parser first and
+    /// The legacy path only: a build with `TREE_SITTER_BASH` on and its shadow off parses with CC's parser first and
     /// take the AST path, where a too-complex parse is CC's `other` ask
     /// (`bashPermissions.ts:1740-1750`), not this gate.
     #[test]
@@ -5119,7 +5119,7 @@ mod tests {
     /// The CC values were taken again under Node and Bun in T10b-3, with the
     /// harness's `cases_driver.mjs`.
     ///
-    /// External build only: internal builds take the AST path first.
+    /// The legacy path only: a build with `TREE_SITTER_BASH` on and its shadow off takes the AST path first.
     #[test]
     fn bash_legacy_path_asks_match_official_across_permission_modes() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::External);
@@ -5494,10 +5494,13 @@ mod tests {
     /// substitution and heredoc look-alike rows are the parser's own `other`
     /// asks.
     ///
-    /// Internal build only, where the AST parse runs.
+    /// Under CC's `TREE_SITTER_BASH` build only
+    /// ([`crate::utils::test_env::tree_sitter_build`]), where the AST parse
+    /// decides.
     #[test]
     fn bash_ast_path_asks_match_official_across_permission_modes() {
         let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(true);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5677,6 +5680,9 @@ mod tests {
     /// auto-mode classifier forced to block.
     #[test]
     fn bash_rules_match_shell_quote_words_as_official_across_permission_modes() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
@@ -5744,6 +5750,7 @@ mod tests {
     /// `hasPermissionsToUseTool` under Bun in the comments.
     fn bash_rule_matching_stricter_than_official_across_permission_modes(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
@@ -5858,6 +5865,9 @@ mod tests {
     /// `TREE_SITTER_BASH`.
     #[test]
     fn bash_sandbox_auto_allow_matches_rules_as_official() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let config = RemoveOnDrop(std::env::temp_dir().join(format!(
             "cometix-bash-sandbox-rules-{}",
@@ -6243,6 +6253,7 @@ mod tests {
         audience: BuildAudience,
     ) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let plain = bash_rules(&[]);
@@ -6374,6 +6385,9 @@ mod tests {
     /// DEVIATION(SECURITY)) deny its `rm`, which bash runs, in every mode.
     #[test]
     fn bash_while_until_condition_lists_match_official_across_permission_modes() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let plain = bash_rules(&[]);
         let rm_denied = bash_rules(&[("deny", "rm:*")]);
@@ -6450,6 +6464,7 @@ mod tests {
     /// past the parser's depth bound.
     fn bash_ast_path_follows_official_parse_across_permission_modes(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
@@ -6626,6 +6641,7 @@ mod tests {
     ///   keeps NEL as CC's `\s` does, and the redirects are CC's tree's.
     fn bash_pipe_segments_follow_officials_tree_across_permission_modes(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
@@ -6776,6 +6792,9 @@ mod tests {
     /// all three is `deny`.
     #[test]
     fn bash_subcommand_rules_hold_at_every_exit_across_permission_modes() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let modes = [
             PermissionMode::BypassPermissions,
@@ -6927,6 +6946,9 @@ mod tests {
     /// acceptEdits. A path CC sees itself keeps CC's bypass-immune safety check.
     #[test]
     fn gnu_sed_files_are_path_checked_across_permission_modes() {
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let modes = [
             PermissionMode::BypassPermissions,
@@ -7009,6 +7031,7 @@ mod tests {
     /// allows both; the segment rules deny and ask there too.
     fn deep_commands_past_the_depth_bounds_keep_segment_rules(audience: BuildAudience) {
         let _audience = AudienceOverrideGuard::set(audience);
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(audience.is_internal());
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = crate::utils::build_profile::build_audience().is_internal();
         let modes = [
@@ -7090,8 +7113,10 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// Deep commands with a `>`. In the internal build, matching deny and ask
-    /// rules on the text without redirections parses the command
+    /// Deep commands with a `>`. With `TREE_SITTER_BASH` (set for the
+    /// internal-audience run, [`crate::utils::test_env::tree_sitter_build`]),
+    /// matching deny and ask rules on the text without redirections parses
+    /// the command
     /// (`build_segment_without_redirections`), and the analysis walks recurse
     /// once per tree level; before `parsed_command.rs` `MAX_TREE_DEPTH` these
     /// overflowed a 2 MiB stack in a debug build, which aborts the process,
@@ -7103,7 +7128,7 @@ mod tests {
     /// bypassPermissions, default and acceptEdits mode, without rules and with
     /// `Bash(rm:*)` denied and `Bash(git push:*)` asked, which is
     /// `[allow, ask:other, ask:other]` throughout, with one exception: in the
-    /// internal build CC's walk gives the `&&` list a simple result
+    /// `TREE_SITTER_BASH` build CC's walk gives the `&&` list a simple result
     /// (`ask:subcommandResults`), while past `MAX_WALK_DEPTH` Rust's ends with
     /// `PARSE_ABORTED` and asks with `other`.
     #[test]
@@ -7115,6 +7140,11 @@ mod tests {
         ) {
             return;
         }
+        // In the child, which inherits the default audience and not the
+        // parent's overrides.
+        let _tree_sitter = crate::utils::test_env::tree_sitter_build(
+            crate::utils::build_profile::build_audience().is_internal(),
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let (actual, expected) = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
