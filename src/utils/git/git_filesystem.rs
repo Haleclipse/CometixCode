@@ -1,9 +1,9 @@
 //! Maps to: CC `utils/git/gitFilesystem.ts`.
 //!
-//! The `.git` readers, the arbitrary-directory HEAD reader used by plugin
-//! installation metadata, and the `GitFileWatcher` with its `branch` entry
-//! (`getCachedBranch`). The watcher's `head`, `remoteUrl` and `defaultBranch`
-//! entries are not ported.
+//! The `.git` readers, the arbitrary-directory and worktree HEAD readers, and
+//! the `GitFileWatcher` with its `branch` and `defaultBranch` entries
+//! (`getCachedBranch`, `getCachedDefaultBranch`). The watcher's `head` and
+//! `remoteUrl` entries are not ported.
 //!
 //! The readers are synchronous where CC's are `async`: each reads a few small
 //! files, and the cached branch is read by synchronous transcript writers.
@@ -168,6 +168,17 @@ fn resolve_ref_in_dir(dir: &Path, reference: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Maps to: CC utils/git/gitFilesystem.ts:287-309 readRawSymref: the branch
+/// name a loose symref under `branch_prefix` points at, or `None` (not a
+/// loose ref, another prefix, or an unsafe name).
+pub fn read_raw_symref(git_dir: &Path, ref_path: &str, branch_prefix: &str) -> Option<String> {
+    let content = read_utf8_trimmed(&git_dir.join(ref_path)).ok()?;
+    let target = content.strip_prefix("ref:")?.js_trim();
+    let name = target.strip_prefix(branch_prefix)?;
+    // Reject path traversal and argument injection from a tampered symref.
+    is_safe_ref_name(name).then(|| name.to_string())
 }
 
 /// Maps to: CC utils/git/gitFilesystem.ts:273-280 getCommonDir.
@@ -432,6 +443,34 @@ pub fn get_cached_branch() -> String {
     get_cached("branch", compute_branch)
 }
 
+/// Maps to: CC `:544-566` `computeDefaultBranch`: `origin/HEAD`'s target,
+/// else the first of `main`/`master` that origin has, else `main`. The
+/// remote refs live in the common dir, not a worktree's own git dir.
+fn compute_default_branch() -> String {
+    let Some(git_dir) = resolve_git_dir(&crate::utils::cwd::get_cwd()) else {
+        return "main".to_string();
+    };
+    let common_dir = get_common_dir(&git_dir).unwrap_or(git_dir);
+    if let Some(branch) = read_raw_symref(
+        &common_dir,
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/",
+    ) {
+        return branch;
+    }
+    for candidate in ["main", "master"] {
+        if resolve_ref(&common_dir, &format!("refs/remotes/origin/{candidate}")).is_some() {
+            return candidate.to_string();
+        }
+    }
+    "main".to_string()
+}
+
+/// Maps to: CC `:580-582` `getCachedDefaultBranch`.
+pub fn get_cached_default_branch() -> String {
+    get_cached("defaultBranch", compute_default_branch)
+}
+
 /// Maps to: CC `:585-587` `resetGitFileWatcher` ("For testing only").
 #[cfg(test)]
 pub(crate) fn reset_git_file_watcher() {
@@ -446,6 +485,21 @@ pub(crate) fn reset_git_file_watcher() {
 /// Maps to: CC utils/git/gitFilesystem.ts:593-606 getHeadForDir.
 pub fn get_head_for_dir(cwd: &Path) -> Option<String> {
     let git_dir = resolve_git_dir(cwd)?;
+    match read_git_head(&git_dir)? {
+        GitHead::Branch { name } => resolve_ref(&git_dir, &format!("refs/heads/{name}")),
+        GitHead::Detached { sha } => Some(sha),
+    }
+}
+
+/// Maps to: CC utils/git/gitFilesystem.ts:619-641 readWorktreeHeadSha: the
+/// HEAD of the worktree at `worktree_path`, read through its own `.git`
+/// `gitdir:` pointer file with no upward walk — so a path that is no
+/// worktree (missing, or a plain directory inside the main repository) is
+/// `None`, never the parent repository's HEAD.
+pub fn read_worktree_head_sha(worktree_path: &Path) -> Option<String> {
+    let pointer = read_utf8_trimmed(&worktree_path.join(".git")).ok()?;
+    let target = pointer.strip_prefix("gitdir:")?.js_trim();
+    let git_dir = super::resolve_from(worktree_path, Path::new(target));
     match read_git_head(&git_dir)? {
         GitHead::Branch { name } => resolve_ref(&git_dir, &format!("refs/heads/{name}")),
         GitHead::Detached { sha } => Some(sha),

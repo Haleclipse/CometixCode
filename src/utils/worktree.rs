@@ -171,8 +171,7 @@ fn command_output(mut command: Command) -> anyhow::Result<(i32, String, String)>
 
 /// Runs git the way CC worktree.ts does outside its fetches
 /// (`execFileNoThrowWithCwd(gitExe(), args, { cwd })`): process.env with
-/// nothing added. CC sets `GIT_TERMINAL_PROMPT`/`GIT_ASKPASS` only on the
-/// fetch env (`worktree.ts:199-201,260`), and this port does not fetch.
+/// nothing added.
 fn git_command_output(cwd: &Path, args: &[&str]) -> anyhow::Result<(i32, String, String)> {
     let mut command = Command::new(crate::utils::git::git_exe());
     crate::utils::subprocess_env::apply_process_env_std(&mut command);
@@ -180,25 +179,71 @@ fn git_command_output(cwd: &Path, args: &[&str]) -> anyhow::Result<(i32, String,
     command_output(command)
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let (code, stdout, stderr) = git_command_output(cwd, args)?;
-    if code != 0 {
-        anyhow::bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(stdout.trim().to_string())
+/// Maps to: CC `execFileNoThrowWithCwd(gitExe(), args, { cwd })` as
+/// `getOrCreateWorktree` calls it: the default 10-minute timeout, the final
+/// newline stripped, a git that cannot start reading as code 1.
+async fn exec_git(cwd: &Path, args: &[&str]) -> crate::utils::exec_file_no_throw::ExecFileOutput {
+    crate::utils::exec_file_no_throw::exec_file_no_throw_with_cwd_options(
+        &crate::utils::git::git_exe().to_string_lossy(),
+        args,
+        crate::utils::exec_file_no_throw::ExecFileWithCwdOptions {
+            cwd: Some(cwd),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
-fn read_worktree_head_sha(worktree_path: &Path) -> Option<String> {
-    if !worktree_path.exists() {
-        return None;
-    }
-    git_stdout(worktree_path, &["rev-parse", "HEAD"]).ok()
+/// Maps to: CC `worktree.ts:199-202` `GIT_NO_PROMPT_ENV` and the fetches'
+/// `{ cwd, stdin: 'ignore', env: { ...process.env, ...GIT_NO_PROMPT_ENV } }`
+/// (`:260`, `:269`, `:299`): no credential prompt can hang the fetch.
+async fn exec_git_fetch(
+    cwd: &Path,
+    args: &[&str],
+) -> crate::utils::exec_file_no_throw::ExecFileOutput {
+    let env = [
+        (
+            std::ffi::OsString::from("GIT_TERMINAL_PROMPT"),
+            Some(std::ffi::OsString::from("0")),
+        ),
+        (
+            std::ffi::OsString::from("GIT_ASKPASS"),
+            Some(std::ffi::OsString::new()),
+        ),
+    ];
+    crate::utils::exec_file_no_throw::exec_file_no_throw_with_cwd_options(
+        &crate::utils::git::git_exe().to_string_lossy(),
+        args,
+        crate::utils::exec_file_no_throw::ExecFileWithCwdOptions {
+            cwd: Some(cwd),
+            env: &env,
+            stdin: crate::utils::exec_file_no_throw::ExecFileStdin::Ignore,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
-fn get_or_create_worktree(repo_root: &Path, slug: &str) -> anyhow::Result<WorktreeCreateResult> {
+/// Maps to: CC `utils/worktree.ts:235-370` `getOrCreateWorktree`: resume the
+/// worktree when its `.git` pointer names a HEAD; otherwise create it on the
+/// PR's head (`pr_number`), on `origin/<default branch>` — read from the
+/// local ref when it exists, fetched when not — or on `HEAD` when that fetch
+/// fails, sparse-checked-out when `worktree.sparsePaths` is set.
+async fn get_or_create_worktree(
+    repo_root: &Path,
+    slug: &str,
+    pr_number: Option<u64>,
+) -> anyhow::Result<WorktreeCreateResult> {
+    use crate::utils::string_utils::JsTrim as _;
     let worktree_path = worktree_path_for(repo_root, slug);
     let worktree_branch = worktree_branch_name(slug);
-    if let Some(existing_head) = read_worktree_head_sha(&worktree_path) {
+
+    // `:243-254`: the fast resume path reads the pointer file, no subprocess;
+    // an empty SHA (an unresolvable symref) is no HEAD.
+    if let Some(existing_head) =
+        crate::utils::git::git_filesystem::read_worktree_head_sha(&worktree_path)
+            .filter(|sha| !sha.is_empty())
+    {
         return Ok(WorktreeCreateResult {
             worktree_path,
             worktree_branch,
@@ -207,28 +252,136 @@ fn get_or_create_worktree(repo_root: &Path, slug: &str) -> anyhow::Result<Worktr
         });
     }
 
-    std::fs::create_dir_all(worktrees_dir(repo_root))?;
-    let head_commit = git_stdout(repo_root, &["rev-parse", "HEAD"])?;
-    let worktree_path_arg = worktree_path.to_string_lossy().to_string();
-    let (code, _stdout, stderr) = git_command_output(
-        repo_root,
-        &[
-            "worktree",
-            "add",
-            "-B",
-            &worktree_branch,
-            &worktree_path_arg,
-            "HEAD",
-        ],
-    )?;
-    if code != 0 {
-        anyhow::bail!("Failed to create worktree: {stderr}");
+    // `:258`.
+    let worktrees_dir = worktrees_dir(repo_root);
+    std::fs::create_dir_all(&worktrees_dir).map_err(|error| {
+        crate::utils::fs_operations::native_fs_error(error, "mkdir", &worktrees_dir)
+    })?;
+
+    let (base_branch, mut base_sha) = match pr_number {
+        // `:264-276`.
+        Some(pr_number) => {
+            let fetched = exec_git_fetch(
+                repo_root,
+                &["fetch", "origin", &format!("pull/{pr_number}/head")],
+            )
+            .await;
+            if fetched.code != 0 {
+                let stderr = fetched.stderr.js_trim();
+                anyhow::bail!(
+                    "Failed to fetch PR #{pr_number}: {}",
+                    if stderr.is_empty() {
+                        "PR may not exist or the repository may not have a remote named \"origin\""
+                    } else {
+                        stderr
+                    }
+                );
+            }
+            ("FETCH_HEAD".to_string(), None)
+        }
+        // `:277-303`: a local `origin/<branch>` skips the fetch; a slightly
+        // stale base is fine.
+        None => {
+            let default_branch = crate::utils::git::get_default_branch();
+            let origin_ref = format!("origin/{default_branch}");
+            let origin_sha = crate::utils::git::git_filesystem::resolve_git_dir(repo_root)
+                .and_then(|git_dir| {
+                    crate::utils::git::git_filesystem::resolve_ref(
+                        &git_dir,
+                        &format!("refs/remotes/origin/{default_branch}"),
+                    )
+                });
+            match origin_sha {
+                Some(origin_sha) => (origin_ref, Some(origin_sha)),
+                None => {
+                    let fetched =
+                        exec_git_fetch(repo_root, &["fetch", "origin", &default_branch]).await;
+                    let base_branch = if fetched.code == 0 {
+                        origin_ref
+                    } else {
+                        "HEAD".to_string()
+                    };
+                    (base_branch, None)
+                }
+            }
+        }
+    };
+
+    // `:305-318`: the fetched bases still need their SHA.
+    if base_sha.is_none() {
+        let parsed = exec_git(repo_root, &["rev-parse", &base_branch]).await;
+        if parsed.code != 0 {
+            anyhow::bail!("Failed to resolve base branch \"{base_branch}\": git rev-parse failed");
+        }
+        base_sha = Some(parsed.stdout.js_trim().to_string());
     }
+    let head_commit = base_sha.unwrap_or_default();
+
+    // `:320-333`: `-B` resets an orphan branch a removed worktree left.
+    let sparse_paths = crate::utils::settings::get_initial_settings()
+        .worktree
+        .as_ref()
+        .and_then(|worktree| worktree.sparse_paths.clone())
+        .filter(|paths| !paths.is_empty());
+    let worktree_path_arg = worktree_path.to_string_lossy().to_string();
+    let mut add_args = vec!["worktree", "add"];
+    if sparse_paths.is_some() {
+        add_args.push("--no-checkout");
+    }
+    add_args.extend(["-B", &worktree_branch, &worktree_path_arg, &base_branch]);
+    let created = exec_git(repo_root, &add_args).await;
+    if created.code != 0 {
+        anyhow::bail!("Failed to create worktree: {}", created.stderr);
+    }
+
+    // `:335-363`: a registered worktree whose checkout failed would resume
+    // as an empty tree; it is torn down before the error propagates.
+    if let Some(sparse_paths) = sparse_paths {
+        let tear_down = async |message: String| -> anyhow::Error {
+            exec_git(
+                repo_root,
+                &["worktree", "remove", "--force", &worktree_path_arg],
+            )
+            .await;
+            anyhow::Error::msg(message)
+        };
+        let mut sparse_args = vec!["sparse-checkout", "set", "--cone", "--"];
+        sparse_args.extend(sparse_paths.iter().map(String::as_str));
+        let sparse = exec_git(&worktree_path, &sparse_args).await;
+        if sparse.code != 0 {
+            return Err(tear_down(format!(
+                "Failed to configure sparse-checkout: {}",
+                sparse.stderr
+            ))
+            .await);
+        }
+        let checkout = exec_git(&worktree_path, &["checkout", "HEAD"]).await;
+        if checkout.code != 0 {
+            return Err(tear_down(format!(
+                "Failed to checkout sparse worktree: {}",
+                checkout.stderr
+            ))
+            .await);
+        }
+    }
+
     Ok(WorktreeCreateResult {
         worktree_path,
         worktree_branch,
         head_commit,
         existed: false,
+    })
+}
+
+/// Maps to: CC `worktree.ts:943-947`: `utimes(worktreePath, now, now)`, so the
+/// stale-worktree cleanup does not take a resumed worktree past the cutoff;
+/// by path, as libuv does it.
+fn bump_worktree_mtime(worktree_path: &Path) -> anyhow::Result<()> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
+    crate::utils::lockfile::set_mtime(worktree_path, now_ms).map_err(|error| {
+        crate::utils::fs_operations::native_fs_error(error, "utime", worktree_path).into()
     })
 }
 
@@ -269,9 +422,8 @@ fn load_worktree_hooks_config_and_context(
 /// Maps to: CC `utils/worktree.ts` `createAgentWorktree(...)`.
 ///
 /// Official `WorktreeCreate` hooks take precedence over git worktrees so custom
-/// VCS backends can provide the isolation directory. The git fallback
-/// deliberately uses local `HEAD` instead of fetching remotes to avoid
-/// credential/network prompts inside a subagent launch path.
+/// VCS backends can provide the isolation directory; the git fallback is
+/// [`get_or_create_worktree`], as CC's.
 ///
 /// The repository lookup base is CC's `getCwd()` (`worktree.ts:926`
 /// `findCanonicalGitRoot(getCwd())`): inside an agent its own override, else
@@ -281,9 +433,11 @@ pub async fn create_agent_worktree(slug: &str) -> anyhow::Result<AgentWorktreeIn
     create_agent_worktree_from_cwd(slug, &cwd).await
 }
 
-/// Maps to: CC `utils/worktree.ts` `createAgentWorktree(...)` with the
-/// `getCwd()` lookup base passed in. Rust-only split; callers other than
-/// [`create_agent_worktree`] are `create_worktree_for_session` and tests.
+/// Maps to: CC `utils/worktree.ts:902-952` `createAgentWorktree(...)` with the
+/// `getCwd()` lookup base passed in for the git root and the hooks. Rust-only
+/// split; the callers other than [`create_agent_worktree`] are tests. The
+/// default branch is still the global cwd's repository's, as CC's cached
+/// `getDefaultBranch()` reads it.
 pub async fn create_agent_worktree_from_cwd(
     slug: &str,
     cwd: &Path,
@@ -298,6 +452,10 @@ pub async fn create_agent_worktree_from_cwd(
             )
             .await
             .map_err(anyhow::Error::msg)?;
+            crate::utils::debug::log_for_debugging(&format!(
+                "Created hook-based agent worktree at: {}",
+                hook_result.worktree_path
+            ));
             return Ok(AgentWorktreeInfo {
                 worktree_path: hook_result.worktree_path,
                 worktree_branch: None,
@@ -313,11 +471,20 @@ pub async fn create_agent_worktree_from_cwd(
             "Cannot create agent worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems."
         )
     })?;
-    let created = get_or_create_worktree(&git_root, slug)?;
-    if created.existed {
-        let _ = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&created.worktree_path);
+    let created = get_or_create_worktree(&git_root, slug, None).await?;
+    if !created.existed {
+        crate::utils::debug::log_for_debugging(&format!(
+            "Created agent worktree at: {} on branch: {}",
+            created.worktree_path.display(),
+            created.worktree_branch
+        ));
+        // CC `:941` `performPostCreationSetup` is not ported yet (registered).
+    } else {
+        bump_worktree_mtime(&created.worktree_path)?;
+        crate::utils::debug::log_for_debugging(&format!(
+            "Resuming existing agent worktree at: {}",
+            created.worktree_path.display()
+        ));
     }
     Ok(AgentWorktreeInfo {
         worktree_path: created.worktree_path.to_string_lossy().to_string(),
@@ -423,10 +590,6 @@ pub fn count_worktree_changes(
     })
 }
 
-fn get_branch(cwd: &Path) -> anyhow::Result<String> {
-    git_stdout(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-}
-
 /// Maps to: CC `utils/worktree.ts` `killTmuxSession(...)`.
 pub fn kill_tmux_session(session_name: &str) -> bool {
     let mut command = Command::new("tmux");
@@ -439,41 +602,100 @@ pub fn kill_tmux_session(session_name: &str) -> bool {
     }
 }
 
-/// Maps to: CC `utils/worktree.ts` `createWorktreeForSession(...)`.
+/// Maps to: CC `utils/worktree.ts:702-778` `createWorktreeForSession(...)`.
 ///
 /// Creates (or resumes) a session-scoped worktree and records
 /// [`CURRENT_WORKTREE_SESSION`]. Caller is responsible for `chdir` /
 /// `setOriginalCwd` / prompt cache invalidation (EnterWorktreeTool.call).
+/// Unlike an agent's, the session worktree is made under the git root of
+/// the cwd as it is (`findGitRoot`), a worktree's own included.
 pub async fn create_worktree_for_session(
     session_id: &str,
     slug: &str,
     tmux_session_name: Option<String>,
+    pr_number: Option<u64>,
 ) -> anyhow::Result<WorktreeSession> {
+    // `:708-710`: before the hook branch, which hands hooks the raw slug.
     validate_worktree_slug(slug).map_err(anyhow::Error::msg)?;
-    // CC `worktree.ts:712` `const originalCwd = getCwd()`.
-    let original_cwd = crate::utils::cwd::get_cwd().to_string_lossy().to_string();
-    let original_branch = get_branch(Path::new(&original_cwd)).ok();
+    // `:712` `const originalCwd = getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
+    let original_cwd = cwd.to_string_lossy().to_string();
 
-    let info = create_agent_worktree_from_cwd(slug, Path::new(&original_cwd)).await?;
-    let session = WorktreeSession {
-        original_cwd,
-        worktree_path: info.worktree_path,
-        worktree_name: slug.to_string(),
-        worktree_branch: info.worktree_branch,
-        original_branch,
-        original_head_commit: info.head_commit,
-        session_id: session_id.to_string(),
-        tmux_session_name,
-        hook_based: info.hook_based,
-        creation_duration_ms: None,
-        used_sparse_paths: Some(
-            crate::utils::settings::get_initial_settings()
-                .worktree
-                .as_ref()
-                .and_then(|wt| wt.sparse_paths.as_ref())
-                .map(|paths| !paths.is_empty())
-                .unwrap_or(false),
-        ),
+    let hook_worktree_path = match load_worktree_hooks_config_and_context(&cwd) {
+        Some((config, hook_context, base_env))
+            if crate::services::hooks::worktree::has_worktree_create_hook(&config) =>
+        {
+            let base_input = crate::services::hooks::create_base_hook_input(&hook_context);
+            let hook_result = crate::services::hooks::worktree::execute_worktree_create_hook(
+                &config, slug, base_input, base_env,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            crate::utils::debug::log_for_debugging(&format!(
+                "Created hook-based worktree at: {}",
+                hook_result.worktree_path
+            ));
+            Some(hook_result.worktree_path)
+        }
+        _ => None,
+    };
+    let session = match hook_worktree_path {
+        // `:715-729`.
+        Some(worktree_path) => WorktreeSession {
+            original_cwd,
+            worktree_path,
+            worktree_name: slug.to_string(),
+            session_id: session_id.to_string(),
+            tmux_session_name,
+            hook_based: Some(true),
+            ..Default::default()
+        },
+        // `:729-769`.
+        None => {
+            let git_root = crate::utils::git::find_git_root(&cwd).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems."
+                )
+            })?;
+            let original_branch = crate::utils::git::get_branch();
+            let create_start = std::time::Instant::now();
+            let created = get_or_create_worktree(&git_root, slug, pr_number).await?;
+            let creation_duration_ms = if created.existed {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Resuming existing worktree at: {}",
+                    created.worktree_path.display()
+                ));
+                None
+            } else {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Created worktree at: {} on branch: {}",
+                    created.worktree_path.display(),
+                    created.worktree_branch
+                ));
+                // `:752` `performPostCreationSetup` is not ported yet
+                // (registered).
+                Some(create_start.elapsed().as_millis() as u64)
+            };
+            WorktreeSession {
+                original_cwd,
+                worktree_path: created.worktree_path.to_string_lossy().to_string(),
+                worktree_name: slug.to_string(),
+                worktree_branch: Some(created.worktree_branch),
+                original_branch: Some(original_branch),
+                original_head_commit: Some(created.head_commit),
+                session_id: session_id.to_string(),
+                tmux_session_name,
+                hook_based: None,
+                creation_duration_ms,
+                used_sparse_paths: Some(
+                    crate::utils::settings::get_initial_settings()
+                        .worktree
+                        .as_ref()
+                        .and_then(|worktree| worktree.sparse_paths.as_ref())
+                        .is_some_and(|paths| !paths.is_empty()),
+                ),
+            }
+        }
     };
     restore_worktree_session(Some(session.clone()));
     // Maps to: CC `worktree.ts:772-775` — the whole session object persists
@@ -915,7 +1137,7 @@ mod tests {
         })));
         restore_worktree_session(None);
 
-        let session = create_worktree_for_session("session-slot", "slot-hook1234", None)
+        let session = create_worktree_for_session("session-slot", "slot-hook1234", None, None)
             .await
             .unwrap();
         let persisted = crate::utils::config::get_current_project_config()

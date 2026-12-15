@@ -184,6 +184,11 @@ pub fn get_branch() -> String {
     git_filesystem::get_cached_branch()
 }
 
+/// Maps to: CC `utils/git.ts:265-267#getDefaultBranch`.
+pub fn get_default_branch() -> String {
+    git_filesystem::get_cached_default_branch()
+}
+
 /// Maps to: CC `utils/git.ts:876-925#isCurrentDirectoryBareGitRepo`.
 ///
 /// True when the cwd has bare-repository indicators (`HEAD` file, `objects/`

@@ -83,10 +83,14 @@ pub(crate) async fn enter_worktree_output(input: &serde_json::Value) -> Result<O
         }
     };
 
-    let session =
-        create_worktree_for_session(&crate::bootstrap::state::get_session_id(), &slug, None)
-            .await
-            .map_err(|e| e.to_string())?;
+    let session = create_worktree_for_session(
+        &crate::bootstrap::state::get_session_id(),
+        &slug,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     // CC `process.chdir(worktreeSession.worktreePath)` (:94) — a failure
     // throws the runtime's own error message, so pass the OS error through
