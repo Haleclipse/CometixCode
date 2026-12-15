@@ -1409,21 +1409,14 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         input.context.app_store.store_for_tasks(),
     );
 
+    // CC `agentToolUtils.ts:298-299` throws `No assistant messages found` as
+    // it is; the terminal reason is in the debug line above.
     let completed = finalize_agent_tool_result_from_messages(
         &agent_messages,
         &agent_id,
         &input.agent_definition.agent_type,
         start.elapsed().as_millis() as u64,
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "{error}{}",
-            terminal_reason
-                .as_deref()
-                .map(|reason| format!(" (terminal: {reason})"))
-                .unwrap_or_default()
-        )
-    })?;
+    )?;
     Ok(RunAgentOutcome::Completed(completed))
 }
 

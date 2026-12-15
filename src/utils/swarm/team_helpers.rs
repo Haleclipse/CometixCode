@@ -254,12 +254,13 @@ fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("Invalid team file path: {}", path.display()))?;
+    // A failed `mkdir`/`writeFile` throws Node's own error text.
     std::fs::create_dir_all(dir)
-        .map_err(|err| format!("Failed to create team directory {}: {err}", dir.display()))?;
+        .map_err(|err| crate::utils::errors::format_native_file_error(&err, "mkdir", Some(dir)))?;
     let content = serde_json::to_string_pretty(record)
         .map_err(|err| format!("Failed to serialize team file: {err}"))?;
     std::fs::write(&path, content)
-        .map_err(|err| format!("Failed to write team file {}: {err}", path.display()))
+        .map_err(|err| crate::utils::errors::format_native_file_error(&err, "open", Some(&path)))
 }
 
 /// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`. Tests

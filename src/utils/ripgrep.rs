@@ -464,7 +464,11 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("Error running ripgrep: {error}"))?;
+        // CC rejects with Node's spawn error, `spawn <file> <code>`.
+        .map_err(|error| {
+            let code = crate::utils::errors::io_errno_code(&error).unwrap_or("EIO");
+            format!("spawn {command} {code}")
+        })?;
 
     let stdout = child
         .stdout
@@ -544,7 +548,11 @@ fn rip_grep_file_count(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("Error running ripgrep: {error}"))?;
+        // CC rejects with Node's spawn error, `spawn <file> <code>`.
+        .map_err(|error| {
+            let code = crate::utils::errors::io_errno_code(&error).unwrap_or("EIO");
+            format!("spawn {command} {code}")
+        })?;
 
     let stdout = child
         .stdout
@@ -712,7 +720,10 @@ fn rip_grep_inner_with_config(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            return Err(format!("Error running ripgrep: {error}"));
+            // CC rejects with Node's spawn error (`ripgrep.ts:385-389`), whose
+            // message is `spawn <file> <code>`.
+            let code = crate::utils::errors::io_errno_code(&error).unwrap_or("EIO");
+            return Err(format!("spawn {command} {code}"));
         }
         Err(error) => {
             // CC retries EAGAIN only when a child supplied that text on

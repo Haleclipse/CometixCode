@@ -109,9 +109,10 @@ pub fn get_tasks_dir(task_list_id: &str) -> std::path::PathBuf {
         .join(sanitize_path_component(task_list_id))
 }
 
-/// Maps to: CC `utils/tasks.ts#ensureTasksDir`.
-pub fn ensure_tasks_dir(task_list_id: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(get_tasks_dir(task_list_id))
+/// Maps to: CC `utils/tasks.ts#ensureTasksDir` (`:233-241`): a failed mkdir
+/// is swallowed, and the operation after it reports the failure.
+pub fn ensure_tasks_dir(task_list_id: &str) {
+    let _ = std::fs::create_dir_all(get_tasks_dir(task_list_id));
 }
 
 /// Maps to: CC `utils/tasks.ts#getHighWaterMarkPath`.
@@ -130,11 +131,15 @@ fn read_high_water_mark(task_list_id: &str) -> f64 {
 
 /// Maps to: CC `utils/tasks.ts#writeHighWaterMark`.
 fn write_high_water_mark(task_list_id: &str, value: f64) -> std::io::Result<()> {
-    ensure_tasks_dir(task_list_id)?;
-    std::fs::write(
-        high_water_mark_path(task_list_id),
-        javascript_number_to_string(value),
-    )
+    ensure_tasks_dir(task_list_id);
+    let path = high_water_mark_path(task_list_id);
+    // A failed write reads as Node's `writeFile` error (`:125-131`).
+    std::fs::write(&path, javascript_number_to_string(value)).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            crate::utils::errors::format_native_file_error(&error, "open", Some(&path)),
+        )
+    })
 }
 
 /// Maps to: CC `utils/tasks.ts#findHighestTaskIdFromFiles`.
@@ -174,7 +179,7 @@ static TASK_LIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// Maps to: CC `utils/tasks.ts#resetTaskList`.
 pub fn reset_task_list(task_list_id: &str) -> std::io::Result<()> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
-    ensure_tasks_dir(task_list_id)?;
+    ensure_tasks_dir(task_list_id);
     let current_highest = find_highest_task_id_from_files(task_list_id);
     if current_highest > 0.0 {
         let existing_mark = read_high_water_mark(task_list_id);
@@ -252,7 +257,7 @@ pub(crate) struct NewTaskData {
 /// Maps to: CC `utils/tasks.ts#createTask`.
 pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Result<String> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
-    ensure_tasks_dir(task_list_id)?;
+    ensure_tasks_dir(task_list_id);
     let id = javascript_number_to_string(find_highest_task_id(task_list_id) + 1.0);
     let task = TaskRecord {
         id: id.clone(),
@@ -268,7 +273,13 @@ pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Res
     let path = get_task_path(task_list_id, &id);
     let json = serde_json::to_string_pretty(&task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)?;
+    // A failed write reads as Node's `writeFile` error (`:300`).
+    std::fs::write(&path, json).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            crate::utils::errors::format_native_file_error(&error, "open", Some(&path)),
+        )
+    })?;
     notify_tasks_updated();
     Ok(id)
 }
@@ -284,7 +295,7 @@ pub(crate) fn get_task(task_list_id: &str, task_id: &str) -> Option<TaskRecord> 
 /// update takes (`updateTask`, `blockTask`, `claimTask`, the blocker cleanup
 /// of `deleteTask`), notifying once the file is written.
 fn write_task(task_list_id: &str, task: &TaskRecord) -> std::io::Result<()> {
-    ensure_tasks_dir(task_list_id)?;
+    ensure_tasks_dir(task_list_id);
     let path = get_task_path(task_list_id, &task.id);
     let json = serde_json::to_string_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -692,7 +703,7 @@ impl TaskToolStoreCompatInner {
 
     pub(crate) fn push(&mut self, task: TaskRecord) {
         let list_id = get_task_list_id();
-        let _ = ensure_tasks_dir(&list_id);
+        ensure_tasks_dir(&list_id);
         let _ = write_task(&list_id, &task);
         let numeric = js_parse_int(&task.id, Some(10));
         if !numeric.is_nan() {
@@ -727,7 +738,7 @@ mod tests {
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let task_list_id = "alpha";
         let dir = get_tasks_dir(task_list_id);
-        ensure_tasks_dir(task_list_id).unwrap();
+        ensure_tasks_dir(task_list_id);
         std::fs::write(dir.join("1.json"), "{}").unwrap();
         std::fs::write(dir.join("9.json"), "{}").unwrap();
         std::fs::write(dir.join(".ignored.json"), "{}").unwrap();

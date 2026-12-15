@@ -1105,13 +1105,23 @@ mod runtime {
         }
 
         /// Maps to: SDK `Client.notification({ method, params })`. A failed
-        /// send reaches the connection's `onerror` first.
+        /// send reaches the connection's `onerror` first. A notification never
+        /// rejects with an `McpError`: on a closed transport it throws
+        /// `Not connected` (`protocol.js:781-784`), otherwise the transport's
+        /// own error.
         pub(crate) async fn notification(&self, method: &str, params: Value) -> anyhow::Result<()> {
             let notification = CustomNotification::new(method.to_string(), Some(params));
             self.peer()?
                 .send_notification(ClientNotification::CustomNotification(notification))
                 .await
-                .map_err(|error| request_failed(self, anyhow::Error::new(error)))
+                .map_err(|error| {
+                    let error = anyhow::Error::new(error);
+                    close_on_expired_session(self, &error);
+                    match error.downcast_ref::<ServiceError>() {
+                        Some(ServiceError::TransportClosed) => error.context("Not connected"),
+                        _ => error,
+                    }
+                })
         }
 
         /// Maps to: SDK `Client.callTool(params, undefined, { timeout })`: the
@@ -1122,7 +1132,11 @@ mod runtime {
             timeout: Duration,
         ) -> anyhow::Result<CallToolResult> {
             match tokio::time::timeout(timeout, self.peer()?.call_tool(params)).await {
-                Err(_) => anyhow::bail!("MCP error -32001: Request timed out"),
+                // The SDK's own timeout rejects with an `McpError`.
+                Err(_) => Err(request_failed(
+                    self,
+                    anyhow::Error::new(ServiceError::Timeout { timeout }),
+                )),
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(error)) => Err(request_failed(self, anyhow::Error::new(error))),
             }
@@ -3609,11 +3623,18 @@ mod runtime {
         params
     }
 
-    /// A request on `client` failed: the connection's `onerror` sees the
-    /// error first.
+    /// A request on `client` failed (a notification is `McpClient::notification`'s
+    /// own): the connection's `onerror` sees the error first. The SDK reports
+    /// a JSON-RPC error, a closed connection and a timed-out request as
+    /// `McpError`s, `MCP error <code>: <message>` (`types.js:2016-2022`,
+    /// `protocol.js:259`, `:705`), which CC's tools throw with that message;
+    /// rmcp's own wording is put behind it, still there to downcast.
     fn request_failed(client: &McpClient, error: anyhow::Error) -> anyhow::Error {
         close_on_expired_session(client, &error);
-        error
+        match crate::utils::errors::mcp_error_message(&error) {
+            Some(message) => error.context(message),
+            None => error,
+        }
     }
 
     /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`)'s request on the

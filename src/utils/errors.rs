@@ -304,24 +304,8 @@ impl std::error::Error for TelemetrySafeError {}
 /// - [`TelemetrySafeError`] and `ImageResizeError` (`imageResizer.ts:37-42`)
 ///   set their own names.
 pub fn js_error_string(error: &anyhow::Error) -> String {
-    use rmcp::service::ServiceError;
-    let mcp_error = error.downcast_ref::<rmcp::ErrorData>().or_else(|| {
-        match error.downcast_ref::<ServiceError>() {
-            Some(ServiceError::McpError(error)) => Some(error),
-            _ => None,
-        }
-    });
-    if let Some(error) = mcp_error {
-        return format!("McpError: MCP error {}: {}", error.code.0, error.message);
-    }
-    match error.downcast_ref::<ServiceError>() {
-        Some(ServiceError::Timeout { .. }) => {
-            return "McpError: MCP error -32001: Request timed out".to_string();
-        }
-        Some(ServiceError::TransportClosed) => {
-            return "McpError: MCP error -32000: Connection closed".to_string();
-        }
-        _ => {}
+    if let Some(message) = mcp_error_message(error) {
+        return format!("McpError: {message}");
     }
     if let Some(error) = error.downcast_ref::<TelemetrySafeError>() {
         return format!("TelemetrySafeError: {error}");
@@ -330,6 +314,23 @@ pub fn js_error_string(error: &anyhow::Error) -> String {
         return format!("ImageResizeError: {error}");
     }
     format!("Error: {error}")
+}
+
+/// The message of the MCP SDK's `McpError` an rmcp error stands for, the
+/// three cases listed on [`js_error_string`]; `None` for any other error.
+pub fn mcp_error_message(error: &anyhow::Error) -> Option<String> {
+    use rmcp::service::ServiceError;
+    if let Some(error) = error.downcast_ref::<rmcp::ErrorData>() {
+        return Some(format!("MCP error {}: {}", error.code.0, error.message));
+    }
+    match error.downcast_ref::<ServiceError>()? {
+        ServiceError::McpError(error) => {
+            Some(format!("MCP error {}: {}", error.code.0, error.message))
+        }
+        ServiceError::Timeout { .. } => Some("MCP error -32001: Request timed out".to_string()),
+        ServiceError::TransportClosed => Some("MCP error -32000: Connection closed".to_string()),
+        _ => None,
+    }
 }
 
 /// Maps to: CC `utils/errors.ts:111-113` `toError`.

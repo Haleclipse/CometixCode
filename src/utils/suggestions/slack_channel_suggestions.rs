@@ -191,7 +191,8 @@ async fn fetch_channels(clients: &[McpServerConnection], query: &str) -> Vec<Str
         Ok(result) => result,
         Err(error) => {
             crate::utils::debug::log_for_debugging(&format!(
-                "Failed to fetch Slack channels: {error}"
+                "Failed to fetch Slack channels: {}",
+                crate::utils::errors::js_error_string(&error)
             ));
             return Vec::new();
         }

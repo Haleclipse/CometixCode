@@ -228,9 +228,14 @@ pub(crate) fn is_permitted_redirect(original_url: &str, redirect_url: &str) -> b
     strip_www(parsed_original.hostname()) == strip_www(parsed_redirect.hostname())
 }
 
+/// An abort while fetching: axios's `CanceledError`, whose message is
+/// `canceled` (`axios/lib/cancel/CanceledError.js:16`). CC's domain check
+/// passes no signal and is never cut short; here it is (registered).
+const CANCELED: &str = "canceled";
+
 fn ensure_not_aborted(abort_controller: &AbortController) -> anyhow::Result<()> {
     if abort_controller.is_aborted() {
-        anyhow::bail!("Operation aborted");
+        anyhow::bail!(CANCELED);
     }
     Ok(())
 }
@@ -243,7 +248,7 @@ where
     let mut signal = abort_controller.signal();
     tokio::select! {
         output = future => Ok(output),
-        _ = signal.aborted() => anyhow::bail!("Operation aborted"),
+        _ = signal.aborted() => anyhow::bail!(CANCELED),
     }
 }
 
@@ -279,7 +284,6 @@ pub(crate) async fn get_url_markdown_content(
     url: &str,
     abort_controller: &AbortController,
 ) -> anyhow::Result<UrlMarkdownContent> {
-    ensure_not_aborted(abort_controller)?;
     if !validate_url(url) {
         anyhow::bail!("Invalid URL");
     }
@@ -469,10 +473,12 @@ async fn get_with_permitted_redirects(
     abort_controller: &AbortController,
     depth: usize,
 ) -> anyhow::Result<HttpFetchResult> {
-    ensure_not_aborted(abort_controller)?;
     if depth > MAX_REDIRECTS {
         anyhow::bail!("Too many redirects (exceeded {MAX_REDIRECTS})");
     }
+    // axios checks the signal before it parses the URL
+    // (`core/dispatchRequest.js#throwIfCancellationRequested`).
+    ensure_not_aborted(abort_controller)?;
 
     // DEVIATION(SECURITY): CC's axios parses `url` with the same WHATWG parser
     // the permission check used; reqwest parses it again with the `url` crate.
@@ -500,7 +506,10 @@ async fn get_with_permitted_redirects(
             .send(),
         abort_controller,
     )
-    .await??;
+    .await?
+    .map_err(|error| crate::services::oauth::client::axios_send_error(error, FETCH_TIMEOUT_MS))?;
+    // axios reads the whole body before it settles any status, so an abort
+    // after the headers still cancels the redirect and error paths.
     ensure_not_aborted(abort_controller)?;
 
     let status = response.status();
@@ -561,17 +570,17 @@ async fn get_with_permitted_redirects(
         );
     }
 
-    if !status.is_success() {
-        anyhow::bail!("Request failed with status {}", status.as_u16());
+    // axios's own wording for both (`core/settle.js:21`,
+    // `adapters/http.js:437`, `:801`).
+    if let Some(error) = crate::services::oauth::client::axios_status_error(status) {
+        return Err(error);
     }
 
     if response
         .content_length()
         .is_some_and(|length| length as usize > MAX_HTTP_CONTENT_LENGTH)
     {
-        anyhow::bail!(
-            "Response exceeded maximum content length of {MAX_HTTP_CONTENT_LENGTH} bytes"
-        );
+        anyhow::bail!("maxContentLength size of {MAX_HTTP_CONTENT_LENGTH} exceeded");
     }
 
     let status_code = status.as_u16();
@@ -583,13 +592,11 @@ async fn get_with_permitted_redirects(
         .unwrap_or_default()
         .to_string();
     let body = wait_or_abort(response.bytes(), abort_controller)
-        .await??
+        .await?
+        .map_err(|error| crate::services::oauth::client::axios_send_error(error, FETCH_TIMEOUT_MS))?
         .to_vec();
-    ensure_not_aborted(abort_controller)?;
     if body.len() > MAX_HTTP_CONTENT_LENGTH {
-        anyhow::bail!(
-            "Response exceeded maximum content length of {MAX_HTTP_CONTENT_LENGTH} bytes"
-        );
+        anyhow::bail!("maxContentLength size of {MAX_HTTP_CONTENT_LENGTH} exceeded");
     }
 
     Ok(HttpFetchResult::Response(HttpResponseBody {

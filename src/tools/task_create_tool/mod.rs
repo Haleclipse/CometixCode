@@ -100,7 +100,8 @@ pub(crate) fn task_create_output(input: &serde_json::Value) -> Result<TaskCreate
             metadata,
         },
     )
-    .map_err(|err| format!("Failed to create task: {err}"))?;
+    // CC `TaskCreateTool.ts:81` lets `createTask`'s error through as it is.
+    .map_err(|err| err.to_string())?;
     Ok(TaskCreateOutput {
         task: TaskCreateTaskOutput { id, subject },
     })
