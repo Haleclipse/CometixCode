@@ -4,10 +4,11 @@
 
 use crate::tools::bash_tool::tool_name::BASH_TOOL_NAME;
 use crate::utils::file_state_cache::{DEFAULT_MAX_CACHE_SIZE_BYTES, FileStateCache};
+use crate::utils::string_utils::JsTrim as _;
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const ASK_READ_FILE_STATE_CACHE_SIZE: usize = 10;
 
@@ -124,11 +125,15 @@ pub fn extract_read_files_from_messages(
                     let Some(file_path) = non_empty_input_string(input, "file_path") else {
                         continue;
                     };
-                    if has_non_null_key(input, "offset") || has_non_null_key(input, "limit") {
+                    // CC `:374-377` `offset === undefined`: a key the JSON has,
+                    // `null` included, is defined, so the read counts as ranged.
+                    if input.get("offset").is_some() || input.get("limit").is_some() {
                         continue;
                     }
-                    file_read_tool_use_ids
-                        .insert(tool_use_id.to_string(), expand_path(file_path, cwd));
+                    let Some(path) = expand_path(file_path, cwd) else {
+                        continue;
+                    };
+                    file_read_tool_use_ids.insert(tool_use_id.to_string(), path);
                 }
                 FILE_WRITE_TOOL_NAME => {
                     let Some(file_path) = non_empty_input_string(input, "file_path") else {
@@ -137,17 +142,20 @@ pub fn extract_read_files_from_messages(
                     let Some(content) = non_empty_input_string(input, "content") else {
                         continue;
                     };
-                    file_write_tool_use_ids.insert(
-                        tool_use_id.to_string(),
-                        (expand_path(file_path, cwd), content.to_string()),
-                    );
+                    let Some(path) = expand_path(file_path, cwd) else {
+                        continue;
+                    };
+                    file_write_tool_use_ids
+                        .insert(tool_use_id.to_string(), (path, content.to_string()));
                 }
                 FILE_EDIT_TOOL_NAME => {
                     let Some(file_path) = non_empty_input_string(input, "file_path") else {
                         continue;
                     };
-                    file_edit_tool_use_ids
-                        .insert(tool_use_id.to_string(), expand_path(file_path, cwd));
+                    let Some(path) = expand_path(file_path, cwd) else {
+                        continue;
+                    };
+                    file_edit_tool_use_ids.insert(tool_use_id.to_string(), path);
                 }
                 _ => {}
             }
@@ -177,7 +185,7 @@ pub fn extract_read_files_from_messages(
                                 .map(strip_line_number_prefix)
                                 .collect::<Vec<_>>()
                                 .join("\n")
-                                .trim()
+                                .js_trim()
                                 .to_string();
                             let entry = ReadFileStateEntry::new(
                                 read_file_path.clone(),
@@ -291,10 +299,6 @@ fn non_empty_input_string<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn has_non_null_key(input: &Value, key: &str) -> bool {
-    input.get(key).is_some_and(|value| !value.is_null())
-}
-
 fn timestamp_ms(message: &Value) -> Option<i64> {
     let timestamp = message.get("timestamp").and_then(Value::as_str)?;
     DateTime::parse_from_rfc3339(timestamp)
@@ -321,14 +325,12 @@ fn strip_system_reminders(content: &str) -> String {
     output
 }
 
+/// CC `utils/file.ts:325-328` `stripLineNumberPrefix`:
+/// `/^\s*\d+[→\t](.*)$/`, with JS's `\s`, and a `.` that stops at a
+/// line terminator, so a line holding one keeps its prefix.
 fn strip_line_number_prefix(line: &str) -> &str {
-    let trimmed = line.trim_start();
-    let digit_end = trimmed
-        .char_indices()
-        .take_while(|(_, ch)| ch.is_ascii_digit())
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .last()
-        .unwrap_or(0);
+    let trimmed = line.trim_start_matches(crate::utils::string_utils::is_js_whitespace);
+    let digit_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if digit_end == 0 {
         return line;
     }
@@ -336,15 +338,23 @@ fn strip_line_number_prefix(line: &str) -> &str {
     let Some(separator) = after_digits.chars().next() else {
         return line;
     };
-    if separator == '\t' || separator == '\u{2192}' {
-        &after_digits[separator.len_utf8()..]
-    } else {
-        line
+    if separator != '\t' && separator != '\u{2192}' {
+        return line;
     }
+    let rest = &after_digits[separator.len_utf8()..];
+    if rest.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return line;
+    }
+    rest
 }
 
+/// CC `queryHelpers.ts:543-555` `extractCliName`: `command.trim()
+/// .split(/\s+/)`, JS whitespace both times.
 fn extract_cli_name(command: Option<&str>) -> Option<String> {
-    let tokens = command?.trim().split_whitespace();
+    let tokens = command?
+        .js_trim()
+        .split(crate::utils::string_utils::is_js_whitespace)
+        .filter(|token| !token.is_empty());
     for token in tokens {
         if is_env_assignment(token) || token == "sudo" {
             continue;
@@ -373,30 +383,16 @@ fn is_env_assignment(token: &str) -> bool {
     false
 }
 
-fn expand_path(path: &str, cwd: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return normalize_path_string(PathBuf::from(cwd));
-    }
-    if trimmed == "~" {
-        return crate::utils::node_os::homedir()
-            .to_string_lossy()
-            .into_owned();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return normalize_path_string(crate::utils::node_os::homedir().join(rest));
-    }
-
-    let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        normalize_path_string(candidate.to_path_buf())
-    } else {
-        normalize_path_string(Path::new(cwd).join(candidate))
-    }
-}
-
-fn normalize_path_string(path: PathBuf) -> String {
-    path.components().collect::<PathBuf>().display().to_string()
+/// CC's `expandPath(filePath, cwd)` (`utils/path.ts:32-85`), the cache key.
+/// DEVIATION(SAFETY): CC throws on a NUL byte, out of the whole extraction:
+/// headless startup (`print.ts:1151`) rejects, the REPL's resume logs and
+/// rethrows, speculation's catch gives up on the speculation. Here that one
+/// tool use is left out of the cache instead, as a `file_path` that is not a
+/// string already is (CC's `expandPath` throws a `TypeError` on one).
+fn expand_path(path: &str, cwd: &str) -> Option<String> {
+    crate::utils::path::expand_path(path, Some(Path::new(cwd)))
+        .ok()
+        .map(|path| path.display().to_string())
 }
 
 /// Maps to: CC `utils/queryHelpers.ts:101-221` `normalizeMessage`, the SDK

@@ -259,7 +259,8 @@ pub(crate) fn validate_edit_input(
     };
 
     if input.old_string.is_empty() {
-        if !file_content.trim().is_empty() {
+        // CC `:248-250` JS `trim()`: a BOM is whitespace, NEL is not.
+        if !crate::utils::string_utils::JsTrim::js_trim(file_content.as_str()).is_empty() {
             return Err(validation_error(
                 "Cannot create new file - file already exists.",
                 3,
