@@ -1045,8 +1045,9 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
 /// REPL, the headless engine) makes the message here.
 ///
 /// Only Bash carries its own `toolUseID` (`bash-progress-N`, read by the SDK
-/// `tool_progress` event). WebSearch's `search-progress-N`, TaskOutput's
-/// `task-output-waiting-<ms>`, AgentTool's `agent_<message id>` and
+/// `tool_progress` event). WebSearch's `search-progress-N` (a results row's
+/// is the server tool use's id when there is one, `WebSearchTool.ts:378`),
+/// TaskOutput's `task-output-waiting-<ms>`, AgentTool's `agent_<message id>` and
 /// SkillTool's `skill_<message id>` are not carried, so those messages take
 /// the parent id, which nothing reads off them. `Completed` is not a CC
 /// payload and makes no message.

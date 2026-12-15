@@ -303,53 +303,121 @@ fn emit_web_search_progress(
     }
 }
 
-/// Maps to CC `tools/WebSearchTool/WebSearchTool.ts` `call(...)` progress
-/// extraction from `server_tool_use` and `web_search_tool_result` stream events.
-fn web_search_progress_from_stream_content(
-    item: &crate::services::api::claude::ClaudeStreamItem,
+/// CC `/"query"\s*:\s*"((?:[^"\\]|\\.)*)"/` (`WebSearchTool.ts:333-335`),
+/// with JS's `\s` and `.` (no line terminators).
+static QUERY_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    let whitespace = crate::utils::string_utils::JS_WHITESPACE_CLASS;
+    regex::Regex::new(&format!(
+        r#""query"[{whitespace}]*:[{whitespace}]*"((?:[^"\\]|\\[^\n\r\x{{2028}}\x{{2029}}])*)""#
+    ))
+    .expect("valid query pattern")
+});
+
+/// The local state CC's `call` keeps across the stream for its progress
+/// (`WebSearchTool.ts:294-297`). `progressCounter` only numbers CC's own
+/// `toolUseID`s, which are not carried (see `tool_progress_message`).
+#[derive(Default)]
+struct WebSearchProgressState {
+    current_tool_use_id: Option<String>,
+    current_tool_use_json: String,
+    tool_use_queries: std::collections::HashMap<String, String>,
+}
+
+/// Maps to CC `WebSearchTool.ts:305-387`: the progress `call` reads off the
+/// raw stream events — a `server_tool_use` block starting, its
+/// `input_json_delta`s spelling out the query, a `web_search_tool_result`
+/// block starting with the results.
+fn web_search_progress_from_stream_event(
+    event: &serde_json::Value,
     query: &str,
-    tool_use_queries: &mut std::collections::HashMap<String, String>,
+    state: &mut WebSearchProgressState,
     outer_tool_use_id: &crate::types::ids::ToolUseId,
 ) -> Option<crate::types::tools::ToolProgress> {
-    match item {
-        crate::services::api::claude::ClaudeStreamItem::ToolUse {
-            id,
-            name,
-            input,
-            is_server: true,
-        } if name == "web_search" => {
-            let search_query = input.get("query").and_then(|value| value.as_str())?;
-            let changed = tool_use_queries
-                .get(id)
-                .map_or(true, |previous| previous != search_query);
-            if !changed {
-                return None;
-            }
-            tool_use_queries.insert(id.clone(), search_query.to_string());
-            Some(crate::types::tools::ToolProgress::WebSearchQueryUpdate {
-                tool_use_id: outer_tool_use_id.clone(),
-                query: search_query.to_string(),
-            })
-        }
-        crate::services::api::claude::ClaudeStreamItem::WebSearchToolResult {
-            tool_use_id,
-            content,
-        } => {
-            let actual_query = tool_use_queries
-                .get(tool_use_id)
-                .map(String::as_str)
-                .unwrap_or(query);
-            let result_count = content.as_array().map(Vec::len).unwrap_or(0);
-            Some(
-                crate::types::tools::ToolProgress::WebSearchResultsReceived {
-                    tool_use_id: outer_tool_use_id.clone(),
-                    query: actual_query.to_string(),
-                    result_count,
-                },
-            )
-        }
-        _ => None,
+    let event_type = event.get("type").and_then(serde_json::Value::as_str);
+    let content_block = event
+        .get("content_block")
+        .filter(|_| event_type == Some("content_block_start"));
+    let content_block_type = content_block
+        .and_then(|block| block.get("type"))
+        .and_then(serde_json::Value::as_str);
+
+    // `:305-318`: a server tool use starting resets the JSON gathered.
+    if content_block_type == Some("server_tool_use") {
+        state.current_tool_use_id = content_block
+            .and_then(|block| block.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        state.current_tool_use_json.clear();
+        return None;
     }
+
+    // `:320-361`: the query as soon as the gathered JSON holds a whole one,
+    // each time it differs from the last seen for that tool use.
+    if let Some(current_tool_use_id) = state
+        .current_tool_use_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        && event_type == Some("content_block_delta")
+    {
+        let delta = event.get("delta");
+        let partial_json = delta
+            .filter(|delta| {
+                delta.get("type").and_then(serde_json::Value::as_str) == Some("input_json_delta")
+            })
+            .and_then(|delta| delta.get("partial_json"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|partial_json| !partial_json.is_empty());
+        if let Some(partial_json) = partial_json {
+            state.current_tool_use_json.push_str(partial_json);
+            let matched = QUERY_PATTERN
+                .captures(&state.current_tool_use_json)
+                .and_then(|captures| captures.get(1))
+                .map(|matched| matched.as_str())
+                .filter(|matched| !matched.is_empty());
+            // An invalid escape or a raw control character fails to parse and
+            // is skipped, as CC's catch does.
+            let search_query = matched.and_then(|matched| {
+                crate::utils::slow_operations::json_parse(&format!("\"{matched}\""))
+                    .ok()?
+                    .as_str()
+                    .map(str::to_string)
+            });
+            if let Some(search_query) = search_query
+                && state.tool_use_queries.get(current_tool_use_id) != Some(&search_query)
+            {
+                state
+                    .tool_use_queries
+                    .insert(current_tool_use_id.to_string(), search_query.clone());
+                return Some(crate::types::tools::ToolProgress::WebSearchQueryUpdate {
+                    tool_use_id: outer_tool_use_id.clone(),
+                    query: search_query,
+                });
+            }
+        }
+    }
+
+    // `:363-387`: the results arriving, under the query that asked for them.
+    if content_block_type == Some("web_search_tool_result") {
+        let actual_query = content_block
+            .and_then(|block| block.get("tool_use_id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|tool_use_id| state.tool_use_queries.get(tool_use_id))
+            .map(String::as_str)
+            .filter(|actual_query| !actual_query.is_empty())
+            .unwrap_or(query);
+        let result_count = content_block
+            .and_then(|block| block.get("content"))
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        return Some(
+            crate::types::tools::ToolProgress::WebSearchResultsReceived {
+                tool_use_id: outer_tool_use_id.clone(),
+                query: actual_query.to_string(),
+                result_count,
+            },
+        );
+    }
+    None
 }
 
 /// Maps to CC `tools/WebSearchTool/WebSearchTool.ts` `call(...)` using
@@ -379,7 +447,7 @@ async fn query_web_search_model_with_streaming(
     // sitting between the text blocks; the non-streaming fallback's whole
     // message on top of any blocks already sent, as CC does.
     let mut all_content_blocks = Vec::new();
-    let mut tool_use_queries = std::collections::HashMap::<String, String>::new();
+    let mut progress_state = WebSearchProgressState::default();
     let outer_tool_use_id = crate::types::ids::ToolUseId(outer_tool_use_id.to_string());
 
     // A user abort ends CC's stream with nothing more (`claude.ts:2794-2799`),
@@ -397,11 +465,15 @@ async fn query_web_search_model_with_streaming(
             break;
         };
         match item {
-            crate::services::api::claude::QueryModelStreamItem::Content(content) => {
-                if let Some(progress) = web_search_progress_from_stream_content(
-                    &content,
+            // CC's progress comes from the raw `stream_event`s, each yielded
+            // after any assistant message its part completes (`claude.ts:2299-2303`).
+            crate::services::api::claude::QueryModelStreamItem::Stream(
+                crate::types::message::StreamEvent::ApiEvent { event, .. },
+            ) => {
+                if let Some(progress) = web_search_progress_from_stream_event(
+                    &event,
                     query,
-                    &mut tool_use_queries,
+                    &mut progress_state,
                     &outer_tool_use_id,
                 ) {
                     emit_web_search_progress(on_progress, progress);
@@ -429,9 +501,10 @@ async fn query_web_search_model_with_streaming(
                 ));
             }
             // Retry heartbeats are non-terminal; the stream goes on (CC's
-            // consumer ignores SystemAPIErrorMessage yields).
+            // consumer ignores SystemAPIErrorMessage yields). The content
+            // previews carry nothing CC's loop reads.
             crate::services::api::claude::QueryModelStreamItem::SystemApiError(_)
-            | crate::services::api::claude::QueryModelStreamItem::Stream(_)
+            | crate::services::api::claude::QueryModelStreamItem::Content(_)
             | crate::services::api::claude::QueryModelStreamItem::CompletedContent(_)
             | crate::services::api::claude::QueryModelStreamItem::StreamingFallback => {}
         }
@@ -781,53 +854,63 @@ mod tests {
     }
 
     #[test]
-    fn web_search_progress_from_stream_content_maps_official_events() {
+    fn web_search_progress_from_stream_event_maps_official_events() {
         let outer_tool_use_id = crate::types::ids::ToolUseId("toolu_web_search".to_string());
-        let mut tool_use_queries = std::collections::HashMap::new();
+        let mut state = WebSearchProgressState::default();
+        // Through the SDK type and back, as `claude.rs` hands the event on.
+        let mut progress = |event: serde_json::Value| {
+            let event: anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent =
+                serde_json::from_value(event).expect("a beta stream event");
+            web_search_progress_from_stream_event(
+                &serde_json::to_value(&event).expect("serializable event"),
+                "fallback query",
+                &mut state,
+                &outer_tool_use_id,
+            )
+        };
+        let delta = |partial_json: &str| {
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            })
+        };
 
-        let query_progress = web_search_progress_from_stream_content(
-            &crate::services::api::claude::ClaudeStreamItem::ToolUse {
-                id: "srvu_1".to_string(),
-                name: "web_search".to_string(),
-                input: serde_json::json!({"query": "rust ownership"}),
-                is_server: true,
-            },
-            "fallback query",
-            &mut tool_use_queries,
-            &outer_tool_use_id,
-        )
-        .expect("server web_search tool use should emit query progress");
+        assert!(
+            progress(serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "server_tool_use",
+                    "id": "srvu_1",
+                    "name": "web_search",
+                    "input": {},
+                },
+            }))
+            .is_none()
+        );
+        assert!(progress(delta(r#"{"query": "rust own"#)).is_none());
+        let query_progress = progress(delta(r#"ership"}"#))
+            .expect("a whole query in the gathered JSON should emit query progress");
         assert!(matches!(
             query_progress,
             crate::types::tools::ToolProgress::WebSearchQueryUpdate { tool_use_id, query }
                 if tool_use_id.0 == "toolu_web_search" && query == "rust ownership"
         ));
+        assert!(progress(delta(" ")).is_none());
 
-        let duplicate = web_search_progress_from_stream_content(
-            &crate::services::api::claude::ClaudeStreamItem::ToolUse {
-                id: "srvu_1".to_string(),
-                name: "web_search".to_string(),
-                input: serde_json::json!({"query": "rust ownership"}),
-                is_server: true,
+        let results_progress = progress(serde_json::json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvu_1",
+                "content": [
+                    {"type": "web_search_result", "title": "Rust Book", "url": "https://doc.rust-lang.org/book/"},
+                    {"type": "web_search_result", "title": "Rust Reference", "url": "https://doc.rust-lang.org/reference/"}
+                ],
             },
-            "fallback query",
-            &mut tool_use_queries,
-            &outer_tool_use_id,
-        );
-        assert!(duplicate.is_none());
-
-        let results_progress = web_search_progress_from_stream_content(
-            &crate::services::api::claude::ClaudeStreamItem::WebSearchToolResult {
-                tool_use_id: "srvu_1".to_string(),
-                content: serde_json::json!([
-                    {"title": "Rust Book", "url": "https://doc.rust-lang.org/book/"},
-                    {"title": "Rust Reference", "url": "https://doc.rust-lang.org/reference/"}
-                ]),
-            },
-            "fallback query",
-            &mut tool_use_queries,
-            &outer_tool_use_id,
-        )
+        }))
         .expect("web_search_tool_result should emit result progress");
         assert!(matches!(
             results_progress,
