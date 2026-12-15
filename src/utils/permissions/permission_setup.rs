@@ -750,6 +750,25 @@ pub async fn should_disable_bypass_permissions() -> bool {
     .await
 }
 
+/// Maps to: CC `permissionSetup.ts:1411-1431#checkAndDisableBypassPermissions`,
+/// the headless launch's check: with bypass available and the gate on, the
+/// session ends.
+pub async fn check_and_disable_bypass_permissions(current_context: &ToolPermissionContext) {
+    // Only proceed if bypassPermissions mode is available
+    if !current_context.is_bypass_permissions_mode_available {
+        return;
+    }
+    if !should_disable_bypass_permissions().await {
+        return;
+    }
+    // Gate is enabled, need to disable bypassPermissions mode
+    crate::utils::debug::log_for_debugging_with_level(
+        "bypassPermissions mode is being disabled by Statsig gate (async check)",
+        crate::utils::debug::DebugLogLevel::Warn,
+    );
+    crate::utils::graceful_shutdown::graceful_shutdown(1, "bypass_permissions_disabled");
+}
+
 /// Maps to CC `shouldPlanUseAutoMode()`.
 pub fn should_plan_use_auto_mode() -> bool {
     if !is_transcript_classifier_feature_enabled() {

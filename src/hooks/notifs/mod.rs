@@ -5,7 +5,9 @@ pub mod can_switch_to_existing_subscription;
 pub mod deprecation_warning;
 pub mod env_hook;
 pub mod external_editor_hint;
-pub mod fast_mode;
+// Cometix-specific deviation: CC `useFastModeNotification.tsx` has no
+// counterpart, as under the fast mode deviation (`utils/fast_mode.rs`) there
+// is no org status, overage rejection or cooldown for it to report.
 pub mod ide_status_indicator;
 pub mod install_messages;
 pub mod mcp_connectivity_status;

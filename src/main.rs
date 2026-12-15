@@ -711,7 +711,8 @@ pub fn initialize_lsp_if_trusted(workspace_trusted: bool) {
 ///
 /// Maps to: CC `main.tsx:689-692` `void settingsChangeDetector.initialize()`
 /// and `void skillChangeDetector.initialize()`, inside
-/// `startDeferredPrefetches()`. In interactive mode CC calls that from
+/// `startDeferredPrefetches()`. A headless launch calls it once MCP is up
+/// (`main.tsx:3912-3913`, `cli/print.rs`). In interactive mode CC calls that from
 /// `renderAndRun` (`interactiveHelpers.tsx:142`), after `showSetupScreens`, so
 /// the detector starts once setup and trust are done. The call sits in the
 /// retained setup phase's completion (`Main`). Started any earlier, an
@@ -1541,7 +1542,9 @@ pub(crate) fn apply_is_interactive(cli_args: &[String], stdout_is_tty: bool) {
 
 /// Production entry for [`apply_is_interactive`] and the
 /// `initializeEntrypoint(isNonInteractive)` call after it (`main.tsx:1122-1123`),
-/// supplying the real stdout handle for CC's `!process.stdout.isTTY` leg.
+/// supplying the real stdout handle for CC's `!process.stdout.isTTY` leg, then
+/// the client type and question preview format CC sets from the entrypoint
+/// (`:1124-1165`).
 ///
 /// Called from `entrypoints/cli.rs#run` before [`crate::cli::parse_cli_config`]:
 /// `cli/dispatch.rs#dispatch` routes `--print` into `cli/print.rs` and never
@@ -1556,6 +1559,53 @@ pub fn initialize_is_interactive(cli_args: &[String]) {
         cli_args,
         compute_is_non_interactive(cli_args, stdout_is_tty),
     );
+    let client_type = compute_client_type();
+    crate::bootstrap::state::set_client_type(client_type);
+    // `main.tsx:1153-1165`: the env value wins; otherwise a client that is
+    // not an SDK, Desktop, a local agent or CCR (those pass it through
+    // toolConfig) previews in markdown, and the rest leave it unset.
+    use crate::bootstrap::state::QuestionPreviewFormat;
+    let preview_format =
+        match crate::utils::process_env::var("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT").as_deref() {
+            Some("markdown") => Some(QuestionPreviewFormat::Markdown),
+            Some("html") => Some(QuestionPreviewFormat::Html),
+            _ if !client_type.starts_with("sdk-")
+                && !matches!(client_type, "claude-desktop" | "local-agent" | "remote") =>
+            {
+                Some(QuestionPreviewFormat::Markdown)
+            }
+            _ => None,
+        };
+    crate::bootstrap::state::set_question_preview_format(preview_format);
+}
+
+/// Maps to: CC `main.tsx:1124-1151`, read after `initializeEntrypoint` has
+/// filled `CLAUDE_CODE_ENTRYPOINT`.
+fn compute_client_type() -> &'static str {
+    use crate::utils::process_env::JsTruthy;
+    let var = crate::utils::process_env::var;
+    if crate::utils::env_utils::is_env_truthy(var("GITHUB_ACTIONS").as_deref()) {
+        return "github-action";
+    }
+    let entrypoint = var("CLAUDE_CODE_ENTRYPOINT");
+    match entrypoint.as_deref() {
+        Some("sdk-ts") => return "sdk-typescript",
+        Some("sdk-py") => return "sdk-python",
+        Some("sdk-cli") => return "sdk-cli",
+        Some("claude-vscode") => return "claude-vscode",
+        Some("local-agent") => return "local-agent",
+        Some("claude-desktop") => return "claude-desktop",
+        _ => {}
+    }
+    // Check if session-ingress token is provided (indicates remote session)
+    let has_session_ingress_token = var("CLAUDE_CODE_SESSION_ACCESS_TOKEN").truthy().is_some()
+        || var("CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR")
+            .truthy()
+            .is_some();
+    if entrypoint.as_deref() == Some("remote") || has_session_ingress_token {
+        return "remote";
+    }
+    "cli"
 }
 
 /// Maps to: CC `main.tsx:804-829` `initializeEntrypoint(isNonInteractive)`.

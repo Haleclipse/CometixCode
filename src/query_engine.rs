@@ -271,6 +271,10 @@ pub(crate) struct QueryEngine {
     /// nothing subscribes — bare mode skips `skillChangeDetector.initialize`
     /// (`main.tsx:651-661`, `:690-692`).
     commands_generation: Option<u64>,
+    /// The same subscription's count of the detector's own changes — a
+    /// skill file edited, added or removed — and the count the command table
+    /// reflects; `None` in bare mode with the generation above.
+    skill_changes: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 impl QueryEngine {
@@ -311,6 +315,16 @@ impl QueryEngine {
             control: QueryEngineControl { state },
             commands_generation: (!crate::utils::env_utils::is_bare_mode())
                 .then(crate::skills::load_skills_dir::dynamic_skills_generation),
+            skill_changes: (!crate::utils::env_utils::is_bare_mode()).then(|| {
+                let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let counter = changes.clone();
+                // Kept for the process, as CC keeps `unsubscribeSkillChanges`
+                // until the session ends.
+                let _ = crate::utils::skills::skill_change_detector::subscribe(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+                });
+                (changes, 0)
+            }),
         }
     }
 
@@ -383,18 +397,26 @@ impl QueryEngine {
     /// CC print's skill change subscription (`print.ts:1823-1829`): when
     /// dynamic skills load (`skillChangeDetector.ts:92-100`), the command
     /// table becomes a fresh `getCommands(cwd())` — unfiltered, unlike the
-    /// launch table. CC swaps it from a promise callback between asks; the
-    /// port reads the generation that signal bumps when the next ask starts.
-    /// The chokidar half of the detector (`:104-140`) is not ported.
+    /// launch table — and so it does when the detector's watch sees a skill
+    /// file change (`:104-140`). CC swaps it from a promise callback between
+    /// asks; the port reads the dynamic-skills generation and the
+    /// subscription's change count when the next ask starts.
     async fn refresh_commands_on_skill_change(&mut self) {
         let Some(seen) = self.commands_generation else {
             return;
         };
         let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
-        if generation == seen {
+        let changes = self
+            .skill_changes
+            .as_ref()
+            .map(|(counter, seen)| (counter.load(std::sync::atomic::Ordering::Acquire), *seen));
+        if generation == seen && changes.is_none_or(|(now, seen)| now == seen) {
             return;
         }
         self.commands_generation = Some(generation);
+        if let (Some((_, seen)), Some((now, _))) = (self.skill_changes.as_mut(), changes) {
+            *seen = now;
+        }
         crate::commands::clear_commands_cache();
         let Ok(cwd) = std::env::current_dir() else {
             return;
@@ -997,7 +1019,75 @@ async fn ensure_engine_app_store(
         Some(crate::state::on_change_app_state::default_on_change()),
     );
     *app_store = Some(store.clone());
+    start_headless_store_watchers(&store);
     Ok(store)
+}
+
+/// What CC starts once the headless store exists: the bypass and auto mode
+/// gate checks (`main.tsx:3733-3755`), detached, and the settings change
+/// subscription a headless session has instead of `useSettingsChange`
+/// (`print.ts:517-532`), never unsubscribed.
+fn start_headless_store_watchers(store: &crate::state::store::AppStore) {
+    let context = store.get().tool_permission_context.clone();
+    // CC `void`s both checks: detached work (PORTING.md A3).
+    let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work();
+    // `:3735-3740`. `--allow-dangerously-skip-permissions`, CC's other leg,
+    // is not a flag the port parses.
+    if let Some(runtime) = runtime.as_ref()
+        && context.mode == crate::types::permissions::PermissionMode::BypassPermissions
+    {
+        let context = context.clone();
+        runtime.spawn(async move {
+            crate::utils::permissions::permission_setup::check_and_disable_bypass_permissions(
+                &context,
+            )
+            .await;
+        });
+    }
+    // `:3742-3755`: gated on TRANSCRIPT_CLASSIFIER, so the kill switch runs
+    // for external builds too.
+    if let Some(runtime) = runtime.as_ref()
+        && crate::utils::permissions::permission_setup::is_transcript_classifier_feature_enabled()
+    {
+        let store = store.clone();
+        // Read when the check starts, as CC's `headlessStore.getState()`.
+        let fast_mode = store.get().fast_mode;
+        runtime.spawn(async move {
+            let result = crate::utils::permissions::permission_setup::verify_auto_mode_gate_access(
+                &context,
+                Some(fast_mode),
+            )
+            .await;
+            store.set_state(|prev| {
+                let next_context = (result.update_context)(&prev.tool_permission_context);
+                if Arc::ptr_eq(&next_context, &prev.tool_permission_context) {
+                    return crate::state::store::UpdateDecision::Same(());
+                }
+                let mut next = prev.as_ref().clone();
+                next.tool_permission_context = next_context;
+                crate::state::store::UpdateDecision::Replace {
+                    next: Arc::new(next),
+                    result: (),
+                }
+            });
+        });
+    }
+    let subscriber_store = store.clone();
+    // The handle is dropped, not used: dropping it does not unsubscribe.
+    let _ = crate::utils::settings::change_detector::subscribe(Arc::new(move |source| {
+        crate::utils::settings::apply_settings_change::apply_settings_change(
+            source,
+            &subscriber_store,
+        );
+        // In headless mode, also sync the denormalized fastMode field from
+        // settings. The TUI manages fastMode via the UI so it skips this.
+        if crate::utils::fast_mode::is_fast_mode_enabled() {
+            subscriber_store.replace_with(|state| {
+                state.fast_mode = state.settings.fast_mode == Some(true)
+                    && state.settings.fast_mode_per_session_opt_in != Some(true);
+            });
+        }
+    }));
 }
 
 struct QueryRunInput<'a> {

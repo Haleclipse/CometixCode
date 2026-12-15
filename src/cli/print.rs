@@ -424,6 +424,9 @@ pub fn run(config: &CliConfig) -> i32 {
         return 1;
     }
     let mcp_state = runtime.block_on(connect_headless_mcp(mcp_configs));
+    // CC `main.tsx:3912-3913`: a headless launch starts the deferred
+    // prefetches as soon as MCP is up — the change detectors among them.
+    crate::main::start_settings_change_detector();
     // The command table is the launch's (`main.tsx:2837`), loaded before
     // `run()`, so a failure is not the ask's catch.
     let commands = match runtime.block_on(headless_launch_commands(config, &mcp_state)) {
@@ -3425,6 +3428,8 @@ async fn run_stream_json(
         return 1;
     }
     let initial_mcp = connect_headless_mcp(mcp_configs).await;
+    // CC `main.tsx:3912-3913`, as on the text path above.
+    crate::main::start_settings_change_detector();
 
     let sdk_control = SdkControlBridge::default();
     let can_use_tool = get_can_use_tool_fn(
@@ -3989,6 +3994,12 @@ async fn handle_control_request(
                 }
             }
             crate::utils::settings::set_flag_settings_inline(Some(merged.into()));
+            // `:3720-3729`: through the detector, which resets the settings
+            // cache before its listeners run — the engine store's subscriber
+            // among them applies the change and syncs fastMode.
+            crate::utils::settings::change_detector::notify_change(
+                crate::utils::settings::constants::SettingSource::Flag,
+            );
             // `:3731-3741`: a model key moves the override, which outranks the
             // settings cascade in `getUserSpecifiedModelSetting()`; `null`
             // clears it. `String(incoming.model)` for anything else.

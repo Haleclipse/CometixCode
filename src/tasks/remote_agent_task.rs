@@ -102,5 +102,5 @@ pub fn format_precondition_error(error: BackgroundRemoteSessionPrecondition) -> 
 /// `getRemoteSessionUrl(sessionId, process.env.SESSION_INGRESS_URL)`.
 pub fn get_remote_task_session_url(session_id: &str) -> String {
     let ingress = crate::utils::process_env::var("SESSION_INGRESS_URL");
-    crate::bridge::bridge_status_util::get_remote_session_url(session_id, ingress.as_deref())
+    crate::constants::product::get_remote_session_url(session_id, ingress.as_deref())
 }

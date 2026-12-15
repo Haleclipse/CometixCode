@@ -171,9 +171,12 @@ static PROMPT_CACHE_1H_ALLOWLIST: LazyLock<RwLock<Option<Vec<String>>>> =
 static USER_MSG_OPT_IN: RwLock<bool> = RwLock::new(false);
 /// Maps to: CC `bootstrap/state.ts:82` `STATE.questionPreviewFormat`.
 ///
-/// CC seeds this in `main.tsx:1153-1165`: the env override wins, otherwise
-/// every non-`sdk-`/desktop/CCR client type gets `markdown`. Cometix's client
-/// type is always `cli`, so the fallback is unconditional here.
+/// CC seeds this in `main.tsx:1153-1165`, right after the client type: the
+/// env override wins, otherwise every non-`sdk-`/desktop/CCR client type gets
+/// `markdown`. The production computation is at the same point
+/// ([`crate::main::initialize_is_interactive`]). DEVIATION(TEST-DEFAULT): the
+/// seed below is what a unit test, which never calls it, reads — the `cli`
+/// client's value.
 static QUESTION_PREVIEW_FORMAT: LazyLock<RwLock<Option<QuestionPreviewFormat>>> =
     LazyLock::new(|| {
         RwLock::new(
@@ -1291,12 +1294,33 @@ impl Drop for IsInteractiveGuard {
     }
 }
 
+/// CC `clientType: string` (`:80`), `'cli'` (`:305`) until `main.tsx:1151`
+/// sets it.
+static CLIENT_TYPE: RwLock<String> = RwLock::new(String::new());
+
+/// Maps to: CC `bootstrap/state.ts:1069-1071` `getClientType`.
+pub fn get_client_type() -> String {
+    let client_type = CLIENT_TYPE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if client_type.is_empty() {
+        "cli".to_string()
+    } else {
+        client_type.clone()
+    }
+}
+
+/// Maps to: CC `bootstrap/state.ts:1073-1075` `setClientType`.
+pub fn set_client_type(client_type: &str) {
+    *CLIENT_TYPE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = client_type.to_string();
+}
+
 /// Maps to: CC `bootstrap/state.ts:1234-1237`
 /// `preferThirdPartyAuthentication`.
 pub fn prefer_third_party_authentication() -> bool {
-    get_is_non_interactive_session()
-        && crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT").as_deref()
-            != Some("claude-vscode")
+    get_is_non_interactive_session() && get_client_type() != "claude-vscode"
 }
 
 /// Maps to CC `getKairosActive()`.

@@ -16,12 +16,35 @@ pub struct AttributionTexts {
 
 /// Maps to: CC `getAttributionTexts()` (`utils/attribution.ts`:52).
 ///
-/// CC branches not reachable in this build, kept as documented seams:
-/// - `USER_TYPE === 'ant' && isUndercover()` → empty texts. `utils/undercover.ts`
-///   is internal-only and unported; external builds never take this branch.
-/// - `getClientType() === 'remote'` → session URL. Cometix has no remote client
-///   runtime (CC `remote/` is unported), so the branch is skipped.
+/// CC branch not reachable in this build, kept as a documented seam:
+/// `USER_TYPE === 'ant' && isUndercover()` → empty texts. `utils/undercover.ts`
+/// is internal-only and unported; external builds never take this branch.
 pub fn get_attribution_texts() -> AttributionTexts {
+    // `:56-67`: a remote session attributes to its session URL, or to nothing.
+    if crate::bootstrap::state::get_client_type() == "remote" {
+        use crate::utils::process_env::JsTruthy;
+        if let Some(remote_session_id) =
+            crate::utils::process_env::var("CLAUDE_CODE_REMOTE_SESSION_ID").truthy()
+        {
+            let ingress_url = crate::utils::process_env::var("SESSION_INGRESS_URL");
+            // Skip for local dev - URLs won't persist
+            if !crate::constants::product::is_remote_session_local(
+                Some(&remote_session_id),
+                ingress_url.as_deref(),
+            ) {
+                let session_url = crate::constants::product::get_remote_session_url(
+                    &remote_session_id,
+                    ingress_url.as_deref(),
+                );
+                return AttributionTexts {
+                    commit: session_url.clone(),
+                    pr: session_url,
+                };
+            }
+        }
+        return AttributionTexts::default();
+    }
+
     // @[MODEL LAUNCH]: CC updates the hardcoded fallback model name below
     // (guards against codename leaks). For internal repos CC uses the real
     // model name via isInternalModelRepoCached(); that detector is unported,
