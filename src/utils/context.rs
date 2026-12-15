@@ -52,6 +52,16 @@ pub fn get_model_max_output_tokens(model: &str) -> ModelMaxOutputTokens {
     }
 }
 
+/// Maps to CC `utils/context.ts:219-221` `getMaxThinkingTokensForModel`: the
+/// model's output ceiling, less one. The ceiling is
+/// [`get_model_max_output_tokens`]'s, with its registered gaps (no
+/// `getCanonicalName` lookup through `modelOverrides`, no ant model ceiling,
+/// no `getModelCapability` override; `docs/MODULE_MAP.tsv`,
+/// `docs/BILLING_CHAIN_CENSUS.md`).
+pub fn get_max_thinking_tokens_for_model(model: &str) -> i64 {
+    i64::from(get_model_max_output_tokens(model).upper_limit) - 1
+}
+
 /// Maps to CC `utils/context.ts` `is1mContextDisabled()`.
 pub fn is_1m_context_disabled() -> bool {
     crate::utils::env_utils::is_env_truthy(

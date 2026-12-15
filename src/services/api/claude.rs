@@ -1900,40 +1900,53 @@ fn sdk_system_prompt_from_blocks(
     ))
 }
 
+/// Maps to: CC `claude.ts:1596-1630` in `paramsFromContext`. Returns
+/// `hasThinking` — the setting not disabled and `CLAUDE_CODE_DISABLE_THINKING`
+/// not truthy; the model plays no part, and it decides `temperature` and the
+/// thinking context management too — and the `thinking` param, which only a
+/// model that supports thinking gets (`undefined`, so absent, otherwise):
+/// adaptive where the model supports it and
+/// `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` is not truthy, whatever budget the
+/// setting holds; else a budget, the setting's or the model's ceiling less
+/// one (`getMaxThinkingTokensForModel`), kept below `max_tokens`.
 fn local_thinking_config_to_sdk(
     thinking: &ThinkingConfig,
     model: &str,
     max_output_tokens: u32,
-) -> anthropic_sdk::resources::messages::ThinkingConfig {
-    if matches!(thinking, ThinkingConfig::Disabled) || !model_supports_thinking(model) {
-        return anthropic_sdk::resources::messages::ThinkingConfig::Disabled;
+) -> (
+    bool,
+    Option<anthropic_sdk::resources::messages::ThinkingConfig>,
+) {
+    let env_truthy = |name: &str| {
+        crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var(name).as_deref())
+    };
+    let has_thinking = !matches!(thinking, ThinkingConfig::Disabled)
+        && !env_truthy("CLAUDE_CODE_DISABLE_THINKING");
+    if !has_thinking || !model_supports_thinking(model) {
+        return (has_thinking, None);
     }
-
-    match thinking {
-        ThinkingConfig::Disabled => anthropic_sdk::resources::messages::ThinkingConfig::Disabled,
-        ThinkingConfig::Adaptive if model_supports_adaptive_thinking(model) => {
-            anthropic_sdk::resources::messages::ThinkingConfig::Adaptive
-        }
-        ThinkingConfig::Adaptive => anthropic_sdk::resources::messages::ThinkingConfig::Enabled {
-            budget_tokens: max_thinking_tokens_for_model(model, max_output_tokens) as i64,
-        },
-        ThinkingConfig::Enabled { budget_tokens } => {
-            let requested = budget_tokens
-                .unwrap_or_else(|| max_thinking_tokens_for_model(model, max_output_tokens) as i64);
+    if !env_truthy("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING")
+        && model_supports_adaptive_thinking(model)
+    {
+        return (
+            true,
+            Some(anthropic_sdk::resources::messages::ThinkingConfig::Adaptive),
+        );
+    }
+    let budget_tokens = match thinking {
+        ThinkingConfig::Enabled {
+            budget_tokens: Some(budget_tokens),
+        } => *budget_tokens,
+        _ => crate::utils::context::get_max_thinking_tokens_for_model(model),
+    };
+    (
+        true,
+        Some(
             anthropic_sdk::resources::messages::ThinkingConfig::Enabled {
-                budget_tokens: requested
-                    .min((max_output_tokens as i64).saturating_sub(1))
-                    .max(1),
-            }
-        }
-    }
-}
-
-fn max_thinking_tokens_for_model(model: &str, max_output_tokens: u32) -> u32 {
-    get_max_output_tokens_for_model(model)
-        .min(max_output_tokens)
-        .saturating_sub(1)
-        .max(1)
+                budget_tokens: budget_tokens.min(i64::from(max_output_tokens) - 1),
+            },
+        ),
+    )
 }
 
 fn should_use_cached_mc_for_request(options: &Options) -> bool {
@@ -2259,14 +2272,13 @@ fn build_sdk_message_create_plan(
     let max_tokens = options
         .max_output_tokens_override
         .unwrap_or_else(|| get_max_output_tokens_for_model(&options.model));
-    let sdk_thinking = local_thinking_config_to_sdk(thinking_config, &options.model, max_tokens);
-    let temperature = if matches!(
-        &sdk_thinking,
-        anthropic_sdk::resources::messages::ThinkingConfig::Disabled
-    ) {
-        Some(options.temperature_override.unwrap_or(1.0))
-    } else {
+    let (has_thinking, sdk_thinking) =
+        local_thinking_config_to_sdk(thinking_config, &options.model, max_tokens);
+    // CC `:1693-1695`: only without thinking.
+    let temperature = if has_thinking {
         None
+    } else {
+        Some(options.temperature_override.unwrap_or(1.0))
     };
 
     let params = anthropic_sdk::resources::beta::messages::BetaMessageCreateParams {
@@ -2275,7 +2287,7 @@ fn build_sdk_message_create_plan(
         model: normalize_model_string_for_api(&options.model),
         system,
         temperature,
-        thinking: Some(sdk_thinking),
+        thinking: sdk_thinking,
         metadata: Some(anthropic_sdk::resources::messages::Metadata {
             user_id: Some(get_api_metadata().user_id),
         }),
@@ -2630,13 +2642,8 @@ fn params_from_context(
     let max_tokens = options
         .max_output_tokens_override
         .unwrap_or_else(|| get_max_output_tokens_for_model(&options.model));
-    let sdk_thinking = local_thinking_config_to_sdk(thinking_config, &options.model, max_tokens);
-    let has_thinking = !matches!(
-        sdk_thinking,
-        anthropic_sdk::resources::messages::ThinkingConfig::Disabled
-    ) && !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_THINKING").as_deref(),
-    );
+    let (has_thinking, _) =
+        local_thinking_config_to_sdk(thinking_config, &options.model, max_tokens);
     let context_management = if betas.contains(&CONTEXT_MANAGEMENT_BETA_HEADER.to_string()) {
         crate::services::compact::api_microcompact::get_api_context_management(
             has_thinking,
@@ -3577,12 +3584,22 @@ pub async fn query_model_with_streaming(
             let max_tokens = options
                 .max_output_tokens_override
                 .unwrap_or_else(|| get_max_output_tokens_for_model(&options.model));
-            let thinking_type =
-                match local_thinking_config_to_sdk(&thinking_config, &options.model, max_tokens) {
-                    anthropic_sdk::resources::messages::ThinkingConfig::Disabled => "disabled",
-                    anthropic_sdk::resources::messages::ThinkingConfig::Enabled { .. } => "enabled",
-                    anthropic_sdk::resources::messages::ThinkingConfig::Adaptive => "adaptive",
-                };
+            // CC `:1742` `queryParams.thinking?.type ?? 'disabled'`.
+            let thinking_type = match local_thinking_config_to_sdk(
+                &thinking_config,
+                &options.model,
+                max_tokens,
+            )
+            .1
+            {
+                None | Some(anthropic_sdk::resources::messages::ThinkingConfig::Disabled) => {
+                    "disabled"
+                }
+                Some(anthropic_sdk::resources::messages::ThinkingConfig::Enabled { .. }) => {
+                    "enabled"
+                }
+                Some(anthropic_sdk::resources::messages::ThinkingConfig::Adaptive) => "adaptive",
+            };
             super::logging::log_api_query(super::logging::LogApiQueryParams {
                 model: &options.model,
                 messages_length: messages.len(),
@@ -5023,13 +5040,19 @@ async fn execute_non_streaming_fallback_to_assistant(
         options.fallback_model.as_deref(),
         thinking_config,
         fast_mode,
-        || {
+        |retry_context| {
+            // The attempt's `max_tokens` override, as the streaming attempt
+            // reads it; the thinking budget follows. The retry context's
+            // model is the request's, never rewritten (CC
+            // `withRetry.ts:180-184`); CC's body sends `options.model`.
+            let attempt_options =
+                streaming_attempt_options_from_retry_context(options, retry_context);
             let plan = build_sdk_message_create_plan(
                 messages,
                 system_prompt,
                 thinking_config,
                 tools,
-                options,
+                &attempt_options,
             )?;
             sdk_message_body_with_private_overrides(&plan.params, &plan.private_body_overrides)
         },
@@ -5319,7 +5342,11 @@ pub async fn execute_non_streaming_request(
     source: &str,
     fallback_model: Option<&str>,
     thinking_config: &ThinkingConfig,
-    params_builder: impl Fn() -> anyhow::Result<serde_json::Value> + Send + Sync,
+    params_builder: impl Fn(
+        &crate::services::api::with_retry::RetryContext,
+    ) -> anyhow::Result<serde_json::Value>
+    + Send
+    + Sync,
 ) -> anyhow::Result<serde_json::Value> {
     execute_non_streaming_request_with_initial_consecutive_529_errors(
         model,
@@ -5347,7 +5374,13 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
     // CC `retryOptions.fastMode`: `queryModel`'s fallbacks pass
     // `...(isFastModeEnabled() && { fastMode: isFastMode })`.
     fast_mode: Option<bool>,
-    params_builder: impl Fn() -> anyhow::Result<serde_json::Value> + Send + Sync,
+    // CC `paramsFromContext(context)` (`claude.ts:853`): each attempt builds
+    // the whole request again from its retry context.
+    params_builder: impl Fn(
+        &crate::services::api::with_retry::RetryContext,
+    ) -> anyhow::Result<serde_json::Value>
+    + Send
+    + Sync,
     // CC `onAttempt(attempt, start, maxOutputTokens)` (`claude.ts:855`), after
     // the attempt's params are built; the port reads the attempt alone.
     on_attempt: impl Fn(u32) + Send + Sync,
@@ -5443,12 +5476,11 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
                     })?;
                 let mut body = build_non_streaming_request_body(
                     &original_model,
-                    || params_builder(),
+                    || params_builder(&retry_context),
                     max_output_tokens_override,
                 )
                 .map_err(crate::services::api::with_retry::RetryableError::Other)?;
                 on_attempt(attempt);
-                apply_retry_context_to_non_streaming_body(&mut body, &retry_context);
                 let mut request_options = request_options_builder()
                     .map_err(crate::services::api::with_retry::RetryableError::Other)?;
                 request_options.timeout =
@@ -5515,38 +5547,6 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
     let _ = heartbeat_forward.await;
 
     result.map_err(with_retry_error_to_anyhow)
-}
-
-fn apply_retry_context_to_non_streaming_body(
-    body: &mut serde_json::Value,
-    retry_context: &crate::services::api::with_retry::RetryContext,
-) {
-    // Maps to CC `executeNonStreamingRequest(...)` `paramsFromContext(context)`:
-    // retry attempts can swap the model and shrink `max_tokens` after a context
-    // overflow before `adjustParamsForNonStreaming(...)` is applied.
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "model".to_string(),
-            serde_json::Value::String(retry_context.model.clone()),
-        );
-        if let Some(max_tokens_override) = retry_context.max_tokens_override {
-            let capped = max_tokens_override.min(MAX_NON_STREAMING_TOKENS as u64);
-            object.insert(
-                "max_tokens".to_string(),
-                serde_json::Value::Number(serde_json::Number::from(capped)),
-            );
-            if let ThinkingConfig::Enabled { budget_tokens } = &retry_context.thinking_config {
-                let adjusted_budget = budget_tokens
-                    .unwrap_or(capped.saturating_sub(1) as i64)
-                    .min(capped.saturating_sub(1) as i64)
-                    .max(1);
-                object.insert(
-                    "thinking".to_string(),
-                    serde_json::json!({ "type": "enabled", "budget_tokens": adjusted_budget }),
-                );
-            }
-        }
-    }
 }
 
 fn sdk_api_error_to_retryable(
@@ -8079,7 +8079,7 @@ mod tests {
             None,
             &ThinkingConfig::Disabled,
             None,
-            || {
+            |_| {
                 Ok(serde_json::json!({
                     "max_tokens": 1024,
                     "messages": [{"role": "user", "content": "hi"}]
@@ -8874,7 +8874,7 @@ mod tests {
             None,
             &ThinkingConfig::Disabled,
             None,
-            || {
+            |_| {
                 plan_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(serde_json::json!({
                     "max_tokens": 1024,
@@ -8910,32 +8910,6 @@ mod tests {
 
         crate::utils::config::set_test_global_config(None);
         let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
-    fn non_streaming_retry_context_updates_model_and_max_tokens_like_official() {
-        let mut body = serde_json::json!({
-            "max_tokens": 8000,
-            "thinking": { "type": "enabled", "budget_tokens": 7000 },
-            "messages": [{ "role": "user", "content": "hello" }],
-            "model": "primary-model",
-            "stream": false
-        });
-        let retry_context = crate::services::api::with_retry::RetryContext {
-            model: "fallback-model".to_string(),
-            thinking_config: ThinkingConfig::Enabled {
-                budget_tokens: Some(5000),
-            },
-            fast_mode: None,
-            max_tokens_override: Some(3000),
-        };
-
-        apply_retry_context_to_non_streaming_body(&mut body, &retry_context);
-
-        assert_eq!(body["model"], serde_json::json!("fallback-model"));
-        assert_eq!(body["max_tokens"], serde_json::json!(3000));
-        assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(2999));
-        assert_eq!(body["stream"], serde_json::json!(false));
     }
 
     #[test]
