@@ -3,6 +3,7 @@
 //! Git readers and the memoized executable resolver retain their source owner.
 //! Broader git-state/cache parity remains tracked in `docs/MODULE_MAP.tsv`.
 
+pub mod git_config_parser;
 pub mod git_filesystem;
 pub mod gitignore;
 

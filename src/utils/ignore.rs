@@ -8,9 +8,9 @@
 //!   - `skills/loadSkillsDir.ts:1012` (conditional skills)
 //!   - `utils/claudemd.ts:1395` (conditional rules)
 //!   - `hooks/fileSuggestions.ts:217` (`.ignore` / `.rgignore`)
+//!   - `utils/worktree.ts:423` (`.worktreeinclude`)
 //!
-//! (and `utils/worktree.ts:423`, `.worktreeinclude`, not ported yet). Before
-//! this module each site used the `ignore` crate's gitignore matcher, whose
+//! Before this module each site used the `ignore` crate's gitignore matcher, whose
 //! semantics differ: it tests a path from the path upward and the first level
 //! with a match wins, where node-ignore walks parent-first and an ignored
 //! parent cannot be re-included; it folds case on a byte regex, ASCII only,

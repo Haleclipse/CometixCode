@@ -118,14 +118,14 @@ fn sync_write_no_follow(
     }
     let file = options
         .open(path)
-        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "open", path))?;
+        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "open", path, None))?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other(
             "refusing to write to a non-regular file",
         ));
     }
     write_and_flush(file, bytes)
-        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "write", path))
+        .map_err(|error| crate::utils::fs_operations::native_fs_error(error, "write", path, None))
 }
 
 /// The mode the temporary file is created with: CC's `options.mode` for a

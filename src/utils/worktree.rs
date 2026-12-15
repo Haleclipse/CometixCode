@@ -255,7 +255,7 @@ async fn get_or_create_worktree(
     // `:258`.
     let worktrees_dir = worktrees_dir(repo_root);
     std::fs::create_dir_all(&worktrees_dir).map_err(|error| {
-        crate::utils::fs_operations::native_fs_error(error, "mkdir", &worktrees_dir)
+        crate::utils::fs_operations::native_fs_error(error, "mkdir", &worktrees_dir, None)
     })?;
 
     let (base_branch, mut base_sha) = match pr_number {
@@ -381,8 +381,302 @@ fn bump_worktree_mtime(worktree_path: &Path) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
     crate::utils::lockfile::set_mtime(worktree_path, now_ms).map_err(|error| {
-        crate::utils::fs_operations::native_fs_error(error, "utime", worktree_path).into()
+        crate::utils::fs_operations::native_fs_error(error, "utime", worktree_path, None).into()
     })
+}
+
+/// Maps to: CC `utils/worktree.ts:90-92` `mkdirRecursive`, through the
+/// filesystem implementation's recursive `mkdir`, in Node's words.
+fn mkdir_recursive(dir_path: &Path) -> std::io::Result<()> {
+    crate::utils::fs_operations::get_fs_implementation().mkdir_sync(dir_path, None)
+}
+
+/// `fs.promises.copyFile(src, dest)`, through the filesystem
+/// implementation's: a destination that resolves to the source itself (a
+/// symlinked directory) is left alone, as libuv does, not truncated.
+fn copy_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    crate::utils::fs_operations::get_fs_implementation().copy_file_sync(src, dest)
+}
+
+/// Maps to: CC `utils/worktree.ts:102-138` `symlinkDirectories`: each named
+/// directory of the main repository linked into the worktree, so large ones
+/// (`node_modules`) are not duplicated. A missing source or an existing
+/// destination is expected and skipped quietly.
+fn symlink_directories(repo_root_path: &Path, worktree_path: &Path, dirs_to_symlink: &[String]) {
+    for dir in dirs_to_symlink {
+        // Validate the directory doesn't escape the repository.
+        if crate::utils::path::contains_path_traversal(dir) {
+            crate::utils::debug::log_for_debugging_with_level(
+                &format!("Skipping symlink for \"{dir}\": path traversal detected"),
+                crate::utils::debug::DebugLogLevel::Warn,
+            );
+            continue;
+        }
+
+        // Node's `path.join` concatenates: an absolute entry stays inside
+        // both trees (`Path::join` would replace them).
+        let source_path =
+            crate::utils::fs_operations::native::join_path(repo_root_path, Path::new(dir));
+        let dest_path =
+            crate::utils::fs_operations::native::join_path(worktree_path, Path::new(dir));
+
+        // `fs/promises.symlink(sourcePath, destPath, 'dir')`.
+        let linked = crate::utils::fs_operations::native::symlink(
+            &source_path,
+            &dest_path,
+            Some(crate::utils::fs_operations::SymlinkType::Dir),
+        );
+        match linked {
+            Ok(()) => crate::utils::debug::log_for_debugging(&format!(
+                "Symlinked {dir} from main repository to worktree to avoid disk bloat"
+            )),
+            Err(error) => {
+                let code = crate::utils::errors::io_errno_code(&error);
+                if !matches!(code, Some("ENOENT" | "EEXIST")) {
+                    let error = crate::utils::fs_operations::native_fs_error(
+                        error,
+                        "symlink",
+                        &source_path,
+                        Some(&dest_path),
+                    );
+                    crate::utils::debug::log_for_debugging_with_level(
+                        &format!(
+                            "Failed to symlink {dir} ({}): {error}",
+                            code.unwrap_or("unknown")
+                        ),
+                        crate::utils::debug::DebugLogLevel::Warn,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Maps to: CC `utils/worktree.ts:391-504` `copyWorktreeIncludeFiles`: the
+/// gitignored files `.worktreeinclude` names (gitignore syntax), copied from
+/// the repository into the worktree; the relative paths copied.
+///
+/// One `git ls-files --others --ignored --exclude-standard --directory`
+/// lists the gitignored entries with wholly ignored directories collapsed;
+/// a collapsed directory is expanded with a second, scoped `ls-files` only
+/// when a pattern names a path inside it, falls under an anchored glob's
+/// literal prefix, or matches it itself.
+pub async fn copy_worktree_include_files(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> anyhow::Result<Vec<String>> {
+    use crate::utils::string_utils::JsTrim as _;
+    let Ok(include_bytes) = std::fs::read(repo_root.join(".worktreeinclude")) else {
+        return Ok(Vec::new());
+    };
+    let include_content = String::from_utf8_lossy(&include_bytes).into_owned();
+
+    let patterns = include_content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).js_trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>();
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let gitignored = exec_git(
+        repo_root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )
+    .await;
+    if gitignored.code != 0 || gitignored.stdout.js_trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let entries = gitignored
+        .stdout
+        .js_trim()
+        .split('\n')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut matcher = crate::utils::ignore::ignore();
+    matcher.add(include_content.as_str());
+
+    // `--directory` gives collapsed directories a trailing slash; everything
+    // else is a file.
+    let collapsed_dirs = entries
+        .iter()
+        .filter(|entry| entry.ends_with('/'))
+        .collect::<Vec<_>>();
+    let mut files = Vec::new();
+    for entry in entries.iter().filter(|entry| !entry.ends_with('/')) {
+        if matcher.ignores(entry)? {
+            files.push(entry.clone());
+        }
+    }
+
+    let mut dirs_to_expand = Vec::new();
+    for dir in collapsed_dirs {
+        let named = patterns.iter().any(|pattern| {
+            let normalized = pattern.strip_prefix('/').unwrap_or(pattern);
+            // Literal prefix: the pattern starts with the collapsed dir.
+            if normalized.starts_with(dir.as_str()) {
+                return true;
+            }
+            // Anchored glob: the dir falls under the literal prefix.
+            normalized
+                .find(['*', '?', '['])
+                .filter(|glob_index| *glob_index > 0)
+                .is_some_and(|glob_index| dir.starts_with(&normalized[..glob_index]))
+        });
+        if named || matcher.ignores(&dir[..dir.len() - 1])? {
+            dirs_to_expand.push(dir.as_str());
+        }
+    }
+    if !dirs_to_expand.is_empty() {
+        let mut args = vec![
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+        ];
+        args.extend(dirs_to_expand);
+        let expanded = exec_git(repo_root, &args).await;
+        if expanded.code == 0 && !expanded.stdout.js_trim().is_empty() {
+            for file in expanded.stdout.js_trim().split('\n') {
+                if !file.is_empty() && matcher.ignores(file)? {
+                    files.push(file.to_string());
+                }
+            }
+        }
+    }
+
+    let mut copied = Vec::new();
+    for relative_path in files {
+        let src_path =
+            crate::utils::fs_operations::native::join_path(repo_root, Path::new(&relative_path));
+        let dest_path = crate::utils::fs_operations::native::join_path(
+            worktree_path,
+            Path::new(&relative_path),
+        );
+        let result = dest_path
+            .parent()
+            .map_or(Ok(()), mkdir_recursive)
+            .and_then(|()| copy_file(&src_path, &dest_path));
+        match result {
+            Ok(()) => copied.push(relative_path),
+            Err(error) => crate::utils::debug::log_for_debugging_with_level(
+                &format!("Failed to copy {relative_path} to worktree: {error}"),
+                crate::utils::debug::DebugLogLevel::Warn,
+            ),
+        }
+    }
+
+    if !copied.is_empty() {
+        crate::utils::debug::log_for_debugging(&format!(
+            "Copied {} files from .worktreeinclude: {}",
+            copied.len(),
+            copied.join(", ")
+        ));
+    }
+
+    Ok(copied)
+}
+
+/// Maps to: CC `utils/worktree.ts:510-624` `performPostCreationSetup`, for a
+/// newly created worktree: the local settings copied in, git hooks taken
+/// from the main repository, the configured directories symlinked, the
+/// `.worktreeinclude` files copied. The commit attribution hook behind
+/// `COMMIT_ATTRIBUTION` (`:603-623`) is off in this build
+/// (`scripts/build.ts:66`).
+async fn perform_post_creation_setup(repo_root: &Path, worktree_path: &Path) -> anyhow::Result<()> {
+    // `:514-534`: settings.local.json, which may hold secrets, follows the
+    // worktree; a missing one is expected.
+    let local_settings_relative_path =
+        crate::utils::settings::get_relative_settings_file_path_for_source(
+            crate::utils::settings::SettingSource::Local,
+        );
+    let source_settings_local = crate::utils::fs_operations::native::join_path(
+        repo_root,
+        Path::new(local_settings_relative_path),
+    );
+    let dest_settings_local = crate::utils::fs_operations::native::join_path(
+        worktree_path,
+        Path::new(local_settings_relative_path),
+    );
+    let copied = dest_settings_local
+        .parent()
+        .map_or(Ok(()), mkdir_recursive)
+        .and_then(|()| copy_file(&source_settings_local, &dest_settings_local));
+    match copied {
+        Ok(()) => crate::utils::debug::log_for_debugging(&format!(
+            "Copied settings.local.json to worktree: {}",
+            dest_settings_local.display()
+        )),
+        Err(error) if crate::utils::errors::io_errno_code(&error) != Some("ENOENT") => {
+            crate::utils::debug::log_for_debugging_with_level(
+                &format!("Failed to copy settings.local.json: {error}"),
+                crate::utils::debug::DebugLogLevel::Warn,
+            );
+        }
+        Err(_) => {}
+    }
+
+    // `:536-578`: the worktree uses the main repository's hooks (`.husky` or
+    // `.git/hooks`), which fixes hooks with relative paths. The value lands
+    // in the shared `.git/config`, so a matching one skips the subprocess.
+    let husky_path = repo_root.join(".husky");
+    let git_hooks_path = repo_root.join(".git").join("hooks");
+    let hooks_path = [&husky_path, &git_hooks_path]
+        .into_iter()
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|stats| stats.is_dir()));
+    if let Some(hooks_path) = hooks_path {
+        let hooks_path = hooks_path.to_string_lossy().to_string();
+        let config_dir =
+            crate::utils::git::git_filesystem::resolve_git_dir(repo_root).map(|git_dir| {
+                crate::utils::git::git_filesystem::get_common_dir(&git_dir).unwrap_or(git_dir)
+            });
+        let existing = config_dir.and_then(|config_dir| {
+            crate::utils::git::git_config_parser::parse_git_config_value(
+                &config_dir,
+                "core",
+                None,
+                "hooksPath",
+            )
+        });
+        if existing.as_deref() != Some(hooks_path.as_str()) {
+            let configured =
+                exec_git(worktree_path, &["config", "core.hooksPath", &hooks_path]).await;
+            if configured.code == 0 {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Configured worktree to use hooks from main repository: {hooks_path}"
+                ));
+            } else {
+                crate::utils::debug::log_for_debugging_with_level(
+                    &format!("Failed to configure hooks path: {}", configured.stderr),
+                    crate::utils::debug::DebugLogLevel::Error,
+                );
+            }
+        }
+    }
+
+    // `:580-585`: symlinked directories, opt-in.
+    let dirs_to_symlink = crate::utils::settings::get_initial_settings()
+        .worktree
+        .as_ref()
+        .and_then(|worktree| worktree.symlink_directories.clone())
+        .unwrap_or_default();
+    if !dirs_to_symlink.is_empty() {
+        symlink_directories(repo_root, worktree_path, &dirs_to_symlink);
+    }
+
+    // `:587-588`: best-effort copies.
+    copy_worktree_include_files(repo_root, worktree_path).await?;
+    Ok(())
 }
 
 /// The WorktreeCreate hook table, or `None` when CC's `hasWorktreeCreateHook()`
@@ -478,7 +772,7 @@ pub async fn create_agent_worktree_from_cwd(
             created.worktree_path.display(),
             created.worktree_branch
         ));
-        // CC `:941` `performPostCreationSetup` is not ported yet (registered).
+        perform_post_creation_setup(&git_root, &created.worktree_path).await?;
     } else {
         bump_worktree_mtime(&created.worktree_path)?;
         crate::utils::debug::log_for_debugging(&format!(
@@ -672,8 +966,7 @@ pub async fn create_worktree_for_session(
                     created.worktree_path.display(),
                     created.worktree_branch
                 ));
-                // `:752` `performPostCreationSetup` is not ported yet
-                // (registered).
+                perform_post_creation_setup(&git_root, &created.worktree_path).await?;
                 Some(create_start.elapsed().as_millis() as u64)
             };
             WorktreeSession {
