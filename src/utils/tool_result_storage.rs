@@ -308,6 +308,81 @@ pub fn is_tool_result_content_empty(
     content_blocks.is_empty() && content.trim().is_empty()
 }
 
+/// The TypeError CC's `maybePersistLargeToolResult` (`:272-306`) throws on a
+/// block's raw `content` (`None` is `undefined`), up to where it reads the
+/// size: `isToolResultContentEmpty` (`:250-265`), then `hasImageBlock`
+/// (`:507-516`), then `contentSize` (`:518-529`), each as JS evaluates it.
+/// `None` when it gets past `contentSize`. A tool's own content never throws
+/// there; an MCP tool's PostToolUse replacement can (`toolExecution.ts:1493-1496`).
+///
+/// The text is Node's wording over the source's names. CC's minified bundle
+/// renames `content`, and Bun words each one differently. A text block whose
+/// `text` is neither a string, `null`, nor missing adds its `text.length`
+/// (`NaN` for most), and CC may persist on that size; that is not a throw,
+/// and the text-only persistence here does not follow it.
+pub fn tool_result_content_type_error(content: Option<&serde_json::Value>) -> Option<String> {
+    use crate::utils::string_utils::JsTrim;
+    use serde_json::Value;
+    const IN_NULL: &str = "Cannot use 'in' operator to search for 'type' in null";
+    let content = match content {
+        // `!content`, and a string, which `contentSize` reads `.length` of.
+        None | Some(Value::Null | Value::Bool(false) | Value::String(_)) => return None,
+        Some(Value::Number(number)) if number.as_f64() == Some(0.0) => return None,
+        Some(content) => content,
+    };
+    let Value::Array(blocks) = content else {
+        // Both checks pass a non-array by; `contentSize` calls its `reduce`.
+        return Some("content.reduce is not a function".to_string());
+    };
+    // `isToolResultContentEmpty`'s `every`: `typeof block === 'object'` holds
+    // for `null`, whose `'type' in block` throws.
+    let mut all_empty_text = true;
+    for block in blocks {
+        let empty_text = match block {
+            Value::Null => return Some(IN_NULL.to_string()),
+            Value::Object(block) => {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").is_some_and(|text| {
+                        text.as_str().is_none_or(|text| text.js_trim().is_empty())
+                    })
+            }
+            _ => false,
+        };
+        if !empty_text {
+            all_empty_text = false;
+            break;
+        }
+    }
+    // An empty array is `every`'s true too.
+    if all_empty_text {
+        return None;
+    }
+    // `hasImageBlock`'s `some`, which stops at the first image.
+    for block in blocks {
+        match block {
+            Value::Null => return Some(IN_NULL.to_string()),
+            Value::Object(block) if block.get("type").and_then(Value::as_str) == Some("image") => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    // `contentSize`'s `reduce`: every entry is non-null by now, and only a
+    // text block's `text.length` can throw.
+    blocks.iter().find_map(|block| match block {
+        Value::Object(block) if block.get("type").and_then(Value::as_str) == Some("text") => {
+            match block.get("text") {
+                None => Some("Cannot read properties of undefined (reading 'length')".to_string()),
+                Some(Value::Null) => {
+                    Some("Cannot read properties of null (reading 'length')".to_string())
+                }
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    })
+}
+
 /// Maps to CC `utils/toolResultStorage.ts` `isContentAlreadyCompacted(...)`.
 pub fn is_content_already_compacted(content: &str) -> bool {
     // Official budget-produced previews always start with this tag; use

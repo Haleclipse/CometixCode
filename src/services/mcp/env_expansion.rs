@@ -6,8 +6,20 @@
 /// of `/\$\{([^}]+)\}/g`, so `${}` is no match and stays as written. The
 /// default is `varContent.split(':-', 2)[1]`; JS `split`'s limit truncates,
 /// so `${VAR:-a:-b}` defaults to `a`, whatever the source comment says.
-/// `process.env[name]` reading an `Object.prototype` member (`${constructor}`)
-/// is not reproduced: those names are unset here.
+///
+/// Cometix-specific deviation: `process.env[name]` also reads the
+/// `Object.prototype` members (`constructor`, `toString`, `valueOf`,
+/// `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`,
+/// `toLocaleString`, `__proto__`, `__defineGetter__`, `__defineSetter__`,
+/// `__lookupGetter__`, `__lookupSetter__`) when no variable has that name, and
+/// `replace` stringifies them: `function toString() { [native code] }`,
+/// `[object Object]` for `__proto__`, and for `constructor`
+/// `function () { [native code] }` under Node but
+/// `function Object() { [native code] }` under Bun. So in CC `${constructor}`
+/// expands to that text, `${toString:-x}` ignores its default, and neither
+/// counts as missing. That is a JS runtime artifact with no single value
+/// across CC's two runtimes, so it is not reproduced: those names are unset
+/// here unless a variable has the name.
 pub fn expand_env_vars_in_string(value: &str) -> (String, Vec<String>) {
     const PREFIX: &str = "${";
     let mut missing_vars = Vec::new();

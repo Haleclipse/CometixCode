@@ -2051,6 +2051,20 @@ fn mcp_tool_result_message(
     .with_tool_use_result(tool_use_result)
 }
 
+/// The raw `content` an MCP tool's `mapToolResultToToolResultBlockParam`
+/// puts on its block, `None` for `undefined`: MCPTool's is the output itself
+/// (`MCPTool.ts:70-76`), McpAuthTool's the output's `message`
+/// (`McpAuthTool.ts:207-213`).
+fn mcp_tool_result_block_content<'a>(
+    tool: &crate::types::tools::Tool,
+    data: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    match tool.mcp_connection.as_ref() {
+        Some(crate::types::tools::McpToolConnection::Authenticate { .. }) => data.get("message"),
+        _ => Some(data),
+    }
+}
+
 /// Terminal (deny/cancel) `tool_result` with official control copy.
 /// Maps to: CC `services/tools/toolExecution.ts` rejected/cancelled
 /// tool-use result emission (REJECT_MESSAGE / CANCEL_MESSAGE flow).
@@ -3621,6 +3635,59 @@ async fn check_permissions_and_call_tool_with_config_inner(
         })
         .flatten()
         .filter(|tool| crate::services::mcp::utils::is_mcp_tool(tool));
+    // CC `:1540-1542`: `addToolResult` maps that output and persists it,
+    // which throws a TypeError on some replacement shapes
+    // (`tool_result_storage::tool_result_content_type_error`). The catch at
+    // `:1589-1737` answers with the error alone: `formatError` of it as an
+    // error result, then PostToolUseFailure's messages. All
+    // `resultingMessages` held is gone — the `hook_permission_decision` row,
+    // structured output, and the PreToolUse attachments on the entry that
+    // runs those hooks here (the production path sent them before the
+    // dialog; `docs/research/hook-batch-throw-consumers-2026-12-14.md`) —
+    // and so are the held-back PostToolUse results, display rows included
+    // (`:1497-1513` holds them all), the tool's new messages, the PreToolUse
+    // stop and the context modifier. The PreToolUse display rows stay: CC
+    // showed that progress live (`:812-813`).
+    if let (Some(updated_output), Some(tool)) =
+        (post_hook_result.updated_mcp_tool_output.as_ref(), mcp_tool)
+        && let Some(error) = crate::utils::tool_result_storage::tool_result_content_type_error(
+            mcp_tool_result_block_content(tool, updated_output),
+        )
+    {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+            "TypeError: {error}"
+        )));
+        let message = tool_error_result(&effective_request, error);
+        let failure_result = run_post_tool_use_failure_hooks(
+            &effective_request,
+            Some(&message),
+            false,
+            hooks_config,
+            &tool_hook_context(&new_context),
+            base_env.clone(),
+            Some(&new_context.abort_controller),
+        )
+        .await;
+        let mut tool_result =
+            transcript_tool_result_to_model_message(&message, &effective_request.tool_name);
+        stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
+        pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
+        hook_messages.extend(failure_result.messages.clone());
+        return ToolExecutionResult {
+            message: Some(message),
+            hook_messages,
+            pre_tool_messages,
+            pre_tool_model_messages: Vec::new(),
+            post_tool_messages: failure_result.messages,
+            post_tool_model_messages: failure_result.model_messages,
+            new_messages: Vec::new(),
+            continuation_messages: Vec::new(),
+            new_context,
+            permission_decision,
+            tool_result,
+            context_modifier: None,
+        };
+    }
     let message = match (post_hook_result.updated_mcp_tool_output, mcp_tool) {
         (Some(updated_output), Some(tool)) => Some(mcp_tool_result_message(
             &effective_request,

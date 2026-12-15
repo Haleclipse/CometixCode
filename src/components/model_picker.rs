@@ -358,11 +358,16 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
         .truthy()
         .map(|model| crate::utils::model::model::model_display_string(Some(model)));
     // CC `:277-294`.
+    // Cometix-specific deviation: CC's notice ends with "Switching to other
+    // models turn off fast mode." Here the fast mode switch does not follow the
+    // model (see `utils/fast_mode.rs`), so switching models leaves it on and
+    // that sentence is dropped. "Opus 4.6 only" stays: only that model is sent
+    // at fast speed.
     let fast_mode_line = if !crate::utils::fast_mode::is_fast_mode_enabled() {
         None
     } else if props.show_fast_mode_notice {
         Some(format!(
-            "Fast mode is ON and available with {FAST_MODE_MODEL_DISPLAY} only (/fast). Switching to other models turn off fast mode."
+            "Fast mode is ON and available with {FAST_MODE_MODEL_DISPLAY} only (/fast)."
         ))
     } else if crate::utils::fast_mode::is_fast_mode_available()
         && !crate::utils::fast_mode::is_fast_mode_cooldown()

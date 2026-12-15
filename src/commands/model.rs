@@ -15,7 +15,7 @@ use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::utils::extra_usage::is_billed_as_extra_usage;
 use crate::utils::fast_mode::{
     clear_fast_mode_cooldown, is_fast_mode_available, is_fast_mode_enabled,
-    is_fast_mode_supported_by_model,
+    is_fast_mode_supported_by_model, model_takes_fast_mode,
 };
 use crate::utils::model::model::{
     get_default_main_loop_model_setting, get_main_loop_model, is_opus_1m_merge_enabled,
@@ -235,7 +235,12 @@ fn set_model(model: Option<String>, is_fast_mode: bool, store: &AppStore) -> Loc
             was_fast_mode_toggled_on = Some(false);
             // Do not update fast mode in settings since this is an automatic
             // downgrade.
-        } else if is_fast_mode_supported_by_model(model.as_deref()) && is_fast_mode {
+        } else if model_takes_fast_mode(model.as_deref()) && is_fast_mode {
+            // Cometix-specific deviation: CC checks
+            // `isFastModeSupportedByModel` here, and in CC the switch only
+            // stays on with such a model. Here it stays on with any model, so
+            // the check is the wire's: only a model sent at fast speed gets
+            // "Fast mode ON" and fast billing.
             message.push_str(" · Fast mode ON");
             was_fast_mode_toggled_on = Some(true);
         }
@@ -348,10 +353,11 @@ pub fn ModelPickerWrapper<'a>(
                 was_fast_mode_toggled_on = Some(false);
                 // Do not update fast mode in settings since this is an
                 // automatic downgrade.
-            } else if is_fast_mode_supported_by_model(model.as_deref())
+            } else if model_takes_fast_mode(model.as_deref())
                 && is_fast_mode_available()
                 && is_fast_mode
             {
+                // Cometix-specific deviation, as in `set_model` above.
                 message.push_str(" · Fast mode ON");
                 was_fast_mode_toggled_on = Some(true);
             }

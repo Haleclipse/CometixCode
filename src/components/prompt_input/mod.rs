@@ -3671,7 +3671,12 @@ pub fn PromptInput<'a>(
                 }
                 let mut show_model_picker = show_model_picker;
                 show_model_picker.set(false);
-                let effective_fast_mode = is_fast_mode && !was_fast_mode_disabled;
+                // Cometix-specific deviation: CC's switch is off by now on a
+                // model that is not sent at fast speed. Here it stays on, and
+                // only such a model is billed at the fast rate.
+                let effective_fast_mode = is_fast_mode
+                    && !was_fast_mode_disabled
+                    && crate::utils::fast_mode::model_takes_fast_mode(model.as_deref());
                 let mut message = format!(
                     "Model set to {}",
                     crate::utils::model::model::model_display_string(model.as_deref())
