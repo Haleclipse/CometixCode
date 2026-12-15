@@ -405,10 +405,10 @@ async fn execute_forked_skill(
         Ok(RunAgentOutcome::Backgrounded(_)) => skill_tool_error(format!(
             "Skill {command_name} forked execution was backgrounded unexpectedly"
         )),
+        // `runAgent` throws `new AbortError()` (`runAgent.ts:808-809`), which
+        // the catch renders as the interrupt notice (`toolErrors.ts:6-8`).
         Err(error) if error.is::<crate::tools::agent_tool::run_agent::AgentExecutionAborted>() => {
-            skill_tool_error(format!(
-                "Skill {command_name} forked execution failed: {error}"
-            ))
+            skill_tool_error(crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE)
         }
         // CC `SkillTool.ts:223` runs the agent inside a try/finally with no
         // catch, and `call()` has none either: the error reaches

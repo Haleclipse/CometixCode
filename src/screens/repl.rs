@@ -8317,11 +8317,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         use crate::utils::process_user_input::process_bash_command::{
                             BashCommandOutcome, process_bash_command,
                         };
+                        // A run CC's `BashTool.call` throws for comes back
+                        // with its `ShellError`; any other run returned.
                         let outcome = match result {
-                            Ok(output) if output.interrupted => BashCommandOutcome::Interrupted,
-                            Ok(output) => BashCommandOutcome::Completed {
-                                stdout: output.stdout,
-                                stderr: output.stderr,
+                            Ok(output) => match output.shell_error {
+                                Some(error) if error.interrupted => BashCommandOutcome::Interrupted,
+                                Some(error) => BashCommandOutcome::ShellError {
+                                    stdout: error.stdout,
+                                    stderr: error.stderr,
+                                },
+                                None => BashCommandOutcome::Completed {
+                                    stdout: output.stdout,
+                                    stderr: output.stderr,
+                                },
                             },
                             Err(message) => BashCommandOutcome::Failed { message },
                         };

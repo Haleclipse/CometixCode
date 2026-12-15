@@ -192,8 +192,11 @@ async fn wait_for_task_completion(
 ) -> Result<Option<Arc<TaskState>>, String> {
     let started = std::time::Instant::now();
     while started.elapsed() < timeout {
+        // CC `TaskOutputTool.tsx:144-147` throws `new AbortError()`, whose
+        // empty message the catch renders as the interrupt notice
+        // (`toolErrors.ts:6-8`).
         if abort_controller.is_aborted() {
-            return Err("TaskOutput was aborted".to_string());
+            return Err(crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE.to_string());
         }
         let Some(task) = get_app_state().tasks.get(task_id).cloned() else {
             return Ok(None);
@@ -580,7 +583,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "TaskOutput was aborted");
+        assert_eq!(
+            error,
+            crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE
+        );
         assert!(matches!(
             progress_events.lock().unwrap().as_slice(),
             [crate::types::tools::ToolProgress::TaskOutputWaiting {

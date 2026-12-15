@@ -159,7 +159,7 @@ pub(crate) fn render_tool_result_message(
                 exit_code: None,
                 return_code_interpretation: task.error.clone(),
                 command: String::new(),
-                shell_error_thrown: false,
+                shell_error: None,
             },
             None,
             options,

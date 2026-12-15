@@ -17,7 +17,7 @@ use crate::constants::query_source::QuerySource;
 use crate::types::message::{RenderableMessage, RenderableMessageKind, UserMessage};
 use crate::utils::xml::escape_xml;
 
-/// What the shell did, mapped onto CC's three `processBashCommand` exits.
+/// What the shell did, mapped onto CC's four `processBashCommand` exits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BashCommandOutcome {
     /// CC's `try` path: the tool returned data.
@@ -25,12 +25,10 @@ pub enum BashCommandOutcome {
     /// CC `catch (e) { if (e instanceof ShellError) { if (e.interrupted)`
     /// (`processBashCommand.tsx:168`) — Ctrl-C or a timeout killed it.
     Interrupted,
+    /// CC's non-interrupted `ShellError` (`:179-189`): its own halves, both
+    /// escaped.
+    ShellError { stdout: String, stderr: String },
     /// CC's final `catch` (`:190-202`), which renders `Command failed: …`.
-    ///
-    /// CC has a fourth exit — a non-interrupted `ShellError`, which still
-    /// carries `stdout`/`stderr` (`:179-189`). Rust's `bash_output` returns
-    /// `Result<BashOutput, String>`, so a failure has no output halves to
-    /// report and collapses into this one.
     Failed { message: String },
 }
 
@@ -87,6 +85,15 @@ pub fn process_bash_command(
             // can no longer parse (:145-151). `stderr` is escaped.
             messages.push(user_row(format!(
                 "<{BASH_STDOUT_TAG}>{stdout}</{BASH_STDOUT_TAG}><{BASH_STDERR_TAG}>{}</{BASH_STDERR_TAG}>",
+                escape_xml(&stderr)
+            )));
+        }
+        // CC :179-189 — both halves escaped, the thrown error's own.
+        BashCommandOutcome::ShellError { stdout, stderr } => {
+            messages.extend(attachment_messages);
+            messages.push(user_row(format!(
+                "<{BASH_STDOUT_TAG}>{}</{BASH_STDOUT_TAG}><{BASH_STDERR_TAG}>{}</{BASH_STDERR_TAG}>",
+                escape_xml(&stdout),
                 escape_xml(&stderr)
             )));
         }

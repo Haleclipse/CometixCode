@@ -2680,7 +2680,12 @@ impl crate::tool::ToolCall for AgentTool {
                         Err(error) => {
                             let _ = cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
                             if error.is::<run_agent::AgentExecutionAborted>() {
-                                agent_tool_error(format!("Agent execution failed: {error}"))
+                                // CC rethrows the `AbortError` (`AgentTool.tsx:1510-1526`),
+                                // which the catch renders as the interrupt
+                                // notice (`toolErrors.ts:6-8`).
+                                agent_tool_error(
+                                    crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE,
+                                )
                             } else {
                                 // CC `AgentTool.tsx:1618-1627`: with no
                                 // assistant message collected, the error is

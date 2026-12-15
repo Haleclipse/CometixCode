@@ -163,6 +163,14 @@ fn execute_bash_prompt_command(
     pattern: &str,
 ) -> Result<String, MalformedCommandError> {
     match crate::tools::bash_tool::bash_output(input, context, None, None) {
+        // CC's `call` throws the `ShellError` (`BashTool.tsx:967-977`), and
+        // the expansion fails on it (`promptShellExecution.ts:130-135`).
+        Ok(output) if output.shell_error.is_some() => Err(format_bash_error(
+            "",
+            output.shell_error.as_ref(),
+            pattern,
+            false,
+        )),
         Ok(output) => {
             let data = crate::tool::ToolOutput::Bash(output);
             let (content, _status) = crate::tools::bash_tool::BashTool

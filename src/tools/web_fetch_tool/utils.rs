@@ -623,7 +623,8 @@ pub(crate) async fn apply_prompt_to_markdown(
     is_non_interactive_session: bool,
     is_preapproved_domain: bool,
 ) -> anyhow::Result<String> {
-    ensure_not_aborted(abort_controller)?;
+    // No abort check here: CC goes straight to `queryHaiku`, whose aborted
+    // request ends in `Request was aborted.` (`claude.ts:741-746`).
     // CC `:492-496` measures and slices in UTF-16 code units (a string's
     // `length`); the UTF-8 length bounds that count, so it settles short
     // strings. Deviation: where `slice` splits a surrogate pair, CC keeps the
@@ -675,7 +676,11 @@ pub(crate) async fn apply_prompt_to_markdown(
                 }
             }
         };
-    ensure_not_aborted(abort_controller)?;
+    // CC `:518-520` throws `new AbortError()`, which the catch renders as the
+    // interrupt notice (`toolErrors.ts:6-8`).
+    if abort_controller.is_aborted() {
+        anyhow::bail!(crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE);
+    }
     // CC `:522-529`: the first block, if it has text.
     if let Some(crate::types::message::AssistantContent::Text(text)) =
         assistant.first_content_block()

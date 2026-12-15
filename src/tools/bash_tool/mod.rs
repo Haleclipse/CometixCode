@@ -480,12 +480,14 @@ pub struct BashOutput {
     /// Rust seam: the executed command for the map/tracking boundary (CC UI
     /// takes it from the tool_use input); never rides the wire.
     pub(crate) command: String,
-    /// Rust seam: CC throws a `ShellError` for this run instead of returning
-    /// it (`BashTool.tsx:967-977`: a semantic error that is no user
-    /// interrupt). `interrupted` cannot tell: an interrupt returns
+    /// Rust seam: the `ShellError` CC throws for this run instead of
+    /// returning it (`BashTool.tsx:967-977`: a semantic error that is no user
+    /// interrupt), built as CC builds it — no stdout, the run's own output
+    /// (sandbox-annotated, without the `Exit code` line the returned stdout
+    /// gets, `:943-947`) as stderr. `interrupted` cannot tell: an interrupt returns
     /// (`is_error: interrupted`, `:843`) and an abort throws. Never rides
     /// the wire.
-    pub(crate) shell_error_thrown: bool,
+    pub(crate) shell_error: Option<crate::utils::errors::ShellError>,
 }
 
 fn simulated_sed_edit_from_args(args: &serde_json::Value) -> Option<SimulatedSedEdit> {
@@ -1008,6 +1010,17 @@ pub(crate) fn bash_output(
         );
     }
     crate::utils::sandbox::sandbox_adapter::record_sandbox_violations_from_stderr(&full_stdout);
+    // CC `:967-977`: `new ShellError('', outputWithSbFailures, code,
+    // interrupted)` — the annotated output, before the `Exit code` line the
+    // accumulator gets (`:943-947`).
+    let shell_error = (interpretation.is_error && !is_interrupt).then(|| {
+        crate::utils::errors::ShellError::new(
+            String::new(),
+            full_stdout.clone(),
+            result.code,
+            result.interrupted,
+        )
+    });
     if interpretation.is_error && !is_interrupt && result.code != 0 {
         if !full_stdout.is_empty() && !full_stdout.ends_with('\n') {
             full_stdout.push('\n');
@@ -1041,7 +1054,9 @@ pub(crate) fn bash_output(
     let mut stripped = utils::strip_empty_lines(&full_stdout);
     let extracted = crate::utils::claude_code_hints::extract_claude_code_hints(&stripped, command);
     stripped = extracted.stripped;
-    if context.agent_id.is_none() {
+    // CC records hints only for a run it returns (`:1036-1047`); a thrown one
+    // never got there (`:967-977`).
+    if context.agent_id.is_none() && shell_error.is_none() {
         for hint in extracted.hints {
             crate::utils::plugins::hint_recommendation::maybe_record_plugin_hint(hint);
         }
@@ -1095,7 +1110,7 @@ pub(crate) fn bash_output(
         exit_code: Some(result.code),
         return_code_interpretation: interpretation.message,
         command: command.to_string(),
-        shell_error_thrown: interpretation.is_error && !is_interrupt,
+        shell_error,
     })
 }
 
@@ -1342,6 +1357,15 @@ impl crate::tool::ToolCall for BashTool {
     ) -> (String, crate::types::message::ToolResultStatus) {
         use crate::types::message::ToolResultStatus;
         match data {
+            // A run CC throws for is answered by the catch: `formatError` of
+            // the `ShellError` (`toolErrors.ts:5-41`).
+            crate::tool::ToolOutput::Bash(crate::tools::bash_tool::BashOutput {
+                shell_error: Some(shell_error),
+                ..
+            }) => (
+                crate::utils::tool_errors::format_error(&anyhow::Error::new(shell_error.clone())),
+                ToolResultStatus::Error,
+            ),
             crate::tool::ToolOutput::Bash(output) => {
                 let semantic_error = !output.interrupted
                     && output.exit_code.is_some_and(|exit_code| {
@@ -1445,9 +1469,11 @@ impl crate::tool::ToolCall for BashTool {
                     })
                     .unwrap_or_default();
 
+                // A live run that CC throws for carries its `ShellError` and
+                // is answered above; this composes a semantic failure only for
+                // an output rebuilt without one (an exit code, not
+                // interrupted).
                 let content = if semantic_error {
-                    // CC throws ShellError for semantic failures; formatError
-                    // orders exit code, interrupt marker, merged output.
                     let mut exit = output
                         .exit_code
                         .filter(|code| *code != 0)
@@ -1498,7 +1524,8 @@ impl crate::tool::ToolCall for BashTool {
     ) -> Option<crate::tool::ThrownError> {
         match data {
             crate::tool::ToolOutput::Bash(output) => output
-                .shell_error_thrown
+                .shell_error
+                .is_some()
                 .then_some(crate::tool::ThrownError::ShellError),
             _ => crate::tool::thrown_error_from_row(status),
         }
