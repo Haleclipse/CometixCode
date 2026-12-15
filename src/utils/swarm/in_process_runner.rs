@@ -979,11 +979,11 @@ async fn maybe_compact_teammate_history(
     let context_messages =
         crate::services::compact::compact::build_post_compact_messages(&compacted);
 
-    // Maps to CC `runPostCompactCleanup(agent:*)` after a full compact replaces
-    // previous message/tool ids while preserving main-thread context caches.
-    crate::services::compact::post_compact_cleanup::run_post_compact_cleanup(Some(
-        &crate::constants::query_source::QuerySource::Agent,
-    ));
+    // CC `:1105-1107` `resetMicrocompactState()` alone: the full compact
+    // replaced the old tool ids. Not `runPostCompactCleanup`, which would
+    // also clear the process-wide prompt-section cache, classifier approvals
+    // and the thinking-clear latch the leader's session holds.
+    crate::services::compact::micro_compact::reset_microcompact_state();
     // CC `:1111-1113`: a fresh object for the compacted history.
     if teammate_replacement_state.is_some() {
         *teammate_replacement_state = Some(

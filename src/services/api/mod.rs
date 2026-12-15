@@ -37,6 +37,10 @@ pub mod first_token_date;
 /// Maps to: CC services/api/overageCreditGrant.ts
 pub mod overage_credit_grant;
 
+/// Prompt cache TTL constant; the cache-break detection is not ported.
+/// Maps to: CC services/api/promptCacheBreakDetection.ts
+pub mod prompt_cache_break_detection;
+
 /// Guest passes referral cached API helpers.
 /// Maps to: CC services/api/referral.ts
 pub mod referral;

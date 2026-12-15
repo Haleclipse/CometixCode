@@ -992,6 +992,37 @@ pub fn set_last_api_completion_timestamp(timestamp: i64) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timestamp);
 }
 
+/// CC `thinkingClearLatched: boolean | null` (`:242`): set once an agentic
+/// query finds the last API completion more than an hour old, so the thinking
+/// context management keeps one turn from then on; `null` until then and
+/// after [`clear_beta_header_latches`].
+static THINKING_CLEAR_LATCHED: RwLock<Option<bool>> = RwLock::new(None);
+
+/// Maps to: CC `bootstrap/state.ts:1732-1734` `getThinkingClearLatched`.
+pub fn get_thinking_clear_latched() -> Option<bool> {
+    *THINKING_CLEAR_LATCHED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Maps to: CC `bootstrap/state.ts:1736-1738` `setThinkingClearLatched`.
+pub fn set_thinking_clear_latched(latched: bool) {
+    *THINKING_CLEAR_LATCHED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latched);
+}
+
+/// Maps to: CC `bootstrap/state.ts:1740-1749` `clearBetaHeaderLatches`, on
+/// `/clear` and `/compact`, so a fresh conversation gets fresh header
+/// evaluation. Of its four latches only the thinking-clear one is ported;
+/// the afk-mode, fast-mode and cache-editing header latches have no state
+/// here yet.
+pub fn clear_beta_header_latches() {
+    *THINKING_CLEAR_LATCHED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// CC `pendingPostCompaction` (`:253-256`): set after a compaction, consumed
 /// by `logAPISuccess` to tag the first API call after it.
 static PENDING_POST_COMPACTION: std::sync::atomic::AtomicBool =

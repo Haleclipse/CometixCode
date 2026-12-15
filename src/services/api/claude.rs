@@ -2444,6 +2444,33 @@ struct SdkRequestBetaCapture {
     emit_betas: bool,
     tool_search_header: Option<String>,
     original_model: String,
+    /// CC `thinkingClearLatched` as `queryModel` reads it, once per query
+    /// ([`thinking_clear_latched`]).
+    thinking_clear_latched: bool,
+}
+
+/// Maps to: CC `claude.ts:1444-1456`, in `queryModel` ahead of its retries.
+/// Only an agentic query latches, so a classifier call does not flip the
+/// main thread's context management mid-turn: once the last API completion
+/// is more than an hour old, the thinking edits keep one turn, for every
+/// query, until `/clear` or `/compact` clears the latch.
+fn thinking_clear_latched(query_source: &str) -> bool {
+    if crate::bootstrap::state::get_thinking_clear_latched() == Some(true) {
+        return true;
+    }
+    if !is_agentic_query_source(query_source) {
+        return false;
+    }
+    let Some(last_completion) = crate::bootstrap::state::get_last_api_completion_timestamp() else {
+        return false;
+    };
+    if chrono::Utc::now().timestamp_millis() - last_completion
+        > super::prompt_cache_break_detection::CACHE_TTL_1HOUR_MS
+    {
+        crate::bootstrap::state::set_thinking_clear_latched(true);
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2574,6 +2601,7 @@ fn sdk_request_beta_capture_for_testing(
         emit_betas,
         tool_search_header,
         original_model: options.model.clone(),
+        thinking_clear_latched: thinking_clear_latched(&options.query_source),
     }
 }
 
@@ -2648,7 +2676,7 @@ fn params_from_context(
         crate::services::compact::api_microcompact::get_api_context_management(
             has_thinking,
             betas.contains(&REDACT_THINKING_BETA_HEADER.to_string()),
-            false,
+            capture.thinking_clear_latched,
         )
     } else {
         None
@@ -2852,6 +2880,7 @@ pub async fn query_model_streaming_items(
             betas,
             tool_search_header,
             original_model: options.model.clone(),
+            thinking_clear_latched: thinking_clear_latched(&options.query_source),
         }
     };
     let SdkMessageCreatePlan {
@@ -3520,6 +3549,7 @@ pub async fn query_model_with_streaming(
             betas,
             tool_search_header,
             original_model: options.model.clone(),
+            thinking_clear_latched: thinking_clear_latched(&options.query_source),
         }
     };
     let messages = messages.to_vec();

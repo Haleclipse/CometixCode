@@ -2,8 +2,9 @@
 //!
 //! Maps to: CC `services/compact/postCompactCleanup.ts:1-75`.
 //!
-//! This owner is shared by manual compact, auto-compact, teammate compact, and
-//! `/clear`. Main-thread-only caches are protected from subagent compaction in
+//! This owner is shared by manual compact, auto-compact and `/clear`; an
+//! in-process teammate's compaction resets only the microcompact state, as
+//! CC's does. Main-thread-only caches are protected from subagent compaction in
 //! the same way as CC's `querySource.startsWith('repl_main_thread')` guard.
 
 use crate::constants::query_source::QuerySource;

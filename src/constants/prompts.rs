@@ -71,9 +71,11 @@ pub fn get_system_prompt_with_settings(
 ) -> SystemPrompt {
     // The Rust test binary hosts thousands of otherwise independent CC
     // sessions in one process. Isolate them while testing the registry itself
-    // directly in `system_prompt_sections`.
+    // directly in `system_prompt_sections`. The section cache only: the
+    // beta-header latches `/clear` and `/compact` also reset are not a
+    // prompt's to touch.
     #[cfg(test)]
-    crate::constants::system_prompt_sections::clear_system_prompt_sections();
+    crate::bootstrap::state::clear_system_prompt_section_state();
 
     if crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
