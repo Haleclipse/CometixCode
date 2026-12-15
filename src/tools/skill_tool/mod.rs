@@ -643,11 +643,8 @@ impl crate::tool::ToolCall for SkillTool {
             let Some(command) = crate::commands::find_command(&command_name, &commands) else {
                 return skill_tool_error(format!("Unknown skill: {command_name}"));
             };
-            if command.disable_model_invocation {
-                return skill_tool_error(format!(
-                    "Skill {command_name} cannot be used with Skill tool due to disable-model-invocation"
-                ));
-            }
+            // `disable-model-invocation` is `validateInput`'s refusal
+            // (`SkillTool.ts:412`); `call` runs what it is handed.
             if let Some(skill) = command.prompt_command.as_deref() {
                 if skill.execution_context
                     == crate::skills::load_skills_dir::SkillExecutionContext::Fork

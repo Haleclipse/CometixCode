@@ -3398,6 +3398,30 @@ fn claude_stream_item_to_assistant_content(
 // queryModelWithoutStreaming
 // ---------------------------------------------------------------------------
 
+/// The API-error message CC's `queryModel` yields as an assistant message
+/// where this port's stream sends [`QueryModelStreamItem::SystemError`]
+/// (`claude.ts:2743`, `:2799`): CC's `queryModelWithoutStreaming` returns it
+/// like any reply, [`query_model_without_streaming`] returns it as this
+/// error. A caller that follows CC reads the reply back out
+/// (`SystemApiErrorMessage::to_assistant_message`); the rest see the error.
+#[derive(Debug)]
+pub struct QueryModelApiErrorMessage(pub SystemApiErrorMessage);
+
+impl std::fmt::Display for QueryModelApiErrorMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0.error_details {
+            Some(details) => write!(
+                f,
+                "queryModelWithoutStreaming failed: {} ({details})",
+                self.0.content
+            ),
+            None => write!(f, "queryModelWithoutStreaming failed: {}", self.0.content),
+        }
+    }
+}
+
+impl std::error::Error for QueryModelApiErrorMessage {}
+
 /// Maps to: CC services/api/claude.ts:709-750
 ///
 /// Wraps queryModel async generator, collecting into a single AssistantMessage.
@@ -3423,15 +3447,21 @@ async fn collect_query_model_stream_to_final_assistant(
     stream: &mut tokio::sync::mpsc::Receiver<QueryModelStreamItem>,
     signal: Option<&anthropic_sdk::AbortSignal>,
 ) -> anyhow::Result<AssistantMessage> {
+    // CC `claude.ts:736-739`: the last assistant-typed message wins, and the
+    // API-error message CC yields after a reply's blocks (a refusal, max
+    // tokens, context overflow, `:2258-2290`) is one. Whichever of the two
+    // arrived last is the answer.
     let mut final_assistant = None;
     let mut last_error = None;
     while let Some(item) = stream.recv().await {
         match item {
             QueryModelStreamItem::Assistant(message) => {
                 final_assistant = Some(message);
+                last_error = None;
             }
             QueryModelStreamItem::SystemError(error) => {
                 last_error = Some(error);
+                final_assistant = None;
             }
             QueryModelStreamItem::ModelFallback {
                 original_model,
@@ -3465,13 +3495,7 @@ async fn collect_query_model_stream_to_final_assistant(
         return Ok(message);
     }
     if let Some(error) = last_error {
-        return Err(match error.error_details {
-            Some(details) => anyhow::anyhow!(
-                "queryModelWithoutStreaming failed: {} ({details})",
-                error.content
-            ),
-            None => anyhow::anyhow!("queryModelWithoutStreaming failed: {}", error.content),
-        });
+        return Err(anyhow::Error::new(QueryModelApiErrorMessage(error)));
     }
     // CC `claude.ts:741-746`: a user abort yields nothing, so an empty
     // stream on an aborted signal is the abort itself.

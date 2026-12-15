@@ -108,21 +108,23 @@ pub fn user_facing_name() -> &'static str {
     ""
 }
 
-fn resolve_attachment_paths(
-    input: &serde_json::Value,
-) -> Result<Vec<BriefAttachmentOutput>, String> {
-    let mut attachments = Vec::new();
-    // CC `BriefTool/attachments.ts:29` `const cwd = getCwd()`, once before the
-    // loop, for the not-found message.
-    let cwd = crate::utils::cwd::get_cwd();
-    for raw_path in input
+fn attachment_raw_paths(input: &serde_json::Value) -> impl Iterator<Item = &str> {
+    input
         .get("attachments")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-    {
-        // CC `:31` / `:73` `expandPath(rawPath)`, against `getCwd()`.
+}
+
+/// Maps to: CC `tools/BriefTool/attachments.ts:26-61`
+/// `validateAttachmentPaths`, run by `validateInput` before the call.
+fn validate_attachment_paths(input: &serde_json::Value) -> Result<(), String> {
+    // CC `:29` `const cwd = getCwd()`, once before the loop, for the
+    // not-found message.
+    let cwd = crate::utils::cwd::get_cwd();
+    for raw_path in attachment_raw_paths(input) {
+        // CC `:31` `expandPath(rawPath)`, against `getCwd()`.
         let full_path = crate::utils::path::expand_path(raw_path, None)?;
         let metadata = std::fs::metadata(&full_path).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => format!(
@@ -137,6 +139,25 @@ fn resolve_attachment_paths(
         if !metadata.is_file() {
             return Err(format!("Attachment \"{raw_path}\" is not a regular file."));
         }
+    }
+    Ok(())
+}
+
+/// Maps to: CC `tools/BriefTool/attachments.ts:69-80`, the stat half of
+/// `resolveAttachments`: one stat per path for its size. The file may have
+/// moved since validation; its error propagates, and nothing else is
+/// checked (a path that became a directory goes through).
+fn resolve_attachment_paths(
+    input: &serde_json::Value,
+) -> Result<Vec<BriefAttachmentOutput>, String> {
+    let mut attachments = Vec::new();
+    for raw_path in attachment_raw_paths(input) {
+        // CC `:72` `expandPath(rawPath)`, against `getCwd()`.
+        let full_path = crate::utils::path::expand_path(raw_path, None)?;
+        // Node's own message, as the catch renders the thrown stat error.
+        let metadata = std::fs::metadata(&full_path).map_err(|error| {
+            crate::utils::errors::format_native_file_error(&error, "stat", Some(&full_path))
+        })?;
         let path = full_path.display().to_string();
         attachments.push(BriefAttachmentOutput {
             is_image: is_image_path(&path),
@@ -274,8 +295,8 @@ impl crate::tool::ToolCall for BriefTool {
         args: &serde_json::Value,
         _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
-        match resolve_attachment_paths(args) {
-            Ok(_) => crate::tool::ValidationResult::ok(),
+        match validate_attachment_paths(args) {
+            Ok(()) => crate::tool::ValidationResult::ok(),
             Err(error) => crate::tool::ValidationResult::error(error, 1),
         }
     }
@@ -306,8 +327,10 @@ impl crate::tool::ToolCall for BriefTool {
                         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     ),
                 }),
+                // CC throws the stat's error (`attachments.ts:76`); the
+                // catch answers with its message.
                 Err(error) => crate::tool::ToolOutput::Composed {
-                    content: format!("<tool_use_error>{error}</tool_use_error>"),
+                    content: error,
                     status: crate::types::message::ToolResultStatus::Error,
                 },
             };

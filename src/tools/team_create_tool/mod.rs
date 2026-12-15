@@ -141,8 +141,9 @@ pub(crate) fn team_create_output(
     let task_list_id = crate::utils::swarm::team_helpers::sanitize_name(&final_team_name);
     crate::utils::tasks::reset_task_list(&task_list_id)
         .map_err(|err| format!("Failed to reset team task list {task_list_id}: {err}"))?;
-    crate::utils::tasks::ensure_tasks_dir(&task_list_id)
-        .map_err(|err| format!("Failed to create team task directory {task_list_id}: {err}"))?;
+    // CC `ensureTasksDir` swallows a failed mkdir (`utils/tasks.ts:233-241`):
+    // later task operations surface it.
+    let _ = crate::utils::tasks::ensure_tasks_dir(&task_list_id);
     crate::utils::tasks::set_leader_team_name(&task_list_id);
 
     // Maps to: CC `TeamCreateTool.ts:194-212` — the leader's AppState gains

@@ -380,16 +380,19 @@ async fn query_web_search_model_with_streaming(
     // sitting between the text blocks; the non-streaming fallback's whole
     // message on top of any blocks already sent, as CC does.
     let mut all_content_blocks = Vec::new();
-    let mut saw_assistant = false;
-    let mut last_error = None;
     let mut tool_use_queries = std::collections::HashMap::<String, String>::new();
     let outer_tool_use_id = crate::types::ids::ToolUseId(outer_tool_use_id.to_string());
 
+    // A user abort ends CC's stream with nothing more (`claude.ts:2794-2799`),
+    // and the search answers with what it has.
     let mut abort_signal = abort_controller.signal();
     loop {
+        // Blocks already sent are handled before the abort is, as CC's loop
+        // takes every yield made before the generator ends.
         let item = tokio::select! {
+            biased;
             item = stream.recv() => item,
-            _ = abort_signal.aborted() => return Err(anyhow::anyhow!("Operation aborted")),
+            _ = abort_signal.aborted() => None,
         };
         let Some(item) = item else {
             break;
@@ -407,12 +410,13 @@ async fn query_web_search_model_with_streaming(
             }
             crate::services::api::claude::QueryModelStreamItem::Assistant(message) => {
                 all_content_blocks.extend(message.content);
-                saw_assistant = true;
             }
             // The output reads content only.
             crate::services::api::claude::QueryModelStreamItem::AssistantDelta { .. } => {}
+            // CC yields this API error as an assistant message
+            // (`claude.ts:2743`, `:2799`), gathered like any other.
             crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
-                last_error = Some(error);
+                all_content_blocks.extend(error.to_assistant_message().content);
             }
             crate::services::api::claude::QueryModelStreamItem::ModelFallback {
                 original_model,
@@ -425,8 +429,8 @@ async fn query_web_search_model_with_streaming(
                     },
                 ));
             }
-            // Retry heartbeats are non-terminal; keep waiting for the final
-            // assistant (CC's consumer ignores SystemAPIErrorMessage yields).
+            // Retry heartbeats are non-terminal; the stream goes on (CC's
+            // consumer ignores SystemAPIErrorMessage yields).
             crate::services::api::claude::QueryModelStreamItem::SystemApiError(_)
             | crate::services::api::claude::QueryModelStreamItem::Stream(_)
             | crate::services::api::claude::QueryModelStreamItem::CompletedContent(_)
@@ -434,28 +438,11 @@ async fn query_web_search_model_with_streaming(
         }
     }
 
-    if saw_assistant {
-        return Ok(make_output_from_search_response(
-            &all_content_blocks,
-            query,
-            started_at.elapsed().as_secs_f64(),
-        ));
-    }
-    if let Some(error) = last_error {
-        return Err(match error.error_details {
-            Some(details) => {
-                anyhow::anyhow!("WebSearch query failed: {} ({details})", error.content)
-            }
-            None => anyhow::anyhow!("WebSearch query failed: {}", error.content),
-        });
-    }
-    // An abort before the stream opens ends the stream with no item
-    // (`claude.ts:2794-2799`), racing the abort branch above.
-    if abort_controller.is_aborted() {
-        return Err(anyhow::anyhow!("Operation aborted"));
-    }
-    Err(anyhow::anyhow!(
-        "WebSearch query ended without an AssistantMessage"
+    // CC `:390-399`: whatever was gathered, nothing included.
+    Ok(make_output_from_search_response(
+        &all_content_blocks,
+        query,
+        started_at.elapsed().as_secs_f64(),
     ))
 }
 

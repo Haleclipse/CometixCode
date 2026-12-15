@@ -661,14 +661,26 @@ pub(crate) async fn apply_prompt_to_markdown(
     options.has_append_system_prompt = false;
     options.mcp_tools = Vec::new();
     options.abort_signal = Some(abort_controller.signal());
+    // CC `queryHaiku` hands back an API error as its reply, the `API Error:`
+    // text then being what the fetch returns.
     let assistant =
-        crate::services::api::claude::query_haiku(&Vec::new(), &model_prompt, None, &options)
-            .await?;
+        match crate::services::api::claude::query_haiku(&Vec::new(), &model_prompt, None, &options)
+            .await
+        {
+            Ok(assistant) => assistant,
+            Err(error) => {
+                match error.downcast::<crate::services::api::claude::QueryModelApiErrorMessage>() {
+                    Ok(api_error) => api_error.0.to_assistant_message(),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
     ensure_not_aborted(abort_controller)?;
-    for block in assistant.content {
-        if let crate::types::message::AssistantContent::Text(text) = block {
-            return Ok(text.text);
-        }
+    // CC `:522-529`: the first block, if it has text.
+    if let Some(crate::types::message::AssistantContent::Text(text)) =
+        assistant.first_content_block()
+    {
+        return Ok(text.text.clone());
     }
     Ok("No response from model".to_string())
 }

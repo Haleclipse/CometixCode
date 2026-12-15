@@ -435,11 +435,8 @@ pub(crate) fn powershell_output(
         .and_then(|value| value.as_str())
         .or_else(|| args.get("value").and_then(|value| value.as_str()))
         .unwrap_or_default();
-    if command.is_empty() {
-        return Err(PowerShellExecutionError::error(
-            "Error running PowerShell command: missing command",
-        ));
-    }
+    // An empty command runs like any other (`powershellPermissions.ts:647-656`
+    // allows it as safe; nothing in `call` refuses it).
 
     let is_main_thread = context.agent_id.is_none();
     let mut result = {

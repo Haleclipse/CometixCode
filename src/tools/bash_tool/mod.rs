@@ -517,14 +517,15 @@ async fn apply_simulated_sed_edit(
     let encoding = crate::utils::file::detect_file_encoding(&path);
     let original = match fs.read_file(&path, encoding.into()).await {
         Ok(content) => content.to_string_lossy(),
+        // CC `BashTool.tsx:594-601` returns `{ stdout: '', stderr,
+        // interrupted: false }`: no exit code or interpretation, so the row
+        // is no error; the `Exit code 1` lives in the stderr text alone.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(BashOutput {
                 stderr: format!(
                     "sed: {}: No such file or directory\nExit code 1",
                     simulated.file_path
                 ),
-                exit_code: Some(1),
-                return_code_interpretation: Some("Command failed with exit code 1".to_string()),
                 command: command.to_string(),
                 ..Default::default()
             });
@@ -669,9 +670,9 @@ fn run_shell_command(
         .and_then(serde_json::Value::as_str)
         .or_else(|| args.get("value").and_then(serde_json::Value::as_str))
         .unwrap_or_default();
-    if command.is_empty() {
-        return Err("Error running command: missing command".to_string());
-    }
+    // An empty command runs like any other: CC's schema takes `""`
+    // (`BashTool.tsx` `z.string()`) and nothing on the way refuses it
+    // (`bashSecurity.ts:238` calls it safe).
     let description = args
         .get("description")
         .and_then(serde_json::Value::as_str)
