@@ -191,10 +191,12 @@ impl SkillContextModifier {
 /// Behavioral half of CC `SkillTool` — dispatched via `crate::tool::ToolCall`.
 pub(crate) struct SkillTool;
 
+/// What `call` throws: toolExecution's catch answers with the message alone
+/// (`toolExecution.ts:1691`).
 fn skill_tool_error(content: impl Into<String>) -> crate::tool::ToolResult {
     crate::tool::ToolResult {
         data: crate::tool::ToolOutput::Composed {
-            content: format!("<tool_use_error>{}</tool_use_error>", content.into()),
+            content: content.into(),
             status: crate::types::message::ToolResultStatus::Error,
         },
         new_messages: Vec::new(),
@@ -633,15 +635,17 @@ impl crate::tool::ToolCall for SkillTool {
         on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            let Some(command_name) =
+            // An empty name is looked up like any other and finds nothing.
+            let command_name =
                 normalize_skill_name(args.get("skill").and_then(|value| value.as_str()))
-            else {
-                return skill_tool_error("Invalid skill format");
-            };
+                    .unwrap_or_default();
             let skill_args = args.get("args").and_then(|value| value.as_str());
             let commands = get_all_commands(context);
+            // CC's call finds none and hands the name on to
+            // `processPromptSlashCommand`, which throws
+            // (`processSlashCommand.tsx:1096-1099`).
             let Some(command) = crate::commands::find_command(&command_name, &commands) else {
-                return skill_tool_error(format!("Unknown skill: {command_name}"));
+                return skill_tool_error(format!("Unknown command: {command_name}"));
             };
             // `disable-model-invocation` is `validateInput`'s refusal
             // (`SkillTool.ts:412`); `call` runs what it is handed.
@@ -768,15 +772,8 @@ impl crate::tool::ToolCall for SkillTool {
                 ..
             } => {
                 // An error `call()` threw is recorded as toolExecution's
-                // catch records it, `Error: ${content}` (`:1726`); only this
-                // tool's own `<tool_use_error>` rows carry the tag, leading.
-                let message = if content.starts_with("<tool_use_error>") {
-                    crate::utils::messages::extract_tag(content, "tool_use_error")
-                        .unwrap_or_else(|| content.clone())
-                } else {
-                    format!("Error: {content}")
-                };
-                Some(serde_json::Value::String(message))
+                // catch records it, `Error: ${content}` (`:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }
@@ -1527,7 +1524,7 @@ mod tests {
             panic!("expected a tool error");
         };
         assert!(
-            content.contains("Unknown skill: mcp__docs__summarize"),
+            content.contains("Unknown command: mcp__docs__summarize"),
             "{content}"
         );
     }

@@ -237,10 +237,12 @@ pub struct AgentOutput {
 /// Behavioral half of CC `AgentTool` — dispatched via `crate::tool::ToolCall`.
 pub(crate) struct AgentTool;
 
+/// What `call` throws: toolExecution's catch answers with the message alone
+/// (`toolExecution.ts:1691`).
 fn agent_tool_error(content: impl Into<String>) -> crate::tool::ToolResult {
     crate::tool::ToolResult {
         data: crate::tool::ToolOutput::Composed {
-            content: format!("<tool_use_error>{}</tool_use_error>", content.into()),
+            content: content.into(),
             status: crate::types::message::ToolResultStatus::Error,
         },
         new_messages: Vec::new(),
@@ -2800,15 +2802,8 @@ impl crate::tool::ToolCall for AgentTool {
                 ..
             } => {
                 // An error `call()` threw is recorded as toolExecution's
-                // catch records it, `Error: ${content}` (`:1726`); only this
-                // tool's own `<tool_use_error>` rows carry the tag, leading.
-                let message = if content.starts_with("<tool_use_error>") {
-                    crate::utils::messages::extract_tag(content, "tool_use_error")
-                        .unwrap_or_else(|| content.clone())
-                } else {
-                    format!("Error: {content}")
-                };
-                Some(serde_json::Value::String(message))
+                // catch records it, `Error: ${content}` (`:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }

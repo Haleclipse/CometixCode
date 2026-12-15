@@ -230,20 +230,23 @@ fn validate_write_input(input: &FileWriteInput, context: &ToolUseContext) -> Val
     ValidationResult::Ok
 }
 
+/// What `call` throws: the catch answers with the message alone
+/// (`toolExecution.ts:1691`).
 fn make_error(message: impl Into<String>, _start: Instant) -> ToolResult {
     ToolResult {
         data: ToolOutput::Composed {
-            content: format!("<tool_use_error>{}</tool_use_error>", message.into()),
+            content: message.into(),
             status: ToolResultStatus::Error,
         },
         new_messages: Vec::new(),
     }
 }
 
+/// [`make_error`] once the call has discovered skills.
 fn make_error_after_discovery(message: impl Into<String>) -> ToolResult {
     ToolResult {
         data: ToolOutput::WriteError(WriteErrorOutput {
-            content: format!("<tool_use_error>{}</tool_use_error>", message.into()),
+            content: message.into(),
         }),
         new_messages: Vec::new(),
     }
@@ -768,24 +771,20 @@ impl ToolCall for FileWriteTool {
 
     /// Maps to: CC recording FileWriteTool's `Output` as the message's
     /// `toolUseResult` — the render layer parses it back with
-    /// `ui::parse_output`. A failure records the unwrapped `Error: {message}`
-    /// string instead (CC `toolExecution.ts:1726`).
+    /// `ui::parse_output`. A failure records `Error: {message}` instead (CC
+    /// `toolExecution.ts:1726`).
     fn tool_use_result(&self, data: &ToolOutput) -> Option<serde_json::Value> {
         match data {
             ToolOutput::Write(output) => Some(ui::output_to_value(output)),
-            ToolOutput::WriteError(output) => {
-                let error = crate::utils::messages::extract_tag(&output.content, "tool_use_error")
-                    .unwrap_or_else(|| output.content.clone());
-                Some(serde_json::Value::String(format!("Error: {error}")))
-            }
+            // CC's catch records `Error: ${content}` (`toolExecution.ts:1726`).
+            ToolOutput::WriteError(output) => Some(serde_json::Value::String(format!(
+                "Error: {}",
+                output.content
+            ))),
             ToolOutput::Composed {
                 content,
                 status: ToolResultStatus::Error,
-            } => {
-                let error = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(format!("Error: {error}")))
-            }
+            } => Some(serde_json::Value::String(format!("Error: {content}"))),
             _ => None,
         }
     }
@@ -1059,10 +1058,7 @@ mod tests {
         assert_eq!(status, ToolResultStatus::Error);
         assert_eq!(
             content,
-            format!(
-                "<tool_use_error>{}</tool_use_error>",
-                crate::tools::shared::write_gate::FILE_WRITE_DISABLED_ERROR
-            )
+            crate::tools::shared::write_gate::FILE_WRITE_DISABLED_ERROR
         );
         assert!(!root.exists());
     }

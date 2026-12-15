@@ -349,10 +349,12 @@ pub(crate) fn cron_list_model_content(output: &ListOutput) -> String {
         .join("\n")
 }
 
+/// What `call` throws (a failed write of the cron file): the catch answers
+/// with the message alone (`toolExecution.ts:1691`).
 fn cron_error_result(error: String) -> crate::tool::ToolResult {
     crate::tool::ToolResult {
         data: crate::tool::ToolOutput::Composed {
-            content: format!("<tool_use_error>{error}</tool_use_error>"),
+            content: error,
             status: crate::types::message::ToolResultStatus::Error,
         },
         new_messages: Vec::new(),
@@ -496,9 +498,8 @@ impl crate::tool::ToolCall for CronCreateTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(message))
+                // CC's catch records `Error: ${content}` (`toolExecution.ts:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }
@@ -628,9 +629,8 @@ impl crate::tool::ToolCall for CronDeleteTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(message))
+                // CC's catch records `Error: ${content}` (`toolExecution.ts:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }
@@ -746,9 +746,8 @@ impl crate::tool::ToolCall for CronListTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(message))
+                // CC's catch records `Error: ${content}` (`toolExecution.ts:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }

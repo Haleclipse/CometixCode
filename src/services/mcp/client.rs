@@ -3624,11 +3624,17 @@ mod runtime {
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
     ) -> anyhow::Result<Value> {
-        let timeout = Duration::from_millis(super::get_mcp_tool_timeout_ms());
+        let timeout_ms = super::get_mcp_tool_timeout_ms();
+        let timeout = Duration::from_millis(timeout_ms);
         let params = call_tool_request_params(tool_name, args, meta);
         let call_result = tokio::time::timeout(timeout, client.peer()?.call_tool(params)).await;
         let result = match call_result {
-            Err(_) => anyhow::bail!("MCP tool call timed out"),
+            // CC `client.ts:3074-3081`.
+            Err(_) => anyhow::bail!(
+                "MCP server \"{}\" tool \"{tool_name}\" timed out after {}s",
+                client.name(),
+                timeout_ms / 1000
+            ),
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Err(request_failed(client, anyhow::Error::new(error))),
         };

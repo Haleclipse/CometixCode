@@ -133,12 +133,11 @@ pub struct Output {
     pub duration_seconds: f64,
 }
 
+/// What `call` throws: toolExecution's catch answers with the message alone
+/// (`toolExecution.ts:1691`).
 fn web_search_error_output(message: impl Into<String>) -> crate::tool::ToolOutput {
-    let message = message.into();
-    // The `Error: …` raw string rides the row via the `tool_use_result`
-    // trait projection, not a display variant.
     crate::tool::ToolOutput::Composed {
-        content: format!("<tool_use_error>{message}</tool_use_error>"),
+        content: message.into(),
         status: crate::types::message::ToolResultStatus::Error,
     }
 }
@@ -597,9 +596,12 @@ impl crate::tool::ToolCall for WebSearchTool {
         on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
+            // Rust-only guard: `validateInput` refuses a missing query
+            // (`WebSearchTool.ts:240`), and CC's call, given one a hook
+            // removed, sends it on.
             let Some(query) = args.get("query").and_then(|value| value.as_str()) else {
                 return crate::tool::ToolResult {
-                    data: web_search_error_output("Error: Missing query"),
+                    data: web_search_error_output("Missing query"),
                     new_messages: Vec::new(),
                 };
             };
@@ -675,7 +677,7 @@ impl crate::tool::ToolCall for WebSearchTool {
             .await
             {
                 Ok(output) => crate::tool::ToolOutput::WebSearch(output),
-                Err(error) => web_search_error_output(format!("Error: {error}")),
+                Err(error) => web_search_error_output(error.to_string()),
             };
 
             crate::tool::ToolResult {
@@ -750,11 +752,8 @@ impl crate::tool::ToolCall for WebSearchTool {
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
             } => {
-                // The Composed content carries the model-facing tag; CC's raw
-                // string is the bare `Error: …` message.
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(message))
+                // CC's catch records `Error: ${content}` (`toolExecution.ts:1726`).
+                Some(serde_json::Value::String(format!("Error: {content}")))
             }
             _ => None,
         }

@@ -1873,18 +1873,16 @@ fn revalidate_glob_grep_hook_input(
 /// Maps to: CC `services/tools/toolExecution.ts` tool-error result handling
 /// (`classifyToolError`, toolExecution.ts:150, + error result emission).
 /// Maps to CC `toolExecution.ts:1716-1726`: the catch path records
-/// `Error: {content}` as the raw `toolUseResult` for every tool, the wrapper
-/// tag stripped the way the throwing site reports it.
+/// `Error: {content}` as the raw `toolUseResult` for every tool.
 pub(crate) fn tool_error_result(request: &PermissionRequest, content: String) -> RenderableMessage {
-    let error = crate::utils::messages::extract_tag(&content, "tool_use_error")
-        .unwrap_or_else(|| content.clone());
+    let tool_use_result = format!("Error: {content}");
     RenderableMessage::user_tool_result(
         uuid::Uuid::new_v4().to_string(),
         request.tool_use_id.clone(),
         content,
         true,
     )
-    .with_tool_use_result(Some(serde_json::Value::String(format!("Error: {error}"))))
+    .with_tool_use_result(Some(serde_json::Value::String(tool_use_result)))
 }
 
 /// A dynamic MCP tool's call: its result row and, on success, its `data`,
@@ -1967,22 +1965,35 @@ async fn dynamic_mcp_tool_result(
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false)
             {
-                let error_details = value
-                    .get("content")
-                    .and_then(|content| content.as_array())
-                    .and_then(|content| content.first())
-                    .and_then(|first| first.get("text"))
-                    .and_then(|text| text.as_str())
-                    .map(str::to_string)
-                    .or_else(|| value.get("error").map(ToString::to_string))
-                    .unwrap_or_else(|| "Unknown error".to_string());
-                return Some((
-                    tool_error_result(
-                        request,
-                        format!("<tool_use_error>Error: {error_details}</tool_use_error>"),
-                    ),
-                    None,
-                ));
+                // CC `services/mcp/client.ts:3124-3148`: a non-empty content
+                // array speaks through its first block's `text`, if that block
+                // is an object holding one; only content that is no non-empty
+                // array lets the legacy `error` speak, through `String()`. The
+                // thrown `McpToolCallError` carries it as its message, which
+                // the catch answers with (`toolExecution.ts:1691`).
+                // Cometix-specific deviation: rmcp's typed `CallToolResult`
+                // drops an `error` key the SDK's loose schema keeps, so that
+                // legacy branch reads nothing here and gives `Unknown error`.
+                let unknown = || "Unknown error".to_string();
+                let error_details = match value.get("content") {
+                    Some(serde_json::Value::Array(content)) if !content.is_empty() => {
+                        match content.first() {
+                            Some(serde_json::Value::Object(first)) => first
+                                .get("text")
+                                .map_or_else(unknown, crate::utils::zod::js_string),
+                            _ => unknown(),
+                        }
+                    }
+                    _ => value
+                        .get("error")
+                        .map_or_else(unknown, crate::utils::zod::js_string),
+                };
+                // CC `:3140` `logMCPError(name, errorDetails)`.
+                crate::utils::log::log_mcp_error(
+                    &server_name,
+                    serde_json::Value::String(error_details.clone()),
+                );
+                return Some((tool_error_result(request, error_details), None));
             }
 
             let transformed = match crate::services::mcp::client::process_mcp_result(
@@ -1993,28 +2004,15 @@ async fn dynamic_mcp_tool_result(
             .await
             {
                 Ok(transformed) => transformed,
-                Err(error) => {
-                    return Some((
-                        tool_error_result(
-                            request,
-                            format!("<tool_use_error>Error: {error}</tool_use_error>"),
-                        ),
-                        None,
-                    ));
-                }
+                Err(error) => return Some((tool_error_result(request, error.to_string()), None)),
             };
             Some((
                 mcp_tool_result_message(request, tool, transformed.content.clone(), context),
                 Some(transformed.content),
             ))
         }
-        Err(error) => Some((
-            tool_error_result(
-                request,
-                format!("<tool_use_error>Error: {error}</tool_use_error>"),
-            ),
-            None,
-        )),
+        // What the call threw, its message alone.
+        Err(error) => Some((tool_error_result(request, error.to_string()), None)),
     }
 }
 
@@ -2079,10 +2077,9 @@ fn thrown_error_is_interrupt(thrown: crate::tool::ThrownError, context: &ToolUse
 ///
 /// `error` is the text the port's tool gave as its error row: `formatError`
 /// of a plain error with that message trims it and caps it at 10 000
-/// characters. Its `toolUseResult` drops a `<tool_use_error>` wrapper some
-/// tools still put around it. `hooks` is `None` on the entry without a hook
-/// configuration. `is_interrupt` is CC's `error instanceof AbortError`
-/// (`:1694`; see [`thrown_error_is_interrupt`]).
+/// characters. `hooks` is `None` on the entry without a hook configuration.
+/// `is_interrupt` is CC's `error instanceof AbortError` (`:1694`; see
+/// [`thrown_error_is_interrupt`]).
 #[allow(clippy::too_many_arguments)]
 async fn tool_call_threw_result(
     request: &PermissionRequest,
@@ -2122,21 +2119,13 @@ async fn tool_call_threw_result(
     } else {
         crate::utils::tool_errors::format_error(&anyhow::Error::msg(error.to_string()))
     };
-    // A `<tool_use_error>` wrapper some tools still put around the whole
-    // text is no part of the error; one inside it (shell output) is.
-    let error_text = content
-        .strip_prefix("<tool_use_error>")
-        .and_then(|inner| inner.strip_suffix("</tool_use_error>"))
-        .unwrap_or(&content);
     let message = RenderableMessage::user_tool_result(
         uuid::Uuid::new_v4().to_string(),
         request.tool_use_id.clone(),
         content.clone(),
         true,
     )
-    .with_tool_use_result(Some(serde_json::Value::String(format!(
-        "Error: {error_text}"
-    ))));
+    .with_tool_use_result(Some(serde_json::Value::String(format!("Error: {content}"))));
     let failure_result = match hooks {
         Some((hooks_config, base_env)) => {
             run_post_tool_use_failure_hooks(
@@ -4275,13 +4264,17 @@ pub(crate) fn transcript_tool_result_to_model_message(
     {
         // Maps to CC `AskUserQuestionTool.mapToolResultToToolResultBlockParam(...)`.
         ask_user_question_model_content(content)
-    } else if tool_name == "WebFetch" {
+    // These three map a returned output; an error row is a throw, which CC's
+    // catch answers with its text as it is.
+    } else if tool_name == "WebFetch" && matches!(status, ToolResultStatus::Success) {
         // Maps to CC `WebFetchTool.mapToolResultToToolResultBlockParam(...)`.
         web_fetch_model_content(content)
-    } else if tool_name == "WebSearch" {
+    } else if tool_name == "WebSearch" && matches!(status, ToolResultStatus::Success) {
         // Maps to CC `WebSearchTool.mapToolResultToToolResultBlockParam(...)`.
         web_search_model_content(content)
-    } else if matches!(tool_name, "EnterWorktree" | "ExitWorktree") {
+    } else if matches!(tool_name, "EnterWorktree" | "ExitWorktree")
+        && matches!(status, ToolResultStatus::Success)
+    {
         worktree_model_content(content)
     } else if matches!(tool_name, "SendUserMessage" | "Brief")
         && matches!(status, ToolResultStatus::Success)
@@ -8054,7 +8047,8 @@ pub enum CallOutcome {
     Returned,
     /// `tool.call` threw: the catch at `:1589-1737`.
     Threw(crate::tool::ThrownError),
-    /// Denied before any call (`:995-1109`): no call time, no post hook.
+    /// Answered before any call — denied (`:995-1109`) or no such tool
+    /// (`:369-411`): no call time, no post hook.
     Denied,
 }
 
@@ -8803,18 +8797,17 @@ impl LocalToolExecutor {
                                 // Maps to: CC `runToolUse` unknown-tool handling —
                                 // a name in neither the registry nor the turn's
                                 // tool pool is not a tool. CC answers it before
-                                // any hook (`toolExecution.ts:369-411`); here
-                                // it is found only once the call is due and
-                                // stays a thrown error.
+                                // any hook (`toolExecution.ts:369-411`); here it
+                                // is found only once the call is due, and is
+                                // answered the same way, nothing run after it.
                                 LocalToolExecutionMessageResult {
-                                    message: Some(tool_error_result(
-                                        request,
-                                        format!(
-                                            "<tool_use_error>Error: No such tool available: {}</tool_use_error>",
-                                            request.tool_name
-                                        ),
-                                    )),
-                                    outcome: CallOutcome::Threw(crate::tool::ThrownError::Error),
+                                    message: Some(unknown_tool_result(&ToolUsePermissionRequest {
+                                        tool_use_id: request.tool_use_id.clone(),
+                                        tool_name: request.tool_name.clone(),
+                                        input_summary: String::new(),
+                                        input: serde_json::Value::Null,
+                                    })),
+                                    outcome: CallOutcome::Denied,
                                     ..Default::default()
                                 }
                             }
