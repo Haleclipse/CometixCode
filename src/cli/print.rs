@@ -4925,8 +4925,9 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
                 info.insert("supportsAdaptiveThinking".to_string(), true.into());
             }
             // CC `isFastModeSupportedByModel(option.value)`: `null` for the
-            // default option, not `'default'`.
-            if crate::utils::fast_mode::is_fast_mode_supported_by_model(option.value.as_deref()) {
+            // default option, not `'default'`. The model check the request
+            // keeps, so the host learns which models go at fast speed.
+            if crate::utils::fast_mode::model_takes_fast_mode(option.value.as_deref()) {
                 info.insert("supportsFastMode".to_string(), true.into());
             }
             if crate::utils::betas::model_supports_auto_mode(&resolved) {

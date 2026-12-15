@@ -2974,10 +2974,12 @@ mod tests {
         crate::bootstrap::state::set_main_loop_model_override(original);
     }
 
-    /// CC `main.tsx:3713-3715`: headless fast mode follows the launch
-    /// `effectiveModel`, not an override a resumed agent moved since.
+    /// CC `main.tsx:3713-3715` reads the launch `effectiveModel` through
+    /// `getInitialFastModeSetting(model)`; the port's switch ignores the
+    /// model (Cometix-specific deviation, `utils/fast_mode.rs`), so the
+    /// setting holds on either model.
     #[test]
-    fn headless_initial_fast_mode_follows_the_launch_model_not_the_override() {
+    fn headless_initial_fast_mode_follows_the_setting_whatever_the_model() {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2995,7 +2997,7 @@ mod tests {
             build_headless_initial_app_state(&settings, &[], true, &cli, Some(opus)).unwrap();
         crate::bootstrap::state::set_main_loop_model_override(original);
 
-        assert!(!resumed_agent_moved_it.fast_mode);
+        assert!(resumed_agent_moved_it.fast_mode);
         assert!(launched_on_it.fast_mode);
     }
 

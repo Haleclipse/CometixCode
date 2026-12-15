@@ -1123,8 +1123,8 @@ pub(crate) fn call_usage(
 define_local_ui_call!(call_help, LocalCommandUi::Help);
 define_local_ui_call!(call_hooks, LocalCommandUi::Hooks);
 /// Maps to: CC `commands/fast/fast.tsx:227-260` `call`. The org status CC
-/// awaits first (`prefetchFastModeStatus`, :239) is the cached one here, as
-/// at the picker's mount.
+/// awaits first (`prefetchFastModeStatus`, :239) has no counterpart here
+/// (Cometix-specific deviation, `utils/fast_mode.rs`).
 pub(crate) fn call_fast(
     command: &Command,
     args: &str,

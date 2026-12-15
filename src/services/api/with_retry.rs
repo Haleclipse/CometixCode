@@ -1,5 +1,5 @@
 //! Retry logic for Anthropic API calls with exponential backoff, jitter,
-//! fast-mode cooldown, 529 fallback, and persistent-retry keep-alive.
+//! fast-mode fallback, 529 fallback, and persistent-retry keep-alive.
 //!
 //! Maps to: CC `services/api/withRetry.ts:1-823`
 //!
@@ -169,14 +169,8 @@ const PERSISTENT_RESET_CAP_MS: u64 = 6 * 60 * 60 * 1000;
 /// Maps to: CC `services/api/withRetry.ts:98`
 const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 
-/// Maps to: CC `services/api/withRetry.ts:799`
-const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: u64 = 30 * 60 * 1000;
-
 /// Maps to: CC `services/api/withRetry.ts:800`
 const SHORT_RETRY_THRESHOLD_MS: u64 = 20 * 1000;
-
-/// Maps to: CC `services/api/withRetry.ts:801`
-const MIN_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 
 /// Maps to: CC `services/api/withRetry.ts:47`
 const REPEATED_529_ERROR_MESSAGE: &str = "Repeated 529 Overloaded errors";
@@ -222,7 +216,8 @@ static FOREGROUND_529_RETRY_SOURCES: LazyLock<HashSet<RetryQuerySource>> = LazyL
 // ---------------------------------------------------------------------------
 
 /// Mutable context threaded through retry attempts so the operation can adapt
-/// (e.g. reduced max_tokens after overflow, model swap after fast-mode cooldown).
+/// (e.g. reduced max_tokens after overflow, standard speed after a fast-mode
+/// refusal or rate limit).
 ///
 /// Maps to: CC `services/api/withRetry.ts:120-125`
 #[derive(Debug, Clone)]
@@ -866,7 +861,7 @@ impl RetryableError {
 // ---------------------------------------------------------------------------
 
 /// Core retry loop that wraps an async API operation with exponential backoff,
-/// jitter, 529/429 handling, fast-mode cooldown, persistent retry, and
+/// jitter, 529/429 handling, fast-mode fallback, persistent retry, and
 /// heartbeat keep-alive.
 ///
 /// CC uses `async function* : AsyncGenerator<SystemAPIErrorMessage, T>`
@@ -1044,22 +1039,25 @@ where
                 );
 
                 // --- Fast mode fallback on 429/529 ---
-                // Maps to: CC services/api/withRetry.ts:267-305
+                // Maps to: CC services/api/withRetry.ts:267-305.
+                // Cometix-specific deviation: a fast-mode refusal or rate limit
+                // sends this request on at standard speed and nothing more — no
+                // `handleFastModeOverageRejection` clearing the user's setting,
+                // no `triggerFastModeCooldown` holding later requests at standard
+                // speed. Fast mode follows its switch alone (`utils/fast_mode.rs`).
                 if was_fast_mode_active && !is_persistent_retry_enabled() {
                     if let Some(api_err) = error.as_api() {
                         if api_err.status == Some(429) || is_529_error(api_err) {
-                            // Check overage-disabled header
-                            if let Some(overage_reason) = api_err
+                            // CC `:274-282`: the header present at all, empty or
+                            // not, is an overage refusal.
+                            if api_err
                                 .header("anthropic-ratelimit-unified-overage-disabled-reason")
+                                .is_some()
                             {
-                                if !overage_reason.is_empty() {
-                                    // TODO: handleFastModeOverageRejection once fast_mode is ported.
-                                    // See CC `utils/fastMode.ts:handleFastModeOverageRejection`.
-                                    retry_context.fast_mode = Some(false);
-                                    last_error = Some(error);
-                                    attempt += 1;
-                                    continue;
-                                }
+                                retry_context.fast_mode = Some(false);
+                                last_error = Some(error);
+                                attempt += 1;
+                                continue;
                             }
 
                             let retry_after_ms = get_retry_after_ms(&error);
@@ -1085,12 +1083,9 @@ where
                                 }
                             }
 
-                            // Long or unknown retry-after: enter cooldown
-                            let _cooldown_ms = retry_after_ms
-                                .unwrap_or(DEFAULT_FAST_MODE_FALLBACK_HOLD_MS)
-                                .max(MIN_COOLDOWN_MS);
-                            // TODO: triggerFastModeCooldown once fast_mode module is ported.
-                            // See CC `utils/fastMode.ts:triggerFastModeCooldown`.
+                            // Long or unknown retry-after: CC enters a cooldown
+                            // here (`:292-300`); the port goes on at standard
+                            // speed for this request only.
                             if is_fast_mode_enabled() {
                                 retry_context.fast_mode = Some(false);
                             }
@@ -1104,8 +1099,9 @@ where
                 // --- Fast mode not enabled error ---
                 // Maps to: CC services/api/withRetry.ts:310-314
                 if was_fast_mode_active && is_fast_mode_not_enabled_error(&error) {
-                    // TODO: handleFastModeRejectedByAPI once fast_mode is ported.
-                    // See CC `utils/fastMode.ts:handleFastModeRejectedByAPI`.
+                    // CC also calls `handleFastModeRejectedByAPI` here, which
+                    // disables fast mode for good; the port only retries this
+                    // request at standard speed (deviation above).
                     retry_context.fast_mode = Some(false);
                     last_error = Some(error);
                     attempt += 1;

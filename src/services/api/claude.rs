@@ -19,7 +19,7 @@ use crate::constants::api_limits::API_MAX_MEDIA_PER_REQUEST;
 use crate::types::message::{StreamEvent, SystemApiErrorMessage};
 use crate::types::tools::Tool;
 use crate::utils::betas::{
-    ADVISOR_BETA_HEADER, CONTEXT_MANAGEMENT_BETA_HEADER, EFFORT_BETA_HEADER,
+    ADVISOR_BETA_HEADER, CONTEXT_MANAGEMENT_BETA_HEADER, EFFORT_BETA_HEADER, FAST_MODE_BETA_HEADER,
     PROMPT_CACHING_SCOPE_BETA_HEADER, REDACT_THINKING_BETA_HEADER, STRUCTURED_OUTPUTS_BETA_HEADER,
     TASK_BUDGETS_BETA_HEADER, get_bedrock_extra_body_params_betas, get_merged_betas,
     get_model_betas, get_tool_search_beta_header, model_supports_structured_outputs,
@@ -2447,6 +2447,34 @@ struct SdkRequestBetaCapture {
     /// CC `thinkingClearLatched` as `queryModel` reads it, once per query
     /// ([`thinking_clear_latched`]).
     thinking_clear_latched: bool,
+    /// CC `fastModeHeaderLatched` as `queryModel` reads it, once per query
+    /// ([`fast_mode_header_latched`]).
+    fast_mode_header_latched: bool,
+}
+
+/// Maps to: CC `claude.ts:1398-1403` `isFastMode`.
+fn is_fast_mode_request(options: &Options) -> bool {
+    crate::utils::fast_mode::is_fast_mode_enabled()
+        && crate::utils::fast_mode::is_fast_mode_available()
+        && !crate::utils::fast_mode::is_fast_mode_cooldown()
+        && crate::utils::fast_mode::model_takes_fast_mode(Some(&options.model))
+        && options.fast_mode.unwrap_or(false)
+}
+
+/// Maps to: CC `claude.ts:1425-1429`, in `queryModel` ahead of its retries.
+/// Once a query is in fast mode the fast-mode beta header goes on every
+/// request of the session, even one its retries sent at standard speed, so a
+/// mid-session toggle does not change the cache key, until `/clear` or
+/// `/compact` clears the latch.
+fn fast_mode_header_latched(is_fast_mode: bool) -> bool {
+    if crate::bootstrap::state::get_fast_mode_header_latched() == Some(true) {
+        return true;
+    }
+    if is_fast_mode {
+        crate::bootstrap::state::set_fast_mode_header_latched(true);
+        return true;
+    }
+    false
 }
 
 /// Maps to: CC `claude.ts:1444-1456`, in `queryModel` ahead of its retries.
@@ -2480,6 +2508,8 @@ struct SdkRequestOptionsPlan {
     extra_body_params: serde_json::Map<String, JsonValue>,
     output_config: serde_json::Map<String, JsonValue>,
     context_management: Option<JsonValue>,
+    /// CC `speed` (`claude.ts:1645-1654`).
+    speed: Option<&'static str>,
 }
 
 /// Maps to CC `services/api/claude.ts` `paramsFromContext(...)` request
@@ -2514,8 +2544,9 @@ fn build_sdk_message_request_options(
         base.headers = Some(headers);
     }
 
-    // In CC's order (`claude.ts:1718-1726`): `context_management`, then
-    // `...extraBodyParams`, which can overwrite it, then `output_config`.
+    // In CC's order (`claude.ts:1718-1727`): `context_management`, then
+    // `...extraBodyParams`, which can overwrite it, then `output_config`,
+    // then `speed`.
     if let Some(context_management) = plan.context_management {
         base.json_body_patches
             .push(anthropic_sdk::JsonBodyPatch::set(
@@ -2532,6 +2563,13 @@ fn build_sdk_message_request_options(
             .push(anthropic_sdk::JsonBodyPatch::set(
                 "output_config",
                 JsonValue::Object(plan.output_config),
+            ));
+    }
+    if let Some(speed) = plan.speed {
+        base.json_body_patches
+            .push(anthropic_sdk::JsonBodyPatch::set(
+                "speed",
+                JsonValue::from(speed),
             ));
     }
 
@@ -2602,6 +2640,7 @@ fn sdk_request_beta_capture_for_testing(
         tool_search_header,
         original_model: options.model.clone(),
         thinking_clear_latched: thinking_clear_latched(&options.query_source),
+        fast_mode_header_latched: fast_mode_header_latched(is_fast_mode_request(options)),
     }
 }
 
@@ -2682,6 +2721,14 @@ fn params_from_context(
         None
     };
 
+    // `:1643-1658`: the header is latched for the session, so a toggle or a
+    // fallback changes no header; `speed` follows the attempt's retry context
+    // (`options.fast_mode` here).
+    let speed = is_fast_mode_request(options).then_some("fast");
+    if capture.fast_mode_header_latched && !betas.contains(&FAST_MODE_BETA_HEADER.to_string()) {
+        betas.push(FAST_MODE_BETA_HEADER.to_string());
+    }
+
     let _ = messages;
     Ok(SdkRequestOptionsPlan {
         betas,
@@ -2689,6 +2736,7 @@ fn params_from_context(
         extra_body_params,
         output_config,
         context_management,
+        speed,
     })
 }
 
@@ -2881,6 +2929,7 @@ pub async fn query_model_streaming_items(
             tool_search_header,
             original_model: options.model.clone(),
             thinking_clear_latched: thinking_clear_latched(&options.query_source),
+            fast_mode_header_latched: fast_mode_header_latched(is_fast_mode_request(options)),
         }
     };
     let SdkMessageCreatePlan {
@@ -3550,6 +3599,7 @@ pub async fn query_model_with_streaming(
             tool_search_header,
             original_model: options.model.clone(),
             thinking_clear_latched: thinking_clear_latched(&options.query_source),
+            fast_mode_header_latched: fast_mode_header_latched(is_fast_mode_request(options)),
         }
     };
     let messages = messages.to_vec();
@@ -3577,12 +3627,7 @@ pub async fn query_model_with_streaming(
         let permission_mode = options.tool_permission_context.as_ref().map(|context| {
             crate::utils::permissions::permission_mode::permission_mode_internal_name(context.mode)
         });
-        // `:1398-1403`.
-        let is_fast_mode = crate::utils::fast_mode::is_fast_mode_enabled()
-            && crate::utils::fast_mode::is_fast_mode_available()
-            && !crate::utils::fast_mode::is_fast_mode_cooldown()
-            && crate::utils::fast_mode::is_fast_mode_supported_by_model(Some(&options.model))
-            && options.fast_mode.unwrap_or(false);
+        let is_fast_mode = is_fast_mode_request(&options);
         // `:1505-1506`: the request's start before its retries.
         let start_including_retries = std::time::Instant::now();
         let attempt_locals = std::sync::Arc::new(std::sync::Mutex::new(AttemptLocals {
@@ -3600,8 +3645,8 @@ pub async fn query_model_with_streaming(
         // `lastRequestBetas` (`:1536`, `:1697`), which every `paramsFromContext`
         // evaluation sets. The attempts' evaluations give the betas this one
         // does: their retry context changes only the max-token override and
-        // the fast-mode flag, and the port's betas read neither (it sends no
-        // fast-mode beta).
+        // the fast-mode flag, and the betas read neither (the fast-mode
+        // header follows the query's latch, `speed` the attempt's flag).
         let mut last_request_betas: Vec<String> = Vec::new();
         // `:1735-1760`: the request about to be sent, read off one
         // `paramsFromContext` evaluation without a retry context. The message
@@ -4244,6 +4289,9 @@ fn streaming_attempt_options_from_retry_context(
     // current model and max-token override before creating the raw stream.
     let mut attempt_options = options.clone();
     attempt_options.model = retry_context.model.clone();
+    // `:1651` `!!retryContext.fastMode`: a fallback to standard speed is the
+    // attempt's, not the session's.
+    attempt_options.fast_mode = retry_context.fast_mode;
     if let Some(max_tokens_override) = retry_context.max_tokens_override {
         attempt_options.max_output_tokens_override =
             Some(max_tokens_override.min(u32::MAX as u64) as u32);
@@ -5090,11 +5138,13 @@ async fn execute_non_streaming_fallback_to_assistant(
         None,
         initial_consecutive_529_errors,
         query_source,
-        || {
+        |retry_context| {
+            // CC `:1646-1654`: `speed` from the attempt's `retryContext.fastMode`,
+            // so a fallback to standard speed holds for the next attempt.
             build_sdk_message_request_options(
                 messages,
                 thinking_config,
-                options,
+                &streaming_attempt_options_from_retry_context(options, retry_context),
                 beta_capture,
                 None,
                 anthropic_sdk::RequestOptions::default(),
@@ -5389,7 +5439,7 @@ pub async fn execute_non_streaming_request(
         None,
         None,
         Some(source),
-        || Ok(anthropic_sdk::RequestOptions::default()),
+        |_| Ok(anthropic_sdk::RequestOptions::default()),
         None,
         None,
     )
@@ -5419,7 +5469,13 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
     // CC `retryOptions.querySource`, apart from the client's `source`: the
     // 404 stream-creation fallback leaves it unset (`claude.ts:2650-2660`).
     query_source: Option<&str>,
-    request_options_builder: impl Fn() -> anyhow::Result<anthropic_sdk::RequestOptions> + Send + Sync,
+    // The rest of CC's `paramsFromContext(retryContext)` (betas, `speed`,
+    // extra body), from the same retry context as the body.
+    request_options_builder: impl Fn(
+        &crate::services::api::with_retry::RetryContext,
+    ) -> anyhow::Result<anthropic_sdk::RequestOptions>
+    + Send
+    + Sync,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
     system_message_tx: Option<tokio::sync::mpsc::Sender<QueryModelStreamItem>>,
 ) -> anyhow::Result<serde_json::Value> {
@@ -5511,7 +5567,7 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
                 )
                 .map_err(crate::services::api::with_retry::RetryableError::Other)?;
                 on_attempt(attempt);
-                let mut request_options = request_options_builder()
+                let mut request_options = request_options_builder(&retry_context)
                     .map_err(crate::services::api::with_retry::RetryableError::Other)?;
                 request_options.timeout =
                     Some(std::time::Duration::from_millis(fallback_timeout_ms));
@@ -8119,7 +8175,7 @@ mod tests {
             None,
             None,
             Some("repl_main_thread"),
-            || Ok(anthropic_sdk::RequestOptions::default()),
+            |_| Ok(anthropic_sdk::RequestOptions::default()),
             None,
             Some(tx),
         )
@@ -8915,7 +8971,7 @@ mod tests {
             None,
             None,
             Some("repl_main_thread"),
-            || {
+            |_| {
                 request_options_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(anthropic_sdk::RequestOptions::default())
             },

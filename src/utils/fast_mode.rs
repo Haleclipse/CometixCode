@@ -1,78 +1,56 @@
-//! Fast-mode runtime gate and cooldown state.
+//! Fast-mode gates.
 //! Maps to CC `utils/fastMode.ts`.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+//!
+//! Cometix-specific deviation: fast mode follows its switch alone — the
+//! session's `fastMode` (`/fast`, `meta+o`, `settings.fastMode`) — under
+//! `CLAUDE_CODE_DISABLE_FAST_MODE`, which turns it off as in CC. CC gates it
+//! further on the org's status from
+//! `/api/claude_code_penguin_mode` (`:362-532`) cached as
+//! `penguinModeOrgEnabled`, GrowthBook's `tengu_penguins_off`, the Agent SDK
+//! (`:99-110`), the provider (`:113-117`), the model (`:167-176`), and a
+//! cooldown after a rate limit (`:183-237`); an API rejection of fast mode
+//! clears the user's setting for good (`:244-313`). None of that gates the
+//! switch: the gates below let it through, and a request the API refuses at
+//! fast speed or rate-limits is retried at standard speed that once
+//! (`services/api/with_retry.rs`), with the switch left as it is. The model
+//! check alone stays on the wire ([`model_takes_fast_mode`]): only Opus 4.6
+//! is sent at fast speed. The gate functions keep CC's names and call sites,
+//! so the deviation stays here.
 
 pub const FAST_MODE_MODEL_DISPLAY: &str = "Opus 4.6";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum FastModeOrgStatus {
-    #[default]
-    Pending,
-    Enabled,
-    Disabled {
-        reason: String,
-    },
-}
-
-static ORG_STATUS: LazyLock<RwLock<FastModeOrgStatus>> =
-    LazyLock::new(|| RwLock::new(FastModeOrgStatus::Pending));
-
-static COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// Maps to CC's external fast-mode feature gate. The query configuration uses
-/// the same disable environment variable; no entitlement/network probe occurs
-/// here.
+/// Maps to CC `isFastModeEnabled()` (`:38-40`).
 pub fn is_fast_mode_enabled() -> bool {
     !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_FAST_MODE").as_deref(),
     )
 }
 
-pub fn set_fast_mode_org_status(status: FastModeOrgStatus) {
-    if let Ok(mut current) = ORG_STATUS.write() {
-        *current = status;
-    }
-}
-
-pub fn get_fast_mode_org_status() -> FastModeOrgStatus {
-    ORG_STATUS
-        .read()
-        .map(|status| status.clone())
-        .unwrap_or_default()
-}
-
-/// Maps to CC `getFastModeUnavailableReason()` for locally knowable state.
-/// The org endpoint remains service-owned: its result enters through
-/// `set_fast_mode_org_status`, never through an implicit PromptInput request.
+/// Maps to CC `getFastModeUnavailableReason()` (`:72-140`): only its first
+/// branch (`:73-75`) is kept; see the module note.
 pub fn get_fast_mode_unavailable_reason() -> Option<String> {
-    if !is_fast_mode_enabled() {
-        return Some("Fast mode is not available".to_string());
-    }
-    if crate::utils::model::providers::get_api_provider()
-        != crate::utils::model::providers::ApiProvider::FirstParty
-    {
-        return Some("Fast mode is not available on Bedrock, Vertex, or Foundry".to_string());
-    }
-    match get_fast_mode_org_status() {
-        FastModeOrgStatus::Disabled { reason } => Some(reason),
-        FastModeOrgStatus::Pending | FastModeOrgStatus::Enabled => None,
-    }
+    (!is_fast_mode_enabled()).then(|| "Fast mode is not available".to_string())
 }
 
+/// Maps to CC `isFastModeAvailable()` (`:42-47`).
 pub fn is_fast_mode_available() -> bool {
-    get_fast_mode_unavailable_reason().is_none()
+    is_fast_mode_enabled() && get_fast_mode_unavailable_reason().is_none()
 }
 
-pub fn is_fast_mode_supported_by_model(model: Option<&str>) -> bool {
+/// Maps to CC `isFastModeSupportedByModel(model)` (`:167-176`) at the entry
+/// points (`/fast`, `/model`, the model picker, the initial setting): its
+/// `isFastModeEnabled()` check (`:170-172`) is kept, the model's is not, so
+/// the switch goes on and stays on whatever the model; see the module note.
+pub fn is_fast_mode_supported_by_model(_model: Option<&str>) -> bool {
+    is_fast_mode_enabled()
+}
+
+/// Maps to CC `isFastModeSupportedByModel(model)` (`:167-176`) as written,
+/// for the request (`claude.ts:1402`, `:1650`) and the SDK's
+/// `supportsFastMode`: only Opus 4.6 takes `speed` and the fast-mode header,
+/// so another model under the switch goes at standard speed rather than be
+/// refused.
+pub fn model_takes_fast_mode(model: Option<&str>) -> bool {
     if !is_fast_mode_enabled() {
         return false;
     }
@@ -84,9 +62,7 @@ pub fn is_fast_mode_supported_by_model(model: Option<&str>) -> bool {
 
 /// Maps to: CC `utils/fastMode.ts:145-147` `getFastModeModel()` —
 /// `'opus' + (isOpus1mMergeEnabled() ? '[1m]' : '')`. The gate reads process
-/// state itself, exactly as at the source — the local config/env bindings this
-/// used to build were left dead when the predicate's unused parameters were
-/// removed.
+/// state itself, exactly as at the source.
 pub fn get_fast_mode_model() -> String {
     if crate::utils::model::model::is_opus_1m_merge_enabled() {
         "opus[1m]".to_string()
@@ -95,8 +71,9 @@ pub fn get_fast_mode_model() -> String {
     }
 }
 
-/// Maps to CC `getInitialFastModeSetting(model)`; settings values are supplied
-/// by the startup/main owner so this utility stays independent of the TUI.
+/// Maps to CC `getInitialFastModeSetting(model)` (`:149-165`); settings
+/// values are supplied by the startup/main owner so this utility stays
+/// independent of the TUI.
 pub fn get_initial_fast_mode_setting(
     model: Option<&str>,
     persisted_fast_mode: Option<bool>,
@@ -109,8 +86,10 @@ pub fn get_initial_fast_mode_setting(
         && persisted_fast_mode == Some(true)
 }
 
+/// Maps to CC `isFastModeCooldown()` (`:315-317`); the port has no
+/// cooldown (see the module note).
 pub fn is_fast_mode_cooldown() -> bool {
-    COOLDOWN_UNTIL_MS.load(Ordering::Relaxed) > now_ms()
+    false
 }
 
 /// Maps to: CC `getFastModeState(model, fastModeUserEnabled)`
@@ -130,13 +109,6 @@ pub fn get_fast_mode_state(model: Option<&str>, fast_mode_user_enabled: bool) ->
     "off"
 }
 
-pub fn trigger_fast_mode_cooldown(duration: std::time::Duration) {
-    COOLDOWN_UNTIL_MS.store(
-        now_ms().saturating_add(duration.as_millis() as u64),
-        Ordering::Relaxed,
-    );
-}
-
-pub fn clear_fast_mode_cooldown() {
-    COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
-}
+/// Maps to CC `clearFastModeCooldown()` (`:235-237`); with no cooldown there
+/// is nothing to clear.
+pub fn clear_fast_mode_cooldown() {}

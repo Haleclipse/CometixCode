@@ -1012,12 +1012,35 @@ pub fn set_thinking_clear_latched(latched: bool) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latched);
 }
 
+/// CC `fastModeHeaderLatched: boolean | null` (`:230-233`): set once fast
+/// mode is first on for a query, so the fast-mode beta header goes on every
+/// request of the session after it and a toggle does not change the cache
+/// key; `null` until then and after [`clear_beta_header_latches`].
+static FAST_MODE_HEADER_LATCHED: RwLock<Option<bool>> = RwLock::new(None);
+
+/// Maps to: CC `bootstrap/state.ts:1716-1718` `getFastModeHeaderLatched`.
+pub fn get_fast_mode_header_latched() -> Option<bool> {
+    *FAST_MODE_HEADER_LATCHED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Maps to: CC `bootstrap/state.ts:1720-1722` `setFastModeHeaderLatched`.
+pub fn set_fast_mode_header_latched(latched: bool) {
+    *FAST_MODE_HEADER_LATCHED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latched);
+}
+
 /// Maps to: CC `bootstrap/state.ts:1740-1749` `clearBetaHeaderLatches`, on
 /// `/clear` and `/compact`, so a fresh conversation gets fresh header
-/// evaluation. Of its four latches only the thinking-clear one is ported;
-/// the afk-mode, fast-mode and cache-editing header latches have no state
-/// here yet.
+/// evaluation. Of its four latches the thinking-clear and fast-mode ones are
+/// ported; the afk-mode and cache-editing header latches have no state here
+/// yet.
 pub fn clear_beta_header_latches() {
+    *FAST_MODE_HEADER_LATCHED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *THINKING_CLEAR_LATCHED
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;

@@ -690,7 +690,6 @@ pub struct GlobalConfig {
     pub copy_full_response: Option<bool>,
     pub copy_on_select: Option<bool>,
     pub respect_gitignore: Option<bool>,
-    pub fast_mode: Option<bool>,
     /// Maps to CC `utils/config.ts` `GlobalConfig.permissionExplainerEnabled`.
     pub permission_explainer_enabled: Option<bool>,
     pub auto_connect_ide: Option<bool>,
@@ -923,7 +922,6 @@ impl Default for GlobalConfig {
             copy_full_response: None,
             copy_on_select: None,
             respect_gitignore: None,
-            fast_mode: None,
             permission_explainer_enabled: None,
             auto_connect_ide: None,
             has_ide_auto_connect_dialog_been_shown: None,

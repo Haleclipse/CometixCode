@@ -11485,8 +11485,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // Maps to: CC fast.tsx:252-258 — read the real
                         // unavailable reason before mounting the picker. CC's
                         // `await prefetchFastModeStatus()` (:238) resolves the
-                        // org status first; Rust reads the synchronously
-                        // cached org status, same as the PromptInput mount.
+                        // org status first; the port has no org status
+                        // (Cometix-specific deviation, `utils/fast_mode.rs`).
                         let fast_unavailable_reason =
                             crate::utils::fast_mode::get_fast_mode_unavailable_reason();
                         Some(element! {
@@ -11737,8 +11737,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // Maps to: CC fast.tsx:252-258 — read the real
                         // unavailable reason before mounting the picker. CC's
                         // `await prefetchFastModeStatus()` (:238) resolves the
-                        // org status first; Rust reads the synchronously
-                        // cached org status, same as the PromptInput mount.
+                        // org status first; the port has no org status
+                        // (Cometix-specific deviation, `utils/fast_mode.rs`).
                         let fast_unavailable_reason =
                             crate::utils::fast_mode::get_fast_mode_unavailable_reason();
                         Some(element! {
