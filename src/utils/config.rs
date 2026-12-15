@@ -1072,26 +1072,237 @@ const NULL_BEARING_GLOBAL_CONFIG_KEYS: &[&str] = &[
 ];
 
 fn merge_disk_config_with_official_defaults(
-    mut disk_value: serde_json::Value,
+    disk_value: serde_json::Value,
 ) -> anyhow::Result<GlobalConfig> {
+    typed_global_config_from_disk(disk_value).map(|(config, _)| config)
+}
+
+/// A path into the disk config (a key, an entry under it, a field of that
+/// entry) whose value no typed field can hold.
+type UntypedPath = Vec<String>;
+
+/// `projects.<path>.<field>`: deep enough to keep one project's bad field
+/// from costing the others, or that project its other fields.
+const UNTYPED_PATH_MAX_DEPTH: usize = 3;
+
+/// The last disk object the search ran on, and what it found: loads, the
+/// freshness watcher and saves re-read an unchanged file between writes, and
+/// a search over many projects costs a parse per field.
+static UNTYPED_PATHS_MEMO: std::sync::Mutex<
+    Option<(serde_json::Map<String, serde_json::Value>, Vec<UntypedPath>)>,
+> = std::sync::Mutex::new(None);
+
+/// Maps to: CC `config.ts:1439-1443` `{...createDefault(), ...parsedConfig}`.
+/// CC checks no type, so a value of the wrong type reaches its readers as it
+/// is. The port's typed parse fails on one such value as a whole, and a
+/// whole-config failure used to fall back to the defaults, which the next
+/// save then wrote over every known key of the file CC shares. Instead, the
+/// smallest paths the parse fails on fall back to their defaults alone, and
+/// are returned so a save can write their disk values back.
+fn typed_global_config_from_disk(
+    mut disk_value: serde_json::Value,
+) -> anyhow::Result<(GlobalConfig, Vec<UntypedPath>)> {
     migrate_config_fields_value(&mut disk_value);
     let mut merged_value = create_official_default_global_config_value()?;
     remove_null_object_fields_recursively(&mut merged_value);
 
-    if let (Some(default_object), Some(disk_object)) =
-        (merged_value.as_object_mut(), disk_value.as_object())
-    {
-        for (key, value) in disk_object {
-            if value.is_null() && !NULL_BEARING_GLOBAL_CONFIG_KEYS.contains(&key.as_str()) {
-                continue;
+    let Some(disk_object) = disk_value.as_object() else {
+        return Ok((serde_json::from_value(disk_value)?, Vec::new()));
+    };
+    let mut disk_object: serde_json::Map<String, serde_json::Value> = disk_object
+        .iter()
+        .filter(|(key, value)| {
+            !value.is_null() || NULL_BEARING_GLOBAL_CONFIG_KEYS.contains(&key.as_str())
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let merge = |merged_value: &mut serde_json::Value,
+                 disk_object: &serde_json::Map<String, serde_json::Value>| {
+        if let Some(default_object) = merged_value.as_object_mut() {
+            for (key, value) in disk_object {
+                default_object.insert(key.clone(), value.clone());
             }
-            default_object.insert(key.clone(), value.clone());
         }
-    } else {
-        merged_value = disk_value;
+    };
+
+    let defaults = merged_value.clone();
+    merge(&mut merged_value, &disk_object);
+    if let Ok(config) = GlobalConfig::deserialize(&merged_value) {
+        return Ok((config, Vec::new()));
     }
 
-    Ok(serde_json::from_value(merged_value)?)
+    let remembered = UNTYPED_PATHS_MEMO.lock().ok().and_then(|memo| {
+        memo.as_ref()
+            .filter(|(object, _)| *object == disk_object)
+            .map(|(_, untyped)| untyped.clone())
+    });
+    let untyped = match remembered {
+        Some(untyped) => untyped,
+        None => {
+            let mut untyped = Vec::new();
+            collect_untyped_global_config_paths(
+                &mut Vec::new(),
+                &serde_json::Value::Object(disk_object.clone()),
+                &mut untyped,
+            );
+            crate::utils::debug::log_for_debugging(&format!(
+                "Global config values of an unexpected type read as defaults: {}",
+                untyped
+                    .iter()
+                    .map(|path| format!("{path:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if let Ok(mut memo) = UNTYPED_PATHS_MEMO.lock() {
+                *memo = Some((disk_object.clone(), untyped.clone()));
+            }
+            untyped
+        }
+    };
+    for path in &untyped {
+        remove_value_at(&mut disk_object, path);
+    }
+    let mut merged_value = defaults;
+    merge(&mut merged_value, &disk_object);
+    Ok((serde_json::from_value(merged_value)?, untyped))
+}
+
+/// Whether `GlobalConfig` takes `value` at `path` with every other field
+/// left out (the container defaults them).
+fn global_config_types_at(path: &[String], value: &serde_json::Value) -> bool {
+    let mut wrapped = value.clone();
+    for key in path.iter().rev() {
+        wrapped = serde_json::Value::Object(serde_json::Map::from_iter([(key.clone(), wrapped)]));
+    }
+    GlobalConfig::deserialize(&wrapped).is_ok()
+}
+
+/// The paths under `path` the typed parse fails on, each as short as it can
+/// be: an object that fails descends into its entries, unless it fails empty
+/// or its entries only fail together, when it is the path itself.
+fn collect_untyped_global_config_paths(
+    path: &mut Vec<String>,
+    value: &serde_json::Value,
+    out: &mut Vec<UntypedPath>,
+) {
+    if global_config_types_at(path, value) {
+        return;
+    }
+    if path.len() < UNTYPED_PATH_MAX_DEPTH
+        && let serde_json::Value::Object(map) = value
+        && global_config_types_at(path, &serde_json::Value::Object(serde_json::Map::new()))
+    {
+        let start = out.len();
+        for (key, child) in map {
+            path.push(key.clone());
+            collect_untyped_global_config_paths(path, child, out);
+            path.pop();
+        }
+        let mut pruned = map.clone();
+        for child_path in &out[start..] {
+            remove_value_at(&mut pruned, &child_path[path.len()..]);
+        }
+        if out.len() > start && global_config_types_at(path, &serde_json::Value::Object(pruned)) {
+            return;
+        }
+        out.truncate(start);
+    }
+    out.push(path.clone());
+}
+
+fn value_at<'a>(value: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    path.iter()
+        .try_fold(value, |value, key| value.as_object()?.get(key))
+}
+
+fn remove_value_at(object: &mut serde_json::Map<String, serde_json::Value>, path: &[String]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut object = object;
+    for key in parents {
+        let Some(next) = object
+            .get_mut(key)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return;
+        };
+        object = next;
+    }
+    object.remove(last);
+}
+
+/// A config before or after a save's update, in the two forms a change can
+/// show in: the typed value, and the disk value, which tells apart states the
+/// typed value serializes alike (`Uncached` and `Enabled` are both null) and
+/// leaves a null parent out.
+struct ConfigForms {
+    typed: serde_json::Value,
+    disk: serde_json::Value,
+}
+
+impl ConfigForms {
+    fn of(config: &GlobalConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            typed: serde_json::to_value(config)?,
+            disk: global_config_disk_value(config)?,
+        })
+    }
+}
+
+/// Maps to: CC `config.ts:1235-1239`: the save writes back every value it
+/// read, a wrongly typed one too, filtering only those equal to a default.
+/// A path the typed parse fell back from takes its disk value again unless
+/// this save changed it. CC spreads a project it updates (`:1648-1654`), so a
+/// project field survives its siblings' changes, but not the project's
+/// removal; elsewhere a nested value goes back only when what holds it is
+/// unchanged, as CC replaces a record such as `oauthAccount` whole
+/// (`services/oauth/client.ts:564`).
+fn restore_untyped_disk_values(
+    output: &mut serde_json::Value,
+    disk: &serde_json::Value,
+    before: &ConfigForms,
+    after: &ConfigForms,
+    untyped: &[UntypedPath],
+) {
+    let unchanged = |path: &[String]| {
+        value_at(&before.typed, path) == value_at(&after.typed, path)
+            && value_at(&before.disk, path) == value_at(&after.disk, path)
+    };
+    let present = |forms: &ConfigForms, path: &[String]| value_at(&forms.disk, path).is_some();
+    for path in untyped {
+        let Some((last, parent)) = path.split_last() else {
+            continue;
+        };
+        let Some(raw) = value_at(disk, path) else {
+            continue;
+        };
+        let in_projects = path.first().is_some_and(|key| key == "projects");
+        let keep = if parent.is_empty() || in_projects {
+            unchanged(path) && present(before, parent) == present(after, parent)
+        } else {
+            unchanged(parent)
+        };
+        if keep && let Some(object) = object_at_mut(output, parent) {
+            object.insert(last.clone(), raw.clone());
+        }
+    }
+}
+
+/// The object at `path`, with any missing one on the way created; `None`
+/// when something on the way is not an object.
+fn object_at_mut<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[String],
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let mut object = value.as_object_mut()?;
+    for key in path {
+        object = object
+            .entry(key.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()?;
+    }
+    Some(object)
 }
 
 fn migrate_config_fields_value(value: &mut serde_json::Value) {
@@ -1653,8 +1864,9 @@ fn save_config_with_lock(
     // momentarily corrupted (concurrent writes, kill-during-write), this
     // returns defaults -- we must not write those back over good config.
     let original_disk_value = read_global_config_value_or_default(path);
-    let mut current_config = load_global_config_from_value(original_disk_value.clone())
-        .unwrap_or_else(|_| create_official_default_global_config());
+    let Some((mut current_config, untyped)) = reread_config_for_save(&original_disk_value) else {
+        return Ok(());
+    };
     if would_lose_auth_state(cached, &current_config) {
         crate::utils::debug::log_for_debugging_with_level(
             "saveConfigWithLock: re-read config is missing auth that cache has; refusing to write to avoid wiping ~/.claude.json. See GH #3117.",
@@ -1667,11 +1879,8 @@ fn save_config_with_lock(
         return Ok(());
     }
 
-    updater(&mut current_config);
-    let output_value = filtered_config_value_preserving_unknown_fields(
-        original_disk_value.clone(),
-        &current_config,
-    )?;
+    let output_value =
+        updated_config_value(&original_disk_value, &mut current_config, &untyped, updater)?;
     if output_value == original_disk_value {
         return Ok(());
     }
@@ -1684,6 +1893,57 @@ fn save_config_with_lock(
     write_config_value(path, &output_value)?;
     write_through_global_config_cache(path, current_config);
     Ok(())
+}
+
+/// The config a save re-reads (CC `config.ts:1216` `getConfig`). A value
+/// that is no object is CC's spread of nothing and reads as the defaults; an
+/// object parses once its untyped paths are set aside, so one failing anyway
+/// is not saved as the defaults over every known key of the file.
+fn reread_config_for_save(
+    original_disk_value: &serde_json::Value,
+) -> Option<(GlobalConfig, Vec<UntypedPath>)> {
+    match typed_global_config_from_disk(original_disk_value.clone()) {
+        Ok(read) => Some(read),
+        Err(error) if original_disk_value.is_object() => {
+            crate::utils::debug::log_for_debugging_with_level(
+                &format!("Global config save skipped: its re-read failed: {error}"),
+                crate::utils::debug::DebugLogLevel::Error,
+            );
+            None
+        }
+        Err(_) => Some((create_official_default_global_config(), Vec::new())),
+    }
+}
+
+/// CC's `mergeFn(currentConfig)` then the default filter (`config.ts:1227-
+/// 1239`): the update applied to the config the save re-read, and the value
+/// it writes — with the disk values of the paths that re-read fell back from.
+fn updated_config_value(
+    original_disk_value: &serde_json::Value,
+    current_config: &mut GlobalConfig,
+    untyped: &[UntypedPath],
+    updater: &mut impl FnMut(&mut GlobalConfig),
+) -> anyhow::Result<serde_json::Value> {
+    let before = if untyped.is_empty() {
+        None
+    } else {
+        Some(ConfigForms::of(current_config)?)
+    };
+    updater(current_config);
+    let mut output_value = filtered_config_value_preserving_unknown_fields(
+        original_disk_value.clone(),
+        current_config,
+    )?;
+    if let Some(before) = before {
+        restore_untyped_disk_values(
+            &mut output_value,
+            original_disk_value,
+            &before,
+            &ConfigForms::of(current_config)?,
+            untyped,
+        );
+    }
+    Ok(output_value)
 }
 
 /// Cometix-specific deviation, no CC counterpart: earlier builds of the port
@@ -1771,8 +2031,9 @@ fn save_config_without_lock(
     // getConfig returns defaults. Refuse to write those over a good cached
     // config to avoid wiping auth. See GH #3117.
     let original_disk_value = read_global_config_value_or_default(path);
-    let mut current_config = load_global_config_from_value(original_disk_value.clone())
-        .unwrap_or_else(|_| create_official_default_global_config());
+    let Some((mut current_config, untyped)) = reread_config_for_save(&original_disk_value) else {
+        return Ok(());
+    };
     if would_lose_auth_state(cached, &current_config) {
         crate::utils::debug::log_for_debugging_with_level(
             &format!(
@@ -1786,10 +2047,11 @@ fn save_config_without_lock(
         );
         return Ok(());
     }
-    updater(&mut current_config);
-    let output_value = filtered_config_value_preserving_unknown_fields(
-        original_disk_value.clone(),
-        &current_config,
+    let output_value = updated_config_value(
+        &original_disk_value,
+        &mut current_config,
+        &untyped,
+        &mut updater,
     )?;
     if output_value == original_disk_value {
         return Ok(());
