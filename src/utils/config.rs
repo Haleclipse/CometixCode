@@ -716,7 +716,12 @@ pub struct GlobalConfig {
 
     pub projects: HashMap<String, ProjectConfig>,
 
-    #[serde(rename = "userID", alias = "userId")]
+    /// CC reads `userID` alone (`config.ts:196`, `:1759-1765`,
+    /// `buddy/companion.ts:121`); a `userId` key is an unknown one and stays
+    /// in `other_global_fields`. An alias would read it as this field, and a
+    /// save, which keeps unknown disk keys, would add `userID` beside it — a
+    /// pair the next parse rejects as a duplicate field.
+    #[serde(rename = "userID")]
     pub user_id: Option<String>,
 
     #[serde(default, deserialize_with = "deserialize_tips_history")]
@@ -2084,8 +2089,9 @@ fn generate_official_user_id() -> String {
 /// new user by any gateway that keys on `user_id`.
 pub fn get_or_create_user_id() -> String {
     let config = load_global_config();
-    if let Some(ref id) = config.user_id {
-        return id.clone();
+    // CC `config.ts:1759` `if (config.userID)`: an empty id is minted anew.
+    if let Some(id) = config.user_id.filter(|id| !id.is_empty()) {
+        return id;
     }
 
     let new_id = generate_official_user_id();
@@ -2106,7 +2112,7 @@ fn pin_created_user_id(user_id: &str) {
     {
         let updated_override = TEST_GLOBAL_CONFIG.with(|cell| {
             if let Some(config) = cell.borrow_mut().as_mut() {
-                if config.user_id.is_none() {
+                if config.user_id.as_deref().is_none_or(str::is_empty) {
                     config.user_id = Some(user_id.to_string());
                 }
                 true

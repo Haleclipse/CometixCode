@@ -38,8 +38,9 @@ pub struct HookCommand {
     #[serde(rename = "if")]
     pub condition: Option<String>,
     /// Display message shown during hook execution.
-    /// Maps to: CC schemas/hooks.ts `statusMessage` field.
-    #[serde(rename = "statusMessage", alias = "status")]
+    /// Maps to: CC schemas/hooks.ts `statusMessage` field. CC's object schema
+    /// strips a `status` key, so it is not read as this one.
+    #[serde(rename = "statusMessage")]
     pub status: Option<String>,
     /// Run-once flag — hook is removed after first execution.
     /// Maps to: CC schemas/hooks.ts `once` field.
