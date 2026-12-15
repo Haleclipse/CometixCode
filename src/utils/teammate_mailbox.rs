@@ -189,13 +189,18 @@ pub fn read_unread_messages(agent_name: &str, team_name: Option<&str>) -> Vec<Te
         .collect()
 }
 
-/// Maps to: CC `teammateMailbox.ts#writeToMailbox`.
+/// Maps to: CC `teammateMailbox.ts#writeToMailbox` (`:134-190`).
 ///
-/// Unlike the upstream best-effort logging boundary, the Rust API returns the
-/// write failure to model-facing callers so they cannot report delivery when
-/// no inbox mutation reached disk. In-memory state is committed only after the
-/// durable write succeeds, preserving one success boundary for pane and
-/// in-process teammates.
+/// Cometix-specific deviation: CC throws only when the inbox directory cannot
+/// be made (`ensureInboxDir`, `:71-77`); a failed create of the inbox file,
+/// lock, read or write is logged and returns (`:147-160`, `:184-187`), and an
+/// unreadable inbox reads as `[]` and is written over (`readMailbox`,
+/// `:84-108`). So CC's callers report a delivery that never reached disk.
+/// Here every failure is returned, so callers report it instead (SendMessage
+/// answers `success: false`, ExitPlanMode's and an agent spawn's thrown
+/// error). In-memory state is committed only after the durable write
+/// succeeds, preserving one success boundary for pane and in-process
+/// teammates.
 pub fn write_to_mailbox(
     recipient_name: &str,
     message: TeammateMessageInput,
