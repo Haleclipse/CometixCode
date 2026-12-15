@@ -81,7 +81,7 @@ pub async fn execute_post_tool_hooks(
 /// isInterrupt = error instanceof AbortError` — inside the `catch` that calls
 /// `runPostToolUseFailureHooks(…, isInterrupt, …)` (`:1707`), forwarded
 /// verbatim by `toolHooks.ts:200`/`:218`. The port's counterpart is
-/// `tool_execution.rs#post_tool_hook_event`.
+/// `tool_execution.rs#thrown_error_is_interrupt`.
 pub async fn execute_post_tool_use_failure_hooks(
     config: &RegisteredHooks,
     tool_name: &str,

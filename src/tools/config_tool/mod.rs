@@ -153,11 +153,14 @@ mod voice_preflight_copy {
 }
 
 /// Get or set a supported Config setting.
-/// Maps to: CC `tools/ConfigTool/ConfigTool.ts:111-411` `call`.
+/// Maps to: CC `tools/ConfigTool/ConfigTool.ts:111-411` `call`. Every failure
+/// is returned as data but one: resetting `remoteControlAtStartup` to
+/// `default` saves outside the `try` of `:313-410` (`:155-160`), so a failed
+/// save throws — the `Err`.
 pub(crate) async fn config_output(
     args: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
-) -> Output {
+) -> Result<Output, String> {
     let setting = args
         .get("setting")
         .and_then(|value| value.as_str())
@@ -171,7 +174,11 @@ pub(crate) async fn config_output(
         && setting == "voiceEnabled"
         && !crate::voice::voice_mode_enabled::is_voice_growth_book_enabled();
     let Some(config) = supported_settings::get_config(setting).filter(|_| !voice_gated_off) else {
-        return config_error(None, None, format!("Unknown setting: \"{setting}\""));
+        return Ok(config_error(
+            None,
+            None,
+            format!("Unknown setting: \"{setting}\""),
+        ));
     };
     let path = supported_settings::get_path(setting);
 
@@ -181,7 +188,7 @@ pub(crate) async fn config_output(
             Some(format_on_read) => format_on_read(current_value.as_ref()),
             None => current_value,
         };
-        return Output {
+        return Ok(Output {
             success: true,
             operation: Some("get".to_string()),
             setting: Some(setting.to_string()),
@@ -191,7 +198,7 @@ pub(crate) async fn config_output(
             previous_value: None,
             new_value: None,
             error: None,
-        };
+        });
     };
 
     // `default` unsets the key so it falls back to the platform-aware default
@@ -216,7 +223,7 @@ pub(crate) async fn config_output(
             if let Err(error) = crate::utils::config::save_global_config(|config| {
                 config.remote_control_at_startup = None;
             }) {
-                return config_error(Some("set"), Some(setting), error.to_string());
+                return Err(error.to_string());
             }
         }
         // CC `:161-171` — one `resolved` read AFTER the delete feeds both the
@@ -224,7 +231,7 @@ pub(crate) async fn config_output(
         // order as the main path below.
         let resolved = crate::utils::config::get_remote_control_at_startup();
         sync_repl_bridge_app_state(context, resolved);
-        return Output {
+        return Ok(Output {
             success: true,
             operation: Some("set".to_string()),
             setting: Some(setting.to_string()),
@@ -232,7 +239,7 @@ pub(crate) async fn config_output(
             previous_value: None,
             new_value: None,
             error: None,
-        };
+        });
     }
 
     let mut final_value = value.clone();
@@ -245,17 +252,17 @@ pub(crate) async fn config_output(
             }
         }
         if !final_value.is_boolean() {
-            return config_error(
+            return Ok(config_error(
                 Some("set"),
                 Some(setting),
                 format!("{setting} requires true or false."),
-            );
+            ));
         }
     }
 
     if let Some(options) = supported_settings::get_options_for_setting(setting) {
         if !options.contains(&crate::utils::zod::js_string(&final_value)) {
-            return config_error(
+            return Ok(config_error(
                 Some("set"),
                 Some(setting),
                 format!(
@@ -263,7 +270,7 @@ pub(crate) async fn config_output(
                     crate::utils::zod::js_string(value),
                     options.join(", ")
                 ),
-            );
+            ));
         }
     }
 
@@ -271,7 +278,7 @@ pub(crate) async fn config_output(
     // `if (config.validateOnWrite) await config.validateOnWrite(finalValue)`.
     if let Some(validate_on_write) = config.validate_on_write {
         if let Err(error) = validate_on_write(&final_value).await {
-            return config_error(Some("set"), Some(setting), error);
+            return Ok(config_error(Some("set"), Some(setting), error));
         }
     }
 
@@ -281,13 +288,13 @@ pub(crate) async fn config_output(
         && final_value == serde_json::Value::Bool(true)
     {
         if let Some(error) = voice_enable_preflight_error() {
-            return config_error(None, None, error);
+            return Ok(config_error(None, None, error));
         }
     }
 
     let previous_value = read_config_setting_value(config.source, &path);
     if let Err(error) = write_config_setting_value(config.source, &path, &final_value) {
-        return config_error(Some("set"), Some(setting), error);
+        return Ok(config_error(Some("set"), Some(setting), error));
     }
 
     // CC `:345-353` (5a) — voice needs `notifyChange` so `applySettingsChange`
@@ -327,7 +334,7 @@ pub(crate) async fn config_output(
     // at `:383-389`, between the AppState projections and the success return.
     // There is no `log_event` in this tree; this is the attach point.
 
-    Output {
+    Ok(Output {
         success: true,
         operation: Some("set".to_string()),
         setting: Some(setting.to_string()),
@@ -335,7 +342,7 @@ pub(crate) async fn config_output(
         previous_value,
         new_value: Some(final_value),
         error: None,
-    }
+    })
 }
 
 /// Maps to: CC `ConfigTool.ts:355-362` — the generic `appStateKey` sync, with
@@ -680,7 +687,13 @@ impl crate::tool::ToolCall for ConfigTool {
             crate::tool::ToolResult {
                 // CC `call({setting, value}, context)` (:111) — the second
                 // parameter is what carries `setAppState` into the write path.
-                data: crate::tool::ToolOutput::Config(config_output(args, context).await),
+                data: match config_output(args, context).await {
+                    Ok(output) => crate::tool::ToolOutput::Config(output),
+                    Err(error) => crate::tool::ToolOutput::Composed {
+                        content: error,
+                        status: crate::types::message::ToolResultStatus::Error,
+                    },
+                },
                 new_messages: Vec::new(),
             }
         })
@@ -731,6 +744,20 @@ impl crate::tool::ToolCall for ConfigTool {
         }
     }
 
+    /// A failed setting is returned as `{ success: false, error }`, an error
+    /// row all the same (`ConfigTool.ts:427-432`); only the composed error of
+    /// [`config_output`]'s `Err` was thrown.
+    fn thrown_error(
+        &self,
+        data: &crate::tool::ToolOutput,
+        status: crate::types::message::ToolResultStatus,
+    ) -> Option<crate::tool::ThrownError> {
+        match data {
+            crate::tool::ToolOutput::Config(_) => None,
+            _ => crate::tool::thrown_error_from_row(status),
+        }
+    }
+
     /// Maps to: CC recording ConfigTool's `Output` as the message's
     /// `toolUseResult`.
     fn tool_use_result(&self, data: &crate::tool::ToolOutput) -> Option<serde_json::Value> {
@@ -772,7 +799,9 @@ mod tests {
         fixture.write_settings("{}");
 
         let context = crate::tool::ToolUseContext::default();
-        let output = super::config_output(&serde_json::json!({"setting": "model"}), &context).await;
+        let output = super::config_output(&serde_json::json!({"setting": "model"}), &context)
+            .await
+            .unwrap();
         assert!(output.success);
         assert_eq!(output.operation.as_deref(), Some("get"));
         assert_eq!(
@@ -811,7 +840,9 @@ mod tests {
         fixture.write_settings(r#"{"model":"opus"}"#);
 
         let context = crate::tool::ToolUseContext::default();
-        let output = super::config_output(&serde_json::json!({"setting": "model"}), &context).await;
+        let output = super::config_output(&serde_json::json!({"setting": "model"}), &context)
+            .await
+            .unwrap();
         assert_eq!(output.value, Some(serde_json::json!("opus")));
 
         // The global source is the other half of `getValue`. `theme` carries a
@@ -820,13 +851,17 @@ mod tests {
         // through the real loader, since the fixture's in-memory override is a
         // bare `GlobalConfig::default()`.
         use_real_global_config_file();
-        let theme = super::config_output(&serde_json::json!({"setting": "theme"}), &context).await;
+        let theme = super::config_output(&serde_json::json!({"setting": "theme"}), &context)
+            .await
+            .unwrap();
         assert_eq!(theme.value, Some(serde_json::json!("dark")));
 
         // An unset global key with NO factory default stays undefined, the
         // same as the settings source.
         let teammate_mode =
-            super::config_output(&serde_json::json!({"setting": "teammateMode"}), &context).await;
+            super::config_output(&serde_json::json!({"setting": "teammateMode"}), &context)
+                .await
+                .unwrap();
         assert_eq!(teammate_mode.value, None);
     }
 
@@ -854,7 +889,8 @@ mod tests {
             &serde_json::json!({"setting": "verbose", "value": "true"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(verbose.success, "{:?}", verbose.error);
         assert!(store.get().verbose);
 
@@ -863,7 +899,8 @@ mod tests {
             &serde_json::json!({"setting": "model", "value": "haiku"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(model.success, "{:?}", model.error);
         assert_eq!(store.get().main_loop_model.as_deref(), Some("haiku"));
 
@@ -872,7 +909,8 @@ mod tests {
             &serde_json::json!({"setting": "alwaysThinkingEnabled", "value": false}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(thinking.success, "{:?}", thinking.error);
         assert_eq!(store.get().thinking_enabled, Some(false));
 
@@ -882,7 +920,8 @@ mod tests {
             &serde_json::json!({"setting": "language", "value": "japanese"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(language.success, "{:?}", language.error);
         assert_eq!(store.get(), before);
     }
@@ -906,7 +945,8 @@ mod tests {
             &serde_json::json!({"setting": "verbose", "value": true}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         assert!(
             std::sync::Arc::ptr_eq(&before, &store.get()),
@@ -940,7 +980,8 @@ mod tests {
             &serde_json::json!({"setting": "model", "value": "haiku"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(!output.success);
         assert_eq!(output.operation.as_deref(), Some("set"));
         assert!(output.error.is_some(), "the persist error is reported");
@@ -1028,7 +1069,8 @@ mod tests {
             &serde_json::json!({"setting": "remoteControlAtStartup", "value": "default"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         assert_eq!(output.operation.as_deref(), Some("set"));
         // CC `:177` returns the RESOLVED value, not previousValue/newValue.
@@ -1047,7 +1089,8 @@ mod tests {
             &serde_json::json!({"setting": "remoteControlAtStartup", "value": "DEFAULT "}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1082,7 +1125,8 @@ mod tests {
             &serde_json::json!({"setting": "theme", "value": "light"}),
             &crate::tool::ToolUseContext::default(),
         )
-        .await;
+        .await
+        .unwrap();
         crate::utils::config::set_test_global_config(None);
         assert!(output.success, "{:?}", output.error);
 
@@ -1119,7 +1163,8 @@ mod tests {
             &serde_json::json!({"setting": "remoteControlAtStartup", "value": true}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         assert!(store.get().repl_bridge_enabled);
         assert!(!store.get().repl_bridge_outbound_only);
@@ -1130,7 +1175,8 @@ mod tests {
             &serde_json::json!({"setting": "remoteControlAtStartup", "value": "default"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         assert!(!store.get().repl_bridge_enabled);
         assert!(!store.get().repl_bridge_outbound_only);
@@ -1141,7 +1187,8 @@ mod tests {
             &serde_json::json!({"setting": "remoteControlAtStartup", "value": "default"}),
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(output.success, "{:?}", output.error);
         assert!(std::sync::Arc::ptr_eq(&before, &store.get()));
     }

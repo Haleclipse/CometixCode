@@ -480,6 +480,12 @@ pub struct BashOutput {
     /// Rust seam: the executed command for the map/tracking boundary (CC UI
     /// takes it from the tool_use input); never rides the wire.
     pub(crate) command: String,
+    /// Rust seam: CC throws a `ShellError` for this run instead of returning
+    /// it (`BashTool.tsx:967-977`: a semantic error that is no user
+    /// interrupt). `interrupted` cannot tell: an interrupt returns
+    /// (`is_error: interrupted`, `:843`) and an abort throws. Never rides
+    /// the wire.
+    pub(crate) shell_error_thrown: bool,
 }
 
 fn simulated_sed_edit_from_args(args: &serde_json::Value) -> Option<SimulatedSedEdit> {
@@ -1088,6 +1094,7 @@ pub(crate) fn bash_output(
         exit_code: Some(result.code),
         return_code_interpretation: interpretation.message,
         command: command.to_string(),
+        shell_error_thrown: interpretation.is_error && !is_interrupt,
     })
 }
 
@@ -1476,6 +1483,23 @@ impl crate::tool::ToolCall for BashTool {
                 content, status, ..
             } => (content.clone(), *status),
             _ => (String::new(), ToolResultStatus::Error),
+        }
+    }
+
+    /// A run is thrown only as CC's `ShellError` (`BashTool.tsx:967-977`);
+    /// an interrupted one returns, an error row all the same (`:843`). A
+    /// composed error is one of the plain `Error`s `call` throws (`:965`,
+    /// the sed edit's file errors, `setCwd`).
+    fn thrown_error(
+        &self,
+        data: &crate::tool::ToolOutput,
+        status: crate::types::message::ToolResultStatus,
+    ) -> Option<crate::tool::ThrownError> {
+        match data {
+            crate::tool::ToolOutput::Bash(output) => output
+                .shell_error_thrown
+                .then_some(crate::tool::ThrownError::ShellError),
+            _ => crate::tool::thrown_error_from_row(status),
         }
     }
 

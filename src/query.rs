@@ -2334,7 +2334,7 @@ where
                 // entered that try — `runToolUse` was not called for it at all
                 // — so CC fires no tool event for it, exactly as this branch
                 // does not. The port's counterpart of CC's catch is
-                // `tool_execution.rs#post_tool_hook_event`.
+                // `tool_execution.rs#tool_call_threw_result`.
                 for missing in
                     crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
                         &assistant_messages,

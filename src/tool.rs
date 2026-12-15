@@ -2104,6 +2104,29 @@ pub struct ToolResult {
     pub new_messages: Vec<crate::types::message::Message>,
 }
 
+/// What CC's `tool.call` threw, as far as the catch at
+/// `toolExecution.ts:1589-1737` tells errors apart: it `logError`s anything
+/// but a `ShellError` (`:1635-1637`). Rust tools return either way, so
+/// [`ToolCall::thrown_error`] reads it off the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThrownError {
+    /// CC `utils/errors.ts` `ShellError`: a shell command that failed.
+    ShellError,
+    /// Any other `Error`.
+    Error,
+}
+
+/// [`ToolCall::thrown_error`]'s reading of a mapped row alone: an error row
+/// is a thrown `Error`. No tool maps a row to `Canceled` (CC's cancel rows
+/// come from the gates before the call); one would count as thrown.
+pub fn thrown_error_from_row(
+    status: crate::types::message::ToolResultStatus,
+) -> Option<ThrownError> {
+    use crate::types::message::ToolResultStatus;
+    matches!(status, ToolResultStatus::Error | ToolResultStatus::Canceled)
+        .then_some(ThrownError::Error)
+}
+
 /// Per-tool output carried in `ToolResult.data`.
 /// Maps to: CC per-tool `Tool.outputSchema` types. Tools migrate variant by
 /// variant from the transitional `Composed` shape to a real CC-shaped output;
@@ -2613,6 +2636,22 @@ pub trait ToolCall: Sync {
                 crate::types::message::ToolResultStatus::Error,
             ),
         }
+    }
+
+    /// Whether CC's `call` threw instead of returning this output, and what.
+    /// A throw lands in the catch at `toolExecution.ts:1589-1737`: the error
+    /// alone, PostToolUseFailure, nothing else of the call. A returned output
+    /// takes `:1396-1588`, PostToolUse and all, even when the tool's own
+    /// mapping marks its row `is_error` (an interrupted Bash command,
+    /// NotebookEdit's and ConfigTool's errors-as-data). The default reads the
+    /// mapped row ([`thrown_error_from_row`]). A tool whose output can be a
+    /// returned error row, or whose throw is a `ShellError`, says so.
+    fn thrown_error(
+        &self,
+        _data: &ToolOutput,
+        status: crate::types::message::ToolResultStatus,
+    ) -> Option<ThrownError> {
+        thrown_error_from_row(status)
     }
 
     /// The raw per-tool output CC records as `toolUseResult` on the user

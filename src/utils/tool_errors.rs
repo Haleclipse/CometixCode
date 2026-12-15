@@ -37,7 +37,7 @@ pub fn format_error(error: &anyhow::Error) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    let full_message = joined.trim();
+    let full_message = crate::utils::string_utils::JsTrim::js_trim(joined.as_str());
     let full_message = if full_message.is_empty() {
         "Command failed with no output"
     } else {
@@ -57,6 +57,28 @@ pub fn format_error(error: &anyhow::Error) -> String {
         "{start}\n\n... [{} characters truncated] ...\n\n{end}",
         total - MAX_ERROR_LENGTH
     )
+}
+
+/// Whether `text` already is what [`format_error`] makes of an over-long
+/// message: its first and last 5 000 characters around the truncation note.
+/// Formatting it again would keep both ends but rewrite the note's count.
+pub fn is_capped_error_text(text: &str) -> bool {
+    const NOTE_OPEN: &str = "\n\n... [";
+    const NOTE_CLOSE: &str = " characters truncated] ...\n\n";
+    let half_length = MAX_ERROR_LENGTH / 2;
+    let Some((start_end, _)) = text.char_indices().nth(half_length) else {
+        return false;
+    };
+    let Some(note) = text[start_end..].strip_prefix(NOTE_OPEN) else {
+        return false;
+    };
+    let Some(digits_end) = note.find(NOTE_CLOSE) else {
+        return false;
+    };
+    let digits = &note[..digits_end];
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && note[digits_end + NOTE_CLOSE.len()..].chars().count() == half_length
 }
 
 /// Maps to: CC `toolErrors.ts:24-39` `getErrorParts(error)`.

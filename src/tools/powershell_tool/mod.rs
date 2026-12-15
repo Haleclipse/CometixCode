@@ -963,6 +963,31 @@ impl crate::tool::ToolCall for PowerShellTool {
         }
     }
 
+    /// A run returns, interrupted or not (`PowerShellTool.tsx:591`
+    /// `is_error: interrupted`); `call` throws a composed error. The
+    /// `ShellError` (`:764-771`) is the one `format_error` opens with
+    /// `Exit code N` (`toolErrors.ts:26-27`); the rest are plain `Error`s
+    /// (`:761-763`, `setCwd`).
+    fn thrown_error(
+        &self,
+        data: &crate::tool::ToolOutput,
+        status: crate::types::message::ToolResultStatus,
+    ) -> Option<crate::tool::ThrownError> {
+        match data {
+            crate::tool::ToolOutput::PowerShell(_) => None,
+            crate::tool::ToolOutput::Composed { content, .. }
+                if matches!(status, crate::types::message::ToolResultStatus::Error) =>
+            {
+                Some(if content.starts_with("Exit code ") {
+                    crate::tool::ThrownError::ShellError
+                } else {
+                    crate::tool::ThrownError::Error
+                })
+            }
+            _ => crate::tool::thrown_error_from_row(status),
+        }
+    }
+
     /// Maps to: CC recording PowerShellTool's `Out` as the message's
     /// `toolUseResult` (the render layer parses it back with
     /// `ui::parse_output`). Error results record the plain error string,

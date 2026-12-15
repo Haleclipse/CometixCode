@@ -3555,7 +3555,7 @@ Read the team config to discover your teammates' names. Check the task list peri
                     background_task_id: None, backgrounded_by_user: false, assistant_auto_backgrounded: false,
                     dangerously_disable_sandbox: None, no_output_expected: false,
                     persisted_output_path: None, persisted_output_size: None, exit_code: None,
-                    return_code_interpretation: None, command,
+                    return_code_interpretation: None, command, shell_error_thrown: false,
                 };
                 let (content, _) = crate::tools::bash_tool::BashTool.map_tool_result_to_tool_result_block_param(&crate::tool::ToolOutput::Bash(output), "1");
                 Ok(Value::String(content))

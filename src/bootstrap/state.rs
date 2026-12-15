@@ -808,11 +808,20 @@ pub fn get_total_api_duration_without_retries() -> u64 {
     read_cost_state(|state| state.total_api_duration_without_retries)
 }
 
-/// Maps to: CC `bootstrap/state.ts:582-584` `getTotalToolDuration`. Its
-/// writer, `addToToolDuration` (`toolExecution.ts:1224/1591`), is not ported
-/// yet, so only a restore sets it.
+/// Maps to: CC `bootstrap/state.ts:582-584` `getTotalToolDuration`.
 pub fn get_total_tool_duration() -> u64 {
     read_cost_state(|state| state.total_tool_duration)
+}
+
+/// Maps to: CC `bootstrap/state.ts:586-590` `addToToolDuration`, called
+/// around each tool call (`toolExecution.ts:1224`, `:1591`). CC also counts
+/// the turn's tool time and calls (`turnToolDurationMs`, `turnToolCount`),
+/// which only the internal audience's API metrics message reads
+/// (`REPL.tsx:3802-3803`); this port has neither yet.
+pub fn add_to_tool_duration(duration: u64) {
+    write_cost_state(|state| {
+        state.total_tool_duration = state.total_tool_duration.saturating_add(duration);
+    });
 }
 
 /// Maps to: CC `bootstrap/state.ts:691-694` `addToTotalLinesChanged`.

@@ -2051,6 +2051,127 @@ fn mcp_tool_result_message(
     .with_tool_use_result(tool_use_result)
 }
 
+/// CC's `error instanceof AbortError` (`toolExecution.ts:1694`) for what a
+/// tool call threw. A `ShellError` never is one. Every `AbortError` that
+/// reaches the catch is thrown right after a signal check
+/// (`bashPermissions.ts:1900`/`:1946`/`:2400`, `TaskOutputTool.tsx:146`,
+/// `WebFetchTool/utils.ts:519`, `runAgent.ts:809`, `AgentTool.tsx:1612`), so
+/// any other error counts as one when the controller is aborted. Deviation:
+/// CC keys on the error's identity, so a plain error thrown while the signal
+/// happens to be set is still `isInterrupt: false`; telling them apart needs
+/// [`crate::tool::ThrownError`] to carry an abort.
+fn thrown_error_is_interrupt(thrown: crate::tool::ThrownError, context: &ToolUseContext) -> bool {
+    thrown != crate::tool::ThrownError::ShellError && context.abort_controller.is_aborted()
+}
+
+/// Maps to: CC `toolExecution.ts:1589-1737`, the catch of
+/// `checkPermissionsAndCallTool`, for a call that threw `error`. It counts
+/// the call's time (`:1590-1591`); unless it was an interrupt, it leaves the
+/// debug line (`:1632-1634`) and, but for a `ShellError`, `logError`s it
+/// (`:1635-1637`). The answer is `formatError(error)` (`:1691`), with
+/// `toolUseResult: Error: ${content}` (`:1726`), then PostToolUseFailure's
+/// messages (`:1696-1712`) — and nothing else: whatever `resultingMessages`
+/// held (the `hook_permission_decision` row, structured output, PreToolUse
+/// attachments where this entry ran those hooks), the tool's new messages,
+/// the approval's feedback and pasted content, the PreToolUse stop and the
+/// context modifier are all gone. The PreToolUse display rows stay: CC
+/// showed that progress live (`:812-813`).
+///
+/// `error` is the text the port's tool gave as its error row: `formatError`
+/// of a plain error with that message trims it and caps it at 10 000
+/// characters. Its `toolUseResult` drops a `<tool_use_error>` wrapper some
+/// tools still put around it. `hooks` is `None` on the entry without a hook
+/// configuration. `is_interrupt` is CC's `error instanceof AbortError`
+/// (`:1694`; see [`thrown_error_is_interrupt`]).
+#[allow(clippy::too_many_arguments)]
+async fn tool_call_threw_result(
+    request: &PermissionRequest,
+    error: &str,
+    thrown: crate::tool::ThrownError,
+    is_interrupt: bool,
+    started_at: std::time::Instant,
+    hooks: Option<(&RegisteredHooks, Vec<(String, String)>)>,
+    new_context: ToolUseContext,
+    assistant_message: Option<&AssistantMessage>,
+    mut pre_tool_messages: Vec<RenderableMessage>,
+    mut hook_messages: Vec<RenderableMessage>,
+    permission_decision: PromptDecision,
+) -> ToolExecutionResult {
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    crate::bootstrap::state::add_to_tool_duration(duration_ms);
+    if !is_interrupt {
+        // `errorMessage(error)`: a `ShellError`'s own message
+        // (`utils/errors.ts:58`), anything else's text.
+        let error_message = match thrown {
+            crate::tool::ThrownError::ShellError => "Shell command failed",
+            crate::tool::ThrownError::Error => error,
+        };
+        crate::utils::debug::log_for_debugging(&format!(
+            "{} tool error ({duration_ms}ms): {}",
+            request.tool_name,
+            error_message.chars().take(200).collect::<String>()
+        ));
+        if thrown != crate::tool::ThrownError::ShellError {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+        }
+    }
+    // Some tools already render their error through `formatError`; a second
+    // pass would only rewrite a capped text's truncation count.
+    let content = if crate::utils::tool_errors::is_capped_error_text(error) {
+        error.to_string()
+    } else {
+        crate::utils::tool_errors::format_error(&anyhow::Error::msg(error.to_string()))
+    };
+    // A `<tool_use_error>` wrapper some tools still put around the whole
+    // text is no part of the error; one inside it (shell output) is.
+    let error_text = content
+        .strip_prefix("<tool_use_error>")
+        .and_then(|inner| inner.strip_suffix("</tool_use_error>"))
+        .unwrap_or(&content);
+    let message = RenderableMessage::user_tool_result(
+        uuid::Uuid::new_v4().to_string(),
+        request.tool_use_id.clone(),
+        content.clone(),
+        true,
+    )
+    .with_tool_use_result(Some(serde_json::Value::String(format!(
+        "Error: {error_text}"
+    ))));
+    let failure_result = match hooks {
+        Some((hooks_config, base_env)) => {
+            run_post_tool_use_failure_hooks(
+                request,
+                Some(&message),
+                is_interrupt,
+                hooks_config,
+                &tool_hook_context(&new_context),
+                base_env,
+                Some(&new_context.abort_controller),
+            )
+            .await
+        }
+        None => ToolHookSeamResult::default(),
+    };
+    let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
+    stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
+    pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
+    hook_messages.extend(failure_result.messages.clone());
+    ToolExecutionResult {
+        message: Some(message),
+        hook_messages,
+        pre_tool_messages,
+        pre_tool_model_messages: Vec::new(),
+        post_tool_messages: failure_result.messages,
+        post_tool_model_messages: failure_result.model_messages,
+        new_messages: Vec::new(),
+        continuation_messages: Vec::new(),
+        new_context,
+        permission_decision,
+        tool_result,
+        context_modifier: None,
+    }
+}
+
 /// The raw `content` an MCP tool's `mapToolResultToToolResultBlockParam`
 /// puts on its block, `None` for `undefined`: MCPTool's is the output itself
 /// (`MCPTool.ts:70-76`), McpAuthTool's the output's `message`
@@ -3210,6 +3331,8 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     new_context.user_modified = Some(user_modified);
     new_context.tool_use_id = Some(effective_request.tool_use_id.clone());
 
+    // CC `toolExecution.ts:1178`: the call's clock starts here.
+    let started_at = std::time::Instant::now();
     let execution_result = LocalToolExecutor
         .check_permissions_and_call_tool(
             &effective_request,
@@ -3220,6 +3343,41 @@ pub async fn check_permissions_and_call_tool_with_response_async(
         )
         .await;
     let message = execution_result.message;
+    let returned = matches!(
+        choice,
+        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
+    ) && match execution_result.outcome {
+        CallOutcome::Threw(thrown) => {
+            let error = message
+                .as_ref()
+                .and_then(user_tool_result_block)
+                .map(|block| block.content.clone())
+                .unwrap_or_default();
+            let is_interrupt = thrown_error_is_interrupt(thrown, &new_context);
+            return tool_call_threw_result(
+                &effective_request,
+                &error,
+                thrown,
+                is_interrupt,
+                started_at,
+                None,
+                new_context,
+                assistant_message,
+                pre_tool_messages,
+                hook_messages,
+                permission_decision,
+            )
+            .await;
+        }
+        CallOutcome::Returned => {
+            // CC `:1223-1224`: a call that returned.
+            crate::bootstrap::state::add_to_tool_duration(
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            true
+        }
+        CallOutcome::Denied => false,
+    };
     let mut new_messages = execution_result.new_messages;
     let _hook_tool_response = execution_result.hook_tool_response.clone();
     let model_content_blocks = execution_result.model_content_blocks;
@@ -3251,15 +3409,8 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     // CC `toolExecution.ts` result yields (:857/:1069/:1465/:1733): every
     // tool_result records the uuid of its tool_use's assistant message.
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    let continuation_messages = if should_prevent_continuation
-        && matches!(
-            choice,
-            PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-        )
-        && matches!(
-            tool_result_status(message.as_ref()),
-            Some(ToolResultStatus::Success)
-        ) {
+    // CC `:1572-1582`: any call that returned, its row an error or not.
+    let continuation_messages = if should_prevent_continuation && returned {
         vec![Message::Attachment(AttachmentMessage::new(
             serde_json::json!({
                 "type": "hook_stopped_continuation",
@@ -3498,6 +3649,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
     new_context.user_modified = Some(user_modified);
     new_context.tool_use_id = Some(effective_request.tool_use_id.clone());
 
+    // CC `toolExecution.ts:1178`: the call's clock starts here.
+    let started_at = std::time::Instant::now();
     let execution_result = LocalToolExecutor
         .check_permissions_and_call_tool(
             &effective_request,
@@ -3508,6 +3661,42 @@ async fn check_permissions_and_call_tool_with_config_inner(
         )
         .await;
     let message = execution_result.message;
+    let returned = matches!(
+        effective_choice,
+        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
+    ) && match execution_result.outcome {
+        CallOutcome::Threw(thrown) => {
+            let error = message
+                .as_ref()
+                .and_then(user_tool_result_block)
+                .map(|block| block.content.clone())
+                .unwrap_or_default();
+            let is_interrupt = thrown_error_is_interrupt(thrown, &new_context);
+            return tool_call_threw_result(
+                &effective_request,
+                &error,
+                thrown,
+                is_interrupt,
+                started_at,
+                Some((hooks_config, base_env)),
+                new_context,
+                assistant_message,
+                pre_tool_messages,
+                hook_messages,
+                permission_decision,
+            )
+            .await;
+        }
+        CallOutcome::Returned => {
+            // CC `:1223-1224`: a call that returned.
+            crate::bootstrap::state::add_to_tool_duration(
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            true
+        }
+        // The Glob/Grep compat reroute's deny (`:995-1109`).
+        CallOutcome::Denied => false,
+    };
     let mut new_messages = execution_result.new_messages;
     let hook_tool_response = execution_result.hook_tool_response.clone();
     let model_content_blocks = execution_result.model_content_blocks;
@@ -3522,40 +3711,19 @@ async fn check_permissions_and_call_tool_with_config_inner(
     }
     append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
     let mut ran_post_tool_use_hooks = false;
-    let post_hook_result = if matches!(
-        effective_choice,
-        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-    ) {
-        match post_tool_hook_event(
-            tool_result_status(message.as_ref()),
-            new_context.abort_controller.is_aborted(),
-        ) {
-            PostToolHookEvent::Failure { is_interrupt } => {
-                run_post_tool_use_failure_hooks(
-                    &effective_request,
-                    message.as_ref(),
-                    is_interrupt,
-                    hooks_config,
-                    &tool_hook_context(&new_context),
-                    base_env.clone(),
-                    Some(&new_context.abort_controller),
-                )
-                .await
-            }
-            PostToolHookEvent::Success => {
-                ran_post_tool_use_hooks = true;
-                run_post_tool_use_hooks(
-                    &effective_request,
-                    message.as_ref(),
-                    hook_tool_response.as_ref(),
-                    hooks_config,
-                    &tool_hook_context(&new_context),
-                    base_env.clone(),
-                    Some(&new_context.abort_controller),
-                )
-                .await
-            }
-        }
+    // A call that threw has returned above (`:1483-1493`).
+    let post_hook_result = if returned {
+        ran_post_tool_use_hooks = true;
+        run_post_tool_use_hooks(
+            &effective_request,
+            message.as_ref(),
+            hook_tool_response.as_ref(),
+            hooks_config,
+            &tool_hook_context(&new_context),
+            base_env.clone(),
+            Some(&new_context.abort_controller),
+        )
+        .await
     } else if permission_denied_hook_is_applicable(
         response.decision_reason.as_ref(),
         effective_choice,
@@ -3637,56 +3805,29 @@ async fn check_permissions_and_call_tool_with_config_inner(
         .filter(|tool| crate::services::mcp::utils::is_mcp_tool(tool));
     // CC `:1540-1542`: `addToolResult` maps that output and persists it,
     // which throws a TypeError on some replacement shapes
-    // (`tool_result_storage::tool_result_content_type_error`). The catch at
-    // `:1589-1737` answers with the error alone: `formatError` of it as an
-    // error result, then PostToolUseFailure's messages. All
-    // `resultingMessages` held is gone — the `hook_permission_decision` row,
-    // structured output, and the PreToolUse attachments on the entry that
-    // runs those hooks here (the production path sent them before the
-    // dialog; `docs/research/hook-batch-throw-consumers-2026-12-14.md`) —
-    // and so are the held-back PostToolUse results, display rows included
-    // (`:1497-1513` holds them all), the tool's new messages, the PreToolUse
-    // stop and the context modifier. The PreToolUse display rows stay: CC
-    // showed that progress live (`:812-813`).
+    // (`tool_result_storage::tool_result_content_type_error`) into the
+    // catch. The held-back PostToolUse results go with it, display rows
+    // included (`:1497-1513` holds them all).
     if let (Some(updated_output), Some(tool)) =
         (post_hook_result.updated_mcp_tool_output.as_ref(), mcp_tool)
         && let Some(error) = crate::utils::tool_result_storage::tool_result_content_type_error(
             mcp_tool_result_block_content(tool, updated_output),
         )
     {
-        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
-            "TypeError: {error}"
-        )));
-        let message = tool_error_result(&effective_request, error);
-        let failure_result = run_post_tool_use_failure_hooks(
+        return tool_call_threw_result(
             &effective_request,
-            Some(&message),
+            &error,
+            crate::tool::ThrownError::Error,
             false,
-            hooks_config,
-            &tool_hook_context(&new_context),
-            base_env.clone(),
-            Some(&new_context.abort_controller),
+            started_at,
+            Some((hooks_config, base_env)),
+            new_context,
+            assistant_message,
+            pre_tool_messages,
+            hook_messages,
+            permission_decision,
         )
         .await;
-        let mut tool_result =
-            transcript_tool_result_to_model_message(&message, &effective_request.tool_name);
-        stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-        pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
-        hook_messages.extend(failure_result.messages.clone());
-        return ToolExecutionResult {
-            message: Some(message),
-            hook_messages,
-            pre_tool_messages,
-            pre_tool_model_messages: Vec::new(),
-            post_tool_messages: failure_result.messages,
-            post_tool_model_messages: failure_result.model_messages,
-            new_messages: Vec::new(),
-            continuation_messages: Vec::new(),
-            new_context,
-            permission_decision,
-            tool_result,
-            context_modifier: None,
-        };
     }
     let message = match (post_hook_result.updated_mcp_tool_output, mcp_tool) {
         (Some(updated_output), Some(tool)) => Some(mcp_tool_result_message(
@@ -3717,15 +3858,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
     // CC `toolExecution.ts` result yields (:857/:1069/:1465/:1733): every
     // tool_result records the uuid of its tool_use's assistant message.
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    let mut continuation_messages = if should_prevent_continuation
-        && matches!(
-            effective_choice,
-            PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-        )
-        && matches!(
-            tool_result_status(message.as_ref()),
-            Some(ToolResultStatus::Success)
-        ) {
+    // CC `:1572-1582`: any call that returned, its row an error or not.
+    let mut continuation_messages = if should_prevent_continuation && returned {
         vec![Message::Attachment(AttachmentMessage::new(
             serde_json::json!({
                 "type": "hook_stopped_continuation",
@@ -3864,74 +3998,6 @@ fn user_tool_result_block(
             _ => None,
         },
         _ => None,
-    }
-}
-
-fn tool_result_status(message: Option<&RenderableMessage>) -> Option<ToolResultStatus> {
-    message
-        .and_then(user_tool_result_block)
-        .map(ToolResult::derived_status)
-}
-
-/// Which post-execution hook event CC's `checkPermissionsAndCallTool` reaches
-/// once the tool call is over.
-///
-/// CC decides this by control flow, not by inspecting a status: the `try` at
-/// `toolExecution.ts:1206` wraps `tool.call(...)`, so a call that RETURNS runs
-/// PostToolUse (`:1483-1493`) and a call that THROWS lands in the `catch` at
-/// `:1589`, which runs PostToolUseFailure (`:1700-1711`) for EVERY error it
-/// caught. There is no third outcome inside that boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PostToolHookEvent {
-    Success,
-    Failure { is_interrupt: bool },
-}
-
-/// Maps to: CC `services/tools/toolExecution.ts:1206-1737` — the try/catch
-/// split above, plus `:1694` `const isInterrupt = error instanceof AbortError`.
-///
-/// Rust returns where CC throws, so "the call threw" has to be read off the
-/// result. The three port classifications reconcile like this:
-///
-/// - `Error` — the tool's own failure mapping. CC's `catch`. Fires.
-/// - `Canceled` — the `CANCEL_MESSAGE` sentinel (`types/message.rs:594-604`).
-///   Fires too, and for the same CC reason: a cancelled call did not return a
-///   value. No tool mapper produces this today (the only two producers,
-///   `run_tool_use_permission_gate_for_request_with_assistant` and
-///   `check_permissions_and_call_tool_with_response_async`, are the port's
-///   copies of CC's PRE-try abort gate at `:415-453`, which returns without
-///   running any hook), so this arm is stated rather than exercised — it is
-///   what keeps a future abort-mapping tool from silently skipping the event.
-/// - `Rejected` / `Success` / no message — not failures at this position.
-///   `Rejected` is reachable on the allow arm only through the Glob/Grep
-///   compat reroute, whose CC counterpart is the `behavior !== 'allow'` deny
-///   return at `:1064` — outside the try. Stays on the PostToolUse arm exactly
-///   as before, because CC never reaches the catch for it.
-///
-/// `is_interrupt`: every `AbortError` that can reach CC's catch is thrown
-/// immediately after a signal check — `bashPermissions.ts:1900`/`:1946`/
-/// `:2400`, `TaskOutputTool.tsx:146`, `WebFetchTool/utils.ts:519`,
-/// `runAgent.ts:809`, `AgentTool.tsx:1612` are all `if (signal.aborted) throw
-/// new AbortError()`. (`permissions.ts:826`/`:1024`/`:1164` also throw one, but
-/// from `hasPermissionsToUseTool`, which CC runs at `:921` — before the try —
-/// so those never reach this classification.) The port's equivalent of "the
-/// error was an AbortError" is therefore "the failing call ran under an aborted
-/// controller".
-///
-/// Deviation: CC keys on the error's identity, so a genuine error thrown while
-/// the signal happens to be set is still `isInterrupt: false`. This function
-/// cannot tell those apart and reports `true`. Narrowing it needs an
-/// abort-shaped failure carrier on `ToolCall`'s return, which is a per-tool
-/// change; `bash_tool/mod.rs:949` already carries a private one
-/// (`result.interrupted && reason() == Some("interrupt")`).
-fn post_tool_hook_event(status: Option<ToolResultStatus>, aborted: bool) -> PostToolHookEvent {
-    match status {
-        Some(ToolResultStatus::Error) | Some(ToolResultStatus::Canceled) => {
-            PostToolHookEvent::Failure {
-                is_interrupt: aborted,
-            }
-        }
-        _ => PostToolHookEvent::Success,
     }
 }
 
@@ -4743,62 +4809,6 @@ mod tests {
             env_lines,
             ["<unset>", "<unset>", "<unset>", project_dir.as_str()],
             "hook env rail"
-        );
-    }
-
-    /// Maps to: CC `services/tools/toolExecution.ts:1206` (the `try` that wraps
-    /// `tool.call`), `:1589` (the `catch`), and `:1694` (`const isInterrupt =
-    /// error instanceof AbortError`).
-    ///
-    /// Old shape: the branch was `tool_result_status(...) == Some(Error)` with
-    /// no interrupt notion at all, so `Canceled` silently took the PostToolUse
-    /// arm and `is_interrupt` had no producer. The `aborted` column below is
-    /// what fails first against it.
-    #[test]
-    fn post_tool_hook_event_matches_the_official_try_catch_split() {
-        use PostToolHookEvent::{Failure, Success};
-
-        // The call returned: CC runs PostToolUse (`:1483-1493`).
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Success), false),
-            Success
-        );
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Success), true),
-            Success,
-            "an aborted turn does not turn a returned value into a throw"
-        );
-        // No tool_result row at all is not a caught error either.
-        assert_eq!(post_tool_hook_event(None, true), Success);
-        // CC's deny result returns at `:1064`, before the try — the Glob/Grep
-        // compat reroute is this port's only allow-arm producer of it.
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Rejected), true),
-            Success
-        );
-
-        // The call threw: CC runs PostToolUseFailure for EVERY caught error and
-        // tags only the abort one.
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Error), false),
-            Failure {
-                is_interrupt: false
-            }
-        );
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Error), true),
-            Failure { is_interrupt: true }
-        );
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Canceled), true),
-            Failure { is_interrupt: true },
-            "a cancelled call did not return a value either"
-        );
-        assert_eq!(
-            post_tool_hook_event(Some(ToolResultStatus::Canceled), false),
-            Failure {
-                is_interrupt: false
-            }
         );
     }
 
@@ -8030,6 +8040,22 @@ pub struct LocalToolExecutionMessageResult {
     /// result.contextModifier` — read off the tool's result right after
     /// `tool.call(...)` returns and before PostToolUse hooks run.
     pub context_modifier: Option<ToolContextModifierOperation>,
+    /// How CC's `checkPermissionsAndCallTool` left the tool use.
+    pub outcome: CallOutcome,
+}
+
+/// How CC's `checkPermissionsAndCallTool` leaves a tool use, which the port's
+/// tools cannot say by throwing (see `crate::tool::ToolCall::thrown_error`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// `tool.call` returned (`toolExecution.ts:1396-1588`), its row an error
+    /// or not: PostToolUse and the rest of the call.
+    #[default]
+    Returned,
+    /// `tool.call` threw: the catch at `:1589-1737`.
+    Threw(crate::tool::ThrownError),
+    /// Denied before any call (`:995-1109`): no call time, no post hook.
+    Denied,
 }
 
 #[cfg(test)]
@@ -8539,6 +8565,7 @@ impl LocalToolExecutor {
                                     crate::types::message::ToolResultStatus::Rejected,
                                     context.agent_id.is_some(),
                                 )),
+                                outcome: CallOutcome::Denied,
                                 ..Default::default()
                             };
                         }
@@ -8706,16 +8733,22 @@ impl LocalToolExecutor {
                                     (
                                         content,
                                         status,
-                                        None,
+                                        // CC hands PostToolUse `toolOutput`
+                                        // (`toolExecution.ts:1397`, `:1488`),
+                                        // the same `result.data` it records
+                                        // as `toolUseResult` (`:1456-1461`).
+                                        tool.tool_use_result(&result.data),
                                         model_content_blocks_from_tool_output(&result.data),
                                         None,
                                     )
                                 }
                             };
-                            // Maps to CC `toolExecution.ts:1457-1464,1726-1741`:
-                            // only an ordinary-subagent success omits raw output;
-                            // every failure retains its `Error: ...` `toolUseResult`.
-                            let preserve_raw = status != ToolResultStatus::Success
+                            let thrown = tool.thrown_error(&result.data, status);
+                            // Maps to CC `toolExecution.ts:1457-1464,1726`: an
+                            // ordinary subagent's returned row omits the raw
+                            // output, error row or not; a thrown error always
+                            // keeps its `Error: ...` `toolUseResult`.
+                            let preserve_raw = thrown.is_some()
                                 || context.agent_id.is_none()
                                 || context.preserve_tool_use_results;
                             let tool_use_result = preserve_raw
@@ -8738,6 +8771,7 @@ impl LocalToolExecutor {
                                 hook_tool_response,
                                 model_content_blocks,
                                 context_modifier,
+                                outcome: thrown.map_or(CallOutcome::Returned, CallOutcome::Threw),
                             }
                         }
                         // Maps to: CC dynamic MCP tools returned from
@@ -8749,15 +8783,29 @@ impl LocalToolExecutor {
                             if let Some((message, hook_tool_response)) =
                                 dynamic_mcp_tool_result(request, context).await
                             {
+                                // An MCP tool's `call` returns only its
+                                // content; every failure is thrown
+                                // (`services/mcp/client.ts:1908-1968`).
+                                let outcome = if user_tool_result_block(&message)
+                                    .is_some_and(|block| block.is_error)
+                                {
+                                    CallOutcome::Threw(crate::tool::ThrownError::Error)
+                                } else {
+                                    CallOutcome::Returned
+                                };
                                 LocalToolExecutionMessageResult {
                                     message: Some(message),
                                     hook_tool_response,
+                                    outcome,
                                     ..Default::default()
                                 }
                             } else {
                                 // Maps to: CC `runToolUse` unknown-tool handling —
                                 // a name in neither the registry nor the turn's
-                                // tool pool is not a tool.
+                                // tool pool is not a tool. CC answers it before
+                                // any hook (`toolExecution.ts:369-411`); here
+                                // it is found only once the call is due and
+                                // stays a thrown error.
                                 LocalToolExecutionMessageResult {
                                     message: Some(tool_error_result(
                                         request,
@@ -8766,6 +8814,7 @@ impl LocalToolExecutor {
                                             request.tool_name
                                         ),
                                     )),
+                                    outcome: CallOutcome::Threw(crate::tool::ThrownError::Error),
                                     ..Default::default()
                                 }
                             }
@@ -8800,6 +8849,7 @@ impl LocalToolExecutor {
                             response.decision_message.as_deref(),
                             context.agent_id.is_some(),
                         )),
+                        outcome: CallOutcome::Denied,
                         ..Default::default()
                     }
                 }

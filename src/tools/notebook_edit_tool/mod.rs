@@ -1141,6 +1141,19 @@ impl crate::tool::ToolCall for NotebookEditTool {
         }
     }
 
+    /// An edit's failure is returned as data, an error row all the same
+    /// (`NotebookEditTool.ts:136-142`); only a composed error was thrown.
+    fn thrown_error(
+        &self,
+        data: &crate::tool::ToolOutput,
+        status: crate::types::message::ToolResultStatus,
+    ) -> Option<crate::tool::ThrownError> {
+        match data {
+            crate::tool::ToolOutput::NotebookEdit(_) => None,
+            _ => crate::tool::thrown_error_from_row(status),
+        }
+    }
+
     /// NotebookEdit carries no display shape — the raw the trait
     /// projects below is what renders (`renderToolResultMessage` parses it
     /// with the tool's own output schema). A live `Output` is typed, so its

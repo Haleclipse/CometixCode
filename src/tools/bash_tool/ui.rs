@@ -644,6 +644,7 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
         exit_code: None,
         return_code_interpretation: optional_string("returnCodeInterpretation")?,
         command: String::new(),
+        shell_error_thrown: false,
     })
 }
 
@@ -732,6 +733,7 @@ mod tests {
             exit_code: None,
             return_code_interpretation: None,
             command: String::new(),
+            shell_error_thrown: false,
         }
     }
 
