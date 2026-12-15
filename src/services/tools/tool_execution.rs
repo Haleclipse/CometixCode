@@ -170,13 +170,16 @@ pub struct ToolExecutionResult {
     /// Messages yielded after the tool_result.
     /// Maps to CC `runPostToolUseHooks(...)` and trailing hook results.
     pub post_tool_messages: Vec<RenderableMessage>,
-    /// Model-visible PostToolUse additional-context attachments.
+    /// Model-visible post-tool hook attachments, except an MCP tool's
+    /// PostToolUse ones, which `continuation_messages` carries.
     pub post_tool_model_messages: Vec<Message>,
     /// Maps to CC `ToolResult.newMessages`, yielded after the primary
     /// tool_result and successful PostToolUse hook results.
     pub new_messages: Vec<Message>,
     /// PreToolUse `continue: false` attachment, emitted only after an allowed
-    /// tool has executed and after `ToolResult.newMessages`.
+    /// tool has executed and after `ToolResult.newMessages`; then an MCP
+    /// tool's PostToolUse attachments, which CC yields last
+    /// (`toolExecution.ts:1582-1585`).
     pub continuation_messages: Vec<Message>,
     pub new_context: ToolUseContext,
     /// The APPLIED dialog choice (`decision_for_response` /
@@ -1884,10 +1887,12 @@ pub(crate) fn tool_error_result(request: &PermissionRequest, content: String) ->
     .with_tool_use_result(Some(serde_json::Value::String(format!("Error: {error}"))))
 }
 
+/// A dynamic MCP tool's call: its result row and, on success, its `data`,
+/// which CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`).
 async fn dynamic_mcp_tool_result(
     request: &PermissionRequest,
     context: &crate::tool::ToolUseContext,
-) -> Option<RenderableMessage> {
+) -> Option<(RenderableMessage, Option<serde_json::Value>)> {
     // CC `findToolByName(toolUseContext.options.tools, name)`
     // (`toolExecution.ts:345`): the tool comes from the turn's tool pool, and
     // its `call` uses what it closed over.
@@ -1900,9 +1905,14 @@ async fn dynamic_mcp_tool_result(
             server_name,
             config,
         } => {
-            let tool = crate::tools::mcp_auth_tool::create_mcp_auth_tool(server_name, config);
-            let output = tool.call(context).await;
-            return Some(tool.map_tool_result_to_tool_result_block_param(request, output));
+            let data = crate::tools::mcp_auth_tool::create_mcp_auth_tool(server_name, config)
+                .call(context)
+                .await
+                .into_value();
+            return Some((
+                mcp_tool_result_message(request, tool, data.clone(), context),
+                Some(data),
+            ));
         }
         crate::types::tools::McpToolConnection::Connected(client) => client.clone(),
     };
@@ -1966,9 +1976,12 @@ async fn dynamic_mcp_tool_result(
                     .map(str::to_string)
                     .or_else(|| value.get("error").map(ToString::to_string))
                     .unwrap_or_else(|| "Unknown error".to_string());
-                return Some(tool_error_result(
-                    request,
-                    format!("<tool_use_error>Error: {error_details}</tool_use_error>"),
+                return Some((
+                    tool_error_result(
+                        request,
+                        format!("<tool_use_error>Error: {error_details}</tool_use_error>"),
+                    ),
+                    None,
                 ));
             }
 
@@ -1981,32 +1994,61 @@ async fn dynamic_mcp_tool_result(
             {
                 Ok(transformed) => transformed,
                 Err(error) => {
-                    return Some(tool_error_result(
-                        request,
-                        format!("<tool_use_error>Error: {error}</tool_use_error>"),
+                    return Some((
+                        tool_error_result(
+                            request,
+                            format!("<tool_use_error>Error: {error}</tool_use_error>"),
+                        ),
+                        None,
                     ));
                 }
             };
-            let summary =
-                crate::services::mcp::client::transformed_mcp_result_summary(&transformed);
-            // No Mcp display shape — the raw content-blocks value rides
-            // the row as `toolUseResult` (`data: mcpResult.content`,
-            // client.ts:1898) and the by-tool-name dispatch renders it.
-            Some(
-                RenderableMessage::user_tool_result(
-                    uuid::Uuid::new_v4().to_string(),
-                    request.tool_use_id.clone(),
-                    summary.clone(),
-                    false,
-                )
-                .with_tool_use_result(Some(transformed.content)),
-            )
+            Some((
+                mcp_tool_result_message(request, tool, transformed.content.clone(), context),
+                Some(transformed.content),
+            ))
         }
-        Err(error) => Some(tool_error_result(
-            request,
-            format!("<tool_use_error>Error: {error}</tool_use_error>"),
+        Err(error) => Some((
+            tool_error_result(
+                request,
+                format!("<tool_use_error>Error: {error}</tool_use_error>"),
+            ),
+            None,
         )),
     }
+}
+
+/// Maps to: CC `toolExecution.ts:1403-1464` `addToolResult(toolOutput)` for an
+/// MCP tool: the row from its output — the tool's own, or what a PostToolUse
+/// hook's `updatedMCPToolOutput` replaced it with (`:1493-1496`) — mapped by
+/// that tool's `mapToolResultToToolResultBlockParam`.
+fn mcp_tool_result_message(
+    request: &PermissionRequest,
+    tool: &crate::types::tools::Tool,
+    data: serde_json::Value,
+    context: &crate::tool::ToolUseContext,
+) -> RenderableMessage {
+    let content = match tool.mcp_connection.as_ref() {
+        Some(crate::types::tools::McpToolConnection::Authenticate {
+            server_name,
+            config,
+        }) => crate::tools::mcp_auth_tool::create_mcp_auth_tool(server_name, config)
+            .map_tool_result_to_tool_result_block_param(&data),
+        // MCPTool's: no Mcp display shape — the raw content-blocks value rides
+        // the row as `toolUseResult` (`data: mcpResult.content`,
+        // client.ts:1898) and the by-tool-name dispatch renders it.
+        _ => crate::services::mcp::client::mcp_content_summary(&data),
+    };
+    // CC `:1457-1460`: an ordinary subagent's row drops the raw output.
+    let tool_use_result =
+        (context.agent_id.is_none() || context.preserve_tool_use_results).then_some(data);
+    RenderableMessage::user_tool_result(
+        uuid::Uuid::new_v4().to_string(),
+        request.tool_use_id.clone(),
+        content,
+        false,
+    )
+    .with_tool_use_result(tool_use_result)
 }
 
 /// Terminal (deny/cancel) `tool_result` with official control copy.
@@ -3465,6 +3507,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
         push_structured_output_attachment(&mut new_messages, &output);
     }
     append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
+    let mut ran_post_tool_use_hooks = false;
     let post_hook_result = if matches!(
         effective_choice,
         PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
@@ -3486,6 +3529,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
                 .await
             }
             PostToolHookEvent::Success => {
+                ran_post_tool_use_hooks = true;
                 run_post_tool_use_hooks(
                     &effective_request,
                     message.as_ref(),
@@ -3564,7 +3608,33 @@ async fn check_permissions_and_call_tool_with_config_inner(
             context_modifier: None,
         };
     }
-    let post_tool_model_messages = post_hook_result.model_messages.clone();
+    // CC `toolExecution.ts:1475-1545`, `:1582-1585`: an MCP tool's result is
+    // added after its PostToolUse hooks, from the output their
+    // `updatedMCPToolOutput` left, and their messages are held back until
+    // after the tool's new messages and any PreToolUse stop. Other tools'
+    // hook messages follow their result at once, as PostToolUseFailure's
+    // (`:1704-1735`) and PermissionDenied's (`:1074-1100`) do for every tool.
+    // The display rows stay with the result: they are this port's adapter.
+    let mcp_tool = ran_post_tool_use_hooks
+        .then(|| {
+            crate::types::tools::find_tool_by_name(&context.tools, &effective_request.tool_name)
+        })
+        .flatten()
+        .filter(|tool| crate::services::mcp::utils::is_mcp_tool(tool));
+    let message = match (post_hook_result.updated_mcp_tool_output, mcp_tool) {
+        (Some(updated_output), Some(tool)) => Some(mcp_tool_result_message(
+            &effective_request,
+            tool,
+            updated_output,
+            context,
+        )),
+        _ => message,
+    };
+    let (post_tool_model_messages, held_back_post_tool_model_messages) = if mcp_tool.is_some() {
+        (Vec::new(), post_hook_result.model_messages)
+    } else {
+        (post_hook_result.model_messages, Vec::new())
+    };
     let post_tool_messages = post_hook_result.messages;
     hook_messages.extend(post_tool_messages.clone());
 
@@ -3580,7 +3650,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
     // CC `toolExecution.ts` result yields (:857/:1069/:1465/:1733): every
     // tool_result records the uuid of its tool_use's assistant message.
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    let continuation_messages = if should_prevent_continuation
+    let mut continuation_messages = if should_prevent_continuation
         && matches!(
             effective_choice,
             PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
@@ -3602,6 +3672,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
     } else {
         Vec::new()
     };
+    // CC `toolExecution.ts:1582-1585`: an MCP tool's hook results come last.
+    continuation_messages.extend(held_back_post_tool_model_messages);
 
     apply_tool_context_modifier(&mut new_context, context_modifier.as_ref());
 
@@ -8607,9 +8679,12 @@ impl LocalToolExecutor {
                         // tool-execution flow, found in the turn's tool pool and
                         // called through the connection they carry.
                         None => {
-                            if let Some(message) = dynamic_mcp_tool_result(request, context).await {
+                            if let Some((message, hook_tool_response)) =
+                                dynamic_mcp_tool_result(request, context).await
+                            {
                                 LocalToolExecutionMessageResult {
                                     message: Some(message),
+                                    hook_tool_response,
                                     ..Default::default()
                                 }
                             } else {

@@ -362,12 +362,12 @@ pub fn transform_mcp_result(
     Err(anyhow::anyhow!(message))
 }
 
-/// Maps to: CC `processMCPResult(...)` output projection before MCP large-output
-/// truncation/persistence. This keeps dynamic MCP tool execution using the same
-/// result priority as `transformMCPResult`: `toolResult`, then
-/// `structuredContent`, then transformed `content[]`.
-pub fn transformed_mcp_result_summary(transformed: &TransformedMcpResult) -> String {
-    match &transformed.content {
+/// Maps to: CC `MCPTool.ts:70-76` `mapToolResultToToolResultBlockParam`,
+/// which passes the content through: the port's text projection of an MCP
+/// tool's output — what `processMCPResult` left, or what a PostToolUse hook's
+/// `updatedMCPToolOutput` replaced it with.
+pub fn mcp_content_summary(content: &Value) -> String {
+    match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()

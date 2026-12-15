@@ -25,6 +25,10 @@ pub struct ToolHookSeamResult {
     /// preserve their source ordering.
     pub model_messages: Vec<Message>,
     pub prevent_continuation: bool,
+    /// PostToolUse's last `updatedMCPToolOutput` before any stop: CC
+    /// replaces the tool's output with each one it reads
+    /// (`toolExecution.ts:1493-1496`), for an MCP tool only.
+    pub updated_mcp_tool_output: Option<serde_json::Value>,
     /// Last `stopReason` yielded with a PreToolUse `preventContinuation` item.
     pub stop_reason: Option<String>,
     /// Maps to the distinct `stop` generator item emitted when the run's
@@ -333,6 +337,16 @@ pub async fn run_post_tool_use_hooks(
                         "hookEvent": "PostToolUse",
                     }),
                 )));
+        }
+        // CC `hooks.ts:2810-2818`, last of a hook's yields, when truthy;
+        // `runPostToolUseHooks` passes it on for an MCP tool
+        // (`toolHooks.ts:145-149`), and the caller replaces the output with it.
+        if let Some(updated_output) = result
+            .updated_mcp_tool_output
+            .as_ref()
+            .filter(|updated_output| crate::utils::zod::js_to_boolean(updated_output))
+        {
+            output.updated_mcp_tool_output = Some(updated_output.clone());
         }
     }
     // CC `toolHooks.ts:188-190`: the outer catch logs it and the generator

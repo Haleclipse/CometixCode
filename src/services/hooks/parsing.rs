@@ -53,6 +53,9 @@ pub struct HookSpecificOutput {
     pub additional_context: Option<String>,
     pub initial_user_message: Option<String>,
     pub updated_input: Option<serde_json::Value>,
+    /// CC's key keeps the acronym whole (`types/hooks.ts:103`), which
+    /// `camelCase` would spell `updatedMcpToolOutput`.
+    #[serde(rename = "updatedMCPToolOutput")]
     pub updated_mcp_tool_output: Option<serde_json::Value>,
     pub watch_paths: Option<Vec<String>>,
     /// Elicitation action (accept/decline/cancel).

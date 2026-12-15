@@ -811,7 +811,8 @@ fn orphaned_permission_decision(
 /// the PreToolUse hooks, the context's `canUseTool` — here the fixed answer —
 /// and the call. What it returns is the messages `runTools` yields, in order:
 /// the hooks' attachments, the tool result, the PostToolUse attachments, the
-/// tool's new messages and a `continue: false` attachment. Progress is not
+/// tool's new messages and a `continue: false` attachment — an MCP tool's
+/// PostToolUse attachments after that last one. Progress is not
 /// among them (registered). A gate that panics fails the ask, as a throw out
 /// of `runTools` rejects CC's.
 async fn run_orphaned_tool_use(

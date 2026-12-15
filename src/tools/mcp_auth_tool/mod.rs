@@ -292,42 +292,40 @@ impl McpAuthTool {
     }
 
     /// Maps to: CC `tools/McpAuthTool/McpAuthTool.ts:207-213`
-    /// `mapToolResultToToolResultBlockParam`.
-    ///
-    /// Rust's typed transcript result is the established model/UI projection
-    /// of the same tool-result ID and message content.
-    pub fn map_tool_result_to_tool_result_block_param(
-        &self,
-        request: &crate::types::permissions::PermissionRequest,
-        output: McpAuthOutput,
-    ) -> crate::types::message::RenderableMessage {
-        // CC records the tool's `McpAuthOutput` as `toolUseResult`
-        // (`McpAuthTool.ts:26-30`); `createMcpAuthTool` defines no
-        // renderToolResultMessage, so the render layer hides the success row
-        // by name+status (`success_tool_result_is_nonvisual`).
+    /// `mapToolResultToToolResultBlockParam`: the block's content,
+    /// `data.message`; the caller builds the row around it.
+    pub fn map_tool_result_to_tool_result_block_param(&self, data: &serde_json::Value) -> String {
+        // `data` is the tool's own output or what a PostToolUse hook's
+        // `updatedMCPToolOutput` replaced it with, so `data.message` may be
+        // missing (an empty result) or not a string.
+        data.get("message")
+            .filter(|message| !message.is_null())
+            .map(crate::services::mcp::client::mcp_content_summary)
+            .unwrap_or_default()
+    }
+}
+
+impl McpAuthOutput {
+    /// The `data` CC's `call` returns (`McpAuthTool.ts:26-30`): recorded as
+    /// `toolUseResult`, and what PostToolUse reads as `tool_response`.
+    /// `createMcpAuthTool` defines no renderToolResultMessage, so the render
+    /// layer hides the success row by name+status
+    /// (`success_tool_result_is_nonvisual`).
+    pub fn into_value(self) -> serde_json::Value {
         let mut raw = serde_json::Map::new();
         raw.insert(
             "status".to_string(),
-            serde_json::json!(match output.status {
+            serde_json::json!(match self.status {
                 McpAuthStatus::AuthUrl => "auth_url",
                 McpAuthStatus::Unsupported => "unsupported",
                 McpAuthStatus::Error => "error",
             }),
         );
-        raw.insert(
-            "message".to_string(),
-            serde_json::json!(output.message.clone()),
-        );
-        if let Some(auth_url) = output.auth_url.as_deref() {
+        raw.insert("message".to_string(), serde_json::json!(self.message));
+        if let Some(auth_url) = self.auth_url {
             raw.insert("authUrl".to_string(), serde_json::json!(auth_url));
         }
-        crate::types::message::RenderableMessage::user_tool_result(
-            uuid::Uuid::new_v4().to_string(),
-            request.tool_use_id.clone(),
-            output.message,
-            false,
-        )
-        .with_tool_use_result(Some(serde_json::Value::Object(raw)))
+        serde_json::Value::Object(raw)
     }
 }
 

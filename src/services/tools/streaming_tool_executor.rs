@@ -923,7 +923,8 @@ async fn execute_tool_worker(
     results.push(update);
 
     // Official yield order is primary tool_result, PostToolUse feedback, then
-    // supplemental ToolResult.newMessages.
+    // supplemental ToolResult.newMessages; an MCP tool's PostToolUse feedback
+    // comes last, inside `continuation_messages`.
     for trailing_message in result.post_tool_messages {
         results.push(MessageUpdate {
             message: Some(trailing_message),

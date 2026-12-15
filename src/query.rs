@@ -3102,7 +3102,9 @@ where
                 }
 
                 // CC appends successful PostToolUse results immediately after
-                // the primary result, then appends ToolResult.newMessages.
+                // the primary result, then appends ToolResult.newMessages; an
+                // MCP tool's PostToolUse results come last, inside
+                // `continuation_messages`.
                 for trailing_message in result.post_tool_messages {
                     if event_tx
                         .send(QueryEvent::Row(trailing_message))
