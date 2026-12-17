@@ -890,6 +890,29 @@ mod tests {
         assert_eq!(super::sanitize_agent_name("lead@west"), "lead-west");
     }
 
+    /// CC `teamHelpers.ts:100-101`: `/[^a-zA-Z0-9]/g` has no `u` flag, so a
+    /// character outside the BMP is two code units and two `-`, then
+    /// `toLowerCase()`. Expected values from Node (Bun agrees) running CC's
+    /// function verbatim.
+    #[test]
+    fn sanitize_name_replaces_utf16_code_units_like_official() {
+        for (input, expected) in [
+            ("研😀x", "---x"),
+            ("A😀", "a--"),
+            ("My Team!", "my-team-"),
+            ("a-b_c", "a-b-c"),
+            ("../x/y", "---x-y"),
+            ("Ünïcode", "-n-code"),
+            ("𝒜B", "--b"),
+            ("\u{10FFFF}z", "--z"),
+            ("tab\tnl\n", "tab-nl-"),
+            ("", ""),
+            ("ABC_def-9", "abc-def-9"),
+        ] {
+            assert_eq!(super::sanitize_name(input), expected, "{input:?}");
+        }
+    }
+
     #[test]
     fn team_file_persistence_uses_official_config_json_shape() {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();

@@ -1955,3 +1955,1163 @@ fn entry_type(path: &Path, lstat: &Metadata) -> std::io::Result<EntryType> {
         Err(error) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The carrier against chokidar 4.0.3, in temp directories of their own.
+    //! Every wait is for an event, or for the stream's end, bounded by
+    //! [`WAIT`]; "not reported" is read off a later event that is.
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, ProcessCwd, TEST_ENV_LOCK};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+
+    const WAIT: Duration = Duration::from_secs(10);
+    /// Time for the watcher to finish the step a change started, its OS
+    /// watch commit included, before the next change. A pause between
+    /// actions; no test decides on it.
+    const PAUSE: Duration = Duration::from_millis(300);
+
+    fn pause() {
+        std::thread::sleep(PAUSE);
+    }
+
+    /// A temp directory of its own, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("cometix-chokidar-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// The path the caller would give for `path`: on macOS the form through
+    /// the `/var` (or `/tmp`) symlink, whose real path is under `/private`.
+    fn given_form(path: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            let canonical = std::fs::canonicalize(path).unwrap();
+            match canonical.strip_prefix("/private") {
+                Ok(rest) => Path::new("/").join(rest),
+                Err(_) => canonical,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            path.to_path_buf()
+        }
+    }
+
+    fn start(paths: Vec<PathBuf>, options: WatchOptions) -> (FsWatcher, Receiver<WatchEvent>) {
+        let (sender, receiver) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let watcher = watch(paths, options, move |event| {
+            let _ = sender.lock().unwrap().send(event);
+        });
+        (watcher, receiver)
+    }
+
+    /// Every event until `done` holds of those seen.
+    fn until(rx: &Receiver<WatchEvent>, done: impl Fn(&[WatchEvent]) -> bool) -> Vec<WatchEvent> {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => seen.push(event),
+                Err(error) => panic!("{error:?} before the awaited event; saw {seen:#?}"),
+            }
+        }
+        seen
+    }
+
+    /// Every event up to and including `event`.
+    fn until_event(rx: &Receiver<WatchEvent>, event: WatchEvent) -> Vec<WatchEvent> {
+        until(rx, |seen| seen.last() == Some(&event))
+    }
+
+    /// Every event until each of `events` has come.
+    fn until_all(rx: &Receiver<WatchEvent>, events: &[WatchEvent]) -> Vec<WatchEvent> {
+        until(rx, |seen| events.iter().all(|event| seen.contains(event)))
+    }
+
+    /// The events before `ready`.
+    fn ready(rx: &Receiver<WatchEvent>) -> Vec<WatchEvent> {
+        let mut seen = until_event(rx, WatchEvent::Ready);
+        seen.pop();
+        seen
+    }
+
+    /// Every event until the stream ends: the worker returned, dropping the
+    /// handler and its sender, so its thread is gone.
+    fn ended(rx: &Receiver<WatchEvent>) -> Vec<WatchEvent> {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => seen.push(event),
+                Err(RecvTimeoutError::Disconnected) => return seen,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("the watcher's thread still runs; saw {seen:#?}")
+                }
+            }
+        }
+    }
+
+    /// What has come so far, without waiting.
+    fn pending(rx: &Receiver<WatchEvent>) -> Vec<WatchEvent> {
+        rx.try_iter().collect()
+    }
+
+    fn event_path(event: &WatchEvent) -> Option<&Path> {
+        match event {
+            WatchEvent::Add(path)
+            | WatchEvent::AddDir(path)
+            | WatchEvent::Change(path)
+            | WatchEvent::Unlink(path)
+            | WatchEvent::UnlinkDir(path) => Some(path),
+            WatchEvent::Error(_) | WatchEvent::Ready => None,
+        }
+    }
+
+    fn mentions(events: &[WatchEvent], path: &Path) -> bool {
+        events.iter().any(|event| event_path(event) == Some(path))
+    }
+
+    fn sorted(events: &[WatchEvent]) -> Vec<String> {
+        let mut events: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
+        events.sort();
+        events
+    }
+
+    fn ignoring_initial() -> WatchOptions {
+        WatchOptions {
+            ignore_initial: true,
+            ..WatchOptions::default()
+        }
+    }
+
+    /// Returns once the OS has handed out every change made under `root`
+    /// so far: a later file's event has reached a watcher of its own. On
+    /// macOS a stream started right after a write can still be handed that
+    /// write (FSEvents numbers events as it processes them), which a test
+    /// would read as a change it did not make.
+    fn settle(root: &Path) {
+        let (_watcher, rx) = start(vec![root.to_path_buf()], ignoring_initial());
+        ready(&rx);
+        let flush = root.join(format!(".settle-{}", uuid::Uuid::new_v4()));
+        write(&flush, "f");
+        until_event(&rx, WatchEvent::Add(flush));
+    }
+
+    // ---------------------------------------------------------------- FW-2
+
+    /// chokidar `handler.js:528-553`, `:337-399`, `index.js:445-523`:
+    /// without `ignoreInitial` the initial read reports the root and what is
+    /// under it, before `ready`; paths keep the form the caller gave, which
+    /// on macOS is `/var/…`, whose real path is `/private/var/…`.
+    #[test]
+    fn the_initial_read_reports_what_is_there_in_the_given_form_like_chokidar() {
+        let scratch = Scratch::new("initial");
+        write(&scratch.0.join("a.txt"), "a");
+        std::fs::create_dir(scratch.0.join("old")).unwrap();
+        write(&scratch.0.join("old/inner.txt"), "i");
+        let root = given_form(&scratch.0);
+        #[cfg(target_os = "macos")]
+        assert_ne!(
+            std::fs::canonicalize(&root).unwrap(),
+            root,
+            "the root is given in a form that is not its real path"
+        );
+
+        let (_watcher, rx) = start(vec![root.clone()], WatchOptions::default());
+        let initial = ready(&rx);
+
+        assert_eq!(
+            sorted(&initial),
+            sorted(&[
+                WatchEvent::AddDir(root.clone()),
+                WatchEvent::Add(root.join("a.txt")),
+                WatchEvent::AddDir(root.join("old")),
+                WatchEvent::Add(root.join("old/inner.txt")),
+            ])
+        );
+    }
+
+    /// chokidar `handler.js:447-516` (a directory's read), `:349-385` (a
+    /// file's listener), `index.js:462-478` (`atomic` holds an `unlink` back
+    /// 100 ms) and `:685-740` (`_remove`): a created file is `add`, a
+    /// rewrite `change`, a removal `unlink` no sooner than 100 ms after it, a
+    /// created directory `addDir`, and a removed directory `unlinkDir` with
+    /// an `unlink` for the file it held; every path in the caller's form.
+    #[test]
+    fn creation_change_removal_and_directories_are_reported_like_chokidar() {
+        let scratch = Scratch::new("live");
+        std::fs::create_dir(scratch.0.join("old")).unwrap();
+        write(&scratch.0.join("old/inner.txt"), "i");
+        let root = given_form(&scratch.0);
+        let (_watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        assert_eq!(ready(&rx), Vec::<WatchEvent>::new());
+
+        let file = root.join("new.txt");
+        write(&file, "1");
+        let mut seen = until_event(&rx, WatchEvent::Add(file.clone()));
+        pause();
+        seen.extend(pending(&rx));
+        write(&file, "two");
+        seen.extend(until_event(&rx, WatchEvent::Change(file.clone())));
+        pause();
+        seen.extend(pending(&rx));
+
+        let removed_at = Instant::now();
+        std::fs::remove_file(&file).unwrap();
+        seen.extend(until_event(&rx, WatchEvent::Unlink(file.clone())));
+        assert!(
+            removed_at.elapsed() >= ATOMIC_WINDOW,
+            "atomic holds an unlink back {ATOMIC_WINDOW:?}"
+        );
+
+        let made = root.join("made");
+        std::fs::create_dir(&made).unwrap();
+        seen.extend(until_event(&rx, WatchEvent::AddDir(made)));
+        pause();
+        seen.extend(pending(&rx));
+
+        std::fs::remove_dir_all(root.join("old")).unwrap();
+        seen.extend(until_all(
+            &rx,
+            &[
+                WatchEvent::Unlink(root.join("old/inner.txt")),
+                WatchEvent::UnlinkDir(root.join("old")),
+            ],
+        ));
+
+        assert!(
+            seen.iter()
+                .filter_map(event_path)
+                .all(|path| path.starts_with(&root)),
+            "every path in the given form: {seen:#?}"
+        );
+    }
+
+    /// chokidar `index.js:685-740`: `_remove` of a directory removes what it
+    /// tracked inside first, so with `atomic` off a removed directory's file
+    /// is reported before the directory. (With `atomic` on, `_emit` holds the
+    /// `unlink` back 100 ms and the `unlinkDir` goes out first.)
+    #[test]
+    fn a_removed_directory_reports_its_file_first_without_atomic_like_chokidar() {
+        let scratch = Scratch::new("remove-dir");
+        let root = scratch.0.clone();
+        std::fs::create_dir(root.join("old")).unwrap();
+        write(&root.join("old/inner.txt"), "i");
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            WatchOptions {
+                ignore_initial: true,
+                atomic: false,
+                ..WatchOptions::default()
+            },
+        );
+        ready(&rx);
+
+        std::fs::remove_dir_all(root.join("old")).unwrap();
+        let seen = until_event(&rx, WatchEvent::UnlinkDir(root.join("old")));
+
+        assert!(
+            seen.contains(&WatchEvent::Unlink(root.join("old/inner.txt"))),
+            "the file's unlink comes before the directory's: {seen:#?}"
+        );
+    }
+
+    // ---------------------------------------------------------------- FW-3
+
+    /// chokidar `index.js:462-478`: an `add` of a path whose `unlink` is
+    /// still held back becomes a `change`, and the `unlink` is dropped.
+    #[test]
+    fn an_unlink_then_add_within_the_atomic_window_is_one_change_like_chokidar() {
+        let scratch = Scratch::new("atomic");
+        let root = scratch.0.clone();
+        let file = root.join("f.txt");
+        write(&file, "first");
+        let (_watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+
+        std::fs::remove_file(&file).unwrap();
+        write(&file, "replaced");
+        let mut seen = until_event(&rx, WatchEvent::Change(file.clone()));
+        // Past the atomic window, an unlink still held back would be out.
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        seen.extend(until_event(&rx, WatchEvent::Add(sentinel)));
+
+        let about_file: Vec<&WatchEvent> = seen
+            .iter()
+            .filter(|event| event_path(event) == Some(file.as_path()))
+            .collect();
+        assert_eq!(about_file, [&WatchEvent::Change(file.clone())]);
+    }
+
+    /// chokidar `index.js:15` (`DOT_RE`) and `:633-645`: with `atomic`,
+    /// editors' swap and backup files are ignored, found by the initial read
+    /// or created later.
+    #[test]
+    fn editor_swap_and_backup_files_are_ignored_like_chokidar() {
+        let scratch = Scratch::new("swap");
+        let root = scratch.0.clone();
+        write(&root.join(".x.swp"), "s");
+        write(&root.join("x~"), "b");
+        write(&root.join("keep.txt"), "k");
+        let (_watcher, rx) = start(vec![root.clone()], WatchOptions::default());
+        let initial = ready(&rx);
+        assert_eq!(
+            sorted(&initial),
+            sorted(&[
+                WatchEvent::AddDir(root.clone()),
+                WatchEvent::Add(root.join("keep.txt")),
+            ])
+        );
+
+        write(&root.join(".y.swp"), "s");
+        write(&root.join("y~"), "b");
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        let seen = until_event(&rx, WatchEvent::Add(sentinel));
+        for ignored in [".x.swp", "x~", ".y.swp", "y~"] {
+            assert!(
+                !mentions(&seen, &root.join(ignored)),
+                "{ignored}: {seen:#?}"
+            );
+        }
+    }
+
+    /// chokidar `index.js:245`, `:254-257`: `atomic` is `true` by default
+    /// whether or not polling is on, `CHOKIDAR_USEPOLLING` included — the
+    /// defaults object sets it before the options spread over it.
+    #[test]
+    fn atomic_defaults_on_even_when_polling_like_chokidar() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _interval = EnvVarGuard::unset("CHOKIDAR_INTERVAL");
+        {
+            let _poll = EnvVarGuard::unset("CHOKIDAR_USEPOLLING");
+            assert!(WatchOptions::default().atomic);
+            let opts = Opts::resolve(WatchOptions {
+                use_polling: true,
+                ..WatchOptions::default()
+            });
+            assert!(opts.use_polling);
+            assert!(opts.atomic);
+        }
+        let _poll = EnvVarGuard::set("CHOKIDAR_USEPOLLING", "1");
+        let opts = Opts::resolve(WatchOptions::default());
+        assert!(opts.use_polling);
+        assert!(opts.atomic);
+    }
+
+    // ---------------------------------------------------------------- FW-4
+
+    fn awaiting_writes(stability_threshold: Duration, poll_interval: Duration) -> WatchOptions {
+        WatchOptions {
+            ignore_initial: true,
+            await_write_finish: Some(AwaitWriteFinish {
+                stability_threshold,
+                poll_interval,
+            }),
+            ..WatchOptions::default()
+        }
+    }
+
+    /// chokidar `index.js:584-630`: a file written in pieces is reported
+    /// once, after its size has held for `stabilityThreshold`.
+    #[test]
+    fn await_write_finish_reports_a_growing_file_once_it_settles_like_chokidar() {
+        use std::io::Write as _;
+
+        let scratch = Scratch::new("await-write");
+        let root = scratch.0.clone();
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            awaiting_writes(Duration::from_millis(200), Duration::from_millis(50)),
+        );
+        ready(&rx);
+
+        let file = root.join("grow.txt");
+        let mut handle = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .unwrap();
+        // About 300 ms of writing, a piece every 50 ms.
+        for piece in 0..7 {
+            if piece > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            handle.write_all(b"piece\n").unwrap();
+            handle.flush().unwrap();
+        }
+        let last_write = Instant::now();
+        drop(handle);
+
+        let mut seen = until_event(&rx, WatchEvent::Add(file.clone()));
+        assert!(
+            last_write.elapsed() >= Duration::from_millis(200),
+            "reported only once the size held for the threshold"
+        );
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        seen.extend(until_event(&rx, WatchEvent::Add(sentinel)));
+
+        let about_file: Vec<&WatchEvent> = seen
+            .iter()
+            .filter(|event| event_path(event) == Some(file.as_path()))
+            .collect();
+        assert_eq!(about_file, [&WatchEvent::Add(file.clone())]);
+    }
+
+    /// chokidar `index.js:719-726`: a file removed before its write settled
+    /// is reported neither as `add` nor as `unlink`.
+    #[test]
+    fn a_file_removed_before_its_write_settles_is_never_reported_like_chokidar() {
+        let scratch = Scratch::new("await-removed");
+        let root = scratch.0.clone();
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            awaiting_writes(Duration::from_millis(200), Duration::from_millis(50)),
+        );
+        ready(&rx);
+
+        let file = root.join("brief.txt");
+        write(&file, "short-lived");
+        // The creation is seen; its write has not settled (200 ms).
+        std::thread::sleep(Duration::from_millis(60));
+        std::fs::remove_file(&file).unwrap();
+        // Past the atomic window, an unlink would be out.
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        let seen = until_event(&rx, WatchEvent::Add(sentinel));
+
+        assert!(!mentions(&seen, &file), "{seen:#?}");
+    }
+
+    /// chokidar `index.js:482`: `awaitWriteFinish` only holds events after
+    /// `ready`, so the initial read reports at once; and under `ignoreInitial`
+    /// a file that was there is not reported later either.
+    #[test]
+    fn the_initial_read_does_not_await_write_finish_like_chokidar() {
+        let scratch = Scratch::new("await-initial");
+        let root = scratch.0.clone();
+        let there = root.join("there.txt");
+        write(&there, "t");
+
+        let (watcher, rx) = start(
+            vec![root.clone()],
+            WatchOptions {
+                ignore_initial: false,
+                ..awaiting_writes(Duration::from_secs(60), Duration::from_millis(100))
+            },
+        );
+        // A held add would come 60 s later, after `ready`.
+        assert!(ready(&rx).contains(&WatchEvent::Add(there.clone())));
+        drop(watcher);
+        settle(&root);
+
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            awaiting_writes(Duration::from_millis(200), Duration::from_millis(50)),
+        );
+        assert_eq!(ready(&rx), Vec::<WatchEvent>::new());
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        let seen = until_event(&rx, WatchEvent::Add(sentinel));
+        assert!(!mentions(&seen, &there), "{seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-5
+
+    /// chokidar `index.js:342-353`: a path that is not there is watched for
+    /// from its parent under its own name, and reported as `add` when it
+    /// appears, `ignoreInitial` or not.
+    #[test]
+    fn a_missing_file_is_found_from_its_parent_even_with_ignore_initial_like_chokidar() {
+        let scratch = Scratch::new("missing-file");
+        let target = scratch.0.join("settings.json");
+        let (_watcher, rx) = start(vec![target.clone()], ignoring_initial());
+        assert_eq!(ready(&rx), Vec::<WatchEvent>::new());
+
+        write(&target, "{}");
+        until_event(&rx, WatchEvent::Add(target));
+    }
+
+    /// chokidar `index.js:342-353`: past a missing parent, the nearest
+    /// existing ancestor is watched for the ORIGINAL basename, so the file
+    /// created where it was asked for is not found, and one of that name in
+    /// the ancestor is.
+    #[test]
+    fn a_missing_parent_carries_the_original_basename_up_like_chokidar() {
+        let scratch = Scratch::new("missing-parent");
+        let root = scratch.0.clone();
+        let target = root.join("a/b.json");
+        let (_watcher, rx) = start(vec![target.clone()], ignoring_initial());
+        assert_eq!(ready(&rx), Vec::<WatchEvent>::new());
+
+        std::fs::create_dir(root.join("a")).unwrap();
+        write(&target, "{}");
+        pause();
+        let found = root.join("b.json");
+        write(&found, "{}");
+        let seen = until_event(&rx, WatchEvent::Add(found));
+
+        assert!(!mentions(&seen, &target), "{seen:#?}");
+        assert!(!mentions(&seen, &root.join("a")), "{seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-6
+
+    /// chokidar `index.js:694-697`: the one watched file, once removed, is
+    /// watched for its return: `unlink`, then `add` when it is back.
+    #[test]
+    fn a_lone_watched_file_is_watched_for_its_return_like_chokidar() {
+        let scratch = Scratch::new("lone-file");
+        let file = scratch.0.join("f.txt");
+        write(&file, "1");
+        let (_watcher, rx) = start(vec![file.clone()], ignoring_initial());
+        ready(&rx);
+
+        std::fs::remove_file(&file).unwrap();
+        let mut seen = until_event(&rx, WatchEvent::Unlink(file.clone()));
+        write(&file, "back");
+        seen.extend(until_event(&rx, WatchEvent::Add(file.clone())));
+
+        assert_eq!(
+            seen,
+            [
+                WatchEvent::Unlink(file.clone()),
+                WatchEvent::Add(file.clone())
+            ]
+        );
+    }
+
+    /// chokidar `index.js:694-697`: the return watch is only for a lone
+    /// file (`_watched.size === 1`); of two files in different directories,
+    /// one removed and created again is reported as `unlink` only.
+    #[test]
+    fn of_two_watched_files_a_removed_one_is_not_watched_for_its_return_like_chokidar() {
+        let scratch = Scratch::new("two-files");
+        let root = scratch.0.clone();
+        std::fs::create_dir(root.join("d1")).unwrap();
+        std::fs::create_dir(root.join("d2")).unwrap();
+        let first = root.join("d1/f1.txt");
+        let second = root.join("d2/f2.txt");
+        write(&first, "1");
+        write(&second, "2");
+        let (_watcher, rx) = start(vec![first.clone(), second.clone()], ignoring_initial());
+        ready(&rx);
+
+        std::fs::remove_file(&first).unwrap();
+        let mut seen = until_event(&rx, WatchEvent::Unlink(first.clone()));
+        write(&first, "back");
+        pause();
+        write(&second, "changed");
+        seen.extend(until_event(&rx, WatchEvent::Change(second.clone())));
+
+        assert!(!seen.contains(&WatchEvent::Add(first.clone())), "{seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-7
+
+    /// chokidar `handler.js:450-452`, `:497`, `:512-513`: two missing paths
+    /// in one directory are watched for by two listeners on it, whose reads
+    /// the readdir throttle merges into the first caller's — so only the
+    /// first is ever found.
+    #[test]
+    fn of_two_missing_targets_in_one_directory_only_the_first_is_found_like_chokidar() {
+        let scratch = Scratch::new("two-missing");
+        let root = scratch.0.clone();
+        let envrc = root.join(".envrc");
+        let env = root.join(".env");
+        let (_watcher, rx) = start(vec![envrc.clone(), env.clone()], ignoring_initial());
+        assert_eq!(ready(&rx), Vec::<WatchEvent>::new());
+
+        write(&env, "A=1");
+        pause();
+        write(&envrc, "use nix");
+        let seen = until_event(&rx, WatchEvent::Add(envrc));
+
+        assert!(!mentions(&seen, &env), "{seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-8
+
+    /// chokidar `handler.js:528-553`: at `depth: 0` a watched directory's
+    /// children are read, a child directory's are not.
+    #[test]
+    fn depth_zero_reads_no_grandchildren_like_chokidar() {
+        let scratch = Scratch::new("depth");
+        let root = scratch.0.clone();
+        write(&root.join("a.txt"), "a");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        write(&root.join("sub/g.txt"), "g");
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            WatchOptions {
+                depth: Some(0),
+                ..WatchOptions::default()
+            },
+        );
+        let initial = ready(&rx);
+        assert_eq!(
+            sorted(&initial),
+            sorted(&[
+                WatchEvent::AddDir(root.clone()),
+                WatchEvent::Add(root.join("a.txt")),
+                WatchEvent::AddDir(root.join("sub")),
+            ])
+        );
+
+        write(&root.join("sub/h.txt"), "h");
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        let seen = until_event(&rx, WatchEvent::Add(sentinel));
+        assert!(!mentions(&seen, &root.join("sub/h.txt")), "{seen:#?}");
+    }
+
+    /// chokidar `handler.js:564-583` (`_addToNodeFs` asks `ignored` before
+    /// it has stats, then with them) and `index.js:198-208` (readdirp's
+    /// entries are filtered with their `lstat`): an entry that is a symlink
+    /// comes to `ignored` as a symlink, which a filter like the settings
+    /// detector's — neither a file nor a directory — leaves out.
+    #[cfg(unix)]
+    #[test]
+    fn ignored_is_asked_without_then_with_stats_and_gets_a_links_lstat_like_chokidar() {
+        let scratch = Scratch::new("ignored");
+        let root = scratch.0.clone();
+        write(&root.join("real.txt"), "r");
+        std::os::unix::fs::symlink("real.txt", root.join("link")).unwrap();
+        let asked: Arc<Mutex<Vec<(PathBuf, Option<bool>)>>> = Arc::default();
+        let recorder = asked.clone();
+        let ignored: Ignored = Arc::new(move |path, stats| {
+            recorder.lock().unwrap().push((
+                path.to_path_buf(),
+                stats.map(|stats| stats.file_type().is_symlink()),
+            ));
+            stats.is_some_and(|stats| !stats.is_file() && !stats.is_dir())
+        });
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            WatchOptions {
+                ignored: Some(ignored),
+                ..WatchOptions::default()
+            },
+        );
+        let initial = ready(&rx);
+
+        assert!(initial.contains(&WatchEvent::Add(root.join("real.txt"))));
+        assert!(!mentions(&initial, &root.join("link")), "{initial:#?}");
+        let asked = asked.lock().unwrap();
+        let calls = |path: &Path| -> Vec<Option<bool>> {
+            asked
+                .iter()
+                .filter(|(asked_for, _)| asked_for == path)
+                .map(|(_, stats)| *stats)
+                .collect()
+        };
+        let root_calls = calls(&root);
+        assert_eq!(root_calls.first(), Some(&None), "{asked:#?}");
+        assert!(root_calls[1..].contains(&Some(false)), "{asked:#?}");
+        assert_eq!(
+            calls(&root.join("link")).first(),
+            Some(&Some(true)),
+            "the read hands over the link's lstat: {asked:#?}"
+        );
+    }
+
+    /// chokidar `index.js:673-678` (`_hasReadPermissions`) through readdirp's
+    /// file filter (`:198-205`): a file its owner cannot read is left out,
+    /// unless `ignorePermissionErrors`.
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_unreadable_file_is_left_out_unless_permission_errors_are_ignored_like_chokidar() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = Scratch::new("permissions");
+        let root = scratch.0.clone();
+        let secret = root.join("secret");
+        write(&root.join("ok.txt"), "o");
+        write(&secret, "s");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        for ignore_permission_errors in [false, true] {
+            let (watcher, rx) = start(
+                vec![root.clone()],
+                WatchOptions {
+                    ignore_permission_errors,
+                    ..WatchOptions::default()
+                },
+            );
+            let initial = ready(&rx);
+            drop(watcher);
+
+            assert!(initial.contains(&WatchEvent::Add(root.join("ok.txt"))));
+            assert_eq!(
+                initial.contains(&WatchEvent::Add(secret.clone())),
+                ignore_permission_errors,
+                "ignorePermissionErrors: {ignore_permission_errors}: {initial:#?}"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------- FW-9
+
+    /// chokidar `handler.js:126` and `:577`: a file root is watched with
+    /// Node's `fs.watch`, which follows a symlink to its target's inode
+    /// outside Windows: rewriting the target in place is a `change`;
+    /// pointing the link elsewhere or removing it is not reported.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_symlinked_file_root_follows_its_target_like_node_fs_watch() {
+        let scratch = Scratch::new("symlinked-file");
+        let root = scratch.0.clone();
+        for dir in ["a", "b", "c"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        write(&root.join("a/target.txt"), "t");
+        write(&root.join("a/other.txt"), "o");
+        let link = root.join("b/link.txt");
+        std::os::unix::fs::symlink("../a/target.txt", &link).unwrap();
+        // A file in a directory of its own, to report something afterwards.
+        let sentinel = root.join("c/s.txt");
+        write(&sentinel, "s");
+        let (_watcher, rx) = start(vec![link.clone(), sentinel.clone()], ignoring_initial());
+        ready(&rx);
+
+        write(&root.join("a/target.txt"), "edited in place");
+        until_event(&rx, WatchEvent::Change(link.clone()));
+        pause();
+        pending(&rx);
+
+        let staged = root.join("b/link.tmp");
+        std::os::unix::fs::symlink("../a/other.txt", &staged).unwrap();
+        std::fs::rename(&staged, &link).unwrap();
+        pause();
+        write(&sentinel, "one");
+        let seen = until_event(&rx, WatchEvent::Change(sentinel.clone()));
+        assert!(!mentions(&seen, &link), "re-pointed: {seen:#?}");
+
+        pause();
+        let mut seen = pending(&rx);
+        std::fs::remove_file(&link).unwrap();
+        pause();
+        write(&sentinel, "two two");
+        seen.extend(until_event(&rx, WatchEvent::Change(sentinel.clone())));
+        assert!(!mentions(&seen, &link), "removed: {seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-10
+
+    /// readdirp `index.js:22` (`NORMAL_FLOW_ERRORS`), `:169-176`, and
+    /// chokidar `handler.js:489-515`: an entry whose realpath fails with
+    /// `ENOTDIR` destroys its directory's read, which then never ends — the
+    /// directory gets no watch, so a file created in it is not reported, and
+    /// `ready` never comes, so `awaitWriteFinish`, which waits only after
+    /// `ready`, holds nothing back.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_a_stream_error_ends_leaves_its_directory_unwatched_and_ready_unsent_like_chokidar() {
+        let scratch = Scratch::new("destroyed-read");
+        let root = scratch.0.clone();
+        write(&root.join("f.txt"), "f");
+        std::fs::create_dir(root.join("dir")).unwrap();
+        // A path through a file: its realpath fails with ENOTDIR.
+        std::os::unix::fs::symlink(root.join("f.txt").join("x"), root.join("dir/bad")).unwrap();
+        let (_watcher, rx) = start(
+            vec![root.clone()],
+            WatchOptions {
+                ignore_initial: false,
+                ..awaiting_writes(Duration::from_secs(60), Duration::from_millis(100))
+            },
+        );
+        let mut seen = until_all(
+            &rx,
+            &[
+                WatchEvent::AddDir(root.join("dir")),
+                WatchEvent::Add(root.join("f.txt")),
+            ],
+        );
+        pause();
+        seen.extend(pending(&rx));
+
+        let unwatched = root.join("dir/new.txt");
+        write(&unwatched, "n");
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        // A held add would come 60 s later, past `WAIT`.
+        seen.extend(until_event(&rx, WatchEvent::Add(sentinel)));
+
+        assert!(!seen.contains(&WatchEvent::Ready), "{seen:#?}");
+        assert!(!mentions(&seen, &unwatched), "{seen:#?}");
+    }
+
+    // ---------------------------------------------------------------- FW-11
+
+    /// chokidar `index.js:389-418`: after `close()` no listener is called,
+    /// and the watcher's thread ends.
+    #[test]
+    fn close_stops_every_handler_call_and_ends_the_thread_like_chokidar() {
+        let scratch = Scratch::new("close");
+        let root = scratch.0.clone();
+        let (watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+
+        watcher.close();
+        write(&root.join("after.txt"), "a");
+        assert_eq!(ended(&rx), Vec::<WatchEvent>::new());
+    }
+
+    /// Dropping the watcher is `close()`.
+    #[test]
+    fn dropping_the_watcher_closes_it() {
+        let scratch = Scratch::new("drop");
+        let root = scratch.0.clone();
+        let (watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+
+        drop(watcher);
+        write(&root.join("after.txt"), "a");
+        assert_eq!(ended(&rx), Vec::<WatchEvent>::new());
+    }
+
+    /// `close()` from the handler, on the worker's own thread, or dropping
+    /// the watcher there, returns at once and ends the stream; nothing after
+    /// it is reported.
+    #[test]
+    fn close_from_inside_the_handler_does_not_deadlock() {
+        for drop_it in [false, true] {
+            let scratch = Scratch::new("close-in-handler");
+            let root = scratch.0.clone();
+            let slot: Arc<Mutex<Option<FsWatcher>>> = Arc::default();
+            let in_handler = slot.clone();
+            let (sender, rx) = mpsc::channel();
+            let sender = Mutex::new(sender);
+            let watcher = watch(vec![root.clone()], ignoring_initial(), move |event| {
+                let added = matches!(event, WatchEvent::Add(_));
+                let _ = sender.lock().unwrap().send(event);
+                if added {
+                    let mut slot = in_handler.lock().unwrap();
+                    if drop_it {
+                        drop(slot.take());
+                    } else if let Some(watcher) = slot.as_ref() {
+                        watcher.close();
+                    }
+                }
+            });
+            *slot.lock().unwrap() = Some(watcher);
+            ready(&rx);
+
+            let first = root.join("first.txt");
+            write(&first, "1");
+            until_event(&rx, WatchEvent::Add(first));
+            let second = root.join("second.txt");
+            write(&second, "2");
+            let rest = ended(&rx);
+
+            assert!(!mentions(&rest, &second), "drop: {drop_it}: {rest:#?}");
+            drop(slot);
+        }
+    }
+
+    /// `close()` does not wait for a handler call under way: closing while
+    /// holding a lock that call is waiting for returns.
+    #[test]
+    fn close_while_the_handler_waits_on_a_lock_the_closer_holds_does_not_deadlock() {
+        let scratch = Scratch::new("close-under-lock");
+        let root = scratch.0.clone();
+        let gate: Arc<Mutex<()>> = Arc::default();
+        let in_handler = gate.clone();
+        let (entered, entered_rx) = mpsc::channel::<()>();
+        let entered = Mutex::new(entered);
+        let (sender, rx) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let watcher = watch(vec![root.clone()], ignoring_initial(), move |event| {
+            if matches!(event, WatchEvent::Add(_)) {
+                let _ = entered.lock().unwrap().send(());
+                let _waited = in_handler.lock().unwrap();
+            }
+            let _ = sender.lock().unwrap().send(event);
+        });
+        ready(&rx);
+
+        let held = gate.lock().unwrap();
+        write(&root.join("f.txt"), "f");
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("the handler is under way, waiting on the lock");
+        watcher.close();
+        drop(held);
+        ended(&rx);
+    }
+
+    // ---------------------------------------------------------------- FW-12
+
+    /// chokidar `index.js:258-272` and `handler.js:235-290`:
+    /// `CHOKIDAR_USEPOLLING=1` turns polling on for every watcher, which
+    /// reports creation, change and removal as the OS watch does.
+    #[test]
+    fn chokidar_usepolling_reports_creation_change_and_removal_like_chokidar() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _poll = EnvVarGuard::set("CHOKIDAR_USEPOLLING", "1");
+        let _interval = EnvVarGuard::unset("CHOKIDAR_INTERVAL");
+        let scratch = Scratch::new("polling");
+        let root = scratch.0.clone();
+        let (_watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+        // Each path's first poll is its baseline.
+        pause();
+
+        let file = root.join("f.txt");
+        write(&file, "1");
+        until_event(&rx, WatchEvent::Add(file.clone()));
+        pause();
+        write(&file, "twenty two");
+        until_event(&rx, WatchEvent::Change(file.clone()));
+        pause();
+        std::fs::remove_file(&file).unwrap();
+        until_event(&rx, WatchEvent::Unlink(file));
+        let dir = root.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        until_event(&rx, WatchEvent::AddDir(dir));
+    }
+
+    /// A worker that is never run, for its polling bookkeeping.
+    fn idle_worker(opts: Opts) -> Worker {
+        let (sender, receiver) = mpsc::channel();
+        Worker::new(
+            opts,
+            Arc::new(|_: WatchEvent| {}),
+            sender,
+            receiver,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// chokidar `handler.js:235-290` with `index.js:241`, `:268-272`: a
+    /// binary file is polled every `binaryInterval` (300 ms), any other
+    /// every `interval`; `CHOKIDAR_INTERVAL=0` is taken, and the poll still
+    /// waits libuv's and Node's 1 ms floor rather than spinning.
+    #[test]
+    fn poll_intervals_have_a_floor_and_binary_files_take_their_own_like_chokidar() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _poll = EnvVarGuard::unset("CHOKIDAR_USEPOLLING");
+        let scratch = Scratch::new("poll-intervals");
+        let text = scratch.0.join("x.txt");
+        let image = scratch.0.join("x.png");
+        write(&text, "t");
+        write(&image, "i");
+        let polled = |opts: Opts| -> (Duration, Duration) {
+            let mut worker = idle_worker(opts);
+            for path in [&text, &image] {
+                let previous = std::fs::metadata(path).unwrap();
+                worker.watch_with_node_fs(
+                    path,
+                    Listener::File {
+                        file: path.clone(),
+                        previous,
+                    },
+                );
+            }
+            (worker.polls[&text].interval, worker.polls[&image].interval)
+        };
+        let polling = || WatchOptions {
+            use_polling: true,
+            ..WatchOptions::default()
+        };
+
+        {
+            let _interval = EnvVarGuard::unset("CHOKIDAR_INTERVAL");
+            assert_eq!(
+                polled(Opts::resolve(polling())),
+                (Duration::from_millis(100), BINARY_INTERVAL)
+            );
+        }
+        let _interval = EnvVarGuard::set("CHOKIDAR_INTERVAL", "0");
+        let opts = Opts::resolve(polling());
+        assert_eq!(opts.interval, Duration::ZERO);
+        assert_eq!(polled(opts), (MIN_INTERVAL, BINARY_INTERVAL));
+    }
+
+    // ---------------------------------------------------------------- FW-14
+
+    /// chokidar `index.js:83-108` (`unifyPaths`): a watched path is
+    /// normalized, so its events name `<dir>/x` for `<dir>/sub/../x`.
+    #[test]
+    fn a_watched_path_is_normalized_like_chokidar() {
+        let scratch = Scratch::new("normalize");
+        let root = scratch.0.clone();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let file = root.join("x");
+        write(&file, "1");
+        let (_watcher, rx) = start(vec![root.join("sub/../x")], WatchOptions::default());
+        assert_eq!(ready(&rx), [WatchEvent::Add(file.clone())]);
+
+        write(&file, "two");
+        until_event(&rx, WatchEvent::Change(file));
+    }
+
+    /// chokidar `index.js:83-108`: a relative path is watched as given, the
+    /// process cwd resolving it: a rewrite is a `change` of `x`, and nothing
+    /// mistakes it for a removal.
+    #[test]
+    fn a_relative_file_path_reports_changes_in_its_own_form_like_chokidar() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = Scratch::new("relative");
+        write(&scratch.0.join("x"), "1");
+        let _cwd = ProcessCwd::set(&scratch.0);
+        let relative = PathBuf::from("x");
+        let (_watcher, rx) = start(vec![relative.clone()], ignoring_initial());
+        ready(&rx);
+
+        write(&relative, "two");
+        let mut seen = until_event(&rx, WatchEvent::Change(relative.clone()));
+        // Past the atomic window and the change throttle.
+        pause();
+        write(&relative, "three!");
+        seen.extend(until_event(&rx, WatchEvent::Change(relative.clone())));
+
+        assert!(
+            !seen.contains(&WatchEvent::Unlink(relative.clone())),
+            "{seen:#?}"
+        );
+    }
+
+    /// chokidar `index.js:83-108` with Node's `fs.watch` per path: one
+    /// directory given twice, once through a symlinked parent, reports to
+    /// both forms.
+    #[cfg(unix)]
+    #[test]
+    fn one_directory_given_in_two_forms_reports_to_both_like_chokidar() {
+        let scratch = Scratch::new("two-forms-dir");
+        let root = scratch.0.clone();
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let (_watcher, rx) = start(vec![real.clone(), link.clone()], ignoring_initial());
+        ready(&rx);
+
+        write(&real.join("new.txt"), "n");
+        until_all(
+            &rx,
+            &[
+                WatchEvent::Add(real.join("new.txt")),
+                WatchEvent::Add(link.join("new.txt")),
+            ],
+        );
+    }
+
+    /// Two files of one directory, given through two forms of it, share
+    /// that directory's OS watch: the one form's watch closing (its file
+    /// removed) leaves the other's working.
+    #[cfg(unix)]
+    #[test]
+    fn closing_one_of_two_forms_keeps_the_others_watch_like_chokidar() {
+        let scratch = Scratch::new("two-forms-close");
+        let root = scratch.0.clone();
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir(&real).unwrap();
+        write(&real.join("a.txt"), "a");
+        write(&real.join("b.txt"), "b");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let through_real = real.join("a.txt");
+        let through_link = link.join("b.txt");
+        let (_watcher, rx) = start(
+            vec![through_real.clone(), through_link.clone()],
+            ignoring_initial(),
+        );
+        ready(&rx);
+
+        write(&real.join("a.txt"), "aa");
+        until_event(&rx, WatchEvent::Change(through_real.clone()));
+        pause();
+        write(&real.join("b.txt"), "bb");
+        until_event(&rx, WatchEvent::Change(through_link.clone()));
+        pause();
+
+        std::fs::remove_file(real.join("a.txt")).unwrap();
+        until_event(&rx, WatchEvent::Unlink(through_real));
+        pause();
+        write(&real.join("b.txt"), "bbb!");
+        until_event(&rx, WatchEvent::Change(through_link));
+    }
+
+    // ---------------------------------------------------------------- FW-15
+
+    /// notify `inotify.rs:228-230`, `:475-514`: notify drops its watch on a
+    /// directory renamed away from a watched parent, where libuv's follows
+    /// the inode; renamed away and back in one step, the directory is
+    /// watched again and what happens in it is still reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subdirectory_renamed_away_and_back_is_still_watched_like_libuv() {
+        let scratch = Scratch::new("rename-back");
+        let root = scratch.0.clone();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let (_watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+
+        std::fs::rename(root.join("sub"), root.join("sub2")).unwrap();
+        std::fs::rename(root.join("sub2"), root.join("sub")).unwrap();
+        // A write after the renames: its add comes once their step is done.
+        let marker = root.join("marker.txt");
+        write(&marker, "m");
+        until_event(&rx, WatchEvent::Add(marker));
+        pause();
+
+        let inside = root.join("sub/f.txt");
+        write(&inside, "f");
+        until_event(&rx, WatchEvent::Add(inside));
+    }
+
+    /// notify `inotify.rs:475-514` and libuv alike: a watched subdirectory
+    /// replaced by another at once (here a rename over it) keeps no watch —
+    /// the old inode's died with it and the parent's read finds the name
+    /// still tracked — so what happens in the new one is not reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subdirectory_replaced_at_once_is_no_longer_watched_like_libuv() {
+        let scratch = Scratch::new("replaced");
+        let root = scratch.0.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let fresh = scratch.0.join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        let (_watcher, rx) = start(vec![root.clone()], ignoring_initial());
+        ready(&rx);
+
+        // rename(2) onto an empty directory replaces it in one step.
+        std::fs::rename(&fresh, root.join("sub")).unwrap();
+        pause();
+        let inside = root.join("sub/g.txt");
+        write(&inside, "g");
+        pause();
+        let sentinel = root.join("s.txt");
+        write(&sentinel, "s");
+        let seen = until_event(&rx, WatchEvent::Add(sentinel));
+
+        assert!(!mentions(&seen, &inside), "{seen:#?}");
+    }
+}

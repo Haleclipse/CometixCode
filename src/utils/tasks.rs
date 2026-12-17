@@ -727,6 +727,28 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
+    /// CC `tasks.ts:217-219`: `/[^a-zA-Z0-9_-]/g` has no `u` flag, so a
+    /// character outside the BMP is two code units and two `-`. Expected
+    /// values from Node (Bun agrees) running CC's function verbatim.
+    #[test]
+    fn sanitize_path_component_replaces_utf16_code_units_like_official() {
+        for (input, expected) in [
+            ("研😀x", "---x"),
+            ("A😀", "A--"),
+            ("My Team!", "My-Team-"),
+            ("a-b_c", "a-b_c"),
+            ("../x/y", "---x-y"),
+            ("Ünïcode", "-n-code"),
+            ("𝒜B", "--B"),
+            ("\u{10FFFF}z", "--z"),
+            ("tab\tnl\n", "tab-nl-"),
+            ("", ""),
+            ("ABC_def-9", "ABC_def-9"),
+        ] {
+            assert_eq!(sanitize_path_component(input), expected, "{input:?}");
+        }
+    }
+
     #[test]
     fn reset_task_list_removes_task_files_and_preserves_high_water_mark() {
         let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();

@@ -706,6 +706,276 @@ mod tests {
         })
     }
 
+    /// A one-shot task created ten minutes ago, its fire time passed: the
+    /// initial load takes it for missed, a later load leaves it to `check`,
+    /// which fires it.
+    fn due_one_shot_task(id: &str, prompt: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "cron": "* * * * *",
+            "prompt": prompt,
+            "createdAt": now_ms() - 600_000,
+        })
+    }
+
+    /// A recurring task next due on January 1st: loaded and scheduled, never
+    /// fired by a test.
+    fn distant_task(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "cron": "0 0 1 1 *",
+            "prompt": "happy new year",
+            "createdAt": now_ms(),
+            "recurring": true,
+        })
+    }
+
+    /// How long a wait on the cron file's watch may take; passing runs never
+    /// wait this long.
+    const WATCH_WAIT: Duration = Duration::from_secs(20);
+
+    /// Ticks, as the REPL's interval does, until `done` holds; what fired
+    /// meanwhile.
+    fn tick_until(
+        scheduler: &mut CronScheduler,
+        done: impl Fn(&CronScheduler, &[CronTask]) -> bool,
+    ) -> Vec<CronTask> {
+        let deadline = std::time::Instant::now() + WATCH_WAIT;
+        let mut fired = Vec::new();
+        loop {
+            fired.extend(scheduler.on_tick(false));
+            if done(&*scheduler, &fired) {
+                return fired;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gave up waiting; fired {:?}",
+                fired_ids(fired)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Writes `tasks` as another process would, until a tick's reload has
+    /// `probe` in the cache, which only the watch brings: the watch is up and
+    /// has reported everything before. A write before the watch is up goes
+    /// unseen (`ignoreInitial`), so it is repeated a bounded number of times.
+    /// What fired meanwhile.
+    fn write_until_the_watch_reloads(
+        scheduler: &mut CronScheduler,
+        session: &ProjectSession,
+        tasks: serde_json::Value,
+        probe: &str,
+    ) -> Vec<CronTask> {
+        let mut fired = Vec::new();
+        for _ in 0..10 {
+            session.write_tasks(tasks.clone());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                fired.extend(scheduler.on_tick(false));
+                if scheduler.tasks.iter().any(|t| t.id == probe) {
+                    return fired;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        panic!("the cron file's watch never reported a write");
+    }
+
+    fn cron_file_ids() -> Vec<String> {
+        read_cron_tasks().into_iter().map(|t| t.id).collect()
+    }
+
+    /// Maps to: CC `cronScheduler.ts:441-453` — the watch on the cron file
+    /// (`awaitWriteFinish` 300ms) reloads the cache on another process's
+    /// write, and a task due in it fires on the next check.
+    #[test]
+    fn a_due_task_another_process_writes_fires_once_the_watch_reloads_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cron_tasks_for_test();
+        let session = ProjectSession::start("cometix-cron-watch-due");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _pinned = PinnedProjectDir::at(&session.project);
+        set_scheduled_tasks_enabled(true);
+        let mut scheduler = CronScheduler::create(options(&Arc::default()));
+        scheduler.start();
+        assert!(scheduler.durable_lock.is_owned());
+        let probe = distant_task("0000aaaa");
+        let before = write_until_the_watch_reloads(
+            &mut scheduler,
+            &session,
+            serde_json::json!([probe.clone()]),
+            "0000aaaa",
+        );
+        assert!(before.is_empty());
+
+        session.write_tasks(serde_json::json!([
+            probe,
+            overdue_recurring_task("d0e1f2a3")
+        ]));
+        let fired = tick_until(&mut scheduler, |_, fired| !fired.is_empty());
+        assert_eq!(fired_ids(fired), ["d0e1f2a3"]);
+
+        scheduler.stop();
+        reset_cron_tasks_for_test();
+    }
+
+    /// Maps to: CC `cronScheduler.ts:447-453` — the watch's `unlink` empties
+    /// the cache and the schedule: `getNextFireTime()` is null again.
+    #[test]
+    fn deleting_the_cron_file_empties_the_cache_and_the_schedule_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cron_tasks_for_test();
+        let session = ProjectSession::start("cometix-cron-watch-unlink");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _pinned = PinnedProjectDir::at(&session.project);
+        set_scheduled_tasks_enabled(true);
+        let mut scheduler = CronScheduler::create(options(&Arc::default()));
+        scheduler.start();
+        write_until_the_watch_reloads(
+            &mut scheduler,
+            &session,
+            serde_json::json!([distant_task("0000bbbb")]),
+            "0000bbbb",
+        );
+        assert!(scheduler.get_next_fire_time().is_some());
+
+        std::fs::remove_file(get_cron_file_path()).unwrap();
+        let fired = tick_until(&mut scheduler, |scheduler, _| scheduler.tasks.is_empty());
+        assert!(fired.is_empty());
+        assert_eq!(scheduler.get_next_fire_time(), None);
+
+        scheduler.stop();
+        reset_cron_tasks_for_test();
+    }
+
+    /// Maps to: CC `cronScheduler.ts:330-343` — a one-shot file task fires
+    /// once and is removed. CC's watch brings the reload of that write; here
+    /// it is the reload right after the write, so the task leaves the cache
+    /// even when the watch has failed, where a stale cache would fire it on
+    /// every tick once its schedule went.
+    #[test]
+    fn a_one_shot_file_task_fires_once_even_without_the_watch_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cron_tasks_for_test();
+        let session = ProjectSession::start("cometix-cron-watch-once");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _pinned = PinnedProjectDir::at(&session.project);
+        set_scheduled_tasks_enabled(true);
+        let mut scheduler = CronScheduler::create(options(&Arc::default()));
+        scheduler.start();
+        let probe = distant_task("0000cccc");
+        write_until_the_watch_reloads(
+            &mut scheduler,
+            &session,
+            serde_json::json!([probe.clone()]),
+            "0000cccc",
+        );
+
+        session.write_tasks(serde_json::json!([
+            probe.clone(),
+            due_one_shot_task("0a1b2c3d", "once")
+        ]));
+        let fired = tick_until(&mut scheduler, |_, fired| !fired.is_empty());
+        assert_eq!(fired_ids(fired), ["0a1b2c3d"]);
+        assert_eq!(cron_file_ids(), ["0000cccc"]);
+        // Every event up to a later write reported, the task never fired
+        // again.
+        let refired = write_until_the_watch_reloads(
+            &mut scheduler,
+            &session,
+            serde_json::json!([probe.clone(), distant_task("0000cccd")]),
+            "0000cccd",
+        );
+        assert!(refired.is_empty(), "fired again: {:?}", fired_ids(refired));
+
+        // The watch fails after its last reload brought a due one-shot task.
+        scheduler.watcher = None;
+        scheduler.file_events = None;
+        session.write_tasks(serde_json::json!([
+            probe,
+            due_one_shot_task("0a1b2c3e", "again")
+        ]));
+        scheduler.load(false);
+        let mut fired = Vec::new();
+        for _ in 0..5 {
+            fired.extend(scheduler.on_tick(false));
+        }
+        assert_eq!(fired_ids(fired), ["0a1b2c3e"]);
+        assert_eq!(cron_file_ids(), ["0000cccc"]);
+
+        scheduler.stop();
+        reset_cron_tasks_for_test();
+    }
+
+    /// Maps to: CC `cronScheduler.ts:179-228` and `:417-435` — a session that
+    /// starts while another owns the lock still runs the initial load: the
+    /// missed one-shot task is surfaced once and deleted. Once this session
+    /// takes the lock over, it never fires that task.
+    #[test]
+    fn a_task_missed_before_the_lock_is_taken_over_never_fires_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cron_tasks_for_test();
+        let session = ProjectSession::start("cometix-cron-missed-takeover");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _pinned = PinnedProjectDir::at(&session.project);
+        session.write_lock("other-session", std::process::id());
+        session.write_tasks(serde_json::json!([due_one_shot_task(
+            "0badc0de",
+            "run the missed job"
+        )]));
+        let notified = Arc::new(Mutex::new(Vec::new()));
+
+        let mut scheduler = CronScheduler::create(options(&notified));
+        scheduler.start();
+        assert!(!scheduler.durable_lock.is_owned());
+        {
+            let notified = notified.lock().unwrap();
+            assert_eq!(notified.len(), 1);
+            assert!(notified[0].contains("run the missed job"), "{notified:?}");
+        }
+        assert!(cron_file_ids().is_empty(), "the missed task is deleted");
+
+        session.write_lock("other-session", 0);
+        let mut fired = Vec::new();
+        for _ in 0..8 {
+            fired.extend(scheduler.on_tick(false));
+        }
+        assert!(scheduler.durable_lock.is_owned());
+        assert!(fired.is_empty(), "fired: {:?}", fired_ids(fired));
+        assert_eq!(notified.lock().unwrap().len(), 1, "surfaced once");
+
+        scheduler.stop();
+        reset_cron_tasks_for_test();
+    }
+
+    /// Maps to: CC `cronScheduler.ts:248-251`, `:336-343` — a one-shot id
+    /// that appears twice in the file fires once in a check: the first copy
+    /// puts it in flight, which the second finds.
+    #[test]
+    fn a_one_shot_id_twice_in_the_file_fires_once_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cron_tasks_for_test();
+        let session = ProjectSession::start("cometix-cron-duplicate-id");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _pinned = PinnedProjectDir::at(&session.project);
+        set_scheduled_tasks_enabled(true);
+        let mut scheduler = CronScheduler::create(options(&Arc::default()));
+        scheduler.start();
+        assert!(scheduler.durable_lock.is_owned());
+        let due = due_one_shot_task("0ddba11a", "twice in the file");
+        session.write_tasks(serde_json::json!([due.clone(), due]));
+        scheduler.load(false);
+        assert_eq!(scheduler.tasks.len(), 2);
+
+        assert_eq!(fired_ids(scheduler.on_tick(false)), ["0ddba11a"]);
+        assert!(scheduler.on_tick(false).is_empty());
+        assert!(cron_file_ids().is_empty());
+
+        scheduler.stop();
+        reset_cron_tasks_for_test();
+    }
+
     /// Maps to: CC `cronScheduler.ts:463-498` and `:396-460` — `start()`
     /// reaches the lock only through `enable()`, which waits on `enablePoll`
     /// until scheduled tasks are enabled. A session without tasks creates

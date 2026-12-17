@@ -534,6 +534,248 @@ mod tests {
         crate::services::hooks::test_support::registered_config(&config)
     }
 
+    /// The settings snapshot the production paths read
+    /// (`getHooksConfigFromSnapshot`): one FileChanged hook on `matcher`.
+    fn capture_file_changed_hook(matcher: &str, command: &str) {
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "FileChanged": [{"matcher": matcher, "hooks": [
+                        {"type": "command", "command": command, "timeout": 5}
+                    ]}]
+                })),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+    }
+
+    /// A hook command that appends its stdin to `inputs`, one line each, and
+    /// prints `output`.
+    fn recording_hook(inputs: &Path, output: &Value) -> String {
+        let inputs = inputs.display().to_string().replace('\'', "'\\''");
+        let output = output.to_string().replace('\'', "'\\''");
+        format!("cat >> '{inputs}'; printf '\\n' >> '{inputs}'; printf '%s' '{output}'")
+    }
+
+    fn recorded_inputs(inputs: &Path) -> Vec<Value> {
+        std::fs::read_to_string(inputs)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// A notifier that hands every notification to the returned receiver.
+    fn channel_notifier() -> std::sync::mpsc::Receiver<(String, bool)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        set_env_hook_notifier(Some(Arc::new(move |text, is_error| {
+            let _ = sender.send((text, is_error));
+        })));
+        receiver
+    }
+
+    fn watch_generation() -> u64 {
+        FILE_CHANGED_WATCHER_STATE
+            .lock()
+            .expect("file changed watcher poisoned")
+            .watch_generation
+    }
+
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            reset_file_changed_watcher_for_testing();
+            crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_project(name: &str) -> RemoveOnDrop {
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-file-changed-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        RemoveOnDrop(dir)
+    }
+
+    /// CC `fileChangedWatcher.ts:28-65`: no env hooks, no watch; a CwdChanged
+    /// hook alone counts as env hooks but names no file; FileChanged matchers
+    /// are `|`-separated names, trimmed, joined to the cwd unless absolute,
+    /// deduplicated, and a matcher-less entry names none.
+    #[test]
+    fn only_file_changed_matchers_start_a_watch_like_official() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_file_changed_watcher_for_testing();
+
+        initialize_file_changed_watcher_with_config("/repo", None);
+        let snapshot = file_changed_watcher_snapshot();
+        assert!(snapshot.initialized);
+        assert!(!snapshot.has_env_hooks);
+        assert!(snapshot.watched_paths.is_empty());
+        reset_file_changed_watcher_for_testing();
+
+        let cwd_only = config(serde_json::json!({
+            "CwdChanged": [{"hooks": [{"command": "true"}]}]
+        }));
+        initialize_file_changed_watcher_with_config("/repo", Some(&cwd_only));
+        let snapshot = file_changed_watcher_snapshot();
+        assert!(snapshot.has_env_hooks);
+        assert!(snapshot.watched_paths.is_empty());
+        reset_file_changed_watcher_for_testing();
+
+        // A real directory: these paths are watched.
+        let project = temp_project("start");
+        let cwd = project.0.display().to_string();
+        let absolute = project.0.join("abs/x.env").display().to_string();
+        let file_changed = config(serde_json::json!({
+            "FileChanged": [
+                {"matcher": format!(" .envrc | .env || {absolute} "), "hooks": [{"command": "true"}]},
+                {"matcher": ".env|sub/../.tool", "hooks": [{"command": "true"}]},
+                {"hooks": [{"command": "true"}]}
+            ]
+        }));
+        initialize_file_changed_watcher_with_config(&cwd, Some(&file_changed));
+        let snapshot = file_changed_watcher_snapshot();
+        assert!(snapshot.has_env_hooks);
+        assert_eq!(
+            snapshot.watched_paths,
+            vec![
+                format!("{cwd}/.envrc"),
+                format!("{cwd}/.env"),
+                absolute,
+                format!("{cwd}/.tool"),
+            ]
+        );
+        assert!(
+            FILE_CHANGED_WATCHER_STATE
+                .lock()
+                .expect("file changed watcher poisoned")
+                .watcher
+                .is_some()
+        );
+        // `if (initialized) return`: a second call changes nothing.
+        initialize_file_changed_watcher_with_config("/elsewhere", None);
+        assert_eq!(file_changed_watcher_snapshot(), snapshot);
+    }
+
+    /// CC `fileChangedWatcher.ts:80-106` `handleFileEvent`, the production
+    /// path: the FileChanged hooks of the settings snapshot run detached
+    /// (`void executeFileChangedHooks(path, event).then(...)`), their
+    /// `watchPaths` restart the watch before their `systemMessage` reaches
+    /// the notifier. An event of a watch since closed (CC's `close()` drops
+    /// its listeners) runs nothing.
+    #[test]
+    fn a_file_event_runs_the_snapshot_hooks_detached_like_official() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        reset_file_changed_watcher_for_testing();
+        let project = temp_project("event");
+        let envrc = project.0.join(".envrc");
+        std::fs::write(&envrc, "A=1").unwrap();
+        let extra = project.0.join("extra.env").display().to_string();
+        let inputs = project.0.join("hook-inputs.jsonl");
+        capture_file_changed_hook(
+            ".envrc",
+            &recording_hook(
+                &inputs,
+                &serde_json::json!({
+                    "systemMessage": "envrc changed",
+                    "hookSpecificOutput": {"hookEventName": "FileChanged", "watchPaths": [extra]},
+                }),
+            ),
+        );
+        let notes = channel_notifier();
+        initialize_file_changed_watcher(&project.0.display().to_string());
+        let envrc_path = envrc.display().to_string();
+        assert_eq!(
+            file_changed_watcher_snapshot().watched_paths,
+            vec![envrc_path.clone()]
+        );
+
+        handle_file_event(watch_generation() - 1, &envrc, "change");
+        handle_file_event(watch_generation(), &envrc, "change");
+
+        // A hook that never reports leaves this to the harness timeout.
+        let note = notes
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the detached hooks report");
+        assert_eq!(note, ("envrc changed".to_string(), false));
+        let recorded = recorded_inputs(&inputs);
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the stale event ran nothing: {recorded:?}"
+        );
+        assert_eq!(recorded[0]["hook_event_name"], "FileChanged");
+        assert_eq!(recorded[0]["file_path"], envrc_path);
+        assert_eq!(recorded[0]["event"], "change");
+        let snapshot = file_changed_watcher_snapshot();
+        assert_eq!(snapshot.dynamic_watch_paths, vec![extra.clone()]);
+        assert_eq!(snapshot.watched_paths, vec![envrc_path, extra]);
+    }
+
+    /// CC `fileChangedWatcher.ts:67-78`, `:177-187`: the chokidar watch on the
+    /// matcher's file in the cwd (`ignoreInitial`, `awaitWriteFinish`) turns
+    /// a rewrite into a `change` whose hooks run and report, with the path
+    /// as it was given; `dispose()` closes the watch and clears the state.
+    #[test]
+    fn the_watch_runs_the_hooks_on_a_change_until_disposed_like_official() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        reset_file_changed_watcher_for_testing();
+        let project = temp_project("watch");
+        let envrc = project.0.join(".envrc");
+        std::fs::write(&envrc, "A=0").unwrap();
+        let inputs = project.0.join("hook-inputs.jsonl");
+        capture_file_changed_hook(
+            ".envrc",
+            &recording_hook(&inputs, &serde_json::json!({"systemMessage": "seen"})),
+        );
+        let notes = channel_notifier();
+        initialize_file_changed_watcher(&project.0.display().to_string());
+
+        // A write before the watch is up goes unseen (`ignoreInitial`), so
+        // the file is rewritten, a bounded number of times, until the hooks
+        // report.
+        let mut note = None;
+        for attempt in 1..=10 {
+            std::fs::write(&envrc, format!("A={attempt}")).unwrap();
+            if let Ok(received) = notes.recv_timeout(std::time::Duration::from_secs(3)) {
+                note = Some(received);
+                break;
+            }
+        }
+        assert_eq!(note, Some(("seen".to_string(), false)));
+        let recorded = recorded_inputs(&inputs);
+        assert_eq!(recorded[0]["event"], "change");
+        assert_eq!(recorded[0]["file_path"], envrc.display().to_string());
+
+        dispose_file_changed_watcher();
+        let snapshot = file_changed_watcher_snapshot();
+        assert!(!snapshot.initialized);
+        assert!(!snapshot.has_env_hooks);
+        assert!(snapshot.watched_paths.is_empty());
+        assert!(snapshot.dynamic_watch_paths.is_empty());
+        assert!(
+            FILE_CHANGED_WATCHER_STATE
+                .lock()
+                .expect("file changed watcher poisoned")
+                .watcher
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn cwd_changed_updates_dynamic_paths_restarts_and_notifies() {
         let _guard = TEST_LOCK.lock().unwrap();

@@ -1847,6 +1847,82 @@ mod tests {
         clear_skill_caches();
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// CC `FileEditTool.ts:407-422` (Write `:241-245`, Read `:586-590`): a
+    /// file a tool touches activates the conditional skills whose paths match
+    /// it, while the skill directories found beside it load in the
+    /// background. CC's loader emits `skillsLoaded` only after its `await`
+    /// (`:974`), so the skill-change reload it triggers — which clears the
+    /// conditional skills (`clearCommandsCache` → `clearSkillCaches`,
+    /// `:806-811`) — always comes after the activation. The port's loader
+    /// emits inline, so the tools activate first; activating after the load
+    /// would find nothing left to activate.
+    #[test]
+    fn conditional_skills_activate_before_new_skill_dirs_load_like_official() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _state = SkillDiscoveryStateGuard::capture();
+        let _dynamic = DynamicSkillsTestSnapshot::capture();
+        crate::bootstrap::state::set_allowed_setting_sources(vec!["projectSettings".to_string()]);
+        let root = temp_dir("conditional-order");
+        write_file(
+            &root.join(".claude/skills/gated/SKILL.md"),
+            "---\ndescription: Gated\npaths: src/**\n---\nGated body",
+        );
+        write_file(
+            &root.join("pkg/.claude/skills/nested/SKILL.md"),
+            "---\ndescription: Nested\n---\nNested body",
+        );
+        let touched = root.join("src/main.rs");
+        let discovered = root.join("pkg/.claude/skills");
+        // What the skill-change reload does to the skill caches once the
+        // loader's signal reaches it (`useSkillsChange.ts:32`).
+        let unsubscribe = on_dynamic_skills_loaded(crate::commands::clear_commands_cache);
+        let run = |activate_first: bool| {
+            clear_skill_caches();
+            clear_dynamic_skills();
+            // Loading the project's skills holds `gated` back as conditional.
+            assert!(
+                !get_skill_dir_commands(&root)
+                    .iter()
+                    .any(|skill| skill.name == "gated")
+            );
+            assert_eq!(get_conditional_skill_count(), 1);
+            let activated = if activate_first {
+                let activated =
+                    activate_conditional_skills_for_paths(std::slice::from_ref(&touched), &root);
+                add_skill_directories(std::slice::from_ref(&discovered));
+                activated
+            } else {
+                add_skill_directories(std::slice::from_ref(&discovered));
+                activate_conditional_skills_for_paths(std::slice::from_ref(&touched), &root)
+            };
+            let dynamic = get_dynamic_skills()
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>();
+            (activated, dynamic)
+        };
+        let (activated, dynamic) = run(true);
+        let (activated_late, dynamic_late) = run(false);
+        unsubscribe();
+        clear_skill_caches();
+        clear_dynamic_skills();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(activated, vec!["gated".to_string()]);
+        assert!(
+            dynamic.contains(&"gated".to_string()) && dynamic.contains(&"nested".to_string()),
+            "{dynamic:?}"
+        );
+        // The order matters: loading first lets the reload clear `gated`.
+        assert!(activated_late.is_empty(), "{activated_late:?}");
+        assert!(
+            !dynamic_late.contains(&"gated".to_string()),
+            "{dynamic_late:?}"
+        );
+    }
     #[test]
     fn prompt_propagates_official_invalid_argument_regex_before_shell_execution() {
         let mut command = skill_command_fixture("invalid-argument-name");

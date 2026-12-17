@@ -15691,6 +15691,104 @@ mod tests {
         );
     }
 
+    /// CC `REPL.tsx:1042-1049` and `:4673`: the REPL's commands are state the
+    /// skill-change reload (`useSkillsChange`) replaces, and a submit resolves
+    /// against the list of the render that submits it, as CC passes
+    /// `commands` on each `handlePromptSubmit` call. A skill that loads after
+    /// mount — here a skill directory loaded at run time, which the
+    /// detector's `onDynamicSkillsLoaded` listener reports
+    /// (`skillChangeDetector.ts:91-101`) — is suggested and then dispatched,
+    /// starting its query; a list fixed at mount answered `Unknown skill`.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_skill_loaded_after_mount_is_dispatched_with_the_current_commands_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-repl-hot-skill-{}", uuid::Uuid::new_v4()));
+        let _env = install_keybindings_test_env(root.clone());
+        let project = root.join("project");
+        let _cwd = crate::utils::test_env::ProcessCwd::set(&project);
+        let _dynamic = crate::skills::load_skills_dir::DynamicSkillsTestSnapshot::capture();
+        crate::skills::load_skills_dir::clear_dynamic_skills();
+        let discovered = project.join("pkg/.claude/skills");
+        std::fs::create_dir_all(discovered.join("fw24-hot")).unwrap();
+        std::fs::write(
+            discovered.join("fw24-hot/SKILL.md"),
+            "---\ndescription: Hot-loaded fixture skill\n---\nFW24 hot body",
+        )
+        .unwrap();
+        // Registers the detector's dynamic-skills listener. No skill or
+        // command directory exists where it looks, so no watch starts.
+        crate::utils::skills::skill_change_detector::reset_for_testing();
+        crate::utils::skills::skill_change_detector::initialize();
+        let (probe, (query_events, _query_commands)) = held_query_probe("hot-skill");
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        let unknown = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(120, 40),
+                ));
+                let mut stage = 0;
+                loop {
+                    let text = frames
+                        .next()
+                        .await
+                        .unwrap_or_else(|| panic!("the REPL ended at stage {stage}"))
+                        .to_string();
+                    match stage {
+                        // Mounted, so subscribed to skill changes.
+                        0 => {
+                            crate::skills::load_skills_dir::add_skill_directories(
+                                std::slice::from_ref(&discovered),
+                            );
+                            for ch in "/fw24-hot".chars() {
+                                keys.try_send(key(KeyCode::Char(ch))).unwrap();
+                            }
+                            eprintln!("hot skill: waiting for its suggestion");
+                            stage = 1;
+                        }
+                        // The reloaded list is the render's.
+                        1 if text.contains("Hot-loaded fixture skill") => {
+                            keys.try_send(key(KeyCode::Enter)).unwrap();
+                            eprintln!("hot skill: waiting for its query");
+                            stage = 2;
+                        }
+                        2 if text.contains("Unknown skill") => break true,
+                        2 if !probe.started_queries.lock().unwrap().is_empty() => break false,
+                        _ => {}
+                    }
+                }
+            });
+        drop(query_events);
+        crate::utils::skills::skill_change_detector::reset_for_testing();
+        crate::skills::load_skills_dir::clear_dynamic_skills();
+        crate::commands::clear_commands_cache();
+
+        assert!(!unknown, "the submit resolved against the mount-time list");
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(
+            format!("{:?}{:?}", started[0].messages, started[0].model_messages)
+                .contains("FW24 hot body"),
+            "the skill's prompt is queried: {:?}",
+            started[0].messages
+        );
+    }
+
     /// CC's order after `/clear` (`conversation.ts:245-250`, then
     /// `REPL.tsx:3901`): the hook messages, then the command rows — one chain
     /// from the hook row to the last command row, so a `-c` after `/clear`

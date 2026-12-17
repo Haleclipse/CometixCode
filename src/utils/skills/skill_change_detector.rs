@@ -306,3 +306,322 @@ pub fn reset_for_testing() {
     }
     SKILLS_CHANGED.clear();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::hooks::test_support::{ManagedSettingsGuard, SessionTrustGuard};
+    use crate::utils::test_env::{
+        EnvVarGuard, IsolatedProjectSettings, ProcessCwd, TEST_ENV_LOCK, TempProjectDir,
+    };
+
+    /// Registers one ConfigChange callback that sends each `file_path` it is
+    /// called with and answers what `answer` gives for it.
+    fn record_config_change_hooks(
+        answer: impl Fn(&str) -> serde_json::Value + Send + Sync + 'static,
+    ) -> async_channel::Receiver<String> {
+        let (seen, calls) = async_channel::unbounded();
+        let answer = std::sync::Arc::new(answer);
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "ConfigChange".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                    crate::schemas::hooks::HookCallback {
+                        callback: std::sync::Arc::new(move |input, _tool_use_id| {
+                            let path = input["file_path"].as_str().unwrap_or_default().to_string();
+                            let reply = answer(&path);
+                            let _ = seen.try_send(path);
+                            Box::pin(async move { reply })
+                        }),
+                        timeout: Some(30),
+                    },
+                )],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]));
+        calls
+    }
+
+    /// Counts what the detector tells its subscribers.
+    fn subscribe_reloads() -> (
+        async_channel::Receiver<()>,
+        impl FnOnce() + Send + Sync + 'static,
+    ) {
+        let (told, reloads) = async_channel::unbounded();
+        let unsubscribe = subscribe(move || {
+            let _ = told.try_send(());
+        });
+        (reloads, unsubscribe)
+    }
+
+    async fn next<T>(channel: &async_channel::Receiver<T>, what: &str) -> T {
+        // A reload that never comes leaves the test to the harness timeout.
+        eprintln!("skill change detector: waiting for {what}");
+        channel
+            .recv()
+            .await
+            .expect("the sender lives as long as the test")
+    }
+
+    /// The fixture every reload test runs under: no hooks but the recorded
+    /// callback, trusted, and a config home of its own.
+    struct ReloadFixture {
+        _config: EnvVarGuard,
+        _managed: ManagedSettingsGuard,
+        _trust: SessionTrustGuard,
+        _project: IsolatedProjectSettings,
+        root: PathBuf,
+    }
+
+    impl ReloadFixture {
+        fn new(name: &str) -> Self {
+            // The hook config load starts the plugin cache on the process
+            // runtime.
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let root = std::env::temp_dir().join(format!(
+                "cometix-skill-detector-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            let fixture = Self {
+                _config: EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config")),
+                _managed: ManagedSettingsGuard::install(None),
+                _trust: SessionTrustGuard::accepted(),
+                _project: IsolatedProjectSettings::pin(),
+                root,
+            };
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            reset_for_testing();
+            fixture
+        }
+    }
+
+    impl Drop for ReloadFixture {
+        fn drop(&mut self) {
+            reset_for_testing();
+            crate::bootstrap::state::clear_registered_hooks();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// CC `scheduleReload` (`skillChangeDetector.ts:255-279`): the changes of
+    /// one 300 ms window make one reload, whose ConfigChange hooks run once,
+    /// with the window's first path, before the subscribers are told. A
+    /// change after it is a reload of its own; had each change of the window
+    /// reloaded, their hooks would have run before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_window_of_changes_makes_one_reload_with_its_first_path_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _fixture = ReloadFixture::new("debounce");
+        let calls = record_config_change_hooks(|_| serde_json::json!({}));
+        let (reloads, unsubscribe) = subscribe_reloads();
+        let runtime = tokio::runtime::Handle::current();
+
+        for path in [
+            "/skills/a/SKILL.md",
+            "/skills/b/SKILL.md",
+            "/skills/c/SKILL.md",
+        ] {
+            handle_change(&runtime, Path::new(path));
+        }
+        let first = next(&calls, "the window's ConfigChange hooks").await;
+        next(&reloads, "the window's reload").await;
+        handle_change(&runtime, Path::new("/skills/later/SKILL.md"));
+        let later = next(&calls, "the later change's ConfigChange hooks").await;
+        next(&reloads, "the later change's reload").await;
+        unsubscribe();
+
+        assert_eq!(first, "/skills/a/SKILL.md");
+        assert_eq!(later, "/skills/later/SKILL.md");
+        assert!(calls.is_empty(), "one hook run per window");
+        assert!(reloads.is_empty(), "one reload per window");
+    }
+
+    /// CC `:268-274`: a ConfigChange hook that blocks the reload leaves the
+    /// skill caches as they were — the command list keeps what it had — and
+    /// tells no subscriber; an unblocked reload then clears them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_config_change_hook_keeps_the_skill_caches_and_tells_no_one_like_official() {
+        struct AllowedSourcesRestore(Vec<String>);
+        impl Drop for AllowedSourcesRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_allowed_setting_sources(self.0.clone());
+            }
+        }
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _fixture = ReloadFixture::new("blocked");
+        let _sources =
+            AllowedSourcesRestore(crate::bootstrap::state::get_allowed_setting_sources());
+        crate::bootstrap::state::set_allowed_setting_sources(vec!["projectSettings".to_string()]);
+        let project = TempProjectDir::with_files(&[(
+            ".claude/skills/first/SKILL.md",
+            "---\ndescription: First\n---\nBody",
+        )]);
+        let skill_names = || {
+            crate::skills::load_skills_dir::get_skill_dir_commands(project.path())
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>()
+        };
+        crate::skills::load_skills_dir::clear_skill_caches();
+        assert!(skill_names().contains(&"first".to_string()));
+        let second = project.path().join(".claude/skills/second/SKILL.md");
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        std::fs::write(&second, "---\ndescription: Second\n---\nBody").unwrap();
+
+        let calls = record_config_change_hooks(|path| {
+            if path.contains("blocked") {
+                serde_json::json!({"decision": "block", "reason": "held"})
+            } else {
+                serde_json::json!({})
+            }
+        });
+        let (reloads, unsubscribe) = subscribe_reloads();
+        let runtime = tokio::runtime::Handle::current();
+        handle_change(&runtime, Path::new("/skills/blocked-1/SKILL.md"));
+        assert_eq!(
+            next(&calls, "the first blocked reload's hooks").await,
+            "/skills/blocked-1/SKILL.md"
+        );
+        // A second blocked window, so the first reload has long finished when
+        // the caches are read.
+        handle_change(&runtime, Path::new("/skills/blocked-2/SKILL.md"));
+        assert_eq!(
+            next(&calls, "the second blocked reload's hooks").await,
+            "/skills/blocked-2/SKILL.md"
+        );
+        let held = skill_names();
+        let told_while_blocked = !reloads.is_empty();
+
+        handle_change(&runtime, Path::new("/skills/open/SKILL.md"));
+        assert_eq!(
+            next(&calls, "the unblocked reload's hooks").await,
+            "/skills/open/SKILL.md"
+        );
+        next(&reloads, "the unblocked reload").await;
+        let reloaded = skill_names();
+        unsubscribe();
+        crate::skills::load_skills_dir::clear_skill_caches();
+
+        assert!(!told_while_blocked, "a blocked reload tells no subscriber");
+        assert!(
+            !held.contains(&"second".to_string()),
+            "a blocked reload keeps the cached skills: {held:?}"
+        );
+        assert!(
+            reloaded.contains(&"second".to_string()),
+            "an unblocked reload clears them: {reloaded:?}"
+        );
+    }
+
+    /// CC `dispose()` (`:146-164`): the pending reload is cancelled, its paths
+    /// dropped and the subscribers with them; an event the closing watch had
+    /// already taken then schedules nothing (`handleChange` after dispose).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dispose_cancels_the_pending_reload_and_ignores_late_events_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _fixture = ReloadFixture::new("dispose");
+        let calls = record_config_change_hooks(|_| serde_json::json!({}));
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = told.clone();
+        let _unsubscribe = subscribe(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let runtime = tokio::runtime::Handle::current();
+
+        handle_change(&runtime, Path::new("/skills/pending/SKILL.md"));
+        assert!(state().reload_timer.is_some(), "a reload is pending");
+        dispose();
+        {
+            let state = state();
+            assert!(state.reload_timer.is_none());
+            assert!(state.pending_changed_paths.is_empty());
+            assert!(state.disposed);
+        }
+        // The subscribers went with the dispose.
+        SKILLS_CHANGED.emit(&());
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        handle_change(&runtime, Path::new("/skills/late/SKILL.md"));
+        {
+            let state = state();
+            assert!(
+                state.reload_timer.is_none(),
+                "a late event schedules nothing"
+            );
+            assert!(state.pending_changed_paths.is_empty());
+        }
+
+        // Past the cancelled reload's due time, a fresh detector's reload
+        // runs the hooks with its own path only.
+        reset_for_testing();
+        handle_change(&runtime, Path::new("/skills/after/SKILL.md"));
+        assert_eq!(
+            next(&calls, "a reload after the detector restarts").await,
+            "/skills/after/SKILL.md"
+        );
+        assert!(calls.is_empty());
+    }
+
+    /// CC `initialize()` (`:85-141`) watches only the skill and command
+    /// directories that exist (`:104`, `getWatchablePaths` `:171-235`), and
+    /// `dispose()` closes that watch and unregisters its cleanup; once
+    /// disposed, `initialize()` does nothing.
+    #[test]
+    fn initialize_watches_existing_skill_directories_until_disposed_like_official() {
+        struct AdditionalDirsRestore(Vec<PathBuf>);
+        impl Drop for AdditionalDirsRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_additional_directories_for_claude_md(self.0.clone());
+            }
+        }
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // Its watch's reloads need the process runtime, which it starts.
+        let fixture = ReloadFixture::new("initialize");
+        let _additional = AdditionalDirsRestore(
+            crate::bootstrap::state::get_additional_directories_for_claude_md(),
+        );
+        crate::bootstrap::state::set_additional_directories_for_claude_md(Vec::new());
+        let project = TempProjectDir::with_files(&[("README.md", "fixture")]);
+        let _cwd = ProcessCwd::set(project.path());
+
+        initialize();
+        {
+            let state = state();
+            assert!(state.initialized);
+            assert!(state.watcher.is_none(), "no directory, no watch");
+            assert!(state.unregister_cleanup.is_none());
+        }
+
+        std::fs::create_dir_all(fixture.root.join("config").join("skills")).unwrap();
+        reset_for_testing();
+        initialize();
+        {
+            let state = state();
+            assert!(
+                state.watcher.is_some(),
+                "the user skills directory is watched"
+            );
+            assert!(state.unregister_cleanup.is_some());
+        }
+
+        dispose();
+        {
+            let state = state();
+            assert!(state.watcher.is_none());
+            assert!(state.unregister_cleanup.is_none());
+            assert!(state.disposed);
+        }
+        initialize();
+        assert!(
+            state().watcher.is_none(),
+            "a disposed detector stays closed"
+        );
+    }
+}
