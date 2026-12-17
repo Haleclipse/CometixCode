@@ -2368,6 +2368,18 @@ mod runtime {
             .err()
     }
 
+    /// What the proxy transport fails with when its fetch sends the claude.ai
+    /// token, refreshed before each request and a 401 retried, for the tests.
+    #[cfg(test)]
+    pub(super) async fn claude_ai_proxy_http_connect_error(
+        name: &str,
+        proxy_url: &str,
+    ) -> Option<anyhow::Error> {
+        serve_claude_ai_proxy_http(name, proxy_url, ClaudeAiProxyToken::ClaudeAi)
+            .await
+            .err()
+    }
+
     /// Maps to: CC `services/mcp/client.ts:884-904`, the claude.ai proxy's
     /// Streamable HTTP transport, sending through [`ClaudeAiProxyHttpClient`],
     /// then its connection.
@@ -9509,6 +9521,96 @@ rl.on('line', line => {
         });
 
         assert_eq!(routes(&server), ["POST /mcp"]);
+    }
+
+    /// CC `client.ts:363-422` `createClaudeAiProxyFetch`: a 401 is retried
+    /// once when the token changed under the request. An environment token
+    /// has nothing to refresh, so `handleOAuth401Error` reports no change
+    /// (`tokenChanged: false`); the re-read then finds the token another
+    /// writer set, and the retry with it connects.
+    #[test]
+    fn a_claude_ai_proxy_401_retries_with_the_token_set_meanwhile() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&sent);
+        serve_mcp(&server, move |authorization| {
+            seen.lock()
+                .unwrap()
+                .push(authorization.unwrap_or_default().to_string());
+            if authorization == Some("Bearer token-a") {
+                crate::utils::process_env::set("CLAUDE_CODE_OAUTH_TOKEN", "token-b");
+                return Err(crate::utils::test_env::FakeOAuthReply {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: "unauthorized".to_string(),
+                });
+            }
+            Ok(())
+        });
+
+        block_on_with_process_runtime(async {
+            let proxy_url = format!("{}/mcp", server.base_url());
+            let error = runtime::claude_ai_proxy_http_connect_error(SERVER, &proxy_url).await;
+            assert!(error.is_none(), "{error:?}");
+        });
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent[..2], ["Bearer token-a", "Bearer token-b"], "{sent:?}");
+    }
+
+    /// The same 401 with the token unchanged: one request, and its 401 is the
+    /// connection's auth error (`client.ts:3195-3198`).
+    #[test]
+    fn a_claude_ai_proxy_401_with_the_same_token_is_not_retried() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_mcp(&server, |_| {
+            Err(crate::utils::test_env::FakeOAuthReply {
+                status: 401,
+                headers: Vec::new(),
+                body: "unauthorized".to_string(),
+            })
+        });
+
+        block_on_with_process_runtime(async {
+            let proxy_url = format!("{}/mcp", server.base_url());
+            let error = runtime::claude_ai_proxy_http_connect_error(SERVER, &proxy_url)
+                .await
+                .expect("the proxy connected through a 401");
+            assert!(runtime::is_auth_error(&error), "{error:#}");
+        });
+
+        assert_eq!(routes(&server), ["POST /mcp"]);
+    }
+
+    /// `doRequest` with no claude.ai token throws before any request
+    /// (`client.ts:376-379`).
+    #[test]
+    fn a_claude_ai_proxy_request_without_a_token_sends_nothing() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        let _descriptor = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_mcp(&server, |_| Ok(()));
+
+        block_on_with_process_runtime(async {
+            let proxy_url = format!("{}/mcp", server.base_url());
+            let error = runtime::claude_ai_proxy_http_connect_error(SERVER, &proxy_url)
+                .await
+                .expect("no token");
+            assert!(
+                format!("{error:#}").contains("No claude.ai OAuth token available"),
+                "{error:#}"
+            );
+        });
+
+        assert!(routes(&server).is_empty(), "{:?}", routes(&server));
     }
 
     /// A 401 without a challenge, with `body` as JSON, to the first POST.
