@@ -157,4 +157,29 @@ mod tests {
             format!("[{command}]: nope, not this prompt\n")
         );
     }
+
+    /// CC `hooks.ts:2499-2614`, `:2647-2666`: with JSON on stdout the JSON
+    /// alone decides — exit 1 still blocks, and exit 2 blocks once, with the
+    /// JSON reason rather than the plain-output `[<command>]: <stderr>`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_json_block_on_stdout_blocks_once_whatever_the_exit_code_like_official() {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        for code in [1, 2] {
+            let config = config_with(&format!(
+                r#"printf '%s' '{{"decision":"block","reason":"r"}}'; exit {code}"#
+            ));
+
+            let results =
+                execute_user_prompt_submit_hooks(&config, "a prompt", "default", Vec::new(), None)
+                    .await;
+
+            let blocking: Vec<_> = results
+                .iter()
+                .filter_map(|result| result.blocking_error.as_ref())
+                .map(|blocking| blocking.blocking_error.as_str())
+                .collect();
+            assert_eq!(blocking, vec!["r"], "exit {code}");
+            assert_eq!(results.thrown, None, "exit {code}");
+        }
+    }
 }

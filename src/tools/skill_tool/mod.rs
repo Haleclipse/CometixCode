@@ -1576,4 +1576,84 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// CC `SkillTool.ts:223`: the forked skill's `runAgent` sits in a
+    /// try/finally with no catch, so a SubagentStart batch that throws — an
+    /// SDK callback answering another event's name (`runAgent.ts:532-543`,
+    /// `hooks.ts:582-590`) — reaches toolExecution's catch, which answers with
+    /// the bare `formatError` text, no `Skill … forked execution failed:`
+    /// wrapper, and records `Error: …` (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_forked_skill_rejected_by_its_subagent_start_hooks_fails_unwrapped_like_official() {
+        use crate::tool::ToolCall;
+        use std::io::Write;
+
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-skill-fork-subagent-start-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill_file = root
+            .join(".claude")
+            .join("skills")
+            .join("deep")
+            .join("SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&skill_file).unwrap();
+        file.write_all(b"---\ndescription: Deep dive\ncontext: fork\n---\nDeep body")
+            .unwrap();
+        let project = PinnedProjectDir::at(&root);
+        let commands = crate::skills::load_skills_dir::get_skill_dir_commands(&root);
+        let command = crate::skills::load_skills_dir::find_skill_command("deep", &commands)
+            .expect("fork skill");
+        let callback = crate::schemas::hooks::RegisteredHook::Callback(
+            crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse" } })
+                    })
+                }),
+                timeout: Some(5),
+            },
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "SubagentStart".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )]));
+        let context =
+            context_with_general_purpose_agent().with_main_loop_model("claude-sonnet-4-6");
+
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            execute_forked_skill(&command, "deep", None, &context, None, None),
+        )
+        .await;
+        crate::bootstrap::state::clear_registered_hooks();
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let expected = "Hook returned incorrect event name: expected 'SubagentStart' but got \
+                        'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \
+                        \"hookEventName\": \"PostToolUse\"\n  }\n}";
+        let (content, status) =
+            SkillTool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_skill_fork");
+        assert_eq!(
+            (content.as_str(), status),
+            (expected, crate::types::message::ToolResultStatus::Error)
+        );
+        assert_eq!(
+            SkillTool.tool_use_result(&result.data),
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+    }
 }

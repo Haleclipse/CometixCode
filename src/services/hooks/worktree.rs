@@ -187,4 +187,77 @@ mod tests {
         .unwrap();
         assert_eq!(result.worktree_path, "/tmp/cometix-hook-worktree");
     }
+
+    /// CC `hooks.ts:4943-4953` over `executeHooksOutsideREPL`'s results
+    /// (`:3337-3338`): a failed hook's output is its stderr alone, an empty
+    /// one reads `no output`, and a hook that exits 0 with nothing to say is
+    /// neither the path nor a failure.
+    #[tokio::test]
+    async fn worktree_create_failure_lists_each_failed_hooks_stderr_like_official() {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let first = "echo ignored stdout; echo bad >&2; exit 1";
+        let second = "echo only stdout; exit 3";
+        let silent = "true";
+        let config = config(serde_json::json!({
+            "WorktreeCreate": [
+                { "hooks": [
+                    { "command": first, "timeout": 5 },
+                    { "command": silent, "timeout": 5 },
+                    { "command": second, "timeout": 5 }
+                ] }
+            ]
+        }));
+
+        let error = execute_worktree_create_hook(
+            &config,
+            "agent-1234",
+            serde_json::json!({ "session_id": "s1" }),
+            vec![],
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            format!("WorktreeCreate hook failed: {first}: bad; {second}: no output")
+        );
+    }
+
+    /// CC `hooks.ts:4937-4940`, `:3380`: the WorktreeCreate hooks start at
+    /// once and the call waits for all of them, so two two-second hooks take
+    /// about two seconds, and the first successful output in the hooks' order
+    /// wins.
+    #[tokio::test]
+    async fn worktree_create_hooks_run_at_once_like_official() {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let config = config(serde_json::json!({
+            "WorktreeCreate": [
+                { "hooks": [
+                    { "command": "sleep 2; echo late >&2; exit 1", "timeout": 30 },
+                    { "command": "sleep 2; printf '/tmp/cometix-hook-worktree-b\\n'", "timeout": 30 }
+                ] }
+            ]
+        }));
+
+        let started = std::time::Instant::now();
+        let result = execute_worktree_create_hook(
+            &config,
+            "agent-1234",
+            serde_json::json!({ "session_id": "s1" }),
+            vec![],
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            result,
+            Ok(WorktreeCreateHookResult {
+                worktree_path: "/tmp/cometix-hook-worktree-b".to_string(),
+            })
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(3500),
+            "the two hooks ran one after the other: {elapsed:?}"
+        );
+    }
 }

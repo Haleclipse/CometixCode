@@ -13162,6 +13162,88 @@ mod tests {
         );
     }
 
+    /// CC `QueryEngine.ts:416` awaits `processUserInput` with no catch, and a
+    /// UserPromptSubmit batch that throws rejects it (`processUserInput.ts:
+    /// 182-224`): the ask throws into `run()`'s catch (`print.ts:2424-2452`)
+    /// before any request or transcript write, and nothing logs the error,
+    /// so the catch result's `errors` holds it once.
+    #[test]
+    fn a_throwing_prompt_submit_hook_fails_the_ask_before_any_request_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("throwing-prompt-hook");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(0_usize));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_request| {
+            *seen.lock().unwrap() += 1;
+            ApiReply::Text("Done.".to_string())
+        });
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "UserPromptSubmit".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                    crate::schemas::hooks::HookCallback {
+                        callback: std::sync::Arc::new(|_input, _tool_use_id| {
+                            Box::pin(async {
+                                serde_json::json!({"hookSpecificOutput": {
+                                    "hookEventName": "PostToolUse"
+                                }})
+                            })
+                        }),
+                        timeout: Some(5),
+                    },
+                )],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]));
+        let errors_before = crate::utils::log::get_in_memory_errors().len();
+
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        crate::bootstrap::state::clear_registered_hooks();
+
+        let error = outcome.expect_err("the ask throws");
+        assert_eq!(
+            error,
+            "Hook returned incorrect event name: expected 'UserPromptSubmit' but got 'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PostToolUse\"\n  }\n}"
+        );
+        assert_eq!(*requests.lock().unwrap(), 0, "no query");
+        assert_eq!(
+            crate::utils::log::get_in_memory_errors().len(),
+            errors_before,
+            "nothing logged, so `errors` holds it once"
+        );
+        let result = ask_error_result(&error);
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors[0], error);
+        assert_eq!(errors.iter().filter(|entry| **entry == error).count(), 1);
+        assert!(
+            !written(&output)
+                .iter()
+                .any(|value| value["type"] == "result"),
+            "the catch result goes out through structuredIO, not this output"
+        );
+        let transcript = crate::utils::session_storage::get_transcript_path(None);
+        assert!(
+            !std::fs::read_to_string(&transcript).is_ok_and(|text| text.contains("hello")),
+            "no transcript of the prompt at {}",
+            transcript.display()
+        );
+    }
+
     /// The lines of a print session whose SDK asked for suggestions and
     /// whose conversation already has an assistant turn, so the next one is
     /// the second (`promptSuggestion.ts:140-144`).

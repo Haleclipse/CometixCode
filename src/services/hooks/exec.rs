@@ -872,6 +872,72 @@ mod tests {
         }
     }
 
+    /// A shell step that waits for `gate` to exist (at most 30 s), so the
+    /// test decides when the hook goes on rather than racing a sleep.
+    #[cfg(not(windows))]
+    fn wait_for_gate(gate: &std::path::Path) -> String {
+        format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+            gate.display()
+        )
+    }
+
+    /// A path under the temp directory for a gate or a pid file.
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cometix-hook-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    /// The pid a hook wrote to `path` (`echo $$` / `echo $!`), polled for
+    /// until the write lands; a hook that never writes it leaves the test to
+    /// the harness timeout.
+    #[cfg(not(windows))]
+    async fn read_pid(path: &std::path::Path) -> i32 {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Resolves once `pid` is gone: `kill(pid, 0)` fails with `ESRCH` once
+    /// the process exited and was reaped. The processes these tests wait on
+    /// would otherwise outlive the harness's three-minute limit, so one left
+    /// running fails the test there.
+    #[cfg(not(windows))]
+    async fn wait_for_exit(pid: i32) {
+        loop {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The registry's responses, polled for until a backgrounded hook has
+    /// finished and is delivered.
+    #[cfg(not(windows))]
+    async fn delivered_async_hook_responses()
+    -> Vec<crate::utils::hooks::async_hook_registry::AsyncHookResponse> {
+        loop {
+            let responses =
+                crate::utils::hooks::async_hook_registry::check_for_async_hook_responses().await;
+            if !responses.is_empty() {
+                return responses;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// CC `getSessionEndHookTimeoutMs()` (`utils/hooks.ts:176-182`):
     /// `parseInt(raw, 10)` of a truthy value, kept when finite and positive.
     #[test]
@@ -1160,5 +1226,606 @@ mod tests {
             result.stdout.lines().collect::<Vec<_>>(),
             vec!["${CLAUDE_PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}", "42"]
         );
+    }
+
+    /// CC `hooks.ts:1115-1162`: a first line of `{"async":true}` backgrounds
+    /// the hook, which resolves with `status: 0` and the output as it stood
+    /// at the chunk that completed that line; the registry takes it with the
+    /// default timeout (`AsyncHookRegistry.ts:51`, `asyncTimeout || 15000`).
+    /// The `{"async":true}` before the chunk's first newline is not a recent
+    /// line (`TaskOutput.ts:207-254`), so the delivered stdout starts with the
+    /// line after it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_first_line_of_async_true_backgrounds_with_the_output_so_far_like_official() {
+        use crate::utils::hooks::async_hook_registry::{
+            DEFAULT_ASYNC_HOOK_TIMEOUT_MS, clear_all_async_hooks, get_pending_async_hooks,
+        };
+        clear_all_async_hooks();
+        let gate = temp_path("first-line-gate");
+        let result = exec_command_hook(
+            &hook(&format!(
+                r#"printf '{{"async":true}}\nsame chunk\n'; {}; echo later"#,
+                wait_for_gate(&gate)
+            )),
+            "PostToolUse",
+            "PostToolUse:Bash",
+            "{}",
+            Duration::from_secs(600),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(!result.backgrounded);
+        assert!(!result.aborted);
+        assert_eq!(result.status, 0);
+        assert_eq!(result.stdout, "{\"async\":true}\nsame chunk\n");
+        assert_eq!(result.stderr, "");
+        let pending = get_pending_async_hooks();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].process_id.starts_with("async_hook_"));
+        assert_eq!(pending[0].hook_event, "PostToolUse");
+        assert_eq!(pending[0].timeout, DEFAULT_ASYNC_HOOK_TIMEOUT_MS);
+
+        std::fs::write(&gate, "").unwrap();
+        let responses = delivered_async_hook_responses().await;
+        let _ = std::fs::remove_file(&gate);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].exit_code, Some(0));
+        assert!(
+            responses[0]
+                .stdout
+                .starts_with("same chunk\nOutput truncated (0KB total"),
+            "{}",
+            responses[0].stdout
+        );
+    }
+
+    /// CC `TaskOutput.ts:207-254`, `:282-295`: once a hook is backgrounded
+    /// its stdout is the recent lines and the truncation notice, and a chunk
+    /// keeps only lines a newline opens. A config-`async` hook whose one chunk
+    /// is `{"systemMessage":"x"}\n` therefore delivers `{}` (CC loses it the
+    /// same way); one whose chunk is `x\n{"systemMessage":"x"}` delivers the
+    /// message.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_background_hook_delivers_only_lines_a_newline_opened_like_official() {
+        use crate::utils::hooks::async_hook_registry::{
+            clear_all_async_hooks, get_pending_async_hooks,
+        };
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        // The notice names the output file only when it is written.
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        let _tmp = EnvVarGuard::set("CLAUDE_CODE_TMPDIR", project.path());
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        clear_all_async_hooks();
+
+        for (printed, expected_response, expected_tail) in [
+            (r#"{"systemMessage":"x"}\n"#, serde_json::json!({}), ""),
+            (
+                r#"x\n{"systemMessage":"x"}"#,
+                serde_json::json!({"systemMessage": "x"}),
+                "{\"systemMessage\":\"x\"}\n",
+            ),
+        ] {
+            let gate = project
+                .path()
+                .join(format!("gate-{}", uuid::Uuid::new_v4().simple()));
+            // One `printf` is one write, which the reader takes as one chunk.
+            let async_hook = crate::schemas::hooks::HookCommand {
+                command: format!("printf '{printed}'; {}", wait_for_gate(&gate)),
+                is_async: Some(true),
+                ..Default::default()
+            };
+            let result = exec_command_hook(
+                &async_hook,
+                "PostToolUse",
+                "PostToolUse:Bash",
+                "{}",
+                Duration::from_secs(600),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .await;
+            assert!(result.backgrounded, "{printed}");
+            let pending = get_pending_async_hooks();
+            assert_eq!(pending.len(), 1, "{printed}");
+            let pid = pending[0]
+                .process_id
+                .strip_prefix("async_hook_")
+                .expect("an async hook's process id")
+                .to_string();
+            let path =
+                crate::utils::task::disk_output::get_task_output_path(&format!("hook_{pid}"));
+            // The chunk reaches the output file after the task output took
+            // its lines, so the hook is let go only once it is there: its
+            // exit cannot be collected before its output was read.
+            let written = printed.replace("\\n", "\n");
+            while std::fs::read_to_string(&path).ok().as_deref() != Some(written.as_str()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::write(&gate, "").unwrap();
+
+            let responses = delivered_async_hook_responses().await;
+            assert_eq!(responses.len(), 1, "{printed}");
+            assert_eq!(responses[0].response, expected_response, "{printed}");
+            assert_eq!(
+                responses[0].stdout,
+                format!(
+                    "{expected_tail}Output truncated (0KB total). Full output saved to: {}",
+                    path.display()
+                ),
+                "{printed}"
+            );
+            assert_eq!(responses[0].stderr, "", "{printed}");
+        }
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+    }
+
+    /// CC `hooks.ts:205-243`: an `asyncRewake` hook bypasses the registry,
+    /// and on exit code 2 enqueues a `task-notification` (priority `later`,
+    /// `enqueuePendingNotification`'s default) carrying
+    /// `Stop hook blocking error from command "<hookName>": ${stderr || stdout}`
+    /// in a system reminder.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_async_rewake_hook_exiting_two_enqueues_a_task_notification_like_official() {
+        use crate::utils::message_queue_manager::{
+            QueuePriority, TEST_QUEUE_LOCK, clear_command_queue, get_command_queue,
+            subscribe_to_command_queue,
+        };
+        let _queue_lock = TEST_QUEUE_LOCK.lock().unwrap();
+        clear_command_queue();
+        crate::utils::hooks::async_hook_registry::clear_all_async_hooks();
+        let queue_changed = subscribe_to_command_queue();
+
+        let rewake = crate::schemas::hooks::HookCommand {
+            command: "echo bad >&2; exit 2".to_string(),
+            async_rewake: Some(true),
+            ..Default::default()
+        };
+        let result = exec_command_hook(
+            &rewake,
+            "Stop",
+            "Stop",
+            "{}",
+            Duration::from_secs(600),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.backgrounded);
+        assert!(crate::utils::hooks::async_hook_registry::get_pending_async_hooks().is_empty());
+
+        queue_changed
+            .recv()
+            .await
+            .expect("the queue subscription stays open");
+        let queue = get_command_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue[0].value,
+            "<system-reminder>\nStop hook blocking error from command \"Stop\": bad\n\n</system-reminder>"
+        );
+        assert_eq!(queue[0].mode, "task-notification");
+        assert_eq!(queue[0].priority, QueuePriority::Later);
+        clear_command_queue();
+    }
+
+    /// CC `hooks.ts:205-243`, `ShellCommand.ts:274-278`: an `asyncRewake`
+    /// hook is not backgrounded, so it keeps its own timeout; timed out it
+    /// settles with `SIGTERM` (143), which is not 2, so nothing is enqueued.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_async_rewake_hook_past_its_timeout_settles_with_143_and_enqueues_nothing() {
+        use crate::utils::hooks::hook_events::{
+            HookExecutionEvent, HookResponseOutcome, clear_hook_event_state,
+            register_hook_event_handler, set_all_hook_events_enabled,
+        };
+        use crate::utils::message_queue_manager::{
+            TEST_QUEUE_LOCK, clear_command_queue, get_command_queue_length,
+        };
+        let _queue_lock = TEST_QUEUE_LOCK.lock().unwrap();
+        clear_command_queue();
+        clear_hook_event_state();
+        set_all_hook_events_enabled(true);
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let handler: crate::utils::hooks::hook_events::HookEventHandler =
+            std::sync::Arc::new(move |event: HookExecutionEvent| {
+                let _ = events.send(event);
+            });
+        register_hook_event_handler(Some(handler));
+
+        // `sleep 5` outlasts the one-second timeout; a hook that is not
+        // killed exits 0 and fails the code check below.
+        let rewake = crate::schemas::hooks::HookCommand {
+            command: "sleep 5".to_string(),
+            timeout: Some(1.0),
+            async_rewake: Some(true),
+            ..Default::default()
+        };
+        let result = exec_command_hook(
+            &rewake,
+            "Stop",
+            "Stop",
+            "{}",
+            Duration::from_secs(600),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.backgrounded);
+
+        let response = loop {
+            match received.recv().await.expect("the handler stays registered") {
+                HookExecutionEvent::Response(response) => break response,
+                _ => continue,
+            }
+        };
+        clear_hook_event_state();
+        assert_eq!(response.hook_event, "Stop");
+        assert_eq!(response.exit_code, Some(143));
+        assert_eq!(response.outcome, HookResponseOutcome::Error);
+        // The notification would be enqueued right after this event.
+        assert_eq!(get_command_queue_length(), 0);
+    }
+
+    /// CC `hooks.ts:205-243`: the caller's signal is detached once an
+    /// `asyncRewake` hook is handed off (`cleanup()` at `:2462`), so aborting
+    /// the turn does not kill it — it still finishes and wakes the model.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_async_rewake_hook_survives_the_turn_being_aborted_like_official() {
+        use crate::utils::message_queue_manager::{
+            TEST_QUEUE_LOCK, clear_command_queue, get_command_queue, subscribe_to_command_queue,
+        };
+        let _queue_lock = TEST_QUEUE_LOCK.lock().unwrap();
+        clear_command_queue();
+        let queue_changed = subscribe_to_command_queue();
+        let controller = crate::tool::AbortController::default();
+        let gate = temp_path("rewake-gate");
+
+        let rewake = crate::schemas::hooks::HookCommand {
+            command: format!("{}; echo late >&2; exit 2", wait_for_gate(&gate)),
+            async_rewake: Some(true),
+            ..Default::default()
+        };
+        let result = exec_command_hook(
+            &rewake,
+            "Stop",
+            "Stop",
+            "{}",
+            Duration::from_secs(600),
+            vec![],
+            None,
+            None,
+            Some(&controller),
+            false,
+        )
+        .await;
+        assert!(result.backgrounded);
+        controller.abort();
+        std::fs::write(&gate, "").unwrap();
+
+        queue_changed
+            .recv()
+            .await
+            .expect("the queue subscription stays open");
+        let _ = std::fs::remove_file(&gate);
+        let queue = get_command_queue();
+        assert_eq!(queue.len(), 1);
+        assert!(
+            queue[0]
+                .value
+                .contains("Stop hook blocking error from command \"Stop\": late\n"),
+            "{}",
+            queue[0].value
+        );
+        clear_command_queue();
+    }
+
+    /// CC `hooks.ts:927-936`: the hook runs in `getCwd()`, or in the original
+    /// cwd when that directory is gone (a removed agent worktree).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_hook_runs_in_the_cwd_or_the_original_cwd_once_it_is_gone_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[
+            ("sub/keep", ""),
+            ("gone/keep", ""),
+        ]);
+        // `-P`: the physical directory, as the pinned project path is.
+        let pwd_hook = hook("pwd -P");
+        let pwd = || {
+            exec_command_hook(
+                &pwd_hook,
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(30),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+
+        let sub = project.path().join("sub");
+        crate::bootstrap::state::set_cwd_state(sub.clone());
+        let result = pwd().await;
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stdout, format!("{}\n", sub.display()));
+
+        let gone = project.path().join("gone");
+        crate::bootstrap::state::set_cwd_state(gone.clone());
+        std::fs::remove_dir_all(&gone).unwrap();
+        let result = pwd().await;
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stdout, format!("{}\n", project.path().display()));
+    }
+
+    /// CC `hooks.ts:1226-1260`: `close` settles with `code ?? 1`, so a shell
+    /// a signal ends closes with 1 — SIGTERM included, which `ShellCommand`
+    /// alone reads as 144.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hook_ended_by_a_signal_closes_with_status_one_like_official() {
+        for command in ["kill -9 $$", "kill -TERM $$"] {
+            let result = exec_command_hook(
+                &hook(command),
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(30),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(result.status, 1, "{command}");
+            assert!(!result.aborted, "{command}");
+        }
+    }
+
+    /// CC `hooks.ts:1286-1310`: a child that cannot start rejects the race
+    /// and the catch reports `Error occurred while executing hook command:
+    /// <message>` with status 1. The spawn fails here because neither the cwd
+    /// nor the original cwd it falls back to exists.
+    #[tokio::test]
+    async fn a_hook_that_cannot_start_reports_the_error_with_status_one_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _missing = PinnedProjectDir::at(temp_path("missing-cwd"));
+        let result = exec_command_hook(
+            &hook("true"),
+            "Stop",
+            "Stop",
+            "{}",
+            Duration::from_secs(30),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(
+            result
+                .stderr
+                .starts_with("Error occurred while executing hook command: "),
+            "{}",
+            result.stderr
+        );
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stdout, "");
+        assert!(!result.aborted);
+        assert!(!result.backgrounded);
+    }
+
+    /// CC `ShellCommand.ts:337-343` (`#doKill`): a timeout, an abort, and
+    /// the caller dropping the hook's future each kill the shell. `exec`
+    /// makes the shell the `sleep`, which would outlive the harness's limit.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn timeout_abort_and_a_dropped_caller_each_kill_the_hook_shell() {
+        let command = |pid_file: &std::path::Path| {
+            hook(&format!(
+                "echo $$ > '{}'; exec sleep 300",
+                pid_file.display()
+            ))
+        };
+
+        // Timeout.
+        let pid_file = temp_path("timeout-pid");
+        let timed_out = command(&pid_file);
+        let result = exec_command_hook(
+            &timed_out,
+            "Stop",
+            "Stop",
+            "{}",
+            Duration::from_secs(5),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.aborted);
+        let pid = read_pid(&pid_file).await;
+        let _ = std::fs::remove_file(&pid_file);
+        wait_for_exit(pid).await;
+
+        // Abort, once the shell is running.
+        let pid_file = temp_path("abort-pid");
+        let aborted = command(&pid_file);
+        let controller = crate::tool::AbortController::default();
+        let abort = controller.clone();
+        let (result, pid) = futures::future::join(
+            exec_command_hook(
+                &aborted,
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(600),
+                vec![],
+                None,
+                None,
+                Some(&controller),
+                false,
+            ),
+            async {
+                let pid = read_pid(&pid_file).await;
+                abort.abort();
+                pid
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(result.aborted);
+        wait_for_exit(pid).await;
+
+        // The caller drops the future once the shell is running.
+        let pid_file = temp_path("dropped-pid");
+        let dropped = command(&pid_file);
+        let pid = {
+            let running = std::pin::pin!(exec_command_hook(
+                &dropped,
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(600),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            ));
+            let started = std::pin::pin!(read_pid(&pid_file));
+            match futures::future::select(running, started).await {
+                futures::future::Either::Left(_) => {
+                    panic!("the hook returned before the caller dropped it")
+                }
+                futures::future::Either::Right((pid, _running)) => pid,
+            }
+        };
+        let _ = std::fs::remove_file(&pid_file);
+        wait_for_exit(pid).await;
+    }
+
+    /// CC `ShellCommand.ts:337-343`: CC's tree kill takes a hook's
+    /// grandchild; the kill here takes the shell only, and the readers close
+    /// the pipes instead, so a grandchild still writing to them gets `EPIPE`
+    /// at its next write and exits. Its loop would otherwise run past the
+    /// harness's limit.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_killed_hooks_grandchild_exits_at_its_next_write() {
+        let grandchild_file = temp_path("grandchild-pid");
+        let writer = hook(&format!(
+            "( i=0; while [ $i -lt 3000 ]; do echo y || exit 0; sleep 0.1; i=$((i+1)); done ) & echo $! > '{}'; exec sleep 300",
+            grandchild_file.display()
+        ));
+        let controller = crate::tool::AbortController::default();
+        let abort = controller.clone();
+        let (result, grandchild) = futures::future::join(
+            exec_command_hook(
+                &writer,
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(600),
+                vec![],
+                None,
+                None,
+                Some(&controller),
+                false,
+            ),
+            async {
+                let pid = read_pid(&grandchild_file).await;
+                abort.abort();
+                pid
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(&grandchild_file);
+        assert!(result.aborted);
+        wait_for_exit(grandchild).await;
+    }
+
+    /// CC `ShellCommand.ts:367-381`: the `cleanup()` a delivered background
+    /// hook gets drops the output, not the pipes, so a grandchild still
+    /// writing to them keeps running.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn cleanup_of_a_delivered_background_hook_leaves_its_grandchild_running() {
+        crate::utils::hooks::async_hook_registry::clear_all_async_hooks();
+        let grandchild_file = temp_path("background-grandchild-pid");
+        let count_file = temp_path("background-grandchild-count");
+        let background = crate::schemas::hooks::HookCommand {
+            command: format!(
+                "( i=0; while [ $i -lt 3000 ]; do echo y || exit 0; echo $i >> '{count}'; sleep 0.1; i=$((i+1)); done ) & echo $! > '{pid}'",
+                count = count_file.display(),
+                pid = grandchild_file.display()
+            ),
+            is_async: Some(true),
+            ..Default::default()
+        };
+        let result = exec_command_hook(
+            &background,
+            "PostToolUse",
+            "PostToolUse:Bash",
+            "{}",
+            Duration::from_secs(600),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.backgrounded);
+        let grandchild = read_pid(&grandchild_file).await;
+
+        // The shell exits at once; its delivery runs `cleanup()`.
+        let responses = delivered_async_hook_responses().await;
+        assert_eq!(responses.len(), 1);
+
+        // The grandchild writes to the pipe before each count, so counts
+        // going on past the delivery mean the pipe stayed open.
+        let last_count = || -> i64 {
+            std::fs::read_to_string(&count_file)
+                .ok()
+                .and_then(|text| text.lines().last().and_then(|line| line.parse().ok()))
+                .unwrap_or(-1)
+        };
+        let delivered_at = last_count();
+        while last_count() < delivered_at + 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // SAFETY: the grandchild's pid, read from the file it wrote.
+        unsafe {
+            libc::kill(grandchild, libc::SIGKILL);
+        }
+        wait_for_exit(grandchild).await;
+        let _ = std::fs::remove_file(&grandchild_file);
+        let _ = std::fs::remove_file(&count_file);
     }
 }

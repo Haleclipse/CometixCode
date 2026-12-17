@@ -11827,3 +11827,722 @@ mod permission_request_mutation_tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod hook_stop_and_throw_tests {
+    //! CC `toolHooks.ts:581-649` → `toolExecution.ts:848-860` (the PreToolUse
+    //! `stop`), `hooks.ts:582-590` (a callback naming another event throws
+    //! out of the batch) and each tool-event consumer's catch.
+    use super::*;
+    use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    /// The answer of a callback that names an event other than its own.
+    fn wrong_event() -> Value {
+        json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}})
+    }
+
+    /// What CC's throw for [`wrong_event`] says (`hooks.ts:582-590`), the
+    /// answer printed with `jsonStringify(json, null, 2)`.
+    fn wrong_event_error(expected: &str) -> String {
+        format!(
+            "Hook returned incorrect event name: expected '{expected}' but got 'PostToolUse'. Full stdout: {{\n  \"hookSpecificOutput\": {{\n    \"hookEventName\": \"PostToolUse\"\n  }}\n}}"
+        )
+    }
+
+    /// Callback hooks for `event` and `matcher` that settle in the order
+    /// given, each once the one before it has, so a test controls what a
+    /// batch yields before it throws.
+    fn settling_in_order(event: &str, matcher: &str, outputs: Vec<Value>) -> RegisteredHooks {
+        let mut hooks = Vec::new();
+        let mut previous: Option<async_channel::Receiver<()>> = None;
+        for output in outputs {
+            let (settled, next) = async_channel::bounded::<()>(1);
+            let waits_for = previous.replace(next);
+            hooks.push(RegisteredHook::Callback(HookCallback {
+                callback: Arc::new(move |_, _| {
+                    let output = output.clone();
+                    let settled = settled.clone();
+                    let waits_for = waits_for.clone();
+                    Box::pin(async move {
+                        if let Some(waits_for) = waits_for {
+                            let _ = waits_for.recv().await;
+                        }
+                        let _ = settled.try_send(());
+                        output
+                    })
+                }),
+                timeout: Some(30),
+            }));
+        }
+        std::collections::HashMap::from([(
+            event.to_string(),
+            vec![RegisteredHookMatcher {
+                matcher: Some(matcher.to_string()),
+                hooks,
+                ..Default::default()
+            }],
+        )])
+    }
+
+    fn registered_from_value(value: Value) -> RegisteredHooks {
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(value).expect("the hooks fixture parses");
+        crate::services::hooks::test_support::registered_config(&config)
+    }
+
+    /// `logError` records nothing under these (`utils/log.ts:158-170`).
+    fn error_reporting_on() -> Vec<EnvVarGuard> {
+        [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect()
+    }
+
+    /// Whether `logError` recorded an `Error` whose message starts with
+    /// `message`.
+    fn logged(message: &str) -> bool {
+        let header = format!("Error: {message}");
+        crate::utils::log::get_in_memory_errors()
+            .iter()
+            .any(|error| error.error.starts_with(&header))
+    }
+
+    fn attachment_wires(messages: &[Message]) -> Vec<Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Attachment(attachment) => Some(attachment.attachment.to_wire()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn model_tool_result(result: &ToolExecutionResult) -> &ToolResult {
+        result
+            .tool_result
+            .as_ref()
+            .and_then(|message| {
+                message.content.iter().find_map(|content| match content {
+                    UserContent::ToolResult(block) => Some(block),
+                    _ => None,
+                })
+            })
+            .expect("the call is answered with a tool_result")
+    }
+
+    /// A Read of a real file in a directory of its own, the request its
+    /// permission gate raised, and every path the Read tool reads.
+    struct ReadFixture {
+        root: std::path::PathBuf,
+        other: std::path::PathBuf,
+        assistant: AssistantMessage,
+        context: ToolUseContext,
+        request: PermissionRequest,
+        reads: Arc<std::sync::Mutex<Vec<String>>>,
+        unsubscribe: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl ReadFixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-hook-stop-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let path = root.join("source.txt");
+            std::fs::write(&path, "alpha\nbeta\n").unwrap();
+            let other = root.join("other.txt");
+            std::fs::write(&other, "other\n").unwrap();
+            let block = ToolUseBlock {
+                id: crate::types::ids::ToolUseId(format!("toolu-{name}")),
+                name: "Read".to_string(),
+                input: json!({"file_path": path.display().to_string()}),
+            };
+            let assistant = AssistantMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::AssistantContent::ToolUse(
+                    block.clone(),
+                )],
+                model: None,
+                stop_reason: Some(crate::types::message::StopReason::ToolUse),
+                usage: None,
+            };
+            let context = ToolUseContext {
+                tools: vec![crate::tools::file_read_tool::file_read_tool_schema()],
+                ..ToolUseContext::default()
+            };
+            context
+                .tool_permission_context_mut()
+                .additional_working_directories
+                .insert(
+                    root.display().to_string(),
+                    crate::types::permissions::AdditionalWorkingDirectory {
+                        path: root.display().to_string(),
+                        source: crate::types::permissions::PermissionRuleSource::Session,
+                    },
+                );
+            let mut queue = Vec::new();
+            let request = crate::utils::cwd::CWD_OVERRIDE
+                .sync_scope(root.clone(), || {
+                    run_tool_use(&block, &assistant, &context, &mut queue)
+                })
+                .request
+                .expect("read request");
+            let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listener_reads = reads.clone();
+            let unsubscribe = crate::tools::file_read_tool::register_file_read_listener(Arc::new(
+                move |read_path: &str, _: &str| -> anyhow::Result<()> {
+                    listener_reads.lock().unwrap().push(read_path.to_string());
+                    Ok(())
+                },
+            ));
+            Self {
+                root,
+                other,
+                assistant,
+                context,
+                request,
+                reads,
+                unsubscribe: Box::new(unsubscribe),
+            }
+        }
+
+        /// The approved call with `config`'s hooks, inside the agent's
+        /// override (AgentTool's `wrapWithCwd`).
+        async fn call(&self, config: &RegisteredHooks) -> ToolExecutionResult {
+            crate::utils::cwd::run_with_cwd_override(
+                self.root.clone(),
+                check_permissions_and_call_tool_with_config(
+                    &self.request,
+                    PermissionPromptChoice::AllowOnce,
+                    &self.context,
+                    Some(&self.assistant),
+                    config,
+                    Vec::new(),
+                ),
+            )
+            .await
+        }
+
+        fn reads(&self) -> Vec<String> {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ReadFixture {
+        fn drop(&mut self) {
+            (self.unsubscribe)();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// CC `toolHooks.ts:645-649` → `toolExecution.ts:848-860`: a PreToolUse
+    /// batch that throws is logged and yields the `stop`, and the call ends
+    /// there, before any permission check, with `createToolResultStopMessage`
+    /// — the bare `CANCEL_MESSAGE`, `is_error` (`messages.ts:622-631`) — and
+    /// `toolUseResult: Error: ${stopReason}`, `undefined` when no hook gave
+    /// one. What the hooks settled before the throw goes with it: a deny's
+    /// message, an allow's `updatedInput`, and the `continue: false` that
+    /// would have become a `hook_stopped_continuation` once the tool ran;
+    /// only its `stopReason` is read.
+    #[tokio::test]
+    async fn a_throwing_pre_tool_use_batch_stops_the_call_before_permission_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _reporting = error_reporting_on();
+        let fixture = ReadFixture::new("pre-throw");
+        let other = fixture.other.display().to_string();
+        for (outputs, tool_use_result) in [
+            (vec![wrong_event()], "Error: undefined"),
+            (
+                vec![
+                    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                        "permissionDecision": "deny", "permissionDecisionReason": "earlier deny"}}),
+                    wrong_event(),
+                ],
+                "Error: undefined",
+            ),
+            (
+                vec![
+                    json!({"continue": false, "stopReason": "x"}),
+                    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                        "permissionDecision": "allow", "updatedInput": {"file_path": other}}}),
+                    wrong_event(),
+                ],
+                "Error: x",
+            ),
+        ] {
+            crate::utils::log::_reset_error_log_for_testing();
+            let result = fixture
+                .call(&settling_in_order("PreToolUse", "Read", outputs))
+                .await;
+
+            let block = result
+                .message
+                .as_ref()
+                .and_then(user_tool_result_block)
+                .expect("the stop answers the tool use");
+            assert_eq!(block.content, crate::utils::messages::CANCEL_MESSAGE);
+            assert!(block.is_error);
+            assert_eq!(block.tool_use_result, Some(json!(tool_use_result)));
+            let model = model_tool_result(&result);
+            assert_eq!(model.content, crate::utils::messages::CANCEL_MESSAGE);
+            assert!(model.is_error);
+            assert!(
+                fixture.reads().is_empty(),
+                "the tool never ran: {:?}",
+                fixture.reads()
+            );
+            assert!(result.continuation_messages.is_empty());
+            assert!(result.post_tool_model_messages.is_empty());
+            assert!(
+                !attachment_wires(&result.pre_tool_model_messages)
+                    .iter()
+                    .any(|wire| wire["type"] == "hook_stopped_continuation")
+            );
+            assert!(
+                logged(&wrong_event_error("PreToolUse")),
+                "the outer catch logs the throw"
+            );
+            assert!(!fixture.context.abort_controller.is_aborted());
+        }
+    }
+
+    /// CC `toolHooks.ts:188-190`: a PostToolUse batch that throws is logged
+    /// and the generator ends. What it yielded before stands, and the tool's
+    /// own result goes out as it was.
+    #[tokio::test]
+    async fn a_throwing_post_tool_use_batch_keeps_the_result_and_what_settled_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _reporting = error_reporting_on();
+        crate::utils::log::_reset_error_log_for_testing();
+        let fixture = ReadFixture::new("post-throw");
+        let result = fixture
+            .call(&settling_in_order(
+                "PostToolUse",
+                "Read",
+                vec![
+                    json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                        "additionalContext": "earlier context"}}),
+                    wrong_event_for("PreToolUse"),
+                ],
+            ))
+            .await;
+
+        let block = result
+            .message
+            .as_ref()
+            .and_then(user_tool_result_block)
+            .expect("the read answers the tool use");
+        assert!(!block.is_error, "{}", block.content);
+        assert!(block.content.contains("alpha"), "{}", block.content);
+        let contexts: Vec<Value> = attachment_wires(&result.post_tool_model_messages)
+            .into_iter()
+            .chain(attachment_wires(&result.continuation_messages))
+            .filter(|wire| wire["type"] == "hook_additional_context")
+            .collect();
+        assert_eq!(contexts.len(), 1, "{contexts:?}");
+        assert_eq!(contexts[0]["content"], json!(["earlier context"]));
+        assert_eq!(contexts[0]["hookEvent"], "PostToolUse");
+        assert!(logged(
+            "Hook returned incorrect event name: expected 'PostToolUse' but got 'PreToolUse'. Full stdout: "
+        ));
+    }
+
+    /// [`wrong_event`] naming `event` instead.
+    fn wrong_event_for(event: &str) -> Value {
+        json!({"hookSpecificOutput": {"hookEventName": event}})
+    }
+
+    /// CC `toolExecution.ts:1081` loops PermissionDenied with no try, so a
+    /// batch that throws (`hooks.ts:582-590`) rejects
+    /// `checkPermissionsAndCallTool` and `runToolUse`'s catch answers
+    /// (`:469-489`): `<tool_use_error>Error calling tool (Bash): …`, with
+    /// `toolUseResult` the same text unwrapped. Everything the call had
+    /// gathered in `resultingMessages` goes with it — the PreToolUse
+    /// attachments, and the retry message of a hook that asked for one before
+    /// the throw.
+    #[tokio::test]
+    async fn a_throwing_permission_denied_batch_fails_the_tool_call_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _settings = IsolatedProjectSettings::pin();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _reporting = error_reporting_on();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::log::_reset_error_log_for_testing();
+
+        let mut request = crate::utils::permissions::permissions::mock_permission_request(
+            "perm-denied-throw",
+            "toolu-denied-throw",
+            "Bash",
+            "npm publish",
+            crate::types::permissions::PermissionMode::Auto,
+        );
+        request.decision_reason = Some(
+            crate::utils::permissions::permission_result::PermissionDecisionReason::Classifier {
+                classifier: "auto-mode".to_string(),
+                reason: "blocked".to_string(),
+            },
+        );
+        let mut config = settling_in_order(
+            "PermissionDenied",
+            "Bash",
+            vec![
+                json!({"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": true}}),
+                wrong_event(),
+            ],
+        );
+        config.extend(settling_in_order(
+            "PreToolUse",
+            "Bash",
+            vec![json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                "additionalContext": "pre-tool context"}})],
+        ));
+        // The classifier's deny carries its own message (a deny without one
+        // is the dialog's) and its reason.
+        let mut response = PermissionPromptResponse::new(PermissionPromptChoice::Deny);
+        response.decision_message = Some("blocked".to_string());
+        response.decision_reason = request.decision_reason.clone();
+        let context = ToolUseContext::default();
+        let result = check_permissions_and_call_tool_with_config_inner(
+            &request,
+            response,
+            &context,
+            None,
+            &config,
+            Vec::new(),
+            true,
+            false,
+            None,
+        )
+        .await;
+
+        let detailed = format!(
+            "Error calling tool (Bash): {}",
+            wrong_event_error("PermissionDenied")
+        );
+        let block = result
+            .message
+            .as_ref()
+            .and_then(user_tool_result_block)
+            .expect("the catch answers the tool use");
+        assert_eq!(
+            block.content,
+            format!("<tool_use_error>{detailed}</tool_use_error>")
+        );
+        assert!(block.is_error);
+        assert_eq!(block.tool_use_result, Some(json!(detailed)));
+        assert_eq!(
+            model_tool_result(&result).content,
+            format!("<tool_use_error>{detailed}</tool_use_error>")
+        );
+        assert!(
+            result.pre_tool_model_messages.is_empty(),
+            "the PreToolUse attachment goes with the call: {:?}",
+            result.pre_tool_model_messages
+        );
+        assert!(
+            !result
+                .pre_tool_messages
+                .iter()
+                .any(|row| matches!(row.kind, RenderableMessageKind::Attachment(_))),
+            "no `hook_permission_decision` row either"
+        );
+        assert!(
+            result.post_tool_model_messages.is_empty(),
+            "no retry message"
+        );
+        assert!(result.new_messages.is_empty());
+        assert!(result.continuation_messages.is_empty());
+        assert!(logged(&wrong_event_error("PermissionDenied")));
+    }
+
+    /// CC `hooks.ts:2473-2496`: a command hook its own `timeout` killed
+    /// yields `hook_cancelled` with its command and duration and nothing
+    /// else. The timeout aborts only that hook's signal (`:2196`), so
+    /// `runPreToolUseHooks` sees no aborted call (`toolHooks.ts:581-601`):
+    /// the tool goes on to its permission check and runs, and the turn goes
+    /// on.
+    #[tokio::test]
+    async fn a_pre_tool_use_hook_its_own_timeout_kills_stops_nothing_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let fixture = ReadFixture::new("own-timeout");
+        let config = || {
+            registered_from_value(json!({
+                "PreToolUse": [{
+                    "matcher": "Read",
+                    "hooks": [{"command": "sleep 30", "timeout": 1}]
+                }]
+            }))
+        };
+
+        let prepared = crate::utils::cwd::run_with_cwd_override(
+            fixture.root.clone(),
+            prepare_permission_request_before_prompt_with_config(
+                &fixture.request,
+                &fixture.context,
+                Some(&config()),
+                Vec::new(),
+                Some(&fixture.context.abort_controller),
+            ),
+        )
+        .await;
+        assert!(!prepared.stop_execution);
+        assert_eq!(prepared.forced_choice, None);
+        assert!(!prepared.force_ask);
+        let cancelled = attachment_wires(&prepared.hook_model_messages);
+        assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+        assert_eq!(cancelled[0]["type"], "hook_cancelled");
+        assert_eq!(cancelled[0]["hookName"], "PreToolUse:Read");
+        assert_eq!(cancelled[0]["hookEvent"], "PreToolUse");
+        assert_eq!(cancelled[0]["command"], "sleep 30");
+        assert!(cancelled[0]["durationMs"].is_u64(), "{cancelled:?}");
+
+        let result = fixture.call(&config()).await;
+        let block = result
+            .message
+            .as_ref()
+            .and_then(user_tool_result_block)
+            .expect("the read answers the tool use");
+        assert!(!block.is_error, "{}", block.content);
+        assert!(block.content.contains("alpha"), "{}", block.content);
+        assert!(!fixture.reads().is_empty(), "the tool ran");
+        assert!(
+            attachment_wires(&result.pre_tool_model_messages)
+                .iter()
+                .any(|wire| wire["type"] == "hook_cancelled" && wire["command"] == "sleep 30")
+        );
+        assert!(result.continuation_messages.is_empty());
+        assert!(!fixture.context.abort_controller.is_aborted());
+    }
+
+    /// CC `hooks.ts:2015-2017`: `executeHooks` returns before running
+    /// anything once the signal has aborted. A call Escape interrupted
+    /// reaches the catch (`toolExecution.ts:1589-1737`) with the call's signal
+    /// aborted, so its PostToolUseFailure hooks (`:1696-1712`) never run; a
+    /// failure without the abort runs them.
+    #[tokio::test]
+    async fn an_interrupted_call_runs_no_post_tool_use_failure_hook_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let root = std::env::temp_dir().join(format!(
+            "cometix-failure-after-interrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for interrupted in [true, false] {
+            let marker = root.join(format!("ran-{interrupted}"));
+            let config = registered_from_value(json!({
+                "PostToolUseFailure": [{
+                    "matcher": "Read",
+                    "hooks": [{"command": format!("touch '{}'", marker.display()), "timeout": 10}]
+                }]
+            }));
+            let request = mock_permission_request_with_input(
+                "perm-interrupted",
+                "toolu-interrupted",
+                "Read",
+                "/tmp/interrupted",
+                json!({"file_path": "/tmp/interrupted"}),
+                crate::types::permissions::PermissionMode::Default,
+            );
+            let context = ToolUseContext::default();
+            if interrupted {
+                context.abort_controller.abort();
+            }
+            let permission_decision = crate::utils::permissions::permissions::decision_for_choice(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+            );
+            let result = tool_call_threw_result(
+                &request,
+                "Request interrupted by user",
+                crate::tool::ThrownError::Error,
+                interrupted,
+                std::time::Instant::now(),
+                Some((&config, Vec::new())),
+                context,
+                None,
+                Vec::new(),
+                Vec::new(),
+                permission_decision,
+            )
+            .await;
+
+            assert_eq!(
+                marker.exists(),
+                !interrupted,
+                "interrupted: {interrupted}; the hook runs only without the abort"
+            );
+            if interrupted {
+                assert!(result.post_tool_messages.is_empty());
+                assert!(result.post_tool_model_messages.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CC `PermissionContext.ts:216-263`: `runHooks` has no catch. A batch
+    /// that throws before any decision rejects it, the interactive handler's
+    /// unawaited call logs the rejection (`interactiveHandler.ts:414`), and
+    /// the dialog it raced stays up. A decision the hooks yielded before the
+    /// throw returned first: it settles the ask and nothing is logged.
+    #[tokio::test]
+    async fn a_throwing_permission_request_batch_leaves_the_dialog_up_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _reporting = error_reporting_on();
+        let mut request = mock_permission_request_with_input(
+            "perm-dialog-throw",
+            "toolu-dialog-throw",
+            "Read",
+            "/tmp/dialog-throw",
+            json!({"file_path": "/tmp/dialog-throw"}),
+            crate::types::permissions::PermissionMode::Default,
+        );
+        request.message = "original permission question".to_string();
+        let context = ToolUseContext::default();
+        let thrown = wrong_event_error("PermissionRequest");
+
+        crate::utils::log::_reset_error_log_for_testing();
+        let prepared = prepare_permission_prompt_hooks_with_config(
+            &request,
+            &context,
+            Some(&settling_in_order(
+                "PermissionRequest",
+                "Read",
+                vec![wrong_event()],
+            )),
+            Vec::new(),
+            Some(&context.abort_controller),
+        )
+        .await;
+        assert_eq!(prepared.forced_choice, None);
+        assert!(!prepared.force_ask);
+        assert_eq!(prepared.request.message, "original permission question");
+        assert!(
+            crate::hooks::tool_permission::permission_context::hook_decision(&prepared).is_none(),
+            "no decision: the dialog settles the ask"
+        );
+        assert!(logged(&thrown));
+
+        crate::utils::log::_reset_error_log_for_testing();
+        let prepared = prepare_permission_prompt_hooks_with_config(
+            &request,
+            &context,
+            Some(&settling_in_order(
+                "PermissionRequest",
+                "Read",
+                vec![
+                    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "deny", "message": "first deny"}}}),
+                    wrong_event(),
+                ],
+            )),
+            Vec::new(),
+            Some(&context.abort_controller),
+        )
+        .await;
+        assert_eq!(prepared.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(prepared.request.message, "first deny");
+        assert!(!logged(&thrown), "CC returned before the throw");
+        assert!(!context.abort_controller.is_aborted());
+    }
+
+    /// CC `queryHelpers.ts:321-326` runs an orphaned permission's tool use
+    /// through `runTools`, so its PreToolUse hooks stop it the same way
+    /// (`toolExecution.ts:848-860`): the host's allow is never applied and
+    /// the tool never runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_throwing_pre_tool_use_batch_stops_an_orphaned_permissions_tool_use_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let previous = crate::bootstrap::state::get_registered_hooks();
+        crate::bootstrap::state::replace_registered_hooks(settling_in_order(
+            "PreToolUse",
+            "Read",
+            vec![wrong_event()],
+        ));
+        let fixture = ReadFixture::new("orphan-throw");
+        let path = fixture.root.join("source.txt");
+        let raw = json!({"type": "assistant", "uuid": "a-orphan-throw",
+            "timestamp": "2026-10-29T01:00:01Z",
+            "message": {"id": "msg_orphan_throw", "role": "assistant", "model": "claude",
+                "content": [{"type": "tool_use", "id": "toolu_orphan_throw", "name": "Read",
+                    "input": {"file_path": path.display().to_string()}}]}});
+        let context = ToolUseContext {
+            tools: crate::tools::get_all_base_tools(),
+            ..Default::default()
+        };
+        let mut history = Vec::new();
+        let outcome = crate::utils::query_helpers::handle_orphaned_permission(
+            crate::utils::message_queue_manager::OrphanedPermission {
+                permission_result: json!({"behavior": "allow", "toolUseID": "toolu_orphan_throw"}),
+                assistant_message: raw,
+            },
+            &context,
+            &mut history,
+            |_| {},
+        )
+        .await;
+        crate::bootstrap::state::replace_registered_hooks(previous.unwrap_or_default());
+        outcome.unwrap();
+
+        let Some(Message::User(user)) = history.last() else {
+            panic!("the tool use is answered last: {history:#?}");
+        };
+        let Some(UserContent::ToolResult(block)) = user.content.first() else {
+            panic!("a tool_result answers it: {user:#?}");
+        };
+        assert_eq!(block.content, crate::utils::messages::CANCEL_MESSAGE);
+        assert!(block.is_error);
+        assert_eq!(block.tool_use_result, Some(json!("Error: undefined")));
+        assert!(fixture.reads().is_empty(), "{:?}", fixture.reads());
+    }
+}

@@ -3839,6 +3839,130 @@ mod tests {
         }
     }
 
+    /// The error a SubagentStart batch throws for an SDK callback answering
+    /// another event's name (`hooks.ts:582-590`, `jsonStringify(json, null,
+    /// 2)`), as [`register_misnamed_subagent_start_callback`] provokes it.
+    const MISNAMED_SUBAGENT_START_ERROR: &str = "Hook returned incorrect event name: expected \
+         'SubagentStart' but got 'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \
+         \"hookEventName\": \"PostToolUse\"\n  }\n}";
+
+    /// Registers, as an SDK host would (`bootstrap/state.ts:1419-1434`), a
+    /// SubagentStart callback that answers with PostToolUse's name.
+    fn register_misnamed_subagent_start_callback() {
+        let callback = crate::schemas::hooks::RegisteredHook::Callback(
+            crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse" } })
+                    })
+                }),
+                timeout: Some(5),
+            },
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "SubagentStart".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )]));
+    }
+
+    /// CC `AgentTool.tsx:1618-1627`: a sync run rejected by its SubagentStart
+    /// batch (`runAgent.ts:532-543`) has collected no assistant message, so
+    /// the error is rethrown and toolExecution's catch answers with the bare
+    /// `formatError` text — no `Agent execution failed:` wrapper — and records
+    /// `Error: …` (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn a_sync_agent_rejected_by_its_subagent_start_hooks_fails_the_call_unwrapped_like_official()
+     {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let fixture = AgentCwdFixture::start(false).await;
+        register_misnamed_subagent_start_callback();
+        let request = fixture.agent_request(serde_json::json!({}));
+
+        let result = AgentTool
+            .call(
+                &request.input,
+                &request,
+                &fixture.context(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        let (content, status) =
+            AgentTool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_agent_cwd");
+        assert_eq!(
+            (content.as_str(), status),
+            (
+                MISNAMED_SUBAGENT_START_ERROR,
+                crate::types::message::ToolResultStatus::Error
+            )
+        );
+        assert_eq!(
+            AgentTool.tool_use_result(&result.data),
+            Some(serde_json::Value::String(format!(
+                "Error: {MISNAMED_SUBAGENT_START_ERROR}"
+            )))
+        );
+        assert_eq!(
+            AgentTool.thrown_error(&result.data, status),
+            Some(crate::tool::ThrownError::Error),
+            "CC rethrows it, so toolExecution's catch answers"
+        );
+    }
+
+    /// CC `agentToolUtils.ts:668-681`: a background run rejected by its
+    /// SubagentStart batch fails its task, and the notification reads
+    /// `Agent "<description>" failed: <error>` (`LocalAgentTask.tsx:319-323`).
+    #[tokio::test]
+    async fn a_background_agent_rejected_by_its_subagent_start_hooks_notifies_its_failure_like_official()
+     {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let fixture = AgentCwdFixture::start(false).await;
+        register_misnamed_subagent_start_callback();
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+        let request = fixture.agent_request(serde_json::json!({ "run_in_background": true }));
+
+        let result = AgentTool
+            .call(
+                &request.input,
+                &request,
+                &fixture.context(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let agent_id = async_launched_agent_id(&result);
+        let notification = wait_for_task_notification(&queue_changes, &agent_id).await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        assert!(
+            notification.contains("<status>failed</status>"),
+            "{notification}"
+        );
+        assert!(
+            notification.contains(&format!(
+                "<summary>Agent \"agent cwd\" failed: {MISNAMED_SUBAGENT_START_ERROR}</summary>"
+            )),
+            "{notification}"
+        );
+    }
+
     /// The sync branch: CC wraps it in `runWithAgentContext(syncAgentContext,
     /// () => wrapWithCwd(async () => …))` (`AgentTool.tsx:1064-1065`) for
     /// `cwdOverridePath = cwd ?? worktreeInfo?.worktreePath` (`:915`). The

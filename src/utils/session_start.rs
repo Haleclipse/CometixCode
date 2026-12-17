@@ -401,6 +401,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A SessionStart callback hook that waits for one word on `wait_for`,
+    /// then says so on `answered` and answers `answer`.
+    fn session_start_callback(
+        answer: serde_json::Value,
+        answered: Option<async_channel::Sender<()>>,
+        wait_for: Option<async_channel::Receiver<()>>,
+    ) -> crate::schemas::hooks::RegisteredHook {
+        crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+            callback: std::sync::Arc::new(move |_input, _tool_use_id| {
+                let answer = answer.clone();
+                let answered = answered.clone();
+                let wait_for = wait_for.clone();
+                Box::pin(async move {
+                    if let Some(wait_for) = wait_for {
+                        let _ = wait_for.recv().await;
+                    }
+                    if let Some(answered) = answered {
+                        let _ = answered.try_send(());
+                    }
+                    answer
+                })
+            }),
+            timeout: Some(5),
+        })
+    }
+
+    /// Maps to: CC `sessionStart.ts:132-172` — the loop over
+    /// `executeSessionStartHooks` has no catch, so a batch that throws (a
+    /// callback naming another event, `hooks.ts:582-590`) rejects the whole
+    /// function: the initial user message the loop stored before the throw
+    /// stands, while the watch paths and the context attachment after the
+    /// loop never happen. Without the throwing hook, the same first hook
+    /// updates the watch paths. The throwing hook answers only once the first
+    /// has.
+    #[test]
+    fn a_session_start_batch_that_throws_rejects_keeping_the_initial_message_like_official() {
+        use crate::utils::hooks::file_changed_watcher::{
+            file_changed_watcher_snapshot, initialize_file_changed_watcher_with_config,
+            reset_file_changed_watcher_for_testing,
+        };
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let previous_registered_hooks = crate::bootstrap::state::get_registered_hooks();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-session-start-throw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let watched = root.join("watched.env").display().to_string();
+        let _ = take_initial_user_message();
+
+        let run = |throwing: bool| {
+            let (answered_tx, answered_rx) = async_channel::unbounded::<()>();
+            let mut hooks = vec![session_start_callback(
+                serde_json::json!({"hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "context",
+                    "initialUserMessage": "hello",
+                    "watchPaths": [watched.clone()]
+                }}),
+                Some(answered_tx),
+                None,
+            )];
+            if throwing {
+                hooks.push(session_start_callback(
+                    serde_json::json!({"hookSpecificOutput": {"hookEventName": "Setup"}}),
+                    None,
+                    Some(answered_rx),
+                ));
+            }
+            crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+                "SessionStart".to_string(),
+                vec![crate::schemas::hooks::RegisteredHookMatcher {
+                    matcher: Some("startup".to_string()),
+                    hooks,
+                    plugin_root: None,
+                    plugin_name: None,
+                    plugin_id: None,
+                }],
+            )]));
+            reset_file_changed_watcher_for_testing();
+            initialize_file_changed_watcher_with_config(&root.display().to_string(), None);
+            crate::services::hooks::block_on_hook_future(process_session_start_hooks(
+                "startup", None, None, None, false,
+            ))
+        };
+
+        let messages = run(false).expect("no hook batch throws");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.attachment_type() == "hook_additional_context")
+        );
+        assert_eq!(take_initial_user_message().as_deref(), Some("hello"));
+        assert_eq!(
+            file_changed_watcher_snapshot().dynamic_watch_paths,
+            [watched.clone()]
+        );
+
+        let error = run(true).expect_err("the batch throws");
+        assert_eq!(
+            error,
+            "Hook returned incorrect event name: expected 'SessionStart' but got 'Setup'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"Setup\"\n  }\n}"
+        );
+        assert_eq!(take_initial_user_message().as_deref(), Some("hello"));
+        assert!(
+            file_changed_watcher_snapshot()
+                .dynamic_watch_paths
+                .is_empty(),
+            "the watch paths are not updated"
+        );
+
+        reset_file_changed_watcher_for_testing();
+        match previous_registered_hooks {
+            Some(config) => crate::bootstrap::state::replace_registered_hooks(config),
+            None => crate::bootstrap::state::clear_registered_hooks(),
+        }
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The messages are plain attachment messages, so the conversation's
     /// two readings of them are CC's: the render list keeps the system
     /// message and drops the context (`nullRenderingAttachments.ts:16`), and

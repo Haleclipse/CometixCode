@@ -2235,4 +2235,253 @@ mod tests {
             );
         }
     }
+
+    /// A loopback Messages API that answers every request with `text`
+    /// streamed as one text block, until the task is aborted.
+    fn spawn_summary_server(
+        listener: tokio::net::TcpListener,
+        text: &'static str,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let events = [
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_throw","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ];
+                let response = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {}\n\n",
+                            event["type"].as_str().unwrap(),
+                            event
+                        )
+                    })
+                    .collect::<String>();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            }
+        })
+    }
+
+    /// One SessionStart callback hook that answers for another event — a
+    /// batch that throws (`hooks.ts:582-590`) — over an empty settings
+    /// snapshot; both are restored on drop.
+    struct ThrowingSessionStart(Option<crate::schemas::hooks::RegisteredHooks>);
+
+    impl ThrowingSessionStart {
+        const THROWN: &'static str = "Hook returned incorrect event name: expected 'SessionStart' but got 'Setup'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"Setup\"\n  }\n}";
+
+        fn install() -> Self {
+            crate::services::hooks::test_support::capture_no_settings_hooks();
+            let previous = crate::bootstrap::state::get_registered_hooks();
+            let hook = crate::schemas::hooks::RegisteredHook::Callback(
+                crate::schemas::hooks::HookCallback {
+                    callback: std::sync::Arc::new(|_input, _tool_use_id| {
+                        Box::pin(async {
+                            serde_json::json!({"hookSpecificOutput": {"hookEventName": "Setup"}})
+                        })
+                    }),
+                    timeout: Some(5),
+                },
+            );
+            crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+                "SessionStart".to_string(),
+                vec![crate::schemas::hooks::RegisteredHookMatcher {
+                    matcher: None,
+                    hooks: vec![hook],
+                    plugin_root: None,
+                    plugin_name: None,
+                    plugin_id: None,
+                }],
+            )]));
+            Self(previous)
+        }
+    }
+
+    impl Drop for ThrowingSessionStart {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(config) => crate::bootstrap::state::replace_registered_hooks(config),
+                None => crate::bootstrap::state::clear_registered_hooks(),
+            }
+            crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        }
+    }
+
+    /// Maps to: CC `compact.ts:592` and `:981`, both inside the `try`: a
+    /// SessionStart batch that throws fails the compaction after the summary,
+    /// before the PostCompact hooks. The catch notifies for a manual
+    /// compaction (`:749-756`, `:1108-1123`) and a partial one
+    /// (`:1097-1099`), and the finally ends the progress (`:757-761`,
+    /// `:1100-1104`). An automatic compaction (`autoCompact.ts:335-345`) does
+    /// not notify: it keeps the messages, counts one more failure and logs
+    /// the error once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_session_start_batch_that_throws_fails_the_compaction_like_official() {
+        use crate::tool::{CompactHookType, CompactProgressEvent};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _env = [
+            EnvVarGuard::set(
+                "ANTHROPIC_BASE_URL",
+                format!("http://{}", listener.local_addr().unwrap()),
+            ),
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-compact-hook-throw"),
+            EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "50000"),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            EnvVarGuard::unset("DISABLE_COMPACT"),
+            EnvVarGuard::unset("DISABLE_AUTO_COMPACT"),
+            EnvVarGuard::unset("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
+            EnvVarGuard::unset("CLAUDE_CODE_MAX_OUTPUT_TOKENS"),
+            EnvVarGuard::unset("COMETIX_MAX_TOKENS_CAP"),
+            EnvVarGuard::unset("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_1M_CONTEXT"),
+            EnvVarGuard::unset("COMETIX_CONTEXT_COLLAPSE"),
+            EnvVarGuard::unset("CLAUDE_CODE_CONTEXT_COLLAPSE"),
+            EnvVarGuard::unset("CLAUDE_CONTEXT_COLLAPSE"),
+            // `logError`'s own gate.
+            EnvVarGuard::unset("DISABLE_ERROR_REPORTING"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+        ];
+        let server = spawn_summary_server(listener, "<summary>SUMMARY</summary>");
+        let _hooks = ThrowingSessionStart::install();
+        // Past the automatic threshold the 50k window sets.
+        let messages = (0..6)
+            .map(|i| {
+                Message::User(crate::utils::messages::create_user_message(format!(
+                    "message {i} {}",
+                    "x".repeat(15_000)
+                )))
+            })
+            .collect::<Vec<_>>();
+        let cache = crate::services::compact::auto_compact::AutoCompactCacheSafeParams {
+            system_prompt: vec!["Test system prompt".into()],
+            fork_context_messages: messages.clone(),
+            ..Default::default()
+        };
+        let notified = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut context = crate::tool::ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        let reported = ProgressRecorder::install(&mut context);
+        context.add_notification = crate::tool::AddNotification(Some({
+            let notified = notified.clone();
+            std::sync::Arc::new(
+                move |notification: crate::context::notifications::Notification| {
+                    notified.lock().unwrap().push(notification.key);
+                },
+            )
+        }));
+        let failed_at_session_start = [
+            CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::PreCompact,
+            },
+            CompactProgressEvent::CompactStart,
+            CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::SessionStart,
+            },
+            CompactProgressEvent::CompactEnd,
+        ];
+
+        eprintln!("hook throw: waiting for the manual compaction's summary");
+        let error = compact_conversation(messages.clone(), &context, &cache, false, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ThrowingSessionStart::THROWN);
+        assert_eq!(reported.events(), failed_at_session_start);
+        reported.assert_requesting_and_reset_at_both_ends();
+        assert_eq!(*notified.lock().unwrap(), ["error-compacting-conversation"]);
+
+        reported.clear();
+        notified.lock().unwrap().clear();
+        eprintln!("hook throw: waiting for the partial compaction's summary");
+        let error = partial_compact_conversation(
+            messages.clone(),
+            2,
+            &context,
+            &cache,
+            None,
+            crate::types::message::PartialCompactDirection::From,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, ThrowingSessionStart::THROWN);
+        assert_eq!(reported.events(), failed_at_session_start);
+        assert_eq!(*notified.lock().unwrap(), ["error-compacting-conversation"]);
+
+        reported.clear();
+        notified.lock().unwrap().clear();
+        crate::utils::log::_reset_error_log_for_testing();
+        eprintln!("hook throw: waiting for the automatic compaction's summary");
+        let result = crate::services::compact::auto_compact::auto_compact_if_needed(
+            messages.clone(),
+            &context,
+            cache.clone(),
+            &crate::constants::query_source::QuerySource::Prompt,
+            Some(
+                crate::services::compact::auto_compact::AutoCompactTrackingState {
+                    compacted: false,
+                    turn_counter: 0,
+                    turn_id: "turn-hook-throw".to_string(),
+                    consecutive_failures: Some(1),
+                },
+            ),
+            0,
+        )
+        .await;
+        assert!(!result.compacted);
+        assert_eq!(result.messages, messages);
+        assert_eq!(result.consecutive_failures, Some(2));
+        assert_eq!(reported.events(), failed_at_session_start);
+        assert!(notified.lock().unwrap().is_empty());
+        assert_eq!(
+            crate::utils::log::get_in_memory_errors()
+                .iter()
+                .filter(|logged| logged.error.contains(ThrowingSessionStart::THROWN))
+                .count(),
+            1
+        );
+
+        server.abort();
+    }
 }

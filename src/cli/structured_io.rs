@@ -3063,4 +3063,504 @@ mod tests {
             );
         });
     }
+
+    /// `callback` as the one PreToolUse hook for Bash, the shape an SDK
+    /// host's `initialize` registers it in.
+    fn pre_tool_use_callback_config(
+        callback: crate::schemas::hooks::HookCallback,
+    ) -> crate::schemas::hooks::RegisteredHooks {
+        std::collections::HashMap::from([(
+            "PreToolUse".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(callback)],
+                ..Default::default()
+            }],
+        )])
+    }
+
+    /// The wire form of every attachment among `messages`.
+    fn attachment_wires(messages: &[crate::types::message::Message]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                crate::types::message::Message::Attachment(attachment) => {
+                    Some(attachment.attachment.to_wire())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_pending(bridge: &SdkControlBridge, request_id: &str) -> bool {
+        bridge
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(request_id)
+    }
+
+    /// CC `hooks.ts:2147-2161`: on the tool path an SDK callback hook runs
+    /// under `createCombinedAbortSignal(signal, { timeoutMs: hook.timeout *
+    /// 1000 })`. When that fires, the callback's `sendRequest` rejects and
+    /// `createHookCallback`'s catch answers `{}` (`structuredIO.ts:661-689`),
+    /// which decides nothing: no stop, no permission result, so the tool goes
+    /// on to its permission check. The request leaves `pendingRequests` in
+    /// `sendRequest`'s `finally` (`:524-530`), so a host answer that comes
+    /// later finds no waiter and goes to the orphan handler (`:376-398`)
+    /// instead of failing anything.
+    #[test]
+    fn an_unanswered_pre_tool_use_callback_settles_empty_at_its_own_timeout_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
+            let config = pre_tool_use_callback_config(create_hook_callback(
+                &bridge,
+                "cb-pre".to_string(),
+                Some(1),
+            ));
+            let request = sdk_test_request();
+            let context = crate::tool::ToolUseContext::default();
+            // The host reads the request and never answers it.
+            let host = tokio::spawn(async move { next_outbound_control_request(&observed).await });
+            // A callback that ignored its own timeout would hold this past
+            // the harness timeout: nothing else ever answers it.
+            eprintln!("structured io: waiting for the callback's own 1-second timeout");
+            let prepared =
+                crate::services::tools::tool_execution::prepare_permission_request_before_prompt_with_config(
+                    &request,
+                    &context,
+                    Some(&config),
+                    Vec::new(),
+                    Some(&context.abort_controller),
+                )
+                .await;
+            let sent = host.await.unwrap();
+
+            assert_eq!(sent["request"]["subtype"], "hook_callback");
+            assert_eq!(sent["request"]["callback_id"], "cb-pre");
+            assert_eq!(sent["request"]["tool_use_id"], "tool-1");
+            assert!(
+                !prepared.stop_execution,
+                "a hook's own timeout aborts only its own signal (`hooks.ts:2196`)"
+            );
+            assert_eq!(prepared.forced_choice, None);
+            assert!(!prepared.force_ask);
+            assert_eq!(prepared.request.input, request.input);
+            assert!(
+                attachment_wires(&prepared.hook_model_messages).is_empty(),
+                "`{{}}` yields nothing for the model: {:?}",
+                prepared.hook_model_messages
+            );
+            assert!(
+                !is_pending(&bridge, sent["request_id"].as_str().unwrap()),
+                "a late answer must find no waiter, so the reader routes it as an orphan"
+            );
+            assert!(!context.abort_controller.is_aborted());
+        });
+    }
+
+    /// CC `hooks.ts:2147-2152`: the same combined signal carries the call's
+    /// abort, so Escape settles a callback still waiting on its host at once
+    /// as `{}` — not at the executor's ten-minute timeout, which is all this
+    /// callback has (`TOOL_HOOK_EXECUTION_TIMEOUT_MS`) — and the run, its
+    /// signal now aborted, ends the call with `hook_cancelled` and the `stop`
+    /// (`toolHooks.ts:581-601`).
+    #[test]
+    fn escape_settles_a_waiting_pre_tool_use_callback_at_once_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
+            let config = pre_tool_use_callback_config(create_hook_callback(
+                &bridge,
+                "cb-pre".to_string(),
+                None,
+            ));
+            let request = sdk_test_request();
+            let context = crate::tool::ToolUseContext::default();
+            // The user presses Escape once the host has the request.
+            let escape = {
+                let abort = context.abort_controller.clone();
+                tokio::spawn(async move {
+                    let sent = next_outbound_control_request(&observed).await;
+                    abort.abort();
+                    sent
+                })
+            };
+            // A callback deaf to the abort waits out ten minutes here, past
+            // the harness timeout.
+            eprintln!("structured io: waiting for Escape to settle the callback");
+            let prepared =
+                crate::services::tools::tool_execution::prepare_permission_request_before_prompt_with_config(
+                    &request,
+                    &context,
+                    Some(&config),
+                    Vec::new(),
+                    Some(&context.abort_controller),
+                )
+                .await;
+            let sent = escape.await.unwrap();
+
+            assert!(prepared.stop_execution);
+            assert_eq!(
+                attachment_wires(&prepared.hook_model_messages),
+                vec![serde_json::json!({
+                    "type": "hook_cancelled",
+                    "hookName": "PreToolUse:Bash",
+                    "toolUseID": "tool-1",
+                    "hookEvent": "PreToolUse",
+                })],
+                "the callback itself settled `{{}}`; the one `hook_cancelled` is the run's"
+            );
+            assert!(!is_pending(&bridge, sent["request_id"].as_str().unwrap()));
+        });
+    }
+
+    /// CC `structuredIO.ts:483-485`: `sendRequest` throws `Request aborted`
+    /// before it writes anything when the signal has already aborted, and
+    /// ahead of that `executeHooks` returns before running a hook
+    /// (`hooks.ts:2015-2017`). Either way the host is sent no
+    /// `hook_callback`, and with nothing yielded there is no `stop` either.
+    #[test]
+    fn an_aborted_call_sends_the_host_no_hook_callback_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (bridge, outbound) = bridge_with_captured_outbound();
+            let config = pre_tool_use_callback_config(create_hook_callback(
+                &bridge,
+                "cb-pre".to_string(),
+                None,
+            ));
+            let context = crate::tool::ToolUseContext::default();
+            context.abort_controller.abort();
+            let prepared =
+                crate::services::tools::tool_execution::prepare_permission_request_before_prompt_with_config(
+                    &sdk_test_request(),
+                    &context,
+                    Some(&config),
+                    Vec::new(),
+                    Some(&context.abort_controller),
+                )
+                .await;
+
+            assert!(
+                outbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "no control_request reaches the host"
+            );
+            assert!(
+                bridge
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty()
+            );
+            assert!(!prepared.stop_execution);
+            assert!(prepared.hook_model_messages.is_empty());
+        });
+    }
+
+    /// The deny `createCanUseTool`'s catch makes of a PermissionRequest batch
+    /// that threw because a callback answered for `PreToolUse`.
+    const WRONG_EVENT_DENY: &str = "Tool permission request failed: Error: Hook returned incorrect event name: expected 'PermissionRequest' but got 'PreToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PreToolUse\"\n  }\n}";
+
+    /// Lets the detached settling of a request the hooks rejected run until
+    /// the request leaves the count. A request that never settles leaves the
+    /// test to the harness timeout, after this line.
+    async fn until_no_permission_request_is_pending(bridge: &SdkControlBridge) {
+        eprintln!("structured io: waiting for the rejected request to settle");
+        while bridge.pending_permission_requests() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// CC `structuredIO.ts:798-806` has no catch around the hooks, so a batch
+    /// that throws (`hooks.ts:582-590`, a callback naming another event)
+    /// rejects `hookPromise` and the race rejects with it: the catch answers
+    /// with `Tool permission request failed: Error: …` (`:638-648`). Nothing
+    /// aborts the SDK request — there is no `control_cancel_request` — so it
+    /// stays in `pendingRequests` until the host answers it or the input
+    /// closes (`sendRequest`'s `finally`, `:524-530`).
+    #[test]
+    fn a_throwing_permission_request_batch_leaves_the_host_request_open_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            register_permission_request_hook(serde_json::json!({
+                "hookSpecificOutput": {"hookEventName": "PreToolUse"}
+            }));
+
+            // The host answers once the hooks have rejected.
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let SdkToolPermission {
+                response,
+                still_pending,
+            } = request_sdk_tool_permission(
+                &bridge,
+                &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
+                &crate::tool::AbortController::default(),
+                None,
+                &crate::tool::AppStoreRef::default(),
+            )
+            .await;
+            assert_eq!(
+                response.choice,
+                crate::types::permissions::PermissionPromptChoice::Deny
+            );
+            assert_eq!(response.decision_message.as_deref(), Some(WRONG_EVENT_DENY));
+            assert!(still_pending.is_none());
+            assert_eq!(
+                bridge.pending_permission_requests(),
+                1,
+                "the request is still open on the host"
+            );
+            assert!(
+                !outbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|message| message["type"] == "control_cancel_request"),
+                "a rejected hook leg aborts nothing"
+            );
+            let (request_id, sender) = next_control_request(&observed, &bridge.pending).await;
+            let _ = sender
+                .send(ControlResponseInput {
+                    request_id,
+                    subtype: "success".to_string(),
+                    response: Some(serde_json::json!({"behavior": "allow", "updatedInput": {}})),
+                    error: None,
+                })
+                .await;
+            until_no_permission_request_is_pending(&bridge).await;
+
+            // Or the input closes first.
+            let (bridge, outbound) = bridge_with_captured_outbound();
+            let response = request_sdk_tool_permission(
+                &bridge,
+                &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
+                &crate::tool::AbortController::default(),
+                None,
+                &crate::tool::AppStoreRef::default(),
+            )
+            .await
+            .response;
+            assert_eq!(response.decision_message.as_deref(), Some(WRONG_EVENT_DENY));
+            assert_eq!(bridge.pending_permission_requests(), 1);
+            bridge.close_input();
+            until_no_permission_request_is_pending(&bridge).await;
+            assert!(
+                !outbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|message| message["type"] == "control_cancel_request")
+            );
+            crate::bootstrap::state::clear_registered_hooks();
+        });
+    }
+
+    /// CC `structuredIO.ts:818-831`: a hook's "always allow" is persisted
+    /// before it is applied, and a persist that throws rejects the hook
+    /// promise like a throwing batch does — the same catch deny (`:638-648`),
+    /// and again nothing cancels the SDK request.
+    #[test]
+    fn a_hook_allow_that_fails_to_persist_leaves_the_host_request_open_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // Test builds write nothing unless told to, so the persist fails.
+        let _writes = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            register_permission_request_hook(serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "allow",
+                        "updatedPermissions": [{
+                            "type": "addRules",
+                            "destination": "localSettings",
+                            "behavior": "allow",
+                            "rules": [{"toolName": "Bash"}]
+                        }]
+                    }
+                }
+            }));
+            let (bridge, outbound) = bridge_with_captured_outbound();
+            let SdkToolPermission {
+                response,
+                still_pending,
+            } = request_sdk_tool_permission(
+                &bridge,
+                &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
+                &crate::tool::AbortController::default(),
+                None,
+                &crate::tool::AppStoreRef::default(),
+            )
+            .await;
+            assert_eq!(
+                response.choice,
+                crate::types::permissions::PermissionPromptChoice::Deny
+            );
+            assert_eq!(
+                response.decision_message,
+                Some(format!(
+                    "Tool permission request failed: Error: {}",
+                    crate::tools::shared::write_gate::PERMISSION_PERSISTENCE_DISABLED_ERROR
+                ))
+            );
+            assert!(still_pending.is_none());
+            assert_eq!(bridge.pending_permission_requests(), 1);
+            assert!(
+                !outbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|message| message["type"] == "control_cancel_request")
+            );
+            bridge.close_input();
+            until_no_permission_request_is_pending(&bridge).await;
+            crate::bootstrap::state::clear_registered_hooks();
+        });
+    }
+
+    /// CC `structuredIO.ts:650-656`: the session runs again only when no
+    /// permission prompt is pending as `canUseTool` settles. After a throwing
+    /// batch the SDK request is still pending, so that `finally` sends no
+    /// `running` — and its later settling sends none either.
+    #[test]
+    fn a_rejected_hook_leg_does_not_return_the_session_to_running_like_official() {
+        use crate::utils::session_state::set_session_state_changed_listener;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        set_session_state_changed_listener(Some(std::sync::Arc::new({
+            let heard = heard.clone();
+            move |state, _| heard.lock().unwrap().push(format!("{state:?}"))
+        })));
+        let on_permission_prompt: OnPermissionPrompt = std::sync::Arc::new({
+            let heard = heard.clone();
+            move |details| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(format!("prompt {}", details.request_id))
+            }
+        });
+        let tool = crate::tools::todo_write_tool::todo_write_tool_schema();
+        let input = serde_json::json!({"todos": []});
+        let assistant = crate::types::message::AssistantMessage {
+            uuid: "assistant".into(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let ask = crate::types::permissions::PermissionDecision::Ask {
+            message: "ask".to_string(),
+            updated_input: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
+        runtime.block_on(async {
+            register_permission_request_hook(serde_json::json!({
+                "hookSpecificOutput": {"hookEventName": "PreToolUse"}
+            }));
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let callback = create_can_use_tool(bridge.clone(), Some(on_permission_prompt));
+            let context = crate::tool::ToolUseContext::default();
+            callback
+                .decide_async(&tool, &input, &context, &assistant, "toolu_1", Some(ask))
+                .await
+                .unwrap();
+            let sent = outbound.lock().unwrap()[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                *heard.lock().unwrap(),
+                [format!("prompt {sent}")],
+                "no `running` while the request is still pending"
+            );
+            let (request_id, sender) = next_control_request(&observed, &bridge.pending).await;
+            let _ = sender
+                .send(ControlResponseInput {
+                    request_id,
+                    subtype: "success".to_string(),
+                    response: Some(serde_json::json!({"behavior": "allow", "updatedInput": {}})),
+                    error: None,
+                })
+                .await;
+            until_no_permission_request_is_pending(&bridge).await;
+            assert_eq!(*heard.lock().unwrap(), [format!("prompt {sent}")]);
+            crate::bootstrap::state::clear_registered_hooks();
+        });
+        set_session_state_changed_listener(None);
+    }
 }

@@ -137,4 +137,41 @@ mod tests {
         assert_eq!(input["agent_id"], "agent-1");
         assert_eq!(input["agent_type"], "general-purpose");
     }
+
+    /// CC `hooks.ts:2648-2662`: TeammateIdle runs in the in-REPL executor, so
+    /// a plain-output hook that exits 2 is a blocking error,
+    /// `[<command>]: <stderr>` — the teammate keeps working
+    /// (`hooks.ts:3709-3729`).
+    #[tokio::test]
+    async fn an_exit_two_teammate_idle_hook_blocks_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = SessionTrustGuard::accepted();
+        let _managed = ManagedSettingsGuard::install(None);
+        let command = "echo no >&2; exit 2";
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(serde_json::json!({
+                "TeammateIdle": [{ "hooks": [{ "command": command, "timeout": 5 }] }]
+            }))
+            .unwrap();
+
+        let results = execute_teammate_idle_hooks(
+            &crate::services::hooks::test_support::registered_config(&config),
+            "alice",
+            "red-team",
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(results.thrown, None);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0]
+                .blocking_error
+                .as_ref()
+                .map(|blocking| blocking.blocking_error.as_str()),
+            Some(format!("[{command}]: no\n").as_str())
+        );
+    }
 }

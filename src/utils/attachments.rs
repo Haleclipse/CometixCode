@@ -4464,4 +4464,202 @@ mod tests {
         );
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
     }
+
+    /// The `async_hook_response` attachments of one attachment pass.
+    fn async_hook_responses(attachments: &[AttachmentContinuation]) -> Vec<Attachment> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match &attachment.renderable_message.kind {
+                RenderableMessageKind::Attachment(
+                    response @ Attachment::AsyncHookResponse { .. },
+                ) => Some(response.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One attachment pass of the main thread (no agent id), its
+    /// `async_hook_response` attachments only.
+    async fn main_thread_async_hook_responses() -> Vec<Attachment> {
+        let mut context = ToolUseContext::default();
+        async_hook_responses(
+            &get_attachments(GetAttachmentMessagesParams {
+                tool_use_context: &mut context,
+                messages: &[],
+                query_source: &QuerySource::Prompt,
+                queued_commands: Vec::new(),
+                input: None,
+            })
+            .await,
+        )
+    }
+
+    /// CC `attachments.ts:770`, `:964-966`: the async hook responses are a
+    /// main-thread attachment (`isMainThread = !toolUseContext.agentId`). A
+    /// subagent's pass leaves a finished hook in the registry; the main
+    /// thread's next pass delivers it and removes it.
+    #[tokio::test]
+    async fn async_hook_responses_are_delivered_on_the_main_thread_only_like_official() {
+        use crate::utils::hooks::async_hook_registry::{
+            AsyncHookJsonOutput, AsyncHookProcessHandle, RegisterPendingAsyncHookParams,
+            clear_all_async_hooks, get_pending_async_hooks, register_pending_async_hook,
+        };
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        clear_all_async_hooks();
+        register_pending_async_hook(RegisterPendingAsyncHookParams {
+            process_id: "async_hook_1".to_string(),
+            hook_id: "hook-1".to_string(),
+            async_response: AsyncHookJsonOutput::default(),
+            hook_name: "PostToolUse:Bash".to_string(),
+            hook_event: "PostToolUse".to_string(),
+            command: "echo done".to_string(),
+            shell_command: Some(AsyncHookProcessHandle::completed(
+                "{\"systemMessage\":\"done\"}\n",
+                "",
+                0,
+            )),
+            tool_name: None,
+            plugin_id: None,
+        });
+
+        let mut subagent = ToolUseContext::default().with_agent_id(Some("agent-1".to_string()));
+        let attachments = get_attachments(GetAttachmentMessagesParams {
+            tool_use_context: &mut subagent,
+            messages: &[],
+            query_source: &QuerySource::Agent,
+            queued_commands: Vec::new(),
+            input: None,
+        })
+        .await;
+        assert!(async_hook_responses(&attachments).is_empty());
+        assert_eq!(get_pending_async_hooks().len(), 1);
+
+        let delivered = main_thread_async_hook_responses().await;
+        assert_eq!(delivered.len(), 1);
+        let Attachment::AsyncHookResponse {
+            process_id,
+            hook_event,
+            response,
+            exit_code,
+            ..
+        } = &delivered[0]
+        else {
+            unreachable!("filtered to async_hook_response");
+        };
+        assert_eq!(process_id, "async_hook_1");
+        assert_eq!(hook_event, "PostToolUse");
+        assert_eq!(response, &serde_json::json!({"systemMessage": "done"}));
+        assert_eq!(*exit_code, Some(0));
+        assert!(get_pending_async_hooks().is_empty());
+    }
+
+    /// CC `hooks.ts:995-1031`, `attachments.ts:964-966`,
+    /// `TaskOutput.ts:282-295`: a config-`async` hook returns `backgrounded`
+    /// at once and is registered with its own timeout as `asyncTimeout`; once
+    /// it finished, the main thread's next attachment pass delivers it as an
+    /// `async_hook_response` whose stdout ends with the truncation notice
+    /// naming `hook_<pid>.output`, and whose stderr is empty.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_config_async_hook_is_delivered_on_the_next_main_thread_pass_like_official() {
+        use crate::utils::hooks::async_hook_registry::{
+            clear_all_async_hooks, get_pending_async_hooks,
+        };
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = TempProjectDir::with_files(&[]);
+        // The truncation notice names the output file only when it is written.
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        let _tmp = EnvVarGuard::set("CLAUDE_CODE_TMPDIR", project.path());
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        clear_all_async_hooks();
+
+        // The hook waits for `gate` (at most 30 s), so it is still running
+        // until the test lets it go.
+        let gate = project.path().join("gate");
+        let hook = crate::schemas::hooks::HookCommand {
+            command: format!(
+                "i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo x; echo '{{\"systemMessage\":\"done\"}}'",
+                gate.display()
+            ),
+            is_async: Some(true),
+            ..Default::default()
+        };
+        let result = crate::services::hooks::exec::exec_command_hook(
+            &hook,
+            "PostToolUse",
+            "PostToolUse:Bash",
+            "{}",
+            std::time::Duration::from_secs(600),
+            Vec::new(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.backgrounded);
+        assert_eq!(
+            (
+                result.stdout.as_str(),
+                result.stderr.as_str(),
+                result.status
+            ),
+            ("", "", 0)
+        );
+        let pending = get_pending_async_hooks();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].hook_event, "PostToolUse");
+        assert_eq!(
+            pending[0].timeout,
+            crate::services::hooks::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS
+        );
+        let process_id = pending[0].process_id.clone();
+        let pid = process_id
+            .strip_prefix("async_hook_")
+            .expect("an async hook's process id")
+            .to_string();
+
+        // Still running: nothing to deliver.
+        assert!(main_thread_async_hook_responses().await.is_empty());
+
+        std::fs::write(&gate, "").unwrap();
+        // Polled until the hook's exit is collected; a hook that never
+        // finishes leaves the test to the harness timeout.
+        let delivered = loop {
+            let delivered = main_thread_async_hook_responses().await;
+            if !delivered.is_empty() {
+                break delivered;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(delivered.len(), 1);
+        let Attachment::AsyncHookResponse {
+            process_id: delivered_id,
+            hook_name,
+            hook_event,
+            stdout,
+            stderr,
+            exit_code,
+            ..
+        } = &delivered[0]
+        else {
+            unreachable!("filtered to async_hook_response");
+        };
+        assert_eq!(delivered_id, &process_id);
+        assert_eq!(hook_name, "PostToolUse:Bash");
+        assert_eq!(hook_event, "PostToolUse");
+        let path = crate::utils::task::disk_output::get_task_output_path(&format!("hook_{pid}"));
+        assert!(
+            stdout.ends_with(&format!(
+                "Output truncated (0KB total). Full output saved to: {}",
+                path.display()
+            )),
+            "{stdout}"
+        );
+        assert_eq!(stderr, "");
+        assert_eq!(*exit_code, Some(0));
+        assert!(get_pending_async_hooks().is_empty());
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+    }
 }

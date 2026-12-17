@@ -2243,4 +2243,381 @@ mod tests {
         assert_eq!(result.outcome, HookOutcome::Cancelled);
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    /// A callback hook that answers `answer`, after `wait` resolves.
+    fn answering_callback<F>(
+        timeout: Option<u64>,
+        answer: serde_json::Value,
+        wait: impl Fn() -> F + Send + Sync + 'static,
+    ) -> crate::schemas::hooks::RegisteredHook
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+            callback: std::sync::Arc::new(move |_input, _tool_use_id| {
+                let wait = wait();
+                let answer = answer.clone();
+                Box::pin(async move {
+                    wait.await;
+                    answer
+                })
+            }),
+            timeout,
+        })
+    }
+
+    fn event_config(
+        event: HookEvent,
+        hooks: Vec<crate::schemas::hooks::RegisteredHook>,
+    ) -> RegisteredHooks {
+        std::collections::HashMap::from([(
+            event.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks,
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )])
+    }
+
+    /// Maps to: CC `hooks.ts:2465-2471` — a configured `async` command hook
+    /// is backgrounded (`:995-1031`) and the in-REPL executor yields only
+    /// `{ outcome: 'success', hook }` for it: no message, so no `hook_success`
+    /// and nothing the outer loop (`:2744-2903`) turns into a value, and the
+    /// REPL never counts it done. Its response arrives later through the
+    /// async hook registry.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_backgrounded_async_hook_yields_no_message_in_the_repl_like_official() {
+        use crate::utils::hooks::async_hook_registry::{
+            clear_all_async_hooks, finalize_pending_async_hooks, get_pending_async_hooks,
+        };
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = SessionTrustGuard::accepted();
+        let tmp = std::env::temp_dir().join(format!(
+            "cometix-lifecycle-async-hook-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _tmp = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_TMPDIR", &tmp);
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        clear_all_async_hooks();
+        let config: HooksConfig = std::collections::HashMap::from([(
+            "Stop".to_string(),
+            vec![crate::services::hooks::HookConfigEntry {
+                matcher: None,
+                hooks: vec![crate::services::hooks::HookCommand {
+                    command: r#"sleep 1; echo '{"systemMessage":"done"}'"#.to_string(),
+                    timeout: Some(5.0),
+                    is_async: Some(true),
+                    ..Default::default()
+                }],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]);
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let sink: Box<HookProgressSink> = {
+            let progress = progress.clone();
+            Box::new(move |event: HookProgress| {
+                progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(match event {
+                        HookProgress::Started { .. } => "started",
+                        HookProgress::Completed { .. } => "completed",
+                        HookProgress::Finished { .. } => "finished",
+                    });
+                Box::pin(async { true }) as futures::future::BoxFuture<'static, bool>
+            })
+        };
+
+        let batch = execute_stop_hooks(
+            &registered_config(&config),
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Some(&*sink),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(batch.thrown, None);
+        assert!(batch.is_empty(), "{:#?}", yielded_shape(&batch));
+        assert_eq!(
+            *progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ["started", "finished"]
+        );
+        let pending = get_pending_async_hooks();
+        assert_eq!(pending.len(), 1, "the hook went to the background");
+        assert_eq!(pending[0].hook_event, "Stop");
+
+        finalize_pending_async_hooks().await;
+        assert!(get_pending_async_hooks().is_empty());
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Maps to: CC `hooks.ts:2698-2729` — a command hook whose JSON names
+    /// another event fails with the message `processHookJSONOutput` throws
+    /// (`:582-590`), its "Full stdout" being the output `parseHookOutput`
+    /// produced: `jsonParse` takes `1e400` (Infinity, which
+    /// `JSON.stringify` writes `null`) where a strict parser refuses it, so
+    /// the output is printed rather than an empty string. The expected text
+    /// is Node's.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_command_hooks_full_stdout_is_its_js_parsed_output_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let results = session_start_batch(serde_json::json!([{
+            "command": r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"x","updatedMCPToolOutput":1e400}}'"#,
+            "timeout": 5
+        }]))
+        .await;
+
+        assert_eq!(results.len(), 1, "{:#?}", yielded_shape(&results));
+        let Some(Attachment::HookNonBlockingError {
+            stderr,
+            stdout,
+            exit_code,
+            ..
+        }) = results[0]
+            .message
+            .as_ref()
+            .map(|message| &message.attachment)
+        else {
+            panic!("{:#?}", yielded_shape(&results));
+        };
+        assert_eq!(
+            stderr,
+            "Failed to run: Hook returned incorrect event name: expected 'SessionStart' but got 'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PostToolUse\",\n    \"additionalContext\": \"x\",\n    \"updatedMCPToolOutput\": null\n  }\n}"
+        );
+        assert_eq!(stdout, "");
+        assert_eq!(*exit_code, 1);
+    }
+
+    /// Maps to: CC `executeHookCallback` (`hooks.ts:4871-4890`), whose
+    /// `processHookJSONOutput` throws on an answer naming another event
+    /// (`:582-590`) with no try around it (`:2147-2161`): the in-REPL batch
+    /// throws as that hook settles, what the hooks that settled before it
+    /// yielded stands (`utils/generators.ts:56-57`), and the progress ends
+    /// once (E2). The second hook answers only once the first has been
+    /// counted done. Outside the REPL the answer is not processed that way
+    /// (`:3087-3130`), so nothing throws.
+    #[tokio::test]
+    async fn a_callback_naming_another_event_throws_out_of_the_in_repl_batch_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let (settled_tx, settled_rx) = async_channel::unbounded::<()>();
+        let config = event_config(
+            HookEvent::Stop,
+            vec![
+                answering_callback(
+                    Some(5),
+                    serde_json::json!({"systemMessage": "first"}),
+                    || async {},
+                ),
+                answering_callback(
+                    Some(5),
+                    serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}}),
+                    move || {
+                        let settled_rx = settled_rx.clone();
+                        async move {
+                            let _ = settled_rx.recv().await;
+                        }
+                    },
+                ),
+            ],
+        );
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::<HookProgress>::new()));
+        let sink: Box<HookProgressSink> = {
+            let progress = progress.clone();
+            Box::new(move |event: HookProgress| {
+                if matches!(event, HookProgress::Completed { .. }) {
+                    let _ = settled_tx.try_send(());
+                }
+                progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+                Box::pin(async { true }) as futures::future::BoxFuture<'static, bool>
+            })
+        };
+
+        let batch = execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Some(&*sink),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            batch.thrown.as_deref(),
+            Some(
+                "Hook returned incorrect event name: expected 'Stop' but got 'PreToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PreToolUse\"\n  }\n}"
+            )
+        );
+        assert_eq!(
+            yielded_shape(&batch),
+            [
+                r#"success "" Stop:Callback None Some("callback")"#,
+                r#"system_message "first" Stop"#,
+            ]
+        );
+        let progress = progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let kinds = progress
+            .iter()
+            .map(|event| match event {
+                HookProgress::Started { .. } => "started",
+                HookProgress::Completed { .. } => "completed",
+                HookProgress::Finished { .. } => "finished",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["started", "started", "completed", "finished"]);
+
+        let config = event_config(
+            HookEvent::Notification,
+            vec![answering_callback(
+                Some(5),
+                serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}}),
+                || async {},
+            )],
+        );
+        let batch = execute_event(
+            &config,
+            EventExecution {
+                event: HookEvent::Notification,
+                match_query: "permission",
+                input: &serde_json::json!({
+                    "hook_event_name": "Notification",
+                    "message": "hello",
+                    "notification_type": "permission",
+                }),
+                base_env: Vec::new(),
+                executor: Executor::OutsideRepl,
+                abort: None,
+                progress: None,
+                messages: None,
+                force_sync_execution: false,
+            },
+        )
+        .await;
+        assert_eq!(batch.thrown, None);
+        assert_eq!(batch.len(), 1);
+    }
+
+    /// Maps to: CC `hooks.ts:2147-2161` with `structuredIO.ts:661-686`: a
+    /// callback hook runs under the batch's signal combined with its own
+    /// timeout (or the executor's), and the SDK callback answers `{}` once
+    /// that fires. Aborted while the hooks run, the batch ends as each hook
+    /// settles — the command hook cancelled, the callback with `{}` — not
+    /// when either would have answered (each would say `late`); not
+    /// aborted, a callback's `timeout: 1` settles it with `{}`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_unanswered_callback_settles_empty_on_abort_or_its_own_timeout_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let late = || async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        };
+        let (called_tx, called_rx) = async_channel::unbounded::<()>();
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "Stop": [{
+                "matcher": "*",
+                "hooks": [{"command": "sleep 30; printf late", "timeout": 60}]
+            }]
+        }))
+        .unwrap();
+        let mut config = registered_config(&config);
+        config.get_mut("Stop").unwrap()[0]
+            .hooks
+            .push(answering_callback(
+                Some(60),
+                serde_json::json!({"systemMessage": "late"}),
+                move || {
+                    let called_tx = called_tx.clone();
+                    async move {
+                        let _ = called_tx.try_send(());
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                },
+            ));
+        let abort = crate::tool::AbortController::default();
+
+        let run = execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            Some(&abort),
+            None,
+            None,
+            None,
+            None,
+        );
+        // The user interrupts once the hooks are running.
+        let interrupt = async {
+            called_rx.recv().await.expect("the callback was called");
+            abort.abort();
+        };
+        let (batch, ()) = tokio::join!(run, interrupt);
+
+        assert_eq!(batch.thrown, None);
+        let mut shape = yielded_shape(&batch);
+        shape.sort();
+        assert_eq!(
+            shape,
+            [
+                r#"cancelled Some("sleep 30; printf late")"#,
+                r#"success "" Stop:Callback None Some("callback")"#,
+            ]
+        );
+
+        let config = event_config(
+            HookEvent::Stop,
+            vec![answering_callback(
+                Some(1),
+                serde_json::json!({"systemMessage": "late"}),
+                late,
+            )],
+        );
+        let batch = execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            yielded_shape(&batch),
+            [r#"success "" Stop:Callback None Some("callback")"#]
+        );
+    }
 }

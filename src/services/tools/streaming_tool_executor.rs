@@ -1388,4 +1388,209 @@ pub(crate) mod streaming_hook_decision_tests {
         assert_eq!(result.content, "the user said no");
         assert!(result.is_error);
     }
+
+    /// The tool_result blocks among `updates`, by tool use id.
+    fn tool_results(updates: &[MessageUpdate]) -> Vec<crate::types::message::ToolResult> {
+        updates
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .filter_map(|content| match content {
+                UserContent::ToolResult(block) => Some(block.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CC `toolExecution.ts:848-860` on the streaming path, which runs the
+    /// same `runToolUse`: a PreToolUse batch that throws
+    /// (`toolHooks.ts:645-649`; a callback naming another event,
+    /// `hooks.ts:582-590`) ends the call with the stop result before the
+    /// permission check, so `canUseTool` is never asked and the tool never
+    /// runs.
+    #[tokio::test]
+    async fn a_throwing_pre_tool_use_batch_stops_a_streamed_call_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _registered = RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks());
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+            "PreToolUse".into(),
+            vec![RegisteredHookMatcher {
+                matcher: Some("Read".into()),
+                hooks: vec![RegisteredHook::Callback(HookCallback {
+                    callback: Arc::new(|_, _| {
+                        Box::pin(async {
+                            json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}})
+                        })
+                    }),
+                    timeout: Some(3),
+                })],
+                ..Default::default()
+            }],
+        )]));
+        let root = std::env::temp_dir().join(format!(
+            "cometix-streamed-stop-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("secret.txt");
+        std::fs::write(&path, "must-not-read").unwrap();
+        let reads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener_reads = reads.clone();
+        let unsubscribe = crate::tools::file_read_tool::register_file_read_listener(Arc::new(
+            move |read_path: &str, _: &str| -> anyhow::Result<()> {
+                listener_reads.lock().unwrap().push(read_path.to_string());
+                Ok(())
+            },
+        ));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut context = ToolUseContext::default();
+        context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
+        context.can_use_tool = crate::tool::CanUseToolCallback::new({
+            let asked = asked.clone();
+            move |_, _, _, _, _, _| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::types::permissions::PermissionDecision::Deny {
+                    message: "asked".to_string(),
+                    decision_reason:
+                        crate::types::permissions::PermissionDecisionReason::AsyncAgent {
+                            reason: "asked".to_string(),
+                        },
+                    tool_use_id: None,
+                }
+            }
+        });
+        let block = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_streamed_stop".into()),
+            name: "Read".into(),
+            input: json!({"file_path": path.display().to_string()}),
+        };
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+
+        let completion = execute_tool_worker(
+            block,
+            assistant,
+            context.clone(),
+            context.abort_controller.clone(),
+        )
+        .await;
+        unsubscribe();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].content, crate::utils::messages::CANCEL_MESSAGE);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].tool_use_result, Some(json!("Error: undefined")));
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the stop comes before the permission check"
+        );
+        assert!(reads.lock().unwrap().is_empty(), "the tool never ran");
+        assert!(completion.bash_error_description.is_none());
+    }
+
+    /// CC `StreamingToolExecutor.ts:335-364`: a tool the user interrupted
+    /// takes `getAbortReason`'s synthetic message first and never reads its
+    /// own result as an error, so it sets no `hasErrored` and cancels no
+    /// sibling. Escape while a parallel Bash call's PreToolUse hook runs
+    /// stops that call (`toolHooks.ts:581-601`) without turning its sibling
+    /// into `Cancelled: parallel tool call … errored`.
+    #[test]
+    fn escape_during_a_pre_tool_use_hook_cancels_no_parallel_sibling_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _registered = RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks());
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        // The hook tells the test it runs, then waits on its host until the
+        // call's signal settles it.
+        let (started, hook_started) = std::sync::mpsc::channel::<()>();
+        let waiting = RegisteredHook::Callback(HookCallback {
+            callback: Arc::new(move |_, _| {
+                let started = started.clone();
+                Box::pin(async move {
+                    let _ = started.send(());
+                    std::future::pending::<serde_json::Value>().await
+                })
+            }),
+            timeout: None,
+        });
+        crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+            "PreToolUse".into(),
+            vec![RegisteredHookMatcher {
+                matcher: Some(crate::tools::bash_tool::tool_name::BASH_TOOL_NAME.into()),
+                hooks: vec![waiting],
+                ..Default::default()
+            }],
+        )]));
+        let blocks: Vec<ToolUseBlock> = ["ls a", "ls b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, command)| ToolUseBlock {
+                id: crate::types::ids::ToolUseId(format!("toolu_parallel_{index}")),
+                name: crate::tools::bash_tool::tool_name::BASH_TOOL_NAME.into(),
+                input: json!({"command": command}),
+            })
+            .collect();
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: blocks
+                .iter()
+                .cloned()
+                .map(AssistantContent::ToolUse)
+                .collect(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let context = ToolUseContext::default();
+        let mut executor = StreamingToolExecutor::new(
+            vec![crate::tools::bash_tool::bash_tool_schema()],
+            context.clone(),
+        );
+        for block in blocks {
+            executor.add_tool(block, assistant.clone());
+        }
+
+        // Escape once a hook runs. A call that never reaches its hooks leaves
+        // the test to the harness timeout, after this line.
+        eprintln!("streaming executor: waiting for a PreToolUse hook to run");
+        hook_started.recv().expect("the hook holds its sender");
+        context.abort_controller.abort();
+        let results = tool_results(&executor.get_remaining_results());
+
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|result| !result.content.contains("Cancelled: parallel tool call")),
+            "an interrupted call cancels no sibling: {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|result| result.content == crate::utils::messages::CANCEL_MESSAGE),
+            "the call whose hook ran ends with the stop: {results:?}"
+        );
+    }
 }

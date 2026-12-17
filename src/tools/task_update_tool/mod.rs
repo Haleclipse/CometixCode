@@ -724,4 +724,175 @@ mod tests {
             "CC scopes session hooks by id (hooks.ts:1542); another agent must not inherit them"
         );
     }
+
+    fn update_request(args: &serde_json::Value) -> crate::types::permissions::PermissionRequest {
+        crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-task-update-hooks",
+            "toolu_task_update_hooks",
+            "TaskUpdate",
+            "4 completed",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        )
+    }
+
+    fn stored_task() -> crate::utils::tasks::TaskRecord {
+        crate::utils::tasks::get_task(&crate::utils::tasks::get_task_list_id(), "4")
+            .expect("the seeded task")
+    }
+
+    /// CC `TaskUpdateTool.ts:231-265` over `hooks.ts:2648-2662`: a
+    /// TaskCompleted hook that exits 2 makes the call return `success: false`
+    /// with its feedback as the error and no `updatedFields`, before anything
+    /// is written — the other fields of the same call included. The result is
+    /// not an error row (`:373-381`).
+    #[tokio::test]
+    async fn an_exit_two_task_completed_hook_answers_success_false_like_official() {
+        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::tool::ToolCall;
+        use crate::utils::hooks::session_hooks;
+
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-exit-two");
+        seed_task("pending");
+        let command = "echo no >&2; exit 2";
+        session_hooks::clear_all_session_hooks();
+        session_hooks::add_session_hook(
+            "agent-task-update-exit-two",
+            HookEvent::TaskCompleted,
+            "",
+            HookCommand {
+                command: command.to_string(),
+                shell: None,
+                timeout: Some(30.0),
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some("agent-task-update-exit-two".to_string());
+        let args = serde_json::json!({
+            "taskId": "4",
+            "status": "completed",
+            "subject": "Renamed"
+        });
+
+        let result = super::TaskUpdateTool
+            .call(&args, &update_request(&args), &context, None, None, None)
+            .await;
+        session_hooks::clear_all_session_hooks();
+
+        let crate::tool::ToolOutput::TaskUpdate(output) = &result.data else {
+            panic!("a blocking hook answers with the tool's output, not an error");
+        };
+        let feedback = format!("TaskCompleted hook feedback:\n[{command}]: no\n");
+        assert!(!output.success);
+        assert_eq!(output.error.as_deref(), Some(feedback.as_str()));
+        assert!(output.updated_fields.is_empty());
+        assert_eq!(
+            super::TaskUpdateTool.map_tool_result_to_tool_result_block_param(
+                &result.data,
+                "toolu_task_update_hooks"
+            ),
+            (feedback, crate::types::message::ToolResultStatus::Success)
+        );
+        let stored = stored_task();
+        assert_eq!(
+            (stored.status.as_str(), stored.subject.as_str()),
+            ("pending", "Run tests"),
+            "a blocked completion writes nothing"
+        );
+    }
+
+    /// CC `TaskUpdateTool.ts:235-251`: the `for await` over the TaskCompleted
+    /// hooks has no catch, so a batch that throws — an SDK callback answering
+    /// another event's name (`hooks.ts:582-590`) — rejects the call with the
+    /// task unchanged. toolExecution's catch answers with the bare
+    /// `formatError` text, records `Error: …` and runs PostToolUseFailure
+    /// (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn a_task_completed_batch_that_throws_fails_the_call_and_leaves_the_task_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-throws");
+        seed_task("pending");
+        let scratch = std::env::temp_dir().join(format!(
+            "cometix-task-update-throws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("post-tool-use-failure-ran");
+        let callback = crate::schemas::hooks::RegisteredHook::Callback(
+            crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse" } })
+                    })
+                }),
+                timeout: Some(5),
+            },
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "TaskCompleted".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )]));
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(serde_json::json!({
+                "PostToolUseFailure": [{
+                    "matcher": "TaskUpdate",
+                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                }]
+            }))
+            .unwrap();
+        let args = serde_json::json!({ "taskId": "4", "status": "completed" });
+
+        let result =
+            crate::services::tools::tool_execution::check_permissions_and_call_tool_with_config(
+                &update_request(&args),
+                crate::types::permissions::PermissionPromptChoice::AllowOnce,
+                &crate::tool::ToolUseContext::default(),
+                None,
+                &crate::services::hooks::test_support::registered_config(&config),
+                Vec::new(),
+            )
+            .await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        let message = result.message.expect("the call answers its tool use");
+        let block = match &message.kind {
+            crate::types::message::RenderableMessageKind::User { message } => {
+                match message.first_content_block() {
+                    Some(crate::types::message::UserContent::ToolResult(block)) => block.clone(),
+                    other => panic!("expected a tool_result, got {other:?}"),
+                }
+            }
+            other => panic!("expected a user tool_result row, got {other:?}"),
+        };
+        let expected = "Hook returned incorrect event name: expected 'TaskCompleted' but got \
+                        'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \
+                        \"hookEventName\": \"PostToolUse\"\n  }\n}";
+        assert_eq!(block.content, expected);
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+        assert!(
+            marker.exists(),
+            "PostToolUseFailure runs for a call that threw"
+        );
+        assert_eq!(stored_task().status, "pending", "a throw writes nothing");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }

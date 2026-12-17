@@ -401,4 +401,297 @@ mod tests {
             "CC scopes session hooks by id (hooks.ts:1542); another agent must not inherit them"
         );
     }
+
+    fn task_hook(command: &str) -> crate::services::hooks::HookCommand {
+        crate::services::hooks::HookCommand {
+            command: command.to_string(),
+            shell: None,
+            timeout: Some(30.0),
+            condition: None,
+            status: None,
+            once: None,
+            is_async: None,
+            async_rewake: None,
+        }
+    }
+
+    fn create_request(args: &serde_json::Value) -> crate::types::permissions::PermissionRequest {
+        crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-task-create-hooks",
+            "toolu_task_create_hooks",
+            "TaskCreate",
+            "Review auth",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        )
+    }
+
+    /// What an SDK host registers for `event` (`registerHookCallbacks`,
+    /// `bootstrap/state.ts:1419-1434`): one callback that answers `answer`.
+    fn callback_answering(
+        event: &str,
+        answer: serde_json::Value,
+    ) -> std::collections::HashMap<String, Vec<crate::schemas::hooks::RegisteredHookMatcher>> {
+        let callback =
+            crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(move |_input: serde_json::Value, _tool_use_id| {
+                    let answer = answer.clone();
+                    Box::pin(async move { answer })
+                }),
+                timeout: Some(5),
+            });
+        std::collections::HashMap::from([(
+            event.to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )])
+    }
+
+    /// The `hookSpecificOutput` answer naming `name` instead of the event, and
+    /// the error `processHookJSONOutput` throws for it (`hooks.ts:582-590`,
+    /// `jsonStringify(json, null, 2)`).
+    fn misnamed_answer(expected: &str, name: &str) -> (serde_json::Value, String) {
+        (
+            serde_json::json!({ "hookSpecificOutput": { "hookEventName": name } }),
+            format!(
+                "Hook returned incorrect event name: expected '{expected}' but got '{name}'. \
+                 Full stdout: {{\n  \"hookSpecificOutput\": {{\n    \"hookEventName\": \"{name}\"\n  }}\n}}"
+            ),
+        )
+    }
+
+    /// Runs `args` through the tool execution entry with a PostToolUseFailure
+    /// hook that leaves `marker`, and returns the tool_result block.
+    async fn call_through_tool_execution(
+        args: &serde_json::Value,
+        marker: &std::path::Path,
+    ) -> crate::types::message::ToolResult {
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(serde_json::json!({
+                "PostToolUseFailure": [{
+                    "matcher": "TaskCreate",
+                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                }]
+            }))
+            .unwrap();
+        let result =
+            crate::services::tools::tool_execution::check_permissions_and_call_tool_with_config(
+                &create_request(args),
+                crate::types::permissions::PermissionPromptChoice::AllowOnce,
+                &crate::tool::ToolUseContext::default(),
+                None,
+                &crate::services::hooks::test_support::registered_config(&config),
+                Vec::new(),
+            )
+            .await;
+        let message = result.message.expect("the call answers its tool use");
+        match &message.kind {
+            crate::types::message::RenderableMessageKind::User { message } => {
+                match message.first_content_block() {
+                    Some(crate::types::message::UserContent::ToolResult(block)) => block.clone(),
+                    other => panic!("expected a tool_result, got {other:?}"),
+                }
+            }
+            other => panic!("expected a user tool_result row, got {other:?}"),
+        }
+    }
+
+    /// CC `TaskCreateTool.ts:105-113` over `hooks.ts:2648-2662`: a TaskCreated
+    /// hook that exits 2 un-does the task (`deleteTask`) and fails the call
+    /// with its feedback, which toolExecution's catch trims
+    /// (`toolErrors.ts:5-21`, `toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn an_exit_two_task_created_hook_deletes_the_task_and_fails_the_call_like_official() {
+        use crate::services::hooks::HookEvent;
+        use crate::tool::ToolCall;
+        use crate::utils::hooks::session_hooks;
+
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("create-exit-two");
+        let command = "echo no >&2; exit 2";
+        session_hooks::clear_all_session_hooks();
+        session_hooks::add_session_hook(
+            "agent-task-create-exit-two",
+            HookEvent::TaskCreated,
+            "",
+            task_hook(command),
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some("agent-task-create-exit-two".to_string());
+        let args = serde_json::json!({
+            "subject": "Review auth",
+            "description": "Check the login flow"
+        });
+
+        let result = super::TaskCreateTool
+            .call(&args, &create_request(&args), &context, None, None, None)
+            .await;
+        session_hooks::clear_all_session_hooks();
+
+        let expected = format!("TaskCreated hook feedback:\n[{command}]: no");
+        let (content, status) = super::TaskCreateTool
+            .map_tool_result_to_tool_result_block_param(&result.data, "toolu_task_create_hooks");
+        assert_eq!(
+            (content.as_str(), status),
+            (
+                expected.as_str(),
+                crate::types::message::ToolResultStatus::Error
+            )
+        );
+        assert_eq!(
+            super::TaskCreateTool.tool_use_result(&result.data),
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+        assert_eq!(
+            super::TaskCreateTool.thrown_error(&result.data, status),
+            Some(crate::tool::ThrownError::Error),
+            "CC throws it, so toolExecution's catch answers"
+        );
+        assert!(
+            crate::utils::tasks::list_tasks(&crate::utils::tasks::get_task_list_id()).is_empty(),
+            "the blocked task must be deleted"
+        );
+    }
+
+    /// CC `TaskCreateTool.ts:93-108`: the `for await` over the TaskCreated
+    /// hooks has no catch, so a batch that throws — an SDK callback answering
+    /// another event's name (`hooks.ts:582-590`) — rejects the call before the
+    /// block check, and the task stays. toolExecution's catch answers with the
+    /// bare `formatError` text, records `Error: …` and runs PostToolUseFailure
+    /// (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn a_task_created_batch_that_throws_fails_the_call_and_keeps_the_task_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("create-throws");
+        let scratch = std::env::temp_dir().join(format!(
+            "cometix-task-create-throws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("post-tool-use-failure-ran");
+        let (answer, expected) = misnamed_answer("TaskCreated", "PostToolUse");
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(callback_answering("TaskCreated", answer));
+        let args = serde_json::json!({
+            "subject": "Review auth",
+            "description": "Check the login flow"
+        });
+
+        let block = call_through_tool_execution(&args, &marker).await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        assert_eq!(block.content, expected);
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+        assert!(
+            marker.exists(),
+            "PostToolUseFailure runs for a call that threw"
+        );
+        assert_eq!(
+            crate::utils::tasks::list_tasks(&crate::utils::tasks::get_task_list_id())
+                .iter()
+                .map(|task| task.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Review auth"],
+            "a throw leaves the task in place"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// CC `toolErrors.ts:5-21`: the thrown message is `formatError`'d, which
+    /// keeps the first and last 5 000 characters of anything longer than
+    /// 10 000 around a `[N characters truncated]` note.
+    #[tokio::test]
+    async fn a_thrown_task_created_message_over_ten_thousand_characters_loses_its_middle_like_official()
+     {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("create-throws-long");
+        let scratch = std::env::temp_dir().join(format!(
+            "cometix-task-create-throws-long-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name = format!("Post{}", "x".repeat(6000));
+        let (answer, full) = misnamed_answer("TaskCreated", &name);
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(callback_answering("TaskCreated", answer));
+        let args = serde_json::json!({
+            "subject": "Review auth",
+            "description": "Check the login flow"
+        });
+
+        let block = call_through_tool_execution(&args, &scratch.join("marker")).await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        // ASCII only, so UTF-16 code units and bytes agree.
+        assert!(full.len() > 10_000);
+        let expected = format!(
+            "{}\n\n... [{} characters truncated] ...\n\n{}",
+            &full[..5000],
+            full.len() - 10_000,
+            &full[full.len() - 5000..]
+        );
+        assert_eq!(block.content, expected);
+        assert!(block.is_error);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// CC `TaskCreateTool.ts:100` passes `context?.abortController?.signal`:
+    /// aborting the call cancels a TaskCreated hook still running
+    /// (`hooks.ts:2473-2497`), and a cancelled hook does not block, so the
+    /// task is created.
+    #[tokio::test]
+    async fn task_create_hands_its_signal_to_the_task_created_hooks_like_official() {
+        use crate::services::hooks::HookEvent;
+        use crate::tool::ToolCall;
+        use crate::utils::hooks::session_hooks;
+
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("create-abort");
+        session_hooks::clear_all_session_hooks();
+        session_hooks::add_session_hook(
+            "agent-task-create-abort",
+            HookEvent::TaskCreated,
+            "",
+            task_hook("sleep 30"),
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some("agent-task-create-abort".to_string());
+        context.abort_controller =
+            crate::tool::AbortController::timeout(std::time::Duration::from_millis(200));
+        let args = serde_json::json!({
+            "subject": "Review auth",
+            "description": "Check the login flow"
+        });
+
+        let started = std::time::Instant::now();
+        let result = super::TaskCreateTool
+            .call(&args, &create_request(&args), &context, None, None, None)
+            .await;
+        let elapsed = started.elapsed();
+        session_hooks::clear_all_session_hooks();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the hook ran out its own time: {elapsed:?}"
+        );
+        assert!(
+            matches!(result.data, crate::tool::ToolOutput::TaskCreate(_)),
+            "a cancelled hook does not block the task"
+        );
+    }
 }

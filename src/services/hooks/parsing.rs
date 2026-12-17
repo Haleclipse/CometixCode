@@ -507,6 +507,52 @@ mod tests {
         ));
     }
 
+    /// Maps to: CC `hooks.ts:582-590` — a callback answer whose
+    /// `hookSpecificOutput` names another event throws, printing the answer
+    /// as `jsonStringify(json, null, 2)`; `types/hooks.ts:192` returns an
+    /// async answer before it, and a falsy `hookSpecificOutput` never
+    /// reaches the check. The expected text is Node's: integer-like keys
+    /// first, `1e+21`, `1.0` and `-0` as `1` and `0`.
+    #[test]
+    fn a_callback_naming_another_event_throws_with_its_output_like_official() {
+        let answer: serde_json::Value = serde_json::from_str(
+            r#"{"systemMessage":"s","hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"é <","updatedMCPToolOutput":{"b":[1.0,-0,0.1],"10":1e21}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rejected_callback_output(&answer, "PreToolUse").as_deref(),
+            Some(
+                "Hook returned incorrect event name: expected 'PreToolUse' but got 'PostToolUse'. Full stdout: {\n  \"systemMessage\": \"s\",\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PostToolUse\",\n    \"additionalContext\": \"é <\",\n    \"updatedMCPToolOutput\": {\n      \"10\": 1e+21,\n      \"b\": [\n        1,\n        0,\n        0.1\n      ]\n    }\n  }\n}"
+            )
+        );
+        // The event it is checked against is accepted.
+        assert_eq!(rejected_callback_output(&answer, "PostToolUse"), None);
+
+        // No `hookEventName`: the template prints `undefined`.
+        assert_eq!(
+            rejected_callback_output(&serde_json::json!({"hookSpecificOutput": {}}), "PreToolUse")
+                .as_deref(),
+            Some(
+                "Hook returned incorrect event name: expected 'PreToolUse' but got 'undefined'. Full stdout: {\n  \"hookSpecificOutput\": {}\n}"
+            )
+        );
+
+        // An async answer and one without (or with a null)
+        // `hookSpecificOutput` do not throw.
+        for answer in [
+            serde_json::json!({"async": true, "hookSpecificOutput": {"hookEventName": "PostToolUse"}}),
+            serde_json::json!({"systemMessage": "s"}),
+            serde_json::json!({"hookSpecificOutput": null}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                rejected_callback_output(&answer, "PreToolUse"),
+                None,
+                "{answer}"
+            );
+        }
+    }
+
     /// Maps to: CC `hooks.ts:657-672` — a PermissionRequest hook's decision is
     /// kept WHOLE on `permissionRequestResult`, and `permissionDecisionReason`
     /// is not part of that arm (`types/hooks.ts:120-133`): the schema strips it,

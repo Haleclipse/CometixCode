@@ -888,6 +888,228 @@ mod tests {
         );
     }
 
+    /// Runs `process_user_input("hello")` with one session-scoped
+    /// UserPromptSubmit hook running `command`.
+    async fn submit_with_prompt_hook(session: &str, command: String) -> ProcessUserInputBaseResult {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        crate::utils::hooks::session_hooks::add_session_hook(
+            session,
+            crate::services::hooks::HookEvent::UserPromptSubmit,
+            "",
+            crate::services::hooks::HookCommand {
+                command,
+                shell: None,
+                timeout: Some(5.0),
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+        let mut input = params("hello");
+        input.tool_use_context.agent_id = Some(session.to_string());
+        let result = process_user_input(input)
+            .await
+            .expect("no hook batch throws");
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        result
+    }
+
+    fn user_texts(messages: &[RenderableMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match &message.kind {
+                RenderableMessageKind::User { message } => Some(
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            crate::types::message::UserContent::Text(text) => {
+                                Some(text.text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CC `hooks.ts:2499-2614`, `:2647-2666`: a command hook's stdout is
+    /// parsed whatever its exit code, and a JSON `decision: "block"` blocks
+    /// by itself — exit 1 does not let the prompt through, and exit 2 does
+    /// not add the plain-output `[<command>]: <stderr>` block. CC
+    /// `processUserInput.ts:194-208` then erases the prompt behind one
+    /// warning.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_json_block_blocks_whatever_the_exit_code_like_official() {
+        for code in [1, 2] {
+            let result = submit_with_prompt_hook(
+                "process-user-input-json-block",
+                format!(r#"printf '%s' '{{"decision":"block","reason":"r"}}'; exit {code}"#),
+            )
+            .await;
+
+            assert!(!result.should_query, "exit {code}");
+            assert!(
+                matches!(
+                    &result.messages[..],
+                    [message] if matches!(
+                        &message.kind,
+                        RenderableMessageKind::System(SystemMessage::Informational {
+                            content,
+                            level: crate::types::message::SystemMessageLevel::Warning,
+                            ..
+                        }) if content
+                            == "UserPromptSubmit operation blocked by hook:\nr\n\nOriginal prompt: hello"
+                    )
+                ),
+                "exit {code}: {:?}",
+                result.messages
+            );
+        }
+    }
+
+    /// CC `hooks.ts:2772`: a JSON `systemMessage` is yielded as a
+    /// `hook_system_message` attachment, which `processUserInput.ts:254-256`
+    /// keeps as it is — not a plain system notice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_system_message_arrives_as_a_hook_system_message_like_official() {
+        let result = submit_with_prompt_hook(
+            "process-user-input-system-message",
+            r#"printf '%s' '{"systemMessage":"s"}'"#.to_string(),
+        )
+        .await;
+
+        assert!(result.should_query);
+        assert!(
+            result.messages.iter().any(|message| matches!(
+                &message.kind,
+                RenderableMessageKind::Attachment(
+                    crate::utils::attachments::Attachment::HookSystemMessage {
+                        content,
+                        hook_name,
+                        hook_event,
+                        ..
+                    },
+                ) if content == "s"
+                    && hook_name == "UserPromptSubmit"
+                    && hook_event == "UserPromptSubmit"
+            )),
+            "{:?}",
+            result.messages
+        );
+        assert!(
+            !result.messages.iter().any(|message| matches!(
+                &message.kind,
+                RenderableMessageKind::System(SystemMessage::Informational { content, .. })
+                    if content == "s"
+            )),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    /// CC `hooks.ts:2744-2760` yields a hook's `preventContinuation` before
+    /// its `blockingError`, so `processUserInput.ts:211-224` takes the stop
+    /// branch: the prompt stays and `Operation stopped by hook: x` follows.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hook_that_stops_and_blocks_stops_first_like_official() {
+        let result = submit_with_prompt_hook(
+            "process-user-input-stop-and-block",
+            r#"printf '%s' '{"continue":false,"stopReason":"x","decision":"block","reason":"r"}'"#
+                .to_string(),
+        )
+        .await;
+
+        assert!(!result.should_query);
+        assert_eq!(
+            user_texts(&result.messages),
+            vec![
+                "hello".to_string(),
+                "Operation stopped by hook: x".to_string()
+            ]
+        );
+        assert!(
+            !result.messages.iter().any(|message| matches!(
+                &message.kind,
+                RenderableMessageKind::System(SystemMessage::Informational { content, .. })
+                    if content.contains("blocked by hook")
+            )),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    /// CC `processUserInput.ts:274-279`: `content.length` and
+    /// `substring(0, 10000)` count UTF-16 units. A Rust string cannot hold the
+    /// lone high surrogate CC's cut can leave, so the cut is the last char
+    /// boundary at or below 10000 units.
+    #[test]
+    fn truncation_counts_utf16_units_like_official() {
+        let suffix = "… [output truncated - exceeded 10000 characters]";
+        let exact = "😀".repeat(5_000);
+        assert_eq!(apply_truncation(&exact), exact);
+        assert_eq!(
+            apply_truncation(&"😀".repeat(6_000)),
+            format!("{}{suffix}", "😀".repeat(5_000))
+        );
+        assert_eq!(
+            apply_truncation(&format!("a{}", "😀".repeat(6_000))),
+            format!("a{}{suffix}", "😀".repeat(4_999))
+        );
+    }
+
+    /// CC `processUserInput.ts:226-236`: each `additionalContext` goes through
+    /// `applyTruncation` — 6000 emoji (12000 UTF-16 units) keep 5000.
+    #[tokio::test(flavor = "current_thread")]
+    async fn additional_context_is_truncated_by_utf16_units_like_official() {
+        let context = "😀".repeat(6_000);
+        let output =
+            std::env::temp_dir().join(format!("prompt-hook-context-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &output,
+            serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let result = submit_with_prompt_hook(
+            "process-user-input-long-context",
+            format!("cat '{}'", output.display()),
+        )
+        .await;
+        let _ = std::fs::remove_file(&output);
+
+        let contents = result
+            .messages
+            .iter()
+            .find_map(|message| match &message.kind {
+                RenderableMessageKind::Attachment(
+                    crate::utils::attachments::Attachment::HookAdditionalContext {
+                        content, ..
+                    },
+                ) => Some(content.clone()),
+                _ => None,
+            })
+            .expect("a hook_additional_context attachment");
+        assert_eq!(
+            contents,
+            vec![format!(
+                "{}… [output truncated - exceeded 10000 characters]",
+                "😀".repeat(5_000)
+            )]
+        );
+    }
+
     /// JS `${value}`: a string as it is, an array's elements joined with
     /// `,` — an object `[object Object]`, a string itself, `null` empty.
     #[test]

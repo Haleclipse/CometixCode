@@ -4610,6 +4610,148 @@ mod tests {
         );
     }
 
+    /// Registers PermissionRequest callbacks for Write, as an SDK host's
+    /// `initialize` does, that settle in the order given, each once the one
+    /// before it has.
+    fn register_write_permission_callbacks_in_order(outputs: Vec<serde_json::Value>) {
+        use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
+        let mut hooks = Vec::new();
+        let mut previous: Option<async_channel::Receiver<()>> = None;
+        for output in outputs {
+            let (settled, next) = async_channel::bounded::<()>(1);
+            let waits_for = previous.replace(next);
+            hooks.push(RegisteredHook::Callback(HookCallback {
+                callback: std::sync::Arc::new(move |_, _| {
+                    let output = output.clone();
+                    let settled = settled.clone();
+                    let waits_for = waits_for.clone();
+                    Box::pin(async move {
+                        if let Some(waits_for) = waits_for {
+                            let _ = waits_for.recv().await;
+                        }
+                        let _ = settled.try_send(());
+                        output
+                    })
+                }),
+                timeout: Some(30),
+            }));
+        }
+        crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+            "PermissionRequest".to_string(),
+            vec![RegisteredHookMatcher {
+                matcher: Some("Write".to_string()),
+                hooks,
+                ..Default::default()
+            }],
+        )]));
+    }
+
+    /// A headless agent's Write ask, its PermissionRequest hooks being
+    /// [`register_write_permission_callbacks_in_order`]'s.
+    async fn headless_write_ask_with_callbacks(
+        outputs: Vec<serde_json::Value>,
+    ) -> HasPermissionsToUseToolResult {
+        register_write_permission_callbacks_in_order(outputs);
+        let context = ToolPermissionContext {
+            mode: PermissionMode::Default,
+            should_avoid_permission_prompts: true,
+            ..ToolPermissionContext::default()
+        };
+        let tool_use_context =
+            crate::tool::ToolUseContext::with_permission_context(ToolPermissionContext::default());
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+        *tool_use_context.tool_permission_context_mut() = context.clone();
+        let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
+        has_permissions_to_use_tool_async_with_context(
+            headless_write_params(&input, &context),
+            Some(&tool_use_context),
+        )
+        .await
+    }
+
+    /// CC `permissions.ts:462-468`: a batch that throws before any decision
+    /// (`hooks.ts:582-590`, a callback answering for another event) lands in
+    /// the catch, which logs `PermissionRequest hook failed for headless
+    /// agent` — the thrown error only its `cause`, which `logError` does not
+    /// record — and the ask falls through to the auto-deny (`:944-951`). A
+    /// decision the hooks yielded before the throw returned first
+    /// (`:409-460`), and nothing is logged.
+    #[tokio::test]
+    async fn a_throwing_headless_permission_request_batch_logs_and_auto_denies_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // `logError` records nothing under these (`utils/log.ts:158-170`).
+        let _reporting: Vec<EnvVarGuard> = [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        capture_no_settings_hooks();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let wrong_event =
+            serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}});
+        let headless_failure = "Error: PermissionRequest hook failed for headless agent\n";
+
+        crate::utils::log::_reset_error_log_for_testing();
+        let result = headless_write_ask_with_callbacks(vec![wrong_event.clone()]).await;
+        let HasPermissionsToUseToolResult::Deny(deny) = result else {
+            panic!("CC :944-951 auto-denies after the catch, got {result:?}");
+        };
+        assert_eq!(
+            deny.decision_reason,
+            Some(PermissionDecisionReason::AsyncAgent {
+                reason: "Permission prompts are not available in this context".to_string(),
+            })
+        );
+        let errors = crate::utils::log::get_in_memory_errors();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.error.starts_with(headless_failure)),
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.error.contains("incorrect event name")),
+            "the thrown error is only the logged error's `cause`: {errors:?}"
+        );
+
+        crate::utils::log::_reset_error_log_for_testing();
+        let result = headless_write_ask_with_callbacks(vec![
+            serde_json::json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                "decision": {"behavior": "deny", "message": "first deny"}}}),
+            wrong_event,
+        ])
+        .await;
+        let HasPermissionsToUseToolResult::Deny(deny) = result else {
+            panic!("CC :445-458 returns the hook's deny, got {result:?}");
+        };
+        assert_eq!(deny.message, "first deny");
+        assert_eq!(
+            deny.decision_reason,
+            Some(PermissionDecisionReason::Hook {
+                hook_name: "PermissionRequest".to_string(),
+                hook_source: None,
+                reason: Some("first deny".to_string()),
+            })
+        );
+        assert!(
+            !crate::utils::log::get_in_memory_errors()
+                .iter()
+                .any(|error| error.error.starts_with(headless_failure)),
+            "CC returned before the throw"
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+    }
+
     /// The sync bridge is a second entry into the same tail
     /// ([`resolve_headless_ask_sync`]), and it takes its own copy of every value
     /// the future needs — so the `agentId` projection has to be threaded there

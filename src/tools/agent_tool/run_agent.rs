@@ -1994,6 +1994,23 @@ mod tests {
         AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
     };
 
+    /// CC `runAgent.ts:231-246` `isRecordableMessage`: a SubagentStop batch
+    /// that throws ends the subagent's turn with a `Stop hook failed: …`
+    /// warning (`stopHooks.ts:456-471`), a system message, which is neither
+    /// yielded to the parent nor written to the subagent's transcript; only
+    /// a compact boundary of the system messages is.
+    #[test]
+    fn a_subagent_stop_failure_warning_is_not_recorded_like_official() {
+        let warning = Message::System(crate::types::message::SystemMessage::informational(
+            "Stop hook failed: Hook returned incorrect event name: expected 'SubagentStop' but got 'PostToolUse'. Full stdout: {}",
+            crate::types::message::SystemMessageLevel::Warning,
+        ));
+        assert!(!is_recordable_message(&warning));
+        assert!(is_recordable_message(&Message::User(
+            crate::utils::messages::create_user_message("u".to_string())
+        )));
+    }
+
     #[test]
     fn agent_system_prompt_uses_cwd_override_for_worktree_env_details() {
         let agent = AgentDefinition::new(
@@ -4703,5 +4720,186 @@ mod input_contract_tests {
             String::from_utf8_lossy(&output.stdout)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+#[cfg(test)]
+mod subagent_start_tests {
+    //! The SubagentStart hooks `runAgent` opens with (`runAgent.ts:524-543`).
+
+    use super::*;
+    use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `runAgent.ts:524-528`: "Override takes precedence; async agents get
+    /// a new unlinked controller (runs independently); sync agents share
+    /// parent's controller" — the signal the SubagentStart hooks run under
+    /// (`:532-536`).
+    #[test]
+    fn subagent_start_hooks_run_under_the_agents_own_or_the_parents_controller_like_official() {
+        let parent = crate::tool::AbortController::default();
+        let task = crate::tool::AbortController::default();
+        let sync = select_agent_abort_controller(None, false, &parent);
+        let unlinked = select_agent_abort_controller(None, true, &parent);
+        let overridden = select_agent_abort_controller(Some(task.clone()), true, &parent);
+
+        parent.abort();
+
+        assert!(
+            sync.is_aborted(),
+            "a sync agent shares its parent's controller"
+        );
+        assert!(
+            !unlinked.is_aborted(),
+            "an async agent's own controller is not linked to the parent"
+        );
+        assert!(
+            !overridden.is_aborted(),
+            "the override (the task's controller) wins over the parent"
+        );
+        task.abort();
+        assert!(overridden.is_aborted());
+    }
+
+    /// CC `runAgent.ts:532-543` sits before the first record and
+    /// `writeAgentMetadata` (`:738-742`): a SubagentStart batch that throws —
+    /// an SDK callback answering another event's name (`hooks.ts:582-590`) —
+    /// rejects `runAgent` with that error, before any model request, leaving
+    /// neither a transcript nor a `.meta.json`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_subagent_start_batch_that_throws_rejects_the_run_before_its_metadata_like_official()
+    {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        struct PersistenceRestore(bool);
+        impl Drop for PersistenceRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_session_persistence_disabled(self.0);
+            }
+        }
+        let _persistence =
+            PersistenceRestore(crate::bootstrap::state::is_session_persistence_disabled());
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert!(crate::utils::session_storage::is_session_write_enabled());
+
+        let root = std::env::temp_dir().join(format!(
+            "cometix-subagent-start-throws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cwd = root.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _projects =
+            crate::utils::session_storage::set_test_projects_dir_override(root.join("projects"));
+        let _project = PinnedProjectDir::at(&cwd);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session("session-subagent-start-throws", None);
+
+        // Control: this session's writer is on, so the absence asserted below
+        // is the run's doing.
+        let control_id = "acontrol00000001";
+        crate::utils::session_storage::write_agent_metadata(
+            control_id,
+            &crate::utils::session_storage::AgentMetadata {
+                agent_type: "control".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::utils::session_storage::get_agent_transcript_path(control_id)
+                .with_extension("meta.json")
+                .exists()
+        );
+
+        let callback = crate::schemas::hooks::RegisteredHook::Callback(
+            crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse" } })
+                    })
+                }),
+                timeout: Some(5),
+            },
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "SubagentStart".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )]));
+        let mut agent = AgentDefinition::new(
+            "ev12-agent",
+            "Test agent",
+            AgentDefinitionSource::ProjectSettings,
+        );
+        agent.system_prompt = Some("SYSTEM_PROMPT".to_string());
+        agent.omit_claude_md = true;
+        agent.max_turns = Some(1);
+        let context =
+            crate::tool::ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        let agent_id = "asubagentstart01";
+        let input = RunAgentInput {
+            agent_definition: &agent,
+            prompt: "Inspect.",
+            description: None,
+            model_override: None,
+            context: &context,
+            query_source: QuerySource::AgentCustom,
+            is_async: false,
+            can_show_permission_prompts: None,
+            available_tools: Some(Vec::new()),
+            fork_context_messages: None,
+            preserve_tool_use_results: false,
+            r#override: RunAgentOverride {
+                agent_id: Some(agent_id),
+                ..Default::default()
+            },
+            use_exact_tools: false,
+            transcript_subdir: None,
+            allowed_tools: None,
+            worktree_path: None,
+            cwd_registration: None,
+            parent_tool_use_id: None,
+            on_progress: None,
+            background_task_id: None,
+            background_start_time_ms: None,
+            background_progress_messages: &[],
+            content_replacement_state: None,
+            background_signal: None,
+            on_message: None,
+            prompt_messages: None,
+        };
+
+        let result = crate::utils::cwd::run_with_cwd_override(cwd.clone(), run_agent(input)).await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        let error = match result {
+            Ok(_) => panic!("a SubagentStart batch that throws must reject the run"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "Hook returned incorrect event name: expected 'SubagentStart' but got 'PostToolUse'. \
+             Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PostToolUse\"\n  }\n}"
+        );
+        let transcript = crate::utils::session_storage::get_agent_transcript_path(agent_id);
+        assert!(
+            !transcript.with_extension("meta.json").exists(),
+            "no metadata for a run rejected before it"
+        );
+        assert!(!transcript.exists(), "no transcript either");
+
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

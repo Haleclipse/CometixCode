@@ -168,3 +168,37 @@ fn get_cache_sharing_params(
         fork_context_messages,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Maps to: CC `commands/compact/compact.ts:125-135` — a compaction that
+    /// fails with anything but the two known messages throws `Error during
+    /// compaction: ${error}`, which is what the local command shows when a
+    /// SessionStart batch throws (`services/compact/compact.ts:592`); once the
+    /// signal is aborted it is a cancellation whatever the error.
+    #[test]
+    fn a_failed_compaction_is_wrapped_unless_known_or_canceled_like_official() {
+        use crate::services::compact::compact::{
+            ERROR_MESSAGE_INCOMPLETE_RESPONSE, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
+        };
+        let thrown = "Hook returned incorrect event name: expected 'SessionStart' but got 'Setup'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"Setup\"\n  }\n}";
+        let context = crate::tool::ToolUseContext::default();
+        assert_eq!(
+            compaction_error_message(&context, thrown.to_string()),
+            format!("Error during compaction: Error: {thrown}")
+        );
+        for known in [
+            ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
+            ERROR_MESSAGE_INCOMPLETE_RESPONSE,
+        ] {
+            assert_eq!(compaction_error_message(&context, known.to_string()), known);
+        }
+        context.abort_controller.abort();
+        assert_eq!(
+            compaction_error_message(&context, thrown.to_string()),
+            "Compaction canceled."
+        );
+    }
+}

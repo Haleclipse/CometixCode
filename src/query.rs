@@ -10413,6 +10413,134 @@ mod tests {
             })
     }
 
+    /// CC `toolHooks.ts:645-649` → `toolExecution.ts:848-860` on the serial
+    /// path (`runTools` → `runToolUse`, streaming execution off): a
+    /// PreToolUse batch that throws answers the call with the stop — the
+    /// bare `CANCEL_MESSAGE`, `is_error`, `toolUseResult: Error: undefined`
+    /// (`messages.ts:622-631`) — before any permission check, and the tool
+    /// never runs.
+    #[test]
+    fn a_throwing_pre_tool_use_batch_stops_a_serial_call_like_official() {
+        use crate::services::tools::tool_execution::{
+            CWD_PROBE_TOOL_NAME, cwd_probe_rows, cwd_probe_tool,
+        };
+
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "PreToolUse".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some(CWD_PROBE_TOOL_NAME.to_string()),
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                    crate::schemas::hooks::HookCallback {
+                        callback: std::sync::Arc::new(|_input, _tool_use_id| {
+                            Box::pin(async {
+                                serde_json::json!({"hookSpecificOutput": {
+                                    "hookEventName": "PostToolUse"
+                                }})
+                            })
+                        }),
+                        timeout: Some(5),
+                    },
+                )],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]));
+        let probe = format!("st2-serial-{}", uuid::Uuid::new_v4());
+        let deps = ToolUsesThenDoneDeps::new(vec![(
+            "toolu_st2",
+            CWD_PROBE_TOOL_NAME,
+            serde_json::json!({"probe": probe}),
+        )]);
+        let calls = deps.calls.clone();
+        let mut params = scripted_params(
+            "turn-st2",
+            QuerySource::Sdk,
+            crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()]),
+        );
+        let (prompt_sink, prompts) = answering_can_use_tool(|_| {
+            PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+        });
+        params.tool_use_context.can_use_tool = prompt_sink;
+        let events = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (event_tx, event_rx) = async_channel::unbounded();
+                let (_command_tx, command_rx) = async_channel::unbounded();
+                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                tokio::pin!(actor);
+                let mut events = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut actor => break,
+                        event = event_rx.recv() => {
+                            events.push(event.expect("query event channel closed before terminal"));
+                        }
+                    }
+                }
+                while let Ok(event) = event_rx.try_recv() {
+                    events.push(event);
+                }
+                events
+            });
+        crate::bootstrap::state::clear_registered_hooks();
+
+        let stop = events
+            .iter()
+            .find_map(|event| match event {
+                QueryEvent::Message(Message::User(user))
+                | QueryEvent::ModelMessage(Message::User(user)) => {
+                    user.content.iter().find_map(|content| match content {
+                        crate::types::message::UserContent::ToolResult(block)
+                            if block.tool_use_id.0 == "toolu_st2" =>
+                        {
+                            Some(block.clone())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the stop answers the tool use: {events:#?}"));
+        assert_eq!(stop.content, crate::utils::messages::CANCEL_MESSAGE);
+        assert!(stop.is_error);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                QueryEvent::Message(Message::User(user)) | QueryEvent::ModelMessage(Message::User(user))
+                    if user.content.iter().any(|content| matches!(
+                        content,
+                        crate::types::message::UserContent::ToolResult(block)
+                            if block.tool_use_id.0 == "toolu_st2"
+                                && block.tool_use_result == Some(serde_json::json!("Error: undefined"))
+                    ))
+            )),
+            "toolUseResult: {events:#?}"
+        );
+        assert_eq!(
+            prompts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no permission check"
+        );
+        // `validateInput` runs ahead of the hooks (`toolExecution.ts:683`);
+        // the call itself never does.
+        let phases: Vec<_> = cwd_probe_rows(&probe)
+            .into_iter()
+            .map(|row| row.phase)
+            .collect();
+        assert_eq!(phases, ["validate"], "the tool never ran");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
     /// Maps to: CC `forkedAgent.ts:359-375`, `runAgent.ts:416-497` and
     /// `execAgentHook.ts:137-151` — a subagent's or a hook agent's
     /// `getAppState` is a wrapper that returns `{ ...state, ... }`; what it

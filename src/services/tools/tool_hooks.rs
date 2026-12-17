@@ -970,4 +970,108 @@ mod tests {
             "CC writes the key for a plain failure too — `false !== undefined`"
         );
     }
+
+    /// Two PostToolUseFailure callbacks for Read: the first answers with
+    /// `additionalContext`, the second, once the first has settled, for
+    /// another event.
+    fn failure_context_then_wrong_event() -> RegisteredHooks {
+        use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
+        let (settled, first_settled) = async_channel::bounded::<()>(1);
+        let context = RegisteredHook::Callback(HookCallback {
+            callback: std::sync::Arc::new(move |_, _| {
+                let settled = settled.clone();
+                Box::pin(async move {
+                    let _ = settled.try_send(());
+                    serde_json::json!({"hookSpecificOutput": {
+                        "hookEventName": "PostToolUseFailure",
+                        "additionalContext": "earlier context"
+                    }})
+                })
+            }),
+            timeout: Some(30),
+        });
+        let wrong_event = RegisteredHook::Callback(HookCallback {
+            callback: std::sync::Arc::new(move |_, _| {
+                let first_settled = first_settled.clone();
+                Box::pin(async move {
+                    let _ = first_settled.recv().await;
+                    serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+                })
+            }),
+            timeout: Some(30),
+        });
+        std::collections::HashMap::from([(
+            "PostToolUseFailure".to_string(),
+            vec![RegisteredHookMatcher {
+                matcher: Some("Read".to_string()),
+                hooks: vec![wrong_event, context],
+                ..Default::default()
+            }],
+        )])
+    }
+
+    /// CC `toolHooks.ts:316-318`: a PostToolUseFailure batch that throws
+    /// (`hooks.ts:582-590`, a callback naming another event) is logged by
+    /// the outer catch and the generator ends. What it yielded before the
+    /// throw stands, and nothing reaches the tool call: the failed call's
+    /// `tool_result` goes out as it was.
+    #[tokio::test]
+    async fn a_throwing_post_tool_use_failure_batch_keeps_what_settled_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // `logError` records nothing under these (`utils/log.ts:158-170`).
+        let _reporting: Vec<EnvVarGuard> = [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        crate::utils::log::_reset_error_log_for_testing();
+
+        let output = run_post_tool_use_failure_hooks(
+            &read_request("toolu_failure_throw"),
+            None,
+            false,
+            &failure_context_then_wrong_event(),
+            &HookContext::default(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let wires: Vec<serde_json::Value> = output
+            .model_messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Attachment(attachment) => Some(attachment.attachment.to_wire()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wires.len(), 1, "{wires:?}");
+        assert_eq!(wires[0]["type"], "hook_additional_context");
+        assert_eq!(wires[0]["content"], serde_json::json!(["earlier context"]));
+        assert_eq!(wires[0]["hookEvent"], "PostToolUseFailure");
+        assert!(
+            output.thrown.is_none(),
+            "only PermissionDenied hands its throw to the tool call"
+        );
+        assert!(!output.stop_execution);
+        assert!(
+            crate::utils::log::get_in_memory_errors().iter().any(|error| error
+                .error
+                .starts_with(
+                    "Error: Hook returned incorrect event name: expected 'PostToolUseFailure' but got 'PreToolUse'. Full stdout: "
+                )),
+            "the outer catch logs the throw"
+        );
+    }
 }

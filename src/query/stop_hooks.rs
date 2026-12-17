@@ -1156,6 +1156,128 @@ mod tests {
         );
     }
 
+    /// A callback hook that waits for `wait_for` words, then answers `answer`
+    /// and says so on `answered`.
+    fn stop_callback(
+        answer: serde_json::Value,
+        answered: Option<async_channel::Sender<()>>,
+        wait_for: Option<(async_channel::Receiver<()>, usize)>,
+    ) -> crate::schemas::hooks::RegisteredHook {
+        crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+            callback: std::sync::Arc::new(move |_input, _tool_use_id| {
+                let answer = answer.clone();
+                let answered = answered.clone();
+                let wait_for = wait_for.clone();
+                Box::pin(async move {
+                    if let Some((words, count)) = wait_for {
+                        for _ in 0..count {
+                            let _ = words.recv().await;
+                        }
+                    }
+                    if let Some(answered) = answered {
+                        let _ = answered.try_send(());
+                    }
+                    answer
+                })
+            }),
+            timeout: Some(5),
+        })
+    }
+
+    /// Maps to: CC `query/stopHooks.ts:456-471` — a Stop batch that throws
+    /// (a callback naming another event, `hooks.ts:582-590`) ends in the
+    /// catch. What was yielded before the throw stands: the blocking error's
+    /// isMeta user message and the `hook_stopped_continuation`. Then comes a
+    /// `Stop hook failed: …` warning, with no summary and no "Stop hook error
+    /// occurred" notification, and the turn ends normally with
+    /// `{ blockingErrors: [], preventContinuation: false }`, so the blocking
+    /// error does not continue it. The throwing callback answers only once
+    /// the other two have.
+    #[tokio::test]
+    async fn a_stop_batch_that_throws_warns_and_ends_the_turn_like_official() {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let (answered_tx, answered_rx) = async_channel::unbounded::<()>();
+        let config: RegisteredHooks = std::collections::HashMap::from([(
+            "Stop".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![
+                    stop_callback(
+                        serde_json::json!({"decision": "block", "reason": "keep going"}),
+                        Some(answered_tx.clone()),
+                        None,
+                    ),
+                    stop_callback(
+                        serde_json::json!({"continue": false, "stopReason": "halt"}),
+                        Some(answered_tx),
+                        None,
+                    ),
+                    stop_callback(
+                        serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}}),
+                        None,
+                        Some((answered_rx, 2)),
+                    ),
+                ],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]);
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+        params.tool_use_context.add_notification = crate::tool::AddNotification(Some({
+            let notified = notified.clone();
+            std::sync::Arc::new(
+                move |_notification: crate::context::notifications::Notification| {
+                    notified.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                },
+            )
+        }));
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(result, StopHookResult::default());
+        let events = drain(&event_rx);
+        let messages = yielded(&events);
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::User(user) if user.content.iter().any(|content| matches!(
+                    content,
+                    crate::types::message::UserContent::MetaText(text)
+                        if text == "Stop hook feedback:\nkeep going"
+                ))
+            )),
+            "{messages:#?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Attachment(attachment) if matches!(
+                    &attachment.attachment,
+                    Attachment::HookStoppedContinuation { message, .. } if message == "halt"
+                )
+            )),
+            "{messages:#?}"
+        );
+        let Some(Message::System(SystemMessage::Informational { content, level, .. })) =
+            messages.last()
+        else {
+            panic!("the warning comes last: {messages:#?}");
+        };
+        assert_eq!(
+            content,
+            "Stop hook failed: Hook returned incorrect event name: expected 'Stop' but got 'PreToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PreToolUse\"\n  }\n}"
+        );
+        assert_eq!(*level, SystemMessageLevel::Warning);
+        assert!(summary(&messages).is_none(), "{messages:#?}");
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// Maps to: CC `utils/hooks.ts:2003` — `executeHooks` keys the config on
     /// `toolUseContext?.agentId ?? getSessionId()`, and `query/stopHooks.ts:186`
     /// is what hands it the context. Both arms matter: a subagent Stop pass must

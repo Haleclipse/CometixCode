@@ -732,6 +732,295 @@ mod tests {
         assert_eq!(params.messages.len(), 3);
     }
 
+    /// CC `processUserInput.ts:174-262` after an MCP prompt's fetch
+    /// (`processSlashCommand.tsx:1170`): the typed `/mcp__srv__p` is what the
+    /// UserPromptSubmit hooks get and what a block quotes; a stop keeps the
+    /// prompt and asks no query; an `additionalContext` rides with the query.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_mcp_prompt_takes_the_prompt_submit_hook_tail_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let session = "mcp-prompt-hook-tail";
+        let command = crate::services::mcp::client::mcp_command_for_test("srv", "p", None, &[]);
+        let processed = super::super::process_user_input::process_slash_command::mcp_prompt_slash_command_result(
+            Some("mcp-turn".to_string()),
+            &command,
+            "",
+            &[serde_json::json!({"type": "text", "text": "the fetched prompt"})],
+            Vec::new(),
+        );
+        assert!(processed.should_query);
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        let run = |hook: String| {
+            let processed = processed.clone();
+            let handler = &handler;
+            async move {
+                crate::utils::hooks::session_hooks::clear_all_session_hooks();
+                crate::utils::hooks::session_hooks::add_session_hook(
+                    session,
+                    crate::services::hooks::HookEvent::UserPromptSubmit,
+                    "",
+                    crate::services::hooks::HookCommand {
+                        command: hook,
+                        shell: None,
+                        timeout: Some(5.0),
+                        condition: None,
+                        status: None,
+                        once: None,
+                        is_async: None,
+                        async_rewake: None,
+                    },
+                );
+                let mut context = crate::tool::ToolUseContext::default();
+                context.agent_id = Some(session.into());
+                let result = handler
+                    .complete_local_command_deferred_query(
+                        "/mcp__srv__p".to_string(),
+                        processed,
+                        context,
+                        crate::types::permissions::PermissionMode::Default,
+                        session,
+                    )
+                    .await
+                    .expect("no hook batch throws");
+                crate::utils::hooks::session_hooks::clear_all_session_hooks();
+                result
+            }
+        };
+
+        let input_path =
+            std::env::temp_dir().join(format!("mcp-prompt-hook-{}.json", Uuid::new_v4()));
+        let blocked = run(format!(
+            "cat > '{}'; echo no >&2; exit 2",
+            input_path.display()
+        ))
+        .await;
+        let hook_input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&input_path).unwrap()).unwrap();
+        std::fs::remove_file(&input_path).unwrap();
+        assert_eq!(hook_input["prompt"], "/mcp__srv__p");
+        assert!(!blocked.should_query);
+        assert!(blocked.query_params.is_none());
+        assert!(
+            matches!(
+                &blocked.messages[..],
+                [message] if matches!(
+                    &message.kind,
+                    RenderableMessageKind::System(crate::types::message::SystemMessage::Informational { content, .. })
+                        if content.starts_with("UserPromptSubmit operation blocked by hook:\n")
+                            && content.ends_with("\n\nOriginal prompt: /mcp__srv__p")
+                )
+            ),
+            "{:?}",
+            blocked.messages
+        );
+
+        let stopped = run(r#"printf '%s' '{"continue":false}'"#.to_string()).await;
+        assert!(!stopped.should_query);
+        assert!(stopped.query_params.is_none());
+        assert!(
+            matches!(
+                &stopped.messages.last().unwrap().kind,
+                RenderableMessageKind::User { message } if matches!(
+                    message.content.as_slice(),
+                    [UserContent::Text(text)] if text.text == "Operation stopped by hook"
+                )
+            ),
+            "{:?}",
+            stopped.messages
+        );
+        assert!(stopped.messages.len() > 1, "the prompt stays");
+
+        let with_context = run(
+            r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"ctx"}}'"#
+                .to_string(),
+        )
+        .await;
+        assert!(with_context.should_query);
+        let params = with_context
+            .query_params
+            .expect("an additionalContext does not stop the query");
+        assert!(
+            params.messages.iter().any(|message| matches!(
+                &message.kind,
+                RenderableMessageKind::Attachment(
+                    crate::utils::attachments::Attachment::HookAdditionalContext { content, .. },
+                ) if content == &vec!["ctx".to_string()]
+            )),
+            "{:?}",
+            params.messages
+        );
+    }
+
+    /// A registered UserPromptSubmit callback answering with what `answer`
+    /// gives for the hook input's `prompt`.
+    fn prompt_submit_callback(
+        answer: impl Fn(String) -> futures::future::BoxFuture<'static, serde_json::Value>
+        + Send
+        + Sync
+        + 'static,
+    ) -> crate::schemas::hooks::RegisteredHookMatcher {
+        let answer = Arc::new(answer);
+        crate::schemas::hooks::RegisteredHookMatcher {
+            matcher: None,
+            hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                crate::schemas::hooks::HookCallback {
+                    callback: Arc::new(move |input, _tool_use_id| {
+                        answer(input["prompt"].as_str().unwrap_or_default().to_string())
+                    }),
+                    timeout: Some(5),
+                },
+            )],
+            plugin_root: None,
+            plugin_name: None,
+            plugin_id: None,
+        }
+    }
+
+    fn register_prompt_submit_callbacks(
+        matchers: Vec<crate::schemas::hooks::RegisteredHookMatcher>,
+    ) {
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "UserPromptSubmit".to_string(),
+            matchers,
+        )]));
+    }
+
+    fn wrong_event_name() -> serde_json::Value {
+        serde_json::json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}})
+    }
+
+    /// CC `hooks.ts:582-590` with `jsonStringify(json, null, 2)`.
+    fn wrong_event_name_error() -> String {
+        format!(
+            "Hook returned incorrect event name: expected 'UserPromptSubmit' but got 'PostToolUse'. Full stdout: {}",
+            "{\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"PostToolUse\"\n  }\n}"
+        )
+    }
+
+    /// CC `processUserInput.ts:182-224` has no catch: a UserPromptSubmit batch
+    /// that throws rejects `processUserInput`, and a queued batch
+    /// (`handlePromptSubmit.ts:476`) goes with any one of its commands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_submit_batch_that_throws_rejects_the_submit_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        register_prompt_submit_callbacks(vec![prompt_submit_callback(|prompt| {
+            Box::pin(async move {
+                if prompt == "second" {
+                    wrong_event_name()
+                } else {
+                    serde_json::json!({})
+                }
+            })
+        })]);
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+
+        let single = handler
+            .submit_prompt_deferred_query_with_context(
+                crate::utils::process_user_input::PromptValue::Text("second".to_string()),
+                Vec::new(),
+                crate::tool::ToolUseContext::default(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                false,
+            )
+            .await;
+        let queued = handler
+            .submit_queued_commands_deferred_query_with_context(
+                vec![
+                    crate::utils::message_queue_manager::QueuedCommand::new(
+                        "first".to_string(),
+                        "prompt",
+                    ),
+                    crate::utils::message_queue_manager::QueuedCommand::new(
+                        "second".to_string(),
+                        "prompt",
+                    ),
+                ],
+                crate::tool::ToolUseContext::default(),
+            )
+            .await;
+        crate::bootstrap::state::clear_registered_hooks();
+
+        assert_eq!(single.err(), Some(wrong_event_name_error()));
+        assert_eq!(queued.err(), Some(wrong_event_name_error()));
+    }
+
+    /// CC `processUserInput.ts:193-224` returns at a block or a stop yielded
+    /// before the batch throws (`executeHooks` yields in completion order),
+    /// so the submission is held back as usual and nothing rejects.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_block_or_stop_ahead_of_the_throw_still_holds_the_prompt_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        for first in [
+            serde_json::json!({"decision": "block", "reason": "held"}),
+            serde_json::json!({"continue": false, "stopReason": "held"}),
+        ] {
+            // The throwing callback is registered first but answers only
+            // once the other has.
+            let answered = Arc::new(tokio::sync::Notify::new());
+            let thrower = {
+                let answered = answered.clone();
+                prompt_submit_callback(move |_| {
+                    let answered = answered.clone();
+                    Box::pin(async move {
+                        answered.notified().await;
+                        wrong_event_name()
+                    })
+                })
+            };
+            let holder = {
+                let first = first.clone();
+                let answered = answered.clone();
+                prompt_submit_callback(move |_| {
+                    let first = first.clone();
+                    let answered = answered.clone();
+                    Box::pin(async move {
+                        answered.notify_one();
+                        first
+                    })
+                })
+            };
+            register_prompt_submit_callbacks(vec![thrower, holder]);
+
+            let result = handler
+                .submit_prompt_deferred_query_with_context(
+                    crate::utils::process_user_input::PromptValue::Text("hello".to_string()),
+                    Vec::new(),
+                    crate::tool::ToolUseContext::default(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    false,
+                )
+                .await;
+            crate::bootstrap::state::clear_registered_hooks();
+
+            let result = result.unwrap_or_else(|error| panic!("{first}: rejected with {error}"));
+            assert!(!result.should_query, "{first}");
+            assert!(result.query_params.is_none(), "{first}");
+            let held = result.messages.iter().any(|message| match &message.kind {
+                RenderableMessageKind::System(
+                    crate::types::message::SystemMessage::Informational { content, .. },
+                ) => content.starts_with("UserPromptSubmit operation blocked by hook:\nheld"),
+                RenderableMessageKind::User { message } => matches!(
+                    message.content.as_slice(),
+                    [UserContent::Text(text)] if text.text == "Operation stopped by hook: held"
+                ),
+                _ => false,
+            });
+            assert!(held, "{first}: {:?}", result.messages);
+        }
+    }
+
     /// CC `executeQueuedInput` → `handlePromptSubmit({ queuedCommands })` →
     /// `executeUserInput` → `processUserInput` (`handlePromptSubmit.ts:476`):
     /// a queued prompt meets the `UserPromptSubmit` hooks a typed one does.

@@ -124,3 +124,159 @@ async fn execute_task_event(
     )
     .await
 }
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use crate::services::hooks::HooksConfig;
+    use crate::services::hooks::test_support::{
+        ManagedSettingsGuard, SessionTrustGuard, registered_config,
+    };
+    use crate::types::message::Attachment;
+    use crate::utils::test_env::TEST_ENV_LOCK;
+    use std::time::{Duration, Instant};
+
+    fn task_config(event: &str, commands: &[&str]) -> RegisteredHooks {
+        let hooks = commands
+            .iter()
+            .map(|command| serde_json::json!({ "command": command, "timeout": 30 }))
+            .collect::<Vec<_>>();
+        let mut root = serde_json::Map::new();
+        root.insert(event.to_string(), serde_json::json!([{ "hooks": hooks }]));
+        let config: HooksConfig = serde_json::from_value(serde_json::Value::Object(root)).unwrap();
+        registered_config(&config)
+    }
+
+    /// CC `hooks.ts:2648-2662`: a plain-output hook that exits 2 blocks with
+    /// `[<command>]: <stderr>`, which both task builders turn into their
+    /// feedback (`:1914-1918`, `:1925-1929`).
+    #[tokio::test]
+    async fn exit_two_task_hooks_block_with_their_stderr_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = SessionTrustGuard::accepted();
+        let _managed = ManagedSettingsGuard::install(None);
+        let command = "echo no >&2; exit 2";
+
+        let created = execute_task_created_hooks(
+            &task_config("TaskCreated", &[command]),
+            "1",
+            "Review auth",
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+        let completed = execute_task_completed_hooks(
+            &task_config("TaskCompleted", &[command]),
+            "1",
+            "Review auth",
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let expected = HookBlockingError {
+            blocking_error: format!("[{command}]: no\n"),
+            command: command.to_string(),
+        };
+        assert_eq!(created.thrown, None);
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].blocking_error.as_ref(), Some(&expected));
+        assert_eq!(
+            get_task_created_hook_message(&expected),
+            format!("TaskCreated hook feedback:\n[{command}]: no\n")
+        );
+        assert_eq!(completed.thrown, None);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].blocking_error.as_ref(), Some(&expected));
+        assert_eq!(
+            get_task_completed_hook_message(&expected),
+            format!("TaskCompleted hook feedback:\n[{command}]: no\n")
+        );
+    }
+
+    /// CC `hooks.ts:2143`: the in-REPL executor starts every matching hook at
+    /// once, so two TaskCreated hooks of two seconds each take about two, not
+    /// four.
+    #[tokio::test]
+    async fn task_created_hooks_run_at_once_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = SessionTrustGuard::accepted();
+        let _managed = ManagedSettingsGuard::install(None);
+        let config = task_config(
+            "TaskCreated",
+            &["sleep 2; echo first", "sleep 2; echo second"],
+        );
+
+        let started = Instant::now();
+        let results = execute_task_created_hooks(
+            &config,
+            "1",
+            "Review auth",
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(results.thrown, None);
+        assert_eq!(results.len(), 2);
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "the two hooks ran one after the other: {elapsed:?}"
+        );
+    }
+
+    /// CC `TaskCreateTool.ts:100` hands the tool call's signal to the hooks,
+    /// combined with each hook's timeout (`hooks.ts:2196`): aborting the call
+    /// cancels a hook still running (`:2473-2497`) rather than waiting it out.
+    #[tokio::test]
+    async fn the_calls_signal_cancels_a_running_task_created_hook_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = SessionTrustGuard::accepted();
+        let _managed = ManagedSettingsGuard::install(None);
+        let config = task_config("TaskCreated", &["sleep 30"]);
+        let signal = crate::tool::AbortController::timeout(Duration::from_millis(500));
+
+        let started = Instant::now();
+        let results = execute_task_created_hooks(
+            &config,
+            "1",
+            "Review auth",
+            None,
+            None,
+            None,
+            Vec::new(),
+            Some(&signal),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the aborted hook ran out its own time: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(results.thrown, None);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(
+                results[0]
+                    .message
+                    .as_ref()
+                    .map(|message| &message.attachment),
+                Some(Attachment::HookCancelled { .. })
+            ),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(results[0].blocking_error, None);
+    }
+}
