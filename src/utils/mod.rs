@@ -4,6 +4,7 @@ pub mod advisor;
 pub mod agent_context;
 pub mod agent_id;
 pub mod agent_swarms_enabled;
+pub mod ajv;
 pub mod analyze_context;
 pub mod api;
 pub mod apple_terminal_backup;

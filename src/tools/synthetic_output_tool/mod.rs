@@ -40,15 +40,12 @@ pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> boo
     is_non_interactive_session
 }
 
-/// Maps to CC `createSyntheticOutputTool(jsonSchema)` after AJV schema
-/// validation. Runtime value validation is `call`'s
-/// ([`validate_structured_output`]), as the instance's `call()` compiles and
-/// runs the schema in CC (`:139-152`).
-///
-/// CC memoizes results in a WeakMap keyed by schema object identity
-/// (SyntheticOutputTool.ts:105-124, an Ajv-JIT cost optimization for
-/// workflow scripts) — Rust values have no object identity, so there is no
-/// carrier for that cache and none is invented (pure performance surface).
+/// Maps to CC `createSyntheticOutputTool(jsonSchema)`: `Err` is the
+/// `{ error }` arm, Ajv's diagnostic message. The validate function compiled
+/// here is what the instance's `call()` runs
+/// ([`validate_structured_output`]); the tool's `input_schema` is the schema
+/// as `ajv.compile` left it (`inputJSONSchema` is that same object in CC, so
+/// a `nullable` schema's `type` array carries the `"null"` Ajv pushed).
 ///
 /// The `description` here carries CC's `prompt()` text (:50-52) — the Rust
 /// `Tool.description` field is the API tools[].description payload, which CC
@@ -60,53 +57,98 @@ pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> boo
 pub fn create_synthetic_output_tool(
     json_schema: serde_json::Value,
 ) -> Result<crate::types::tools::Tool, String> {
-    validate_json_schema_definition(&json_schema)?;
+    let built = synthetic_output_build(&json_schema)?;
     Ok(crate::types::tools::Tool {
         name: SYNTHETIC_OUTPUT_TOOL_NAME.to_string(),
         description: "Use this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response to provide the structured output.".to_string(),
-        input_schema: json_schema,
+        input_schema: built.json_schema.clone(),
         ..Default::default()
     })
 }
 
-pub(crate) fn validate_json_schema_definition(schema: &serde_json::Value) -> Result<(), String> {
-    // CC uses `new Ajv({ allErrors: true })`, whose default dialect is JSON
-    // Schema Draft 7, and surfaces the validator's own text
-    // (`ajv.errorsText(ajv.errors)` / the thrown `Error.message`) with no
-    // wrapper of its own. Draft 7 also accepts a top-level boolean schema, so
-    // the meta-validation pass is what rejects non-schema values. Compiling
-    // here (without remote/file retrieval) keeps an accepted schema
-    // enforceable locally at tool runtime.
-    jsonschema::draft7::meta::validate(schema).map_err(|error| error.to_string())?;
-    jsonschema::draft7::new(schema).map_err(|error| error.to_string())?;
-    Ok(())
+/// What `buildSyntheticOutputTool` produced: the compiled validate function
+/// and the schema as compiling left it.
+struct SyntheticOutputBuild {
+    validator: crate::utils::ajv::SchemaValidator,
+    json_schema: serde_json::Value,
+}
+
+type SyntheticOutputResult = Result<std::sync::Arc<SyntheticOutputBuild>, String>;
+
+/// Maps to: CC `SyntheticOutputTool.ts:105-124` `toolCache`, the results of
+/// `buildSyntheticOutputTool` memoized per schema. CC keys a WeakMap by the
+/// schema object; Rust values have no identity, so the key is the schema's
+/// JSON text — before compiling, and after when compiling changed it, which
+/// is the text the created tool's `call` looks up — and a schema equal to one
+/// built before reuses its result where CC would build it again (printing
+/// Ajv's strict-mode warnings once more). The entries live for the process,
+/// where a WeakMap's go with their schema. A tool whose schema did not come
+/// through [`create_synthetic_output_tool`] is built on its first `call`.
+fn synthetic_output_build(json_schema: &serde_json::Value) -> SyntheticOutputResult {
+    static TOOL_CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, SyntheticOutputResult>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut cache = TOOL_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = json_schema.to_string();
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let result = build_synthetic_output_tool(json_schema.clone());
+    if let Ok(built) = &result {
+        let compiled_key = built.json_schema.to_string();
+        if compiled_key != key {
+            cache.insert(compiled_key, result.clone());
+        }
+    }
+    cache.insert(key, result.clone());
+    result
+}
+
+/// Maps to: CC `SyntheticOutputTool.ts:127-136,160-162`
+/// `buildSyntheticOutputTool`'s Ajv: `new Ajv({ allErrors: true })`, an
+/// invalid schema's `errorsText`, then `compile`; a throw is caught as its
+/// message.
+fn build_synthetic_output_tool(mut json_schema: serde_json::Value) -> SyntheticOutputResult {
+    let mut ajv = crate::utils::ajv::Ajv::new();
+    let is_valid_schema = ajv.validate_schema(&json_schema)?;
+    if !is_valid_schema {
+        return Err(ajv.errors_text());
+    }
+    let validator = ajv.compile(&mut json_schema)?;
+    Ok(std::sync::Arc::new(SyntheticOutputBuild {
+        validator,
+        json_schema,
+    }))
 }
 
 /// Maps to: CC `SyntheticOutputTool.ts:139-152` — the `call()` of the
 /// instance `createSyntheticOutputTool` builds runs the compiled caller schema
 /// over the input and throws `Output does not match required schema: …`, each
 /// Ajv error as `${instancePath || 'root'}: ${message}` joined with `, `.
+/// What the validate function itself throws (a `RangeError` for a `$ref`
+/// cycle, a `TypeError`) leaves `call()` as it is.
 pub(crate) fn validate_structured_output(
     schema: &serde_json::Value,
     input: &serde_json::Value,
 ) -> Result<(), String> {
-    let validator = jsonschema::draft7::new(schema)
+    let built = synthetic_output_build(schema)
         .map_err(|error| format!("invalid StructuredOutput schema: {error}"))?;
-    let errors = validator
-        .iter_errors(input)
+    let Err(errors) = built.validator.validate(input)? else {
+        return Ok(());
+    };
+    let errors = errors
+        .iter()
         .map(|error| {
-            let instance_path = error.instance_path().to_string();
-            let instance_path = if instance_path.is_empty() {
-                "root".to_string()
+            let instance_path = if error.instance_path.is_empty() {
+                "root"
             } else {
-                instance_path
+                &error.instance_path
             };
-            format!("{instance_path}: {error}")
+            format!("{instance_path}: {}", error.message)
         })
         .collect::<Vec<_>>();
-    if errors.is_empty() {
-        return Ok(());
-    }
     Err(format!(
         "Output does not match required schema: {}",
         errors.join(", ")
@@ -193,7 +235,9 @@ impl crate::tool::ToolCall for SyntheticOutputTool {
                 caller_schema.map(|schema| validate_structured_output(schema, args))
             {
                 // CC throws; the catch makes `formatError(error)` — the
-                // message — the error result's content (`toolExecution.ts:1691`).
+                // message — the error result's content
+                // (`toolExecution.ts:1691`), as the executor does with an
+                // error row (`tool_call_threw_result`).
                 return crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::Composed {
                         content: error,

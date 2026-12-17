@@ -606,6 +606,123 @@ pub fn encode_uri_component(input: &str) -> String {
     encoded
 }
 
+/// Maps to: ECMAScript `decodeURIComponent(string)` (ECMA-262 §19.2.6.3), a
+/// language built-in with no CC file: every `%XX` escape decoded; `None`
+/// where it throws `URIError` (a malformed escape, or bytes that are not
+/// UTF-8).
+pub fn decode_uri_component(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Maps to: ECMAScript `encodeURI(string)` (ECMA-262 §19.2.6.4), a language
+/// built-in with no CC file: like [`encode_uri_component`], but the reserved
+/// characters `; / ? : @ & = + $ ,` and `#` stay as they are.
+pub fn encode_uri(input: &str) -> String {
+    let mut encoded = String::new();
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')'
+            | b';'
+            | b'/'
+            | b'?'
+            | b':'
+            | b'@'
+            | b'&'
+            | b'='
+            | b'+'
+            | b'$'
+            | b','
+            | b'#' => encoded.push(*byte as char),
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Maps to: ECMAScript Annex B `escape(string)` (§B.2.1.1), a language
+/// built-in with no CC file: each UTF-16 code unit outside
+/// `A-Z a-z 0-9 @ * _ + - . /` becomes `%XX` below 256 and `%uXXXX` above
+/// (upper-case hex).
+pub fn js_escape(input: &str) -> String {
+    let mut escaped = String::new();
+    for unit in input.encode_utf16() {
+        match unit {
+            0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 => escaped.push(unit as u8 as char),
+            unit if b"@*_+-./".contains(&(unit as u8)) && unit < 0x80 => {
+                escaped.push(unit as u8 as char)
+            }
+            unit if unit < 256 => escaped.push_str(&format!("%{unit:02X}")),
+            unit => escaped.push_str(&format!("%u{unit:04X}")),
+        }
+    }
+    escaped
+}
+
+/// Maps to: ECMAScript Annex B `unescape(string)` (§B.2.1.2), a language
+/// built-in with no CC file: `%uXXXX` and `%XX` decode to the UTF-16 code
+/// unit they name, any other `%` stays. A lone surrogate the result would
+/// hold, which a Rust `String` cannot, becomes U+FFFD.
+pub fn js_unescape(input: &str) -> String {
+    let units: Vec<u16> = input.encode_utf16().collect();
+    let hex = |unit: u16| (unit as u8 as char).to_digit(16).filter(|_| unit < 0x80);
+    let mut unescaped = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if unit == u16::from(b'%') {
+            if units.get(index + 1) == Some(&u16::from(b'u'))
+                && let Some(code) = units.get(index + 2..index + 6).and_then(|digits| {
+                    digits
+                        .iter()
+                        .try_fold(0u16, |acc, &d| Some(acc * 16 + hex(d)? as u16))
+                })
+            {
+                unescaped.push(code);
+                index += 6;
+                continue;
+            }
+            if let Some(code) = units.get(index + 1..index + 3).and_then(|digits| {
+                digits
+                    .iter()
+                    .try_fold(0u16, |acc, &d| Some(acc * 16 + hex(d)? as u16))
+            }) {
+                unescaped.push(code);
+                index += 3;
+                continue;
+            }
+        }
+        unescaped.push(unit);
+        index += 1;
+    }
+    String::from_utf16_lossy(&unescaped)
+}
+
 /// L1 (`JS number parsing`). Maps to: ECMAScript `parseFloat(string)`
 /// (ECMA-262 §19.2.4), a language built-in with no CC file; this function is
 /// its Rust representation. CC's `parseFloat(x)` is `js_parse_float(x)`; NaN

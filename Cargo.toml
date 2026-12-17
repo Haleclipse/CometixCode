@@ -72,9 +72,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # ECMAScript-compatible JSON number formatting for NotebookEdit JSON.stringify parity.
 ryu-js = "1"
 serde_yaml = "0.9"
-# Draft 7 meta-schema/runtime validation for CC/Ajv-compatible StructuredOutput.
-# Remote/file resolution stays disabled: caller-provided schemas must be self-contained.
-jsonschema = { version = "0.45.1", default-features = false }
 
 chrono = { version = "0.4.45", features = ["serde"] }
 

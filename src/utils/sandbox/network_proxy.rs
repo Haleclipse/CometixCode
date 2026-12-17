@@ -1094,8 +1094,8 @@ fn proxy_auth_header(proxy_url: &url::Url) -> Option<String> {
         return None;
     }
     let credentials = match (
-        decode_uri_component(username),
-        decode_uri_component(password),
+        crate::utils::string_utils::decode_uri_component(username),
+        crate::utils::string_utils::decode_uri_component(password),
     ) {
         (Some(username), Some(password)) => format!("{username}:{password}"),
         _ => format!("{username}:{password}"),
@@ -1104,27 +1104,6 @@ fn proxy_auth_header(proxy_url: &url::Url) -> Option<String> {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(credentials)
     ))
-}
-
-/// `decodeURIComponent`, `None` where it throws (a malformed escape or bytes
-/// that are not UTF-8).
-fn decode_uri_component(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = value
-                .get(index + 1..index + 3)
-                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
-            decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 /// `stripBrackets`.
