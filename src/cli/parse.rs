@@ -634,4 +634,50 @@ mod tests {
         assert!(config.strict_mcp_config);
         assert!(config.unimplemented_reasons(false).is_empty());
     }
+
+    /// CC `main.tsx:5400-5419`: with an exact `-p`/`--print` anywhere in argv
+    /// and no `cc://` URL, the subcommands are never registered, so commander
+    /// takes the word as the prompt (commander 12.1.0, Node and Bun). A
+    /// `cc://` argument registers them; a bridge word as the first argument
+    /// is `entrypoints/cli.tsx:119-126`'s fast path, ahead of `-p`.
+    #[test]
+    fn print_mode_takes_subcommand_words_as_the_prompt_like_official() {
+        let parsed = |args: &[&str]| {
+            let config = parse_cli_config(&argv(args));
+            (config.subcommand, config.prompt)
+        };
+        let prompt = |word: &str| (None, Some(word.to_string()));
+        assert_eq!(parsed(&["-p", "doctor"]), prompt("doctor"));
+        assert_eq!(parsed(&["doctor", "-p"]), prompt("doctor"));
+        assert_eq!(parsed(&["--model", "x", "doctor", "-p"]), prompt("doctor"));
+        assert_eq!(parsed(&["-p", "doctor", "extra"]), prompt("doctor"));
+        assert_eq!(parsed(&["--print", "mcp"]), prompt("mcp"));
+        assert_eq!(parsed(&["-p", "rc"]), prompt("rc"));
+        assert_eq!(
+            parsed(&["-p", "cc://host", "doctor"]).0.as_deref(),
+            Some("doctor")
+        );
+        assert_eq!(parsed(&["rc", "-p"]).0.as_deref(), Some("rc"));
+        assert_eq!(
+            parsed(&["--verbose", "doctor"]).0.as_deref(),
+            Some("doctor")
+        );
+    }
+
+    /// CC `main.tsx:3641-3648`: `--init-only` wins over `--init` and
+    /// `--maintenance`, which before it only gate the interactive
+    /// SessionStart hooks (`:3486-3490`).
+    #[test]
+    fn init_only_is_live_and_takes_init_and_maintenance_along() {
+        for args in [
+            &["--init-only"][..],
+            &["--init-only", "--init"],
+            &["--init-only", "--maintenance"],
+        ] {
+            let config = parse_cli_config(&argv(args));
+            assert!(config.unimplemented_reasons(true).is_empty(), "{args:?}");
+        }
+        let init = parse_cli_config(&argv(&["--init"]));
+        assert_eq!(init.unimplemented_reasons(true), vec!["--init".to_string()]);
+    }
 }

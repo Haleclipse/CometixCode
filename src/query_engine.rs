@@ -4482,6 +4482,27 @@ mod tests {
 
         crate::bootstrap::state::set_main_loop_model_override(original);
     }
+
+    /// Rust-only carrier: while it holds, the latest settings change is
+    /// kept for the store `ensure_app_store` makes; dropped, it no longer
+    /// listens.
+    #[test]
+    fn held_settings_change_keeps_the_latest_change_until_dropped() {
+        use crate::utils::settings::change_detector::notify_change;
+        use crate::utils::settings::constants::SettingSource;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = HeldSettingsChange::hold();
+        let latest = Arc::clone(&held.latest);
+        assert_eq!(*latest.lock().unwrap(), None);
+        notify_change(SettingSource::Project);
+        notify_change(SettingSource::Flag);
+        assert_eq!(*latest.lock().unwrap(), Some(SettingSource::Flag));
+        drop(held);
+        notify_change(SettingSource::User);
+        assert_eq!(*latest.lock().unwrap(), Some(SettingSource::Flag));
+    }
 }
 
 #[cfg(test)]

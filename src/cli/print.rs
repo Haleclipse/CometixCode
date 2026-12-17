@@ -6913,6 +6913,63 @@ mod tests {
         }
     }
 
+    /// CC `print.ts:917-934`: with no result to print, json and text throw
+    /// `No messages returned` inside the `void`-called `runHeadless`, so no
+    /// graceful shutdown runs (`None`); stream-json prints nothing either way.
+    #[test]
+    fn finish_without_a_result_is_cc_unhandled_rejection() {
+        let config = CliConfig::default();
+        for format in ["text", "json"] {
+            assert_eq!(
+                HeadlessOutput::new(format, false).finish(&config),
+                None,
+                "{format}"
+            );
+        }
+        assert_eq!(
+            HeadlessOutput::new("stream-json", true).finish(&config),
+            Some(0)
+        );
+    }
+
+    /// CC `print.ts:5207-5225`: a string prompt under stream-json input is one
+    /// `SDKUserMessage` line, or none when it is only whitespace (JS `trim`).
+    #[test]
+    fn structured_prompt_line_wraps_the_prompt_like_official() {
+        assert_eq!(structured_prompt_line(" \t\n\u{feff}"), "");
+        let line: serde_json::Value =
+            serde_json::from_str(&structured_prompt_line("  hi\n")).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({
+                "type": "user",
+                "session_id": "",
+                "message": {"role": "user", "content": "  hi\n"},
+                "parent_tool_use_id": null,
+            })
+        );
+    }
+
+    /// CC `print.ts:773-785`: empty input fails unless `--resume` names a
+    /// session by UUID (any case) or `.jsonl` path; a bare `--resume` names
+    /// none.
+    #[test]
+    fn input_is_required_unless_resume_names_a_session() {
+        let with_resume = |resume: Option<&str>| CliConfig {
+            resume: resume.map(str::to_string),
+            ..CliConfig::default()
+        };
+        assert!(input_required(true, &with_resume(None)));
+        assert!(input_required(true, &with_resume(Some(""))));
+        assert!(input_required(true, &with_resume(Some("not-a-uuid"))));
+        assert!(!input_required(
+            true,
+            &with_resume(Some("550E8400-E29B-41D4-A716-446655440000"))
+        ));
+        assert!(!input_required(true, &with_resume(Some("/tmp/x.jsonl"))));
+        assert!(!input_required(false, &with_resume(None)));
+    }
+
     /// CC `print.ts:2424-2452`: the error result `run()`'s catch writes when
     /// the ask throws — zero durations and turns, empty accounting, and the
     /// error followed by every in-memory error.
@@ -12418,6 +12475,11 @@ mod tests {
         });
         server.abort();
         assert_eq!(code, 0);
+        // CC `print.ts:971-973`: the end is `gracefulShutdownSync(0)`.
+        assert_eq!(
+            crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test(),
+            vec![(0, "other".to_string())]
+        );
         let requests = requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "{requests:#?}");
         assert_eq!(last_user_text(&requests[0]), "hello from text mode");

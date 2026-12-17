@@ -79,3 +79,59 @@ pub fn peek_for_stdin_data(
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peek(stream: &Receiver<Vec<u8>>, timeout: Duration) -> (bool, Vec<u8>) {
+        let mut data = Vec::new();
+        let timed_out = peek_for_stdin_data(stream, timeout, |chunk| data.extend(chunk));
+        (timed_out, data)
+    }
+
+    /// CC `utils/process.ts:45-68`: data then end settles `false` with every
+    /// chunk; an end with no data settles `false` too.
+    #[test]
+    fn data_or_end_settles_false() {
+        let (send, stream) = std::sync::mpsc::channel();
+        send.send(b"ab".to_vec()).unwrap();
+        send.send(b"cd".to_vec()).unwrap();
+        drop(send);
+        assert_eq!(peek(&stream, Duration::ZERO), (false, b"abcd".to_vec()));
+
+        let (send, stream) = std::sync::mpsc::channel::<Vec<u8>>();
+        drop(send);
+        assert_eq!(peek(&stream, Duration::ZERO), (false, Vec::new()));
+    }
+
+    /// Neither data nor the end before the timeout: `true`, nothing read.
+    #[test]
+    fn silence_times_out() {
+        let (_send, stream) = std::sync::mpsc::channel::<Vec<u8>>();
+        assert_eq!(peek(&stream, Duration::ZERO), (true, Vec::new()));
+    }
+
+    /// The first chunk cancels the timeout: later chunks, sent only once the
+    /// first has been taken, still arrive, and the end settles `false`.
+    #[test]
+    fn the_first_chunk_cancels_the_timeout() {
+        let (send, stream) = std::sync::mpsc::channel();
+        let (taken, wait_taken) = std::sync::mpsc::channel::<()>();
+        send.send(b"first".to_vec()).unwrap();
+        let later = send.clone();
+        drop(send);
+        let producer = std::thread::spawn(move || {
+            wait_taken.recv().unwrap();
+            later.send(b"-second".to_vec()).unwrap();
+        });
+        let mut data = Vec::new();
+        let timed_out = peek_for_stdin_data(&stream, Duration::ZERO, |chunk| {
+            data.extend(chunk);
+            let _ = taken.send(());
+        });
+        producer.join().unwrap();
+        assert!(!timed_out);
+        assert_eq!(data, b"first-second");
+    }
+}
