@@ -367,6 +367,29 @@ mod tests {
         assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
     }
 
+    /// A truthy schema that is neither object nor array is no WeakMap key:
+    /// CC's factory throws (`:123`), here it creates no tool (the documented
+    /// deviation). An array is a key, and Ajv rejects it as a schema
+    /// (`data must be object,boolean`, Node).
+    #[test]
+    fn primitive_and_array_schemas_create_no_tool() {
+        for schema in [
+            serde_json::json!(true),
+            serde_json::json!(5),
+            serde_json::json!("x"),
+        ] {
+            assert_eq!(
+                super::create_synthetic_output_tool(schema.clone()).err(),
+                Some("Invalid value used as weak map key".to_string()),
+                "{schema}"
+            );
+        }
+        assert_eq!(
+            super::create_synthetic_output_tool(serde_json::json!([])).err(),
+            Some("data must be object,boolean".to_string())
+        );
+    }
+
     #[test]
     fn factory_uses_draft7_meta_schema_and_compiles_local_references() {
         for invalid in [

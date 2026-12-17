@@ -4483,6 +4483,56 @@ mod tests {
         crate::bootstrap::state::set_main_loop_model_override(original);
     }
 
+    /// CC tests `jsonSchema` for truthiness at both call sites: the tool is
+    /// the argv schema's when truthy (`main.tsx:2779`), else the init one's
+    /// (`print.ts:1493`), appended after the sorted pool; the engine's schema
+    /// is `getInitJsonSchema() ?? options.jsonSchema` (`print.ts:2166`), and
+    /// `structured_required` its truthiness (`QueryEngine.ts:331`).
+    #[test]
+    fn json_schema_slots_follow_cc_truthiness() {
+        let engine = |argv: Option<serde_json::Value>, init: Option<serde_json::Value>| {
+            let mut engine = QueryEngine::new(QueryEngineConfig {
+                cli_config: CliConfig::default(),
+                schema: argv,
+                resume_seed: None,
+                mcp_state: Some(crate::state::app_state_store::McpState::default()),
+                output_sink: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+                commands: headless_commands_for_tests(),
+                launch_permission: None,
+            });
+            if let Some(init) = init {
+                engine.set_init_schema(init);
+            }
+            engine
+        };
+        let object = serde_json::json!({"type": "object"});
+        let init = serde_json::json!({"type": "object", "required": ["a"]});
+        let required = |engine: &QueryEngine| {
+            engine
+                .schema()
+                .is_some_and(crate::utils::zod::js_to_boolean)
+        };
+        for falsy in [
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!(0),
+        ] {
+            let argv_only = engine(Some(falsy.clone()), None);
+            assert_eq!(argv_only.tool_schema(), (None, false), "{falsy}");
+            assert!(!required(&argv_only), "{falsy}");
+
+            let with_init = engine(Some(falsy.clone()), Some(init.clone()));
+            assert_eq!(with_init.tool_schema(), (Some(&init), true), "{falsy}");
+            assert!(required(&with_init), "{falsy}");
+        }
+        let both = engine(Some(object.clone()), Some(init.clone()));
+        assert_eq!(both.tool_schema(), (Some(&object), false));
+        assert_eq!(both.schema(), Some(&init));
+    }
+
     /// Rust-only carrier: while it holds, the latest settings change is
     /// kept for the store `ensure_app_store` makes; dropped, it no longer
     /// listens.

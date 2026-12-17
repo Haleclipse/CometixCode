@@ -6932,6 +6932,20 @@ mod tests {
         );
     }
 
+    /// CC `main.tsx:2771-2777`: `options.jsonSchema` is parsed only when
+    /// truthy, so an empty `--json-schema` is no schema rather than a JSON
+    /// error.
+    #[test]
+    fn an_empty_json_schema_is_no_schema() {
+        assert_eq!(parse_schema(Some("")), Ok(None));
+        assert_eq!(parse_schema(None), Ok(None));
+        assert_eq!(
+            parse_schema(Some("false")),
+            Ok(Some(serde_json::json!(false)))
+        );
+        assert!(parse_schema(Some("{")).is_err());
+    }
+
     /// CC `print.ts:5207-5225`: a string prompt under stream-json input is one
     /// `SDKUserMessage` line, or none when it is only whitespace (JS `trim`).
     #[test]
