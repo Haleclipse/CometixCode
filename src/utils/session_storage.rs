@@ -202,7 +202,8 @@ impl Project {
 /// Maps to: CC `getProject()` (`sessionStorage.ts:443-467`): the first call
 /// creates the Project and registers its exit cleanup, once. Exits run the
 /// registry (`cleanup_registry::exit_process`, and `graceful_shutdown` for
-/// SIGTERM, SIGHUP, print's SIGINT and the end of the interactive UI), so
+/// SIGTERM, SIGHUP, print's SIGINT, print's `runHeadless` exits,
+/// `--init-only` and the end of the interactive UI), so
 /// neither the REPL nor print flushes on its own way out. As in CC, an
 /// interactive session's SIGINT and the UI's `process.exit` paths (the resume
 /// picker, `exitWithError`) exit without it (`main.tsx:887-895`,

@@ -1,11 +1,12 @@
-//! Shutdown on SIGTERM, SIGHUP and SIGINT, and after the interactive UI.
+//! Shutdown on SIGTERM, SIGHUP and SIGINT, after the interactive UI, and at
+//! print's `runHeadless` exits and `--init-only`'s end.
 //!
 //! Maps to: CC `utils/gracefulShutdown.ts`: the terminal-mode resets
 //! (`cleanupTerminalModes`, :59-136), the resume hint (`printResumeHint`,
 //! :144-184), `forceExit` (:193-232), the signal half of
 //! `setupGracefulShutdown` (:237-297) and `gracefulShutdown` (:391-523), which
-//! the signals and the end of the interactive UI ([`exit_after_render_loop`])
-//! reach.
+//! the signals, the end of the interactive UI ([`exit_after_render_loop`])
+//! and print's `gracefulShutdownSync` calls reach.
 //!
 //! Every Rust exit point defers to a shutdown in progress
 //! ([`wait_if_shutting_down`]), as CC's do: they all reach `gracefulShutdown`,
@@ -23,11 +24,11 @@
 //!   `tengu_cache_eviction_hint` event (no `lastMainRequestId` here) and the
 //!   analytics flush (analytics is out of scope);
 //! - `gracefulShutdownSync` as a function of its own (its callers that are
-//!   ported, `/logout` and the trust dialog among them, call
-//!   [`graceful_shutdown`], whose start is already synchronous;
-//!   `process.exitCode` has no counterpart to observe), and the remaining
-//!   callers that are neither signal handlers nor the interactive UI's exit
-//!   (print's error exits, …): they still leave through
+//!   ported, `/logout`, the trust dialog, `--init-only` and print's
+//!   `runHeadless` exits among them, call [`graceful_shutdown`], whose start
+//!   is already synchronous; `process.exitCode` has no counterpart to
+//!   observe), and the remaining callers that are neither signal handlers
+//!   nor the interactive UI's exit: they still leave through
 //!   `cleanup_registry::exit_process`, which runs the cleanup registry and
 //!   the `'exit'` listeners without the rest of this sequence;
 //! - the Ink instance steps of `cleanupTerminalModes` other than its render

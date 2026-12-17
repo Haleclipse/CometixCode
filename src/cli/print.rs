@@ -380,7 +380,7 @@ pub fn run(config: &CliConfig) -> i32 {
     } else {
         match load_headless_resume(config, &format) {
             Ok(seed) => seed,
-            Err(()) => return 1,
+            Err(()) => return headless_shutdown(1),
         }
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -424,11 +424,11 @@ pub fn run(config: &CliConfig) -> i32 {
         }
     };
     if input_required(prompt.is_empty(), config) {
-        return fail(INPUT_REQUIRED);
+        return headless_shutdown(fail(INPUT_REQUIRED));
     }
     // CC `print.ts:787-793`, after the resume load and the input check.
     let Some(verbose) = headless_verbose(config, &format) else {
-        return fail(STREAM_JSON_REQUIRES_VERBOSE);
+        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
     };
     // CC runs text input through the same `runHeadlessStreaming` loop as SDK
     // input (`print.ts:864-886`): the engine yields every SDK message and the
@@ -509,12 +509,30 @@ pub fn run(config: &CliConfig) -> i32 {
     );
     if let Err(error) = runtime.block_on(session.read_input()) {
         json_line(ask_error_result(&error));
-        return 1;
+        return headless_shutdown(1);
     }
-    output
+    let finished = output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .finish(config)
+        .finish(config);
+    // `None` is CC's unhandled `No messages returned`: no shutdown, and 0.
+    finished.map_or(0, headless_shutdown)
+}
+
+/// Maps to: CC `runHeadless`'s `gracefulShutdownSync(code)` exits — the
+/// missing input (`print.ts:783`), stream-json without `--verbose` (`:791`),
+/// the resume load's errors (`:5037-5045`, `:5094-5101`), `run()`'s catch
+/// (`:2451`) and the end (`:971-973`): the graceful shutdown (the cleanup
+/// registry, then the SessionEnd hooks with reason `other`) ends the process
+/// with `code`, unless one is already under way (a SIGINT's), whose code
+/// stands. The caller returns `code`, and `exit_process` waits for the
+/// shutdown.
+///
+/// The launch's own errors before `runHeadless` are `process.exit(1)` in CC
+/// and keep returning 1 straight to `exit_process`.
+fn headless_shutdown(code: i32) -> i32 {
+    crate::utils::graceful_shutdown::graceful_shutdown(code, "other");
+    code
 }
 
 /// Maps to: CC `print.ts:1169-1192`: with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`
@@ -792,14 +810,17 @@ impl HeadlessOutput {
         self.last_message = Some(message);
     }
 
-    /// `:917-974`, the end of `runHeadless`: json and text print from the
-    /// last message, and the exit code is that result's `is_error`.
+    /// `:917-973`, the end of `runHeadless`: json and text print from the
+    /// last message, and the exit code is that result's `is_error`
+    /// (`:971-973`), which the graceful shutdown ends the process with.
     ///
-    /// Without a result to print, CC throws `No messages returned` inside the
-    /// `void`-called `runHeadless` (`main.tsx:3928`): an unhandled rejection,
-    /// which is only logged. Nothing is printed and the shutdown that would
-    /// set the exit code never runs, so the process ends with 0.
-    fn finish(&self, config: &CliConfig) -> i32 {
+    /// `None`: without a result to print, CC throws `No messages returned`
+    /// inside the `void`-called `runHeadless` (`main.tsx:3928`): an unhandled
+    /// rejection, which is only logged. Nothing is printed and the shutdown
+    /// never runs, so the process ends with 0 once its event loop drains (CC
+    /// stays up while a persistent watcher, such as the settings change
+    /// detector, runs; here it ends at once).
+    fn finish(&self, config: &CliConfig) -> Option<i32> {
         let printed = match self.format.as_str() {
             "json" => self.final_json().map(|value| {
                 if let Some(value) = value {
@@ -816,14 +837,11 @@ impl HeadlessOutput {
         };
         if let Err(error) = printed {
             crate::utils::debug::log_for_debugging(&error);
-            return 0;
+            return None;
         }
-        // `:972-974`.
-        i32::from(
-            self.last_result().is_some_and(|result| {
-                result.get("is_error") == Some(&serde_json::Value::Bool(true))
-            }),
-        )
+        Some(i32::from(self.last_result().is_some_and(|result| {
+            result.get("is_error") == Some(&serde_json::Value::Bool(true))
+        })))
     }
 
     fn last_result(&self) -> Option<&serde_json::Value> {
@@ -3501,7 +3519,7 @@ async fn run_stream_json(
     .await
     {
         Ok(Ok(seed)) => seed,
-        Ok(Err(())) => return 1,
+        Ok(Err(())) => return headless_shutdown(1),
         Err(error) => return fail(&error.to_string()),
     };
     // CC `print.ts:773-785`, after `loadInitialMessages`.
@@ -3509,11 +3527,11 @@ async fn run_stream_json(
         matches!(&input_prompt, InputPrompt::Text(prompt) if prompt.is_empty()),
         config,
     ) {
-        return fail(INPUT_REQUIRED);
+        return headless_shutdown(fail(INPUT_REQUIRED));
     }
     // CC `print.ts:787-793`.
     if headless_verbose(config, "stream-json").is_none() {
-        return fail(STREAM_JSON_REQUIRES_VERBOSE);
+        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
     }
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
@@ -3649,12 +3667,14 @@ async fn run_stream_json(
         // `print.ts:2424-2452`: `run()` threw; the result goes out and the
         // session shuts down with 1.
         json_line(ask_error_result(&error));
-        return 1;
+        return headless_shutdown(1);
     }
-    output
+    let finished = output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .finish(config)
+        .finish(config);
+    // `None` is CC's unhandled `No messages returned`: no shutdown, and 0.
+    finished.map_or(0, headless_shutdown)
 }
 
 /// Maps to: CC `print.ts:3011-3016`, the stdin loop's `cancel_async_message`
@@ -6841,7 +6861,7 @@ mod tests {
     /// CC `print.ts:931-956`: text prints the success result with a newline
     /// added when it has none, and one short line per error subtype, written
     /// as is; `${options.maxTurns}` is the Number or `undefined`. The exit
-    /// code is the last result's `is_error` (`:972-974`).
+    /// code is the last result's `is_error` (`:971-973`).
     #[test]
     fn text_prints_the_last_result_like_official() {
         let result = |subtype: &str, is_error: bool, text: &str| serde_json::json!({"type": "result", "subtype": subtype, "is_error": is_error, "result": text});
@@ -6872,7 +6892,7 @@ mod tests {
                 Ok(printed.to_string()),
                 "{last}"
             );
-            assert_eq!(output.finish(&config), exit_code, "{last}");
+            assert_eq!(output.finish(&config), Some(exit_code), "{last}");
         }
     }
 
@@ -10448,6 +10468,8 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             ApiReply::Text("Done.".to_string())
         });
+        // `run` ends in the graceful shutdown, which would exit this process.
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let code = run(&CliConfig {
             print: true,
             prompt: Some("and then this".to_string()),
@@ -11801,6 +11823,8 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             ApiReply::Text("Done.".to_string())
         });
+        // `run` ends in the graceful shutdown, which would exit this process.
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let code = run(&CliConfig {
             print: true,
             prompt: Some("and then this".to_string()),
@@ -12359,6 +12383,8 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             ApiReply::Text("Done.".to_string())
         });
+        // `run` ends in the graceful shutdown, which would exit this process.
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let code = run(&CliConfig {
             print: true,
             prompt: Some("hello from text mode".to_string()),
@@ -12397,6 +12423,8 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             ApiReply::Text("Done.".to_string())
         });
+        // `run` ends in the graceful shutdown, which would exit this process.
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let code = run(&CliConfig {
             print: true,
             prompt: Some("hello".to_string()),
@@ -12430,6 +12458,8 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             ApiReply::Text("Done.".to_string())
         });
+        // `run` ends in the graceful shutdown, which would exit this process.
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let code = run(&CliConfig {
             print: true,
             prompt: Some("/simplify the parser".to_string()),
