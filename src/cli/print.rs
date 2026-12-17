@@ -262,13 +262,6 @@ pub fn run(config: &CliConfig) -> i32 {
     // PowerShellTool's module-level constant, evaluated where CC first
     // requires the module, as in `main::run`.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
-    // Maps to CC `setup.ts:163-172`, as in `main::run`: the hooks snapshot,
-    // captured here unless something already has, and the FileChanged
-    // watcher started from it.
-    let _ = crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
-    crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
-        &crate::utils::cwd::get_cwd().to_string_lossy(),
-    );
     // Maps to CC main.tsx:1273-1274 / setup.ts:371. This headless launcher
     // bypasses main::run, so it must attach the same sink before tool work.
     if let Err(error) = crate::utils::sinks::init_sinks() {
@@ -358,8 +351,8 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(schema) => schema,
         Err(error) => return fail(&error),
     };
-    // CC `main.tsx:2818-2825`, as in `main::run`: before setup (whose session
-    // switch the resume load below carries) and the first `getCommands()`.
+    // CC `main.tsx:2818-2825`, as in `main::run`: before setup (below) and the
+    // first `getCommands()`.
     if crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() != Some("local-agent") {
         crate::plugins::bundled::init_builtin_plugins();
         crate::skills::bundled::init_bundled_skills();
@@ -374,15 +367,13 @@ pub fn run(config: &CliConfig) -> i32 {
     {
         crate::bootstrap::state::switch_session(session_id.clone(), None);
     }
-    // `--init-only` ends before `runHeadless` loads anything (below).
-    let resume_seed = if input_format == "stream-json" || config.init_only {
-        None
-    } else {
-        match load_headless_resume(config, &format) {
-            Ok(seed) => seed,
-            Err(()) => return headless_shutdown(1),
-        }
-    };
+    // CC `setup.ts:163-172`, as in `main::run`: the hooks snapshot, captured
+    // here unless something already has, and the FileChanged watcher started
+    // from it — after the input is read (`main.tsx:2744`, `:2826`).
+    let _ = crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
+        &crate::utils::cwd::get_cwd().to_string_lossy(),
+    );
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -407,43 +398,21 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
     // Maps to CC `entrypoints/init.ts:110`, as in `main::run`.
     crate::main::start_oauth_account_info_populate(runtime.handle());
+    // CC `main.tsx:3352-3356`: the LSP manager, before `--init-only` (`:3643`)
+    // and the launch's checks below. A non-interactive session's trust is
+    // implicit, so no trust check gates it.
+    crate::services::lsp::manager::initialize_lsp_server_manager();
     if config.init_only {
         return runtime.block_on(run_init_only(mcp_startup));
     }
-    let prompt = match input_prompt {
-        // Only stream-json input is ever handed stdin (`main.tsx:1192-1194`).
-        InputPrompt::Text(prompt) if input_format != "stream-json" => prompt,
-        input_prompt => {
-            return runtime.block_on(run_stream_json(
-                config,
-                mcp_startup,
-                input_prompt,
-                schema,
-                user_specified_model,
-            ));
-        }
-    };
-    if input_required(prompt.is_empty(), config) {
-        return headless_shutdown(fail(INPUT_REQUIRED));
-    }
-    // CC `print.ts:787-793`, after the resume load and the input check.
-    let Some(verbose) = headless_verbose(config, &format) else {
-        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
-    };
-    // CC runs text input through the same `runHeadlessStreaming` loop as SDK
-    // input (`print.ts:864-886`): the engine yields every SDK message and the
-    // output format decides which are written.
-    let output: SharedHeadlessOutput =
-        std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(&format, verbose)));
-    // CC `print.ts:1129-1140`: rate-limit events join the same outbound
-    // queue for every output format.
-    let listener_output = output.clone();
-    let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
-        write_output(&listener_output, event);
-    }));
-    register_permission_mode_status(&output);
-    // An invalid `--mcp-config` is a launch error (`main.tsx:2270-2279`):
-    // stderr and exit 1, before `run()` and its catch.
+    // The rest of the launch before `runHeadless` (`main.tsx:3928`), for
+    // either input format: the configured MCP servers read (`:3432`), the
+    // organization check (`:3683-3689`, `process.exit(1)` on failure), the
+    // servers connected (`:3770-3819`), the deferred prefetches
+    // (`:3912-3913`) and the command table (`:2953`, filtered at
+    // `:3691-3699`; loaded here, after MCP, as it takes the MCP commands too).
+    // An error reading the configured servers or loading the commands ends
+    // the launch the same way.
     let mcp_configs = match runtime.block_on(resolve_headless_mcp_configs(mcp_startup)) {
         Ok(mcp_configs) => mcp_configs,
         Err(error) => {
@@ -459,12 +428,62 @@ pub fn run(config: &CliConfig) -> i32 {
     // CC `main.tsx:3912-3913`: a headless launch starts the deferred
     // prefetches as soon as MCP is up — the change detectors among them.
     crate::main::start_settings_change_detector();
-    // The command table is the launch's (`main.tsx:2837`), loaded before
-    // `run()`, so a failure is not the ask's catch.
     let commands = match runtime.block_on(headless_launch_commands(config, &mcp_state)) {
         Ok(commands) => commands,
         Err(error) => return fail(&error),
     };
+    // `runHeadless`'s `loadInitialMessages` (`print.ts:686`, `:4893-5197`). A4: the
+    // source headless restore is awaited. Its retained synchronous Rust
+    // readers may await plugins on this process executor, so the
+    // current-thread loop is not blocked while those readers run.
+    let resume_config = config.clone();
+    let resume_format = format.clone();
+    let resume_seed = match runtime.block_on(
+        runtime.spawn_blocking(move || load_headless_resume(&resume_config, &resume_format)),
+    ) {
+        Ok(Ok(seed)) => seed,
+        Ok(Err(())) => return headless_shutdown(1),
+        Err(error) => return fail(&error.to_string()),
+    };
+    // CC `print.ts:773-785`, after `loadInitialMessages`. Stdin handed over
+    // for stream-json is input whatever it carries.
+    if input_required(
+        matches!(&input_prompt, InputPrompt::Text(prompt) if prompt.is_empty()),
+        config,
+    ) {
+        return headless_shutdown(fail(INPUT_REQUIRED));
+    }
+    // CC `print.ts:787-793`.
+    let Some(verbose) = headless_verbose(config, &format) else {
+        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
+    };
+    let prompt = match input_prompt {
+        // Only stream-json input is ever handed stdin (`main.tsx:1192-1194`).
+        InputPrompt::Text(prompt) if input_format != "stream-json" => prompt,
+        input_prompt => {
+            return runtime.block_on(run_stream_json(
+                config,
+                input_prompt,
+                schema,
+                user_specified_model,
+                mcp_state,
+                commands,
+                resume_seed,
+            ));
+        }
+    };
+    // CC runs text input through the same `runHeadlessStreaming` loop as SDK
+    // input (`print.ts:864-886`): the engine yields every SDK message and the
+    // output format decides which are written.
+    let output: SharedHeadlessOutput =
+        std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(&format, verbose)));
+    // CC `print.ts:1129-1140`: rate-limit events join the same outbound
+    // queue for every output format.
+    let listener_output = output.clone();
+    let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
+        write_output(&listener_output, event);
+    }));
+    register_permission_mode_status(&output);
     // CC wraps text input in a one-line stream (`print.ts:5207-5220`) that
     // `read()` has finished before the first ask (`structuredIO.ts:247-260`),
     // so a `stdio` ask or an SDK elicitation fails as it is sent (`:480-482`).
@@ -1212,9 +1231,9 @@ async fn resolve_headless_mcp_configs(
 /// again, runs the Setup (`'init'`) and then the SessionStart (`'startup'`)
 /// hooks with async hooks waited for, and shuts down gracefully with 0.
 ///
-/// An error reading the configured servers ends it on stderr with 1, as on
-/// the text path; in CC that `await` rejecting would be an unhandled
-/// rejection like the one below.
+/// An error reading the configured servers ends it on stderr with 1, as in
+/// the rest of the print launch; in CC that `await` rejecting would be an
+/// unhandled rejection like the one below.
 ///
 /// A batch that throws rejects the action: CC's `unhandledRejection` handler
 /// only logs it to the diagnostics log (`gracefulShutdown.ts:313-333`, not
@@ -1242,7 +1261,7 @@ async fn run_init_only(mcp_startup: crate::main::McpStartupConfig) -> i32 {
     0
 }
 
-/// Maps to `main.tsx:3790-3819#connectMcpBatch`: the headless launch's MCP
+/// Maps to `main.tsx:3770-3819#connectMcpBatch`: the headless launch's MCP
 /// servers connected, awaited before the engine starts.
 async fn connect_headless_mcp(
     configs: indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>,
@@ -1306,8 +1325,9 @@ fn apply_headless_mcp_connection_attempt(
 
 /// Maps to CC `main.tsx:3683-3689`: a non-interactive session checks the
 /// active token's organization against the policy's forceLoginOrgUUID
-/// before it loads its commands; a failure is the message on stderr and
-/// exit code 1, as an invalid `--mcp-config` is.
+/// before it filters its commands (`:3691-3699`; CC has loaded them at
+/// `:2953`, the port loads them after this); a failure is the message on
+/// stderr and exit code 1, as an invalid `--mcp-config` is.
 async fn headless_org_validation_failure() -> Option<String> {
     let result = crate::utils::auth::validate_force_login_org()
         .await
@@ -1321,8 +1341,9 @@ async fn headless_org_validation_failure() -> Option<String> {
 /// (`print.ts:867`).
 ///
 /// CC reads that cwd with `getCwd()` before `setup()` (`main.tsx:2817`), or
-/// after it when setup entered a worktree. The port loads the table once
-/// print starts, after setup and the resume load, from the same `getCwd()`.
+/// after it when setup entered a worktree, and awaits the table at `:2953`.
+/// The port loads it after setup, the organization check and the MCP
+/// connections, before the resume load, from the same `getCwd()`.
 async fn headless_launch_commands(
     config: &CliConfig,
     mcp_state: &crate::state::app_state_store::McpState,
@@ -3501,55 +3522,19 @@ fn take_on_arrival(
     }
 }
 
+/// The stream-json input session, from where `print::run` leaves it: the
+/// launch has connected MCP (`initial_mcp`) and loaded the command table,
+/// and `runHeadless` has loaded the initial messages (`resume_seed`) and
+/// passed the input and `--verbose` checks.
 async fn run_stream_json(
     config: &CliConfig,
-    mcp_startup: crate::main::McpStartupConfig,
     input_prompt: InputPrompt,
     schema: Option<serde_json::Value>,
     user_specified_model: Option<String>,
+    initial_mcp: crate::state::app_state_store::McpState,
+    commands: std::sync::Arc<Vec<crate::commands::Command>>,
+    resume_seed: Option<QueryEngineResumeSeed>,
 ) -> i32 {
-    // A4: the source headless restore is awaited. Its retained synchronous
-    // Rust readers may await plugins on this process executor, so do not block
-    // the current-thread print loop while those readers run.
-    let resume_config = config.clone();
-    let output_format = effective_output_format(config);
-    let resume_seed = match tokio::task::spawn_blocking(move || {
-        load_headless_resume(&resume_config, &output_format)
-    })
-    .await
-    {
-        Ok(Ok(seed)) => seed,
-        Ok(Err(())) => return headless_shutdown(1),
-        Err(error) => return fail(&error.to_string()),
-    };
-    // CC `print.ts:773-785`, after `loadInitialMessages`.
-    if input_required(
-        matches!(&input_prompt, InputPrompt::Text(prompt) if prompt.is_empty()),
-        config,
-    ) {
-        return headless_shutdown(fail(INPUT_REQUIRED));
-    }
-    // CC `print.ts:787-793`.
-    if headless_verbose(config, "stream-json").is_none() {
-        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
-    }
-    let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
-    crate::main::initialize_lsp_if_trusted(workspace_trusted);
-    let mcp_configs = match resolve_headless_mcp_configs(mcp_startup).await {
-        Ok(mcp_configs) => mcp_configs,
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    };
-    if let Some(message) = headless_org_validation_failure().await {
-        eprintln!("{message}");
-        return 1;
-    }
-    let initial_mcp = connect_headless_mcp(mcp_configs).await;
-    // CC `main.tsx:3912-3913`, as on the text path above.
-    crate::main::start_settings_change_detector();
-
     let sdk_control = SdkControlBridge::default();
     let can_use_tool = get_can_use_tool_fn(
         config.permission_prompt_tool.as_deref(),
@@ -3572,10 +3557,6 @@ async fn run_stream_json(
         write_output(&listener_output, event);
     }));
     register_permission_mode_status(&output);
-    let commands = match headless_launch_commands(config, &initial_mcp).await {
-        Ok(commands) => commands,
-        Err(error) => return fail(&error),
-    };
     let turn_result = TurnResult::default();
     let turn_interruption_state = resume_seed
         .as_ref()

@@ -1020,7 +1020,7 @@ async fn ensure_engine_app_store(
     if let Some(processed) = resume {
         processed.apply_to_app_state(&mut initial_state);
     }
-    crate::main::initialize_lsp_if_trusted(workspace_trusted);
+    // The LSP manager is the launch's (`cli/print.rs#run`, CC `main.tsx:3356`).
     initial_state.mcp = Arc::new(mcp_state.cloned().unwrap_or_default());
     let store = crate::state::store::AppStore::new(
         initial_state,
