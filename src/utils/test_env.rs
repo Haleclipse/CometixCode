@@ -198,7 +198,10 @@ pub(crate) fn note_unguarded_audience_read(caller: &'static std::panic::Location
             .unwrap_or_else(|| "<unknown test>".to_string());
         use std::io::Write;
         // One write per line, so concurrent test processes do not interleave.
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(AUDIENCE_AUDIT_FILE) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(AUDIENCE_AUDIT_FILE)
+        {
             let _ = file.write_all(format!("{name}\t{caller}\n").as_bytes());
         }
     });

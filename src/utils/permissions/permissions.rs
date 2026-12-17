@@ -3921,7 +3921,9 @@ mod tests {
                     ..
                 } = result
                 else {
-                    panic!("with POWERSHELL_AUTO_MODE on, PowerShell is classified in auto mode, got {result:?}");
+                    panic!(
+                        "with POWERSHELL_AUTO_MODE on, PowerShell is classified in auto mode, got {result:?}"
+                    );
                 };
                 assert_eq!(updated_input, Some(input.clone()));
                 assert_eq!(
