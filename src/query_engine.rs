@@ -71,6 +71,10 @@ struct QueryEngineOverrides {
     /// commands with the MCP commands present at the start
     /// (`print.ts:867`). Each ask adds the app state's MCP commands to it.
     commands: Arc<Vec<crate::commands::Command>>,
+    /// The launch's tool permission context, resolved before the input was
+    /// read (`main.tsx:2566-2634`), which the headless initial state takes
+    /// (`:3701-3731`). `None` resolves it when the store is made.
+    launch_permission: Option<crate::main::ResolvedPermissionLaunch>,
 }
 
 /// L1 transport: CC async-generator `yield SDKMessage` ≙ ordered sink calls
@@ -219,6 +223,10 @@ pub(crate) struct QueryEngineConfig {
     pub(crate) user_specified_model: Option<String>,
     /// The `commands` `runHeadlessStreaming` starts with (`print.ts:867`).
     pub(crate) commands: Arc<Vec<crate::commands::Command>>,
+    /// The launch's tool permission context
+    /// ([`crate::main::resolve_permission_launch`]), for the headless
+    /// initial state (`main.tsx:3701-3731`).
+    pub(crate) launch_permission: Option<crate::main::ResolvedPermissionLaunch>,
 }
 
 /// Maps to CC `QueryEngine.ts:184-1183` `QueryEngine`.
@@ -289,6 +297,7 @@ impl QueryEngine {
                 mcp_state: config.mcp_state,
                 model: config.user_specified_model,
                 commands: config.commands,
+                launch_permission: config.launch_permission,
                 ..QueryEngineOverrides::default()
             },
             config: config.cli_config,
@@ -540,6 +549,39 @@ impl QueryEngine {
         self.app_store.as_ref().map(|store| store.get())
     }
 
+    /// Maps to: CC `main.tsx:3728-3731` with `print.ts:517-532`: the print
+    /// launch makes the headless store before `runHeadless`, which subscribes
+    /// it to settings changes at once. The latest change `held` since the
+    /// detector started is applied to it as its listener would have, so every
+    /// change from then on reaches the launch's permission context. `Err`
+    /// leaves no store (and drops the held change); the first submit or
+    /// control request that needs one tries again, and fails there.
+    pub(crate) async fn ensure_app_store(
+        &mut self,
+        held: HeldSettingsChange,
+    ) -> Result<crate::state::store::AppStore, String> {
+        let store = ensure_engine_app_store(
+            &mut self.app_store,
+            &self.config,
+            self.resume.as_ref(),
+            self.overrides.mcp_state.as_ref(),
+            self.overrides.model.as_deref(),
+            self.overrides.launch_permission.as_ref(),
+        )
+        .await;
+        // The store's own listener takes it from here; dropping `held`
+        // unsubscribes it.
+        let latest = held
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let (Ok(store), Some(source)) = (&store, latest) {
+            apply_headless_settings_change(source, store);
+        }
+        store
+    }
+
     /// The engine's store, made as the first submit or a control request
     /// makes it, for tests that put state in it before the first ask.
     #[cfg(test)]
@@ -550,6 +592,7 @@ impl QueryEngine {
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
             self.overrides.model.as_deref(),
+            self.overrides.launch_permission.as_ref(),
         )
         .await
         .expect("the headless store")
@@ -576,8 +619,8 @@ impl QueryEngine {
     /// CC hands every ask print's `currentAgents` (`print.ts:1751`, `:2199`),
     /// which `initialize` extends with the SDK's agents (`:4378-4382`). The
     /// port keeps them in the store's agent definitions, read from the
-    /// bootstrap when the store is made; a store made before `initialize`
-    /// (by a `set_permission_mode` sent first) reads them again here.
+    /// bootstrap when the store is made; the print launch makes it before
+    /// `initialize`, so it reads them again here.
     pub(crate) fn refresh_agent_definitions(&mut self) {
         if let Some(store) = &self.app_store {
             let definitions =
@@ -598,6 +641,7 @@ impl QueryEngine {
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
             self.overrides.model.as_deref(),
+            self.overrides.launch_permission.as_ref(),
         )
         .await?;
         store.set_state(|prev| {
@@ -641,6 +685,7 @@ impl QueryEngine {
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
             self.overrides.model.as_deref(),
+            self.overrides.launch_permission.as_ref(),
         )
         .await
         {
@@ -726,6 +771,7 @@ impl QueryEngine {
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
             self.overrides.model.as_deref(),
+            self.overrides.launch_permission.as_ref(),
         )
         .await?;
         let app_state = store.get();
@@ -768,8 +814,9 @@ impl QueryEngine {
     }
 
     /// Maps to: CC `getAppState().mcp` as print's control handlers read it
-    /// (`print.ts:1612-1614`, `:3134`, `:3203`). Before the first ask there is
-    /// no store yet; the engine's own set is what the store will start from.
+    /// (`print.ts:1612-1614`, `:3134`, `:3203`). Before any store is made (the
+    /// print launch makes it at once), the engine's own set is what the store
+    /// will start from.
     pub(crate) fn mcp_state(&self) -> Arc<crate::state::app_state_store::McpState> {
         match self.app_store.as_ref() {
             Some(store) => Arc::clone(&store.get().mcp),
@@ -788,9 +835,9 @@ impl QueryEngine {
     /// `:3236-3275`), so whatever another writer put into the store — an
     /// `McpAuthTool` authentication, another server's entry — stays.
     ///
-    /// Before the first ask there is no store yet: the engine's own set, which
-    /// the handlers also update ([`Self::mcp_state_mut`]), is what that ask's
-    /// store starts from.
+    /// Before any store is made (the print launch makes it at once), the
+    /// engine's own set, which the handlers also update
+    /// ([`Self::mcp_state_mut`]), is what the store starts from.
     pub(crate) fn set_app_state(
         &self,
         f: impl FnOnce(&mut crate::state::app_state_store::AppState),
@@ -978,23 +1025,26 @@ fn apply_read_state_seed(
     }
 }
 
-/// The engine's AppState store, made the first time something needs it — a
-/// submit, or a control request that writes it (`set_permission_mode`) —
-/// from the headless initial state. CC makes it before the first ask
-/// (`main.tsx:3728-3731` `createStore(headlessInitialState,
+/// The engine's AppState store, made from the headless initial state the
+/// first time something needs it: the print launch right after it makes the
+/// engine ([`QueryEngine::ensure_app_store`]), else a submit or a control
+/// request that writes it (`set_permission_mode`). CC makes it before the
+/// first ask (`main.tsx:3728-3731` `createStore(headlessInitialState,
 /// onChangeAppState)`), and every later read and write goes through it; the
 /// store shares the canonical onChange choke point (mode externalization,
 /// model/verbose/expandedView persistence, settings-driven auth-cache reset).
 /// `effective_model` is the launch `effectiveModel` CC's headless initial
-/// state reads (`main.tsx:3714`): the engine's `userSpecifiedModel`, unless a
-/// `set_model` arrived before anything made the store, where CC's store was
-/// made first.
+/// state reads (`main.tsx:3714`): the engine's `userSpecifiedModel`, which no
+/// `set_model` has moved yet when the launch makes the store.
+/// `launch_permission` is the launch's tool permission context; without one
+/// (an engine no launch made) it is resolved here.
 async fn ensure_engine_app_store(
     app_store: &mut Option<crate::state::store::AppStore>,
     config: &CliConfig,
     resume: Option<&crate::utils::session_restore::ProcessedResume>,
     mcp_state: Option<&crate::state::app_state_store::McpState>,
     effective_model: Option<&str>,
+    launch_permission: Option<&crate::main::ResolvedPermissionLaunch>,
 ) -> Result<crate::state::store::AppStore, String> {
     if let Some(store) = app_store.as_ref() {
         return Ok(store.clone());
@@ -1005,6 +1055,7 @@ async fn ensure_engine_app_store(
     let startup_errors = settings.errors.clone();
     let startup_config = config.clone();
     let effective_model = effective_model.map(str::to_owned);
+    let launch_permission = launch_permission.cloned();
     let mut initial_state = tokio::task::spawn_blocking(move || {
         crate::main::build_headless_initial_app_state(
             &startup_settings,
@@ -1012,6 +1063,7 @@ async fn ensure_engine_app_store(
             workspace_trusted,
             &startup_config,
             effective_model.as_deref(),
+            launch_permission,
         )
     })
     .await
@@ -1083,19 +1135,60 @@ fn start_headless_store_watchers(store: &crate::state::store::AppStore) {
     let subscriber_store = store.clone();
     // The handle is dropped, not used: dropping it does not unsubscribe.
     let _ = crate::utils::settings::change_detector::subscribe(Arc::new(move |source| {
-        crate::utils::settings::apply_settings_change::apply_settings_change(
-            source,
-            &subscriber_store,
-        );
-        // In headless mode, also sync the denormalized fastMode field from
-        // settings. The TUI manages fastMode via the UI so it skips this.
-        if crate::utils::fast_mode::is_fast_mode_enabled() {
-            subscriber_store.replace_with(|state| {
-                state.fast_mode = state.settings.fast_mode == Some(true)
-                    && state.settings.fast_mode_per_session_opt_in != Some(true);
-            });
-        }
+        apply_headless_settings_change(source, &subscriber_store);
     }));
+}
+
+/// Maps to: CC `print.ts:520-531`, the headless store's settings listener:
+/// the change applied, and in headless mode the denormalized `fastMode`
+/// field synced from settings (the TUI manages it through the UI).
+fn apply_headless_settings_change(
+    source: crate::utils::settings::constants::SettingSource,
+    store: &crate::state::store::AppStore,
+) {
+    crate::utils::settings::apply_settings_change::apply_settings_change(source, store);
+    if crate::utils::fast_mode::is_fast_mode_enabled() {
+        store.replace_with(|state| {
+            state.fast_mode = state.settings.fast_mode == Some(true)
+                && state.settings.fast_mode_per_session_opt_in != Some(true);
+        });
+    }
+}
+
+/// Settings changes held from the settings change detector's start until the
+/// headless store subscribes (Rust-only). CC subscribes the store at
+/// `runHeadless`'s start (`print.ts:517-532`), before the resume load and
+/// the input checks; the port makes the store with the engine, after them,
+/// so the latest change in between is kept and handed to the store when it
+/// is made ([`QueryEngine::ensure_app_store`]). Applying a change recomputes
+/// from disk, so seeing one twice is harmless.
+pub(crate) struct HeldSettingsChange {
+    latest: Arc<std::sync::Mutex<Option<crate::utils::settings::constants::SettingSource>>>,
+    subscription: crate::utils::settings::change_detector::SettingsChangeUnsubscribe,
+}
+
+impl HeldSettingsChange {
+    /// Starts holding: subscribes to the settings change detector.
+    pub(crate) fn hold() -> Self {
+        let latest = Arc::new(std::sync::Mutex::new(None));
+        let sink = Arc::clone(&latest);
+        let subscription =
+            crate::utils::settings::change_detector::subscribe(Arc::new(move |source| {
+                *sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+            }));
+        Self {
+            latest,
+            subscription,
+        }
+    }
+}
+
+impl Drop for HeldSettingsChange {
+    fn drop(&mut self) {
+        self.subscription.unsubscribe();
+    }
 }
 
 struct QueryRunInput<'a> {
@@ -1203,6 +1296,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         resume_slot.as_ref(),
         overrides.mcp_state.as_ref(),
         overrides.model.as_deref(),
+        overrides.launch_permission.as_ref(),
     )
     .await?;
     // CC `print.ts:1988`: the ask's one `appState` read. Its `mcp` is the
@@ -3627,6 +3721,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.session_start_completed = true;
         let result = engine.submit_message(input.to_string(), None).await;
@@ -3712,6 +3807,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
@@ -3772,6 +3868,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
@@ -3835,6 +3932,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.app_store = Some(store);
         engine.session_start_completed = true;
@@ -3872,6 +3970,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.app_store = Some(store);
         engine.session_start_completed = true;
@@ -3917,6 +4016,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.session_start_completed = true;
 
@@ -3967,6 +4067,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.push_history(Message::User(crate::utils::messages::create_user_message(
             "earlier".into(),
@@ -4029,6 +4130,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine
             .read_file_state
@@ -4070,6 +4172,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         first.seed_read_state(read_state_entry("/seeded/missing", 100));
         assert!(
@@ -4295,6 +4398,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
+            launch_permission: None,
         });
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
@@ -4464,6 +4568,7 @@ mod sdk_mapper_tests {
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: headless_commands_for_tests(),
+                launch_permission: None,
             });
             // A first query that stalls its event loop hangs this child, and
             // the parent test with it, until the harness timeout.

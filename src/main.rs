@@ -219,6 +219,7 @@ fn build_interactive_launch_with_system_prompts(
         &bootstrap::state::get_initial_main_loop_model()
             .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model),
     );
+    let permission = resolve_permission_launch(settings, cli)?;
     let mut initial_state = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
@@ -226,6 +227,7 @@ fn build_interactive_launch_with_system_prompts(
         cli,
         thinking.enabled,
         &agents,
+        permission,
     )?;
     // Interactive only: the headless state spreads `getDefaultAppState()`
     // (`main.tsx:3701-3725`), whose view is none.
@@ -292,15 +294,23 @@ fn initial_expanded_view(
 /// `headlessInitialState`). It leaves the main-loop override alone: headless
 /// launch wrote it before `runHeadless` ([`apply_headless_launch_model`]),
 /// and control requests may have moved it since.
+///
+/// `permission` is the launch's, resolved before the input was read
+/// (`cli/print.rs#run`); without one it is resolved here.
 pub(crate) fn build_headless_initial_app_state(
     settings: &SettingsJson,
     settings_errors: &[ValidationError],
     workspace_trusted: bool,
     cli: &crate::cli::CliConfig,
     effective_model: Option<&str>,
+    permission: Option<ResolvedPermissionLaunch>,
 ) -> anyhow::Result<AppState> {
     let thinking = resolve_thinking_launch(settings, cli);
     let agents = resolve_agent_launch(settings, cli);
+    let permission = match permission {
+        Some(permission) => permission,
+        None => resolve_permission_launch(settings, cli)?,
+    };
     let mut initial = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
@@ -308,6 +318,7 @@ pub(crate) fn build_headless_initial_app_state(
         cli,
         thinking.enabled,
         &agents,
+        permission,
     )?;
     // Maps to: CC `main.tsx:3713-3715`: headless takes fast mode from the
     // launch `effectiveModel`, not from the override, which a resumed agent
@@ -371,41 +382,26 @@ pub(crate) fn apply_headless_launch_model(
     apply_launch_model_override(cli, &agents)
 }
 
-fn build_initial_app_state_with_thinking(
+/// Maps to: CC `main.tsx:2190-2194`, `:2596-2634`: the tool permission
+/// context a launch starts with, and the notification its CLI permission mode
+/// leaves.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedPermissionLaunch {
+    tool_permission_context: crate::tool::ToolPermissionContext,
+    notification: Option<String>,
+}
+
+/// Maps to: CC `main.tsx:2190-2213` and `:2566-2634`, the action's tool
+/// permission context: the CLI permission mode and its auto-mode intent
+/// signal (CC resolves those two before the `--mcp-config` checks), the
+/// `--tools` brief opt-in, `initializeToolPermissionContext`, the mode's
+/// transition, bypass availability, and the warnings on stderr. CC computes
+/// it once, before the input is read (`:2744`), for either launch; `Err` is
+/// a throw there.
+pub(crate) fn resolve_permission_launch(
     settings: &SettingsJson,
-    settings_errors: &[ValidationError],
-    workspace_trusted: bool,
     cli: &crate::cli::CliConfig,
-    thinking_enabled: bool,
-    agents: &ResolvedAgentLaunch,
-) -> anyhow::Result<AppState> {
-    let mut initial = AppState::default();
-    // Maps to: CC `main.tsx` initialState `thinkingEnabled`.
-    initial.thinking_enabled = Some(thinking_enabled);
-    // Maps to: CC AppStateStore.ts:469 `settings: getInitialSettings()`.
-    initial.settings = std::sync::Arc::new(settings.clone());
-
-    // The launch model override is already in place
-    // ([`apply_launch_model_override`]).
-    initial.main_loop_model = crate::utils::model::model::get_user_specified_model_setting();
-    // Maps to CC `main.tsx` initial AppState projection through
-    // `getInitialAdvisorSetting()`. The feature gate intentionally keeps this
-    // unset for ordinary external builds.
-    initial.advisor_model = crate::utils::advisor::get_initial_advisor_setting();
-
-    // Maps to CC main.tsx:4153 initialState assembly.
-    initial.fast_mode = crate::utils::fast_mode::get_initial_fast_mode_setting(
-        initial.main_loop_model.as_deref(),
-        settings.fast_mode,
-        settings.fast_mode_per_session_opt_in,
-    );
-
-    // Maps to: CC 2.1.198 `p4i` / `HQr`: CLI extended effort, then the
-    // session-scoped ultracode seed, then the persisted effort level.
-    initial.effort_value =
-        crate::utils::ultracode::resolve_initial_effort_setting(cli.effort.as_deref(), settings);
-    initial.ultracode = crate::utils::ultracode::consume_ultracode_setting(settings);
-
+) -> anyhow::Result<ResolvedPermissionLaunch> {
     // CC `main.tsx:2566-2589`: listing SendUserMessage (or its legacy name) in
     // `--tools` opts in when entitled, before the tool permission context is
     // built so the base-tools filter sees the tool as enabled.
@@ -515,7 +511,50 @@ fn build_initial_app_state_with_thinking(
     for warning in init_result.warnings {
         eprintln!("{warning}");
     }
-    initial.set_tool_permission_context(permission_ctx);
+    Ok(ResolvedPermissionLaunch {
+        tool_permission_context: permission_ctx,
+        notification: permission_notification,
+    })
+}
+
+fn build_initial_app_state_with_thinking(
+    settings: &SettingsJson,
+    settings_errors: &[ValidationError],
+    workspace_trusted: bool,
+    cli: &crate::cli::CliConfig,
+    thinking_enabled: bool,
+    agents: &ResolvedAgentLaunch,
+    permission: ResolvedPermissionLaunch,
+) -> anyhow::Result<AppState> {
+    let mut initial = AppState::default();
+    // Maps to: CC `main.tsx` initialState `thinkingEnabled`.
+    initial.thinking_enabled = Some(thinking_enabled);
+    // Maps to: CC AppStateStore.ts:469 `settings: getInitialSettings()`.
+    initial.settings = std::sync::Arc::new(settings.clone());
+
+    // The launch model override is already in place
+    // ([`apply_launch_model_override`]).
+    initial.main_loop_model = crate::utils::model::model::get_user_specified_model_setting();
+    // Maps to CC `main.tsx` initial AppState projection through
+    // `getInitialAdvisorSetting()`. The feature gate intentionally keeps this
+    // unset for ordinary external builds.
+    initial.advisor_model = crate::utils::advisor::get_initial_advisor_setting();
+
+    // Maps to CC main.tsx:4153 initialState assembly.
+    initial.fast_mode = crate::utils::fast_mode::get_initial_fast_mode_setting(
+        initial.main_loop_model.as_deref(),
+        settings.fast_mode,
+        settings.fast_mode_per_session_opt_in,
+    );
+
+    // Maps to: CC 2.1.198 `p4i` / `HQr`: CLI extended effort, then the
+    // session-scoped ultracode seed, then the persisted effort level.
+    initial.effort_value =
+        crate::utils::ultracode::resolve_initial_effort_setting(cli.effort.as_deref(), settings);
+    initial.ultracode = crate::utils::ultracode::consume_ultracode_setting(settings);
+
+    // The launch's tool permission context ([`resolve_permission_launch`]).
+    initial.set_tool_permission_context(permission.tool_permission_context);
 
     // Maps to: CC main.tsx `verbose: verbose ?? getGlobalConfig().verbose ?? false`.
     let global_config = load_global_config();
@@ -557,7 +596,7 @@ fn build_initial_app_state_with_thinking(
     {
         notifications.queue.push(notification);
     }
-    if let Some(text) = permission_notification {
+    if let Some(text) = permission.notification {
         notifications
             .queue
             .push(crate::context::notifications::Notification::text(
@@ -1993,9 +2032,10 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     maybe_activate_brief(config.brief);
     // CC `main.tsx:3163-3185`, right after: a persisted `defaultView: 'chat'`
     // opts an interactive session in when entitled. CC's `--tools` opt-in
-    // (`:2574`) runs before both; here it runs with the permission context
-    // (`build_initial_app_state_with_thinking`), and each only sets the
-    // opt-in, so the result is the same.
+    // and the tool permission context (`:2566-2634`) run before both; here
+    // they run after them ([`resolve_permission_launch`]), so an opt-in from
+    // these two already enables SendUserMessage when the default preset is
+    // built for the `--tools` deny rules (a known ordering difference).
     if (utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::Kairos)
         || utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::KairosBrief))
         && !bootstrap::state::get_is_non_interactive_session()
@@ -3136,7 +3176,8 @@ mod tests {
         crate::bootstrap::state::set_main_loop_model_override(Some(Some("moved".into())));
         let settings = SettingsJson::default();
         let state =
-            build_headless_initial_app_state(&settings, &[], true, &cli, Some("sonnet")).unwrap();
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some("sonnet"), None)
+                .unwrap();
         assert_eq!(
             crate::bootstrap::state::get_main_loop_model_override(),
             Some(Some("moved".to_string()))
@@ -3163,9 +3204,10 @@ mod tests {
         let (opus, sonnet) = ("claude-opus-4-6", "claude-sonnet-4-5");
         crate::bootstrap::state::set_main_loop_model_override(Some(Some(opus.into())));
         let resumed_agent_moved_it =
-            build_headless_initial_app_state(&settings, &[], true, &cli, Some(sonnet)).unwrap();
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some(sonnet), None)
+                .unwrap();
         let launched_on_it =
-            build_headless_initial_app_state(&settings, &[], true, &cli, Some(opus)).unwrap();
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some(opus), None).unwrap();
         crate::bootstrap::state::set_main_loop_model_override(original);
 
         assert!(resumed_agent_moved_it.fast_mode);
@@ -3201,6 +3243,7 @@ mod tests {
         let launch = |cli: &crate::cli::CliConfig| {
             crate::bootstrap::state::set_initial_main_loop_model(Some("stale".to_string()));
             apply_launch_model_override(cli, &agents);
+            let permission = resolve_permission_launch(&SettingsJson::default(), cli).unwrap();
             build_initial_app_state_with_thinking(
                 &SettingsJson::default(),
                 &[],
@@ -3208,6 +3251,7 @@ mod tests {
                 cli,
                 false,
                 &agents,
+                permission,
             )
             .unwrap();
             crate::bootstrap::state::get_initial_main_loop_model()

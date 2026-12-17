@@ -276,16 +276,6 @@ pub fn run(config: &CliConfig) -> i32 {
     // carrier does it this once, before the runtime. Print mode has applied
     // the full settings env by now, so the publication includes it.
     crate::utils::process_env::publish_startup_environment();
-    // Maps to CC `main.tsx:3052-3071`, before `runHeadless`: the launch model
-    // override, in place before any control request can read or move it. The
-    // result is `runHeadless`'s `userSpecifiedModel` (`:3928,3952`).
-    let user_specified_model = crate::main::apply_headless_launch_model(
-        &crate::utils::settings::get_initial_settings(),
-        config,
-    );
-    // CC `main.tsx:3162`, ahead of the headless branch: `--brief` and
-    // `CLAUDE_CODE_BRIEF` opt a print session in too.
-    crate::main::maybe_activate_brief(config.brief);
     crate::bootstrap::state::set_session_persistence_disabled(
         config.session_persistence == Some(false),
     );
@@ -344,6 +334,23 @@ pub fn run(config: &CliConfig) -> i32 {
             return 1;
         }
     };
+    // CC `main.tsx:2566-2634`: the launch's tool permission context, with its
+    // warnings on stderr, before the input is read; the headless initial
+    // state takes it (`:3701-3731`). A throw there rejects the action, which
+    // `void main()` (`entrypoints/cli.tsx:307`) leaves unhandled: the
+    // `unhandledRejection` handler only logs it (`gracefulShutdown.ts:313-333`),
+    // and the process ends with 0 without the graceful shutdown, once its
+    // event loop drains.
+    let launch_permission = match crate::main::resolve_permission_launch(
+        &crate::utils::settings::get_settings_with_errors().settings,
+        config,
+    ) {
+        Ok(permission) => permission,
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&error.to_string());
+            return 0;
+        }
+    };
     // CC `main.tsx:2743-2747`, between the prompt files and the schema.
     let input_prompt =
         crate::main::get_input_prompt(config.prompt.as_deref().unwrap_or_default(), input_format);
@@ -374,6 +381,17 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
         &crate::utils::cwd::get_cwd().to_string_lossy(),
     );
+    // Maps to CC `main.tsx:3001-3002`, `:3052-3071`, after the tool permission
+    // context: the main-thread agent type and the launch model override, in
+    // place before any control request can read or move it. The result is
+    // `runHeadless`'s `userSpecifiedModel` (`:3928,3952`).
+    let user_specified_model = crate::main::apply_headless_launch_model(
+        &crate::utils::settings::get_initial_settings(),
+        config,
+    );
+    // CC `main.tsx:3162`, ahead of the headless branch: `--brief` and
+    // `CLAUDE_CODE_BRIEF` opt a print session in too.
+    crate::main::maybe_activate_brief(config.brief);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -428,6 +446,9 @@ pub fn run(config: &CliConfig) -> i32 {
     // CC `main.tsx:3912-3913`: a headless launch starts the deferred
     // prefetches as soon as MCP is up — the change detectors among them.
     crate::main::start_settings_change_detector();
+    // The headless store subscribes once the engine makes it (below); until
+    // then the latest change is held for it.
+    let held_settings_change = crate::query_engine::HeldSettingsChange::hold();
     let commands = match runtime.block_on(headless_launch_commands(config, &mcp_state)) {
         Ok(commands) => commands,
         Err(error) => return fail(&error),
@@ -469,6 +490,8 @@ pub fn run(config: &CliConfig) -> i32 {
                 mcp_state,
                 commands,
                 resume_seed,
+                launch_permission,
+                held_settings_change,
             ));
         }
     };
@@ -509,7 +532,11 @@ pub fn run(config: &CliConfig) -> i32 {
         handle_elicitation: handle_elicitation.clone(),
         user_specified_model,
         commands,
+        launch_permission: Some(launch_permission),
     });
+    // CC `main.tsx:3728-3731`: the headless store, subscribed to settings
+    // changes from here on; a failure is the first ask's.
+    let _ = runtime.block_on(engine.ensure_app_store(held_settings_change));
     resume_interrupted_turn(&mut engine, turn_interruption_state);
     crate::utils::process_signals::on(
         crate::utils::process_signals::Signal::Int,
@@ -3525,7 +3552,11 @@ fn take_on_arrival(
 /// The stream-json input session, from where `print::run` leaves it: the
 /// launch has connected MCP (`initial_mcp`) and loaded the command table,
 /// and `runHeadless` has loaded the initial messages (`resume_seed`) and
-/// passed the input and `--verbose` checks.
+/// passed the input and `--verbose` checks. `launch_permission` is the tool
+/// permission context resolved before the input was read, and
+/// `held_settings_change` the settings change held for the store since the
+/// detector started.
+#[allow(clippy::too_many_arguments)]
 async fn run_stream_json(
     config: &CliConfig,
     input_prompt: InputPrompt,
@@ -3534,6 +3565,8 @@ async fn run_stream_json(
     initial_mcp: crate::state::app_state_store::McpState,
     commands: std::sync::Arc<Vec<crate::commands::Command>>,
     resume_seed: Option<QueryEngineResumeSeed>,
+    launch_permission: crate::main::ResolvedPermissionLaunch,
+    held_settings_change: crate::query_engine::HeldSettingsChange,
 ) -> i32 {
     let sdk_control = SdkControlBridge::default();
     let can_use_tool = get_can_use_tool_fn(
@@ -3572,7 +3605,10 @@ async fn run_stream_json(
         handle_elicitation: handle_elicitation.clone(),
         user_specified_model,
         commands,
+        launch_permission: Some(launch_permission),
     });
+    // CC `main.tsx:3728-3731`, as on the text path.
+    let _ = engine.ensure_app_store(held_settings_change).await;
     resume_interrupted_turn(&mut engine, turn_interruption_state);
     let engine_control = engine.control_handle();
     crate::utils::process_signals::on(
@@ -7450,6 +7486,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         })
     }
 
@@ -7539,6 +7576,7 @@ mod tests {
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
+                launch_permission: None,
             });
             let outcome = engine
                 .submit_message(
@@ -8504,6 +8542,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         (engine, emitted)
     }
@@ -9013,6 +9052,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         let _ = control_slot.set(engine.control_handle());
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9120,6 +9160,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         let _ = control_slot.set(engine.control_handle());
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9500,6 +9541,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));
         server.abort();
@@ -10364,6 +10406,7 @@ mod tests {
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
+                launch_permission: None,
             })
         };
 
@@ -10570,6 +10613,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         let read_back = |engine: &QueryEngine| {
             engine
@@ -11111,6 +11155,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         let (input, rx) = async_channel::unbounded();
         let session = HeadlessStreaming::new(
@@ -14595,6 +14640,7 @@ mod tests {
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
+                launch_permission: None,
             })
         };
         let bridge = SdkControlBridge::default();
@@ -14913,6 +14959,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
             commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
         });
         assert_eq!(engine.user_specified_model(), Some("haiku"));
         let bridge = SdkControlBridge::default();
