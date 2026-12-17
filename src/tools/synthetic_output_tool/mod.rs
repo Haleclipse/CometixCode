@@ -310,6 +310,63 @@ impl crate::tool::ToolCall for SyntheticOutputTool {
 mod tests {
     use crate::tool::ToolCall;
 
+    /// CC `SyntheticOutputTool.ts:127-162` over npm `ajv` 8.18.0
+    /// (`../SrcRef/node_modules/ajv`): each case's build (an invalid schema's
+    /// `errorsText`, a compile throw), its strict-mode warnings, and each
+    /// input's `call` outcome, as `tests/fixtures/ajv/gen.cjs` records them
+    /// from `cases.json` under Node. Bun agrees on every case except the
+    /// stack overflow's message, which JSC ends with a period.
+    #[test]
+    fn structured_output_matches_the_ajv_oracle() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/ajv/structured_output_oracle.json"
+        ))
+        .expect("the oracle is JSON");
+        let mut mismatches = Vec::new();
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            crate::utils::ajv::COMPILE_WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+            let built = super::build_synthetic_output_tool(case["schema"].clone());
+            let warnings = crate::utils::ajv::COMPILE_WARNINGS
+                .with(|warnings| std::mem::take(&mut *warnings.borrow_mut()));
+            let expected_warnings: Vec<String> =
+                serde_json::from_value(case["warnings"].clone()).unwrap();
+            if warnings != expected_warnings {
+                mismatches.push(format!(
+                    "{name}: warnings {warnings:?}, expected {expected_warnings:?}"
+                ));
+            }
+            match (&built, &case["build"]) {
+                (Ok(_), expected) if expected == "ok" => {}
+                (Err(error), expected) if expected["error"].as_str() == Some(error.as_str()) => {}
+                (got, expected) => {
+                    mismatches.push(format!(
+                        "{name}: build {:?}, expected {expected}",
+                        got.as_ref().map(|_| "ok")
+                    ));
+                    continue;
+                }
+            }
+            for input in case["inputs"].as_array().unwrap() {
+                let got = super::validate_structured_output(&case["schema"], &input["data"]);
+                let expected = &input["result"];
+                let matches = match &got {
+                    Ok(()) => expected == "ok",
+                    Err(error) => [&expected["error"], &expected["throw"]]
+                        .iter()
+                        .any(|text| text.as_str() == Some(error.as_str())),
+                };
+                if !matches {
+                    mismatches.push(format!(
+                        "{name}: {} gave {got:?}, expected {expected}",
+                        input["data"]
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+    }
+
     #[test]
     fn factory_uses_draft7_meta_schema_and_compiles_local_references() {
         for invalid in [

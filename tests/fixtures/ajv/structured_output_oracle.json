@@ -1,0 +1,1171 @@
+[
+  {
+    "name": "nested object, required and types",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "properties": {
+            "b": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "b"
+          ]
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "a": {
+            "b": "x"
+          }
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "a": {}
+        },
+        "result": {
+          "error": "Output does not match required schema: /a: must have required property 'b'"
+        }
+      },
+      {
+        "data": {},
+        "result": {
+          "error": "Output does not match required schema: root: must have required property 'a'"
+        }
+      },
+      {
+        "data": {
+          "a": {
+            "b": 1
+          },
+          "n": 0
+        },
+        "result": {
+          "error": "Output does not match required schema: /a/b: must be string, /n: must be >= 1"
+        }
+      },
+      {
+        "data": "str",
+        "result": {
+          "error": "Output does not match required schema: root: must be object"
+        }
+      },
+      {
+        "data": null,
+        "result": {
+          "error": "Output does not match required schema: root: must be object"
+        }
+      },
+      {
+        "data": [
+          1
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must be object"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: type is a number",
+    "schema": {
+      "type": 5
+    },
+    "build": {
+      "error": "data/type must be equal to one of the allowed values, data/type must be array, data/type must match a schema in anyOf"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: misspelt type",
+    "schema": {
+      "properties": {
+        "a": {
+          "type": "strin"
+        }
+      }
+    },
+    "build": {
+      "error": "data/properties/a/type must be equal to one of the allowed values, data/properties/a/type must be array, data/properties/a/type must match a schema in anyOf"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: required not an array",
+    "schema": {
+      "required": "a"
+    },
+    "build": {
+      "error": "data/required must be array"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: minimum a string",
+    "schema": {
+      "minimum": "x"
+    },
+    "build": {
+      "error": "data/minimum must be number"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: $id a number",
+    "schema": {
+      "$id": 5
+    },
+    "build": {
+      "error": "data/$id must be string"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: $schema a number",
+    "schema": {
+      "$schema": 5
+    },
+    "build": {
+      "error": "$schema must be a string"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "invalid schema: $schema empty",
+    "schema": {
+      "$schema": ""
+    },
+    "build": "ok",
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "unknown $schema",
+    "schema": {
+      "$schema": "http://example.com/unknown"
+    },
+    "build": {
+      "error": "no schema with key or ref \"http://example.com/unknown\""
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "strict: unknown keyword",
+    "schema": {
+      "type": "object",
+      "foo": 1
+    },
+    "build": {
+      "error": "strict mode: unknown keyword: \"foo\""
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "strict: unknown format",
+    "schema": {
+      "type": "string",
+      "format": "foo"
+    },
+    "build": {
+      "error": "unknown format \"foo\" ignored in schema at path \"#\""
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "known format date-time without ajv-formats",
+    "schema": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "build": {
+      "error": "unknown format \"date-time\" ignored in schema at path \"#\""
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "if without then/else",
+    "schema": {
+      "if": {
+        "type": "string"
+      }
+    },
+    "build": {
+      "error": "strict mode: \"if\" without \"then\" and \"else\" is ignored"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "additionalItems without tuple items",
+    "schema": {
+      "type": "array",
+      "additionalItems": false
+    },
+    "build": {
+      "error": "strict mode: \"additionalItems\" is ignored when \"items\" is not an array of schemas"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "unresolvable local $ref",
+    "schema": {
+      "$ref": "#/definitions/missing"
+    },
+    "build": {
+      "error": "can't resolve reference #/definitions/missing from id #"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "unresolvable remote $ref",
+    "schema": {
+      "$ref": "other.json"
+    },
+    "build": {
+      "error": "can't resolve reference other.json from id #"
+    },
+    "inputs": [],
+    "warnings": []
+  },
+  {
+    "name": "$ref through definitions",
+    "schema": {
+      "definitions": {
+        "s": {
+          "type": "string",
+          "minLength": 2
+        }
+      },
+      "type": "object",
+      "properties": {
+        "x": {
+          "$ref": "#/definitions/s"
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "x": "ab"
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "x": "a"
+        },
+        "result": {
+          "error": "Output does not match required schema: /x: must NOT have fewer than 2 characters"
+        }
+      },
+      {
+        "data": {
+          "x": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: /x: must be string"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "$ref cycle overflows",
+    "schema": {
+      "$ref": "#"
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": 1,
+        "result": {
+          "throw": "Maximum call stack size exceeded"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "anyOf errors",
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number",
+          "minimum": 10
+        }
+      ]
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": "s",
+        "result": "ok"
+      },
+      {
+        "data": 11,
+        "result": "ok"
+      },
+      {
+        "data": 5,
+        "result": {
+          "error": "Output does not match required schema: root: must be string, root: must be >= 10, root: must match a schema in anyOf"
+        }
+      },
+      {
+        "data": true,
+        "result": {
+          "error": "Output does not match required schema: root: must be string, root: must be number, root: must match a schema in anyOf"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "oneOf errors",
+    "schema": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": 1.5,
+        "result": "ok"
+      },
+      {
+        "data": 2,
+        "result": {
+          "error": "Output does not match required schema: root: must match exactly one schema in oneOf"
+        }
+      },
+      {
+        "data": "x",
+        "result": {
+          "error": "Output does not match required schema: root: must be number, root: must be integer, root: must match exactly one schema in oneOf"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "not",
+    "schema": {
+      "not": {
+        "type": "string"
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": 1,
+        "result": "ok"
+      },
+      {
+        "data": "s",
+        "result": {
+          "error": "Output does not match required schema: root: must NOT be valid"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "if/then/else",
+    "schema": {
+      "if": {
+        "type": "string"
+      },
+      "then": {
+        "minLength": 3
+      },
+      "else": {
+        "type": "number"
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": "abc",
+        "result": "ok"
+      },
+      {
+        "data": "ab",
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have fewer than 3 characters, root: must match \"then\" schema"
+        }
+      },
+      {
+        "data": 1,
+        "result": "ok"
+      },
+      {
+        "data": true,
+        "result": {
+          "error": "Output does not match required schema: root: must be number, root: must match \"else\" schema"
+        }
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"string\" for keyword \"minLength\" at \"#/then\" (strictTypes)"
+    ]
+  },
+  {
+    "name": "contains",
+    "schema": {
+      "type": "array",
+      "contains": {
+        "type": "integer",
+        "minimum": 5
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": [
+          1,
+          6
+        ],
+        "result": "ok"
+      },
+      {
+        "data": [
+          1,
+          2
+        ],
+        "result": {
+          "error": "Output does not match required schema: /0: must be >= 5, /1: must be >= 5, root: must contain at least 1 valid item(s)"
+        }
+      },
+      {
+        "data": [],
+        "result": {
+          "error": "Output does not match required schema: root: must contain at least 1 valid item(s)"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "uniqueItems",
+    "schema": {
+      "type": "array",
+      "uniqueItems": true
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": [
+          1,
+          2
+        ],
+        "result": "ok"
+      },
+      {
+        "data": [
+          1,
+          2,
+          1
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have duplicate items (items ## 0 and 2 are identical)"
+        }
+      },
+      {
+        "data": [
+          {
+            "a": 1
+          },
+          {
+            "a": 1
+          }
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have duplicate items (items ## 0 and 1 are identical)"
+        }
+      },
+      {
+        "data": [
+          "a",
+          "b",
+          "a"
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have duplicate items (items ## 0 and 2 are identical)"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "uniqueItems typed",
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "uniqueItems": true
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": [
+          3,
+          1,
+          3
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have duplicate items (items ## 2 and 0 are identical)"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "dependencies",
+    "schema": {
+      "dependencies": {
+        "a": [
+          "b"
+        ],
+        "c": [
+          "d",
+          "e"
+        ],
+        "f": {
+          "required": [
+            "g"
+          ]
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "a": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must have property b when property a is present"
+        }
+      },
+      {
+        "data": {
+          "c": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must have properties d, e when property c is present, root: must have properties d, e when property c is present"
+        }
+      },
+      {
+        "data": {
+          "c": 1,
+          "d": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must have properties d, e when property c is present"
+        }
+      },
+      {
+        "data": {
+          "f": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must have required property 'g'"
+        }
+      },
+      {
+        "data": {
+          "a": 1,
+          "b": 2
+        },
+        "result": "ok"
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"object\" for keyword \"dependencies\" at \"#\" (strictTypes)",
+      "strict mode: missing type \"object\" for keyword \"required\" at \"#/dependencies/f\" (strictTypes)"
+    ]
+  },
+  {
+    "name": "propertyNames",
+    "schema": {
+      "propertyNames": {
+        "pattern": "^[a-z]+$"
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "ab": 1
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "aB": 1,
+          "C": 2
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must match pattern \"^[a-z]+$\", root: property name must be valid, root: must match pattern \"^[a-z]+$\", root: property name must be valid"
+        }
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"object\" for keyword \"propertyNames\" at \"#\" (strictTypes)"
+    ]
+  },
+  {
+    "name": "tuple with additionalItems",
+    "schema": {
+      "type": "array",
+      "items": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "minItems": 2,
+      "additionalItems": false
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": [
+          "a",
+          1
+        ],
+        "result": "ok"
+      },
+      {
+        "data": [
+          "a",
+          1,
+          2
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have more than 2 items"
+        }
+      },
+      {
+        "data": [
+          1,
+          "a"
+        ],
+        "result": {
+          "error": "Output does not match required schema: /0: must be string, /1: must be number"
+        }
+      },
+      {
+        "data": [
+          "a"
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have fewer than 2 items"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "escaped property names",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a/b": {
+          "type": "string"
+        },
+        "c~d": {
+          "type": "string"
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "a/b": 1,
+          "c~d": 2
+        },
+        "result": {
+          "error": "Output does not match required schema: /a~1b: must be string, /c~0d: must be string"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "integer-like key order",
+    "schema": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "1": 4,
+          "2": 2,
+          "b": 1,
+          "a": 3
+        },
+        "result": {
+          "error": "Output does not match required schema: /1: must be string, /2: must be string, /b: must be string, /a: must be string"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "multipleOf",
+    "schema": {
+      "multipleOf": 0.1
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": 0.3,
+        "result": {
+          "error": "Output does not match required schema: root: must be multiple of 0.1"
+        }
+      },
+      {
+        "data": 0.35,
+        "result": {
+          "error": "Output does not match required schema: root: must be multiple of 0.1"
+        }
+      },
+      {
+        "data": 1e+22,
+        "result": {
+          "error": "Output does not match required schema: root: must be multiple of 0.1"
+        }
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"number\" for keyword \"multipleOf\" at \"#\" (strictTypes)"
+    ]
+  },
+  {
+    "name": "multipleOf large",
+    "schema": {
+      "multipleOf": 1e+22
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": 1e+23,
+        "result": "ok"
+      },
+      {
+        "data": 3,
+        "result": {
+          "error": "Output does not match required schema: root: must be multiple of 1e+22"
+        }
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"number\" for keyword \"multipleOf\" at \"#\" (strictTypes)"
+    ]
+  },
+  {
+    "name": "enum and const",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "e": {
+          "enum": [
+            "a",
+            1,
+            null
+          ]
+        },
+        "c": {
+          "const": {
+            "x": [
+              1
+            ]
+          }
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "e": "a",
+          "c": {
+            "x": [
+              1
+            ]
+          }
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "e": "b",
+          "c": {
+            "x": [
+              2
+            ]
+          }
+        },
+        "result": {
+          "error": "Output does not match required schema: /e: must be equal to one of the allowed values, /c: must be equal to constant"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "string and number bounds",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "s": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 3,
+          "pattern": "^a"
+        },
+        "n": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 10
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "s": "abcd",
+          "n": 0
+        },
+        "result": {
+          "error": "Output does not match required schema: /s: must NOT have more than 3 characters, /n: must be > 0"
+        }
+      },
+      {
+        "data": {
+          "s": "b",
+          "n": 11
+        },
+        "result": {
+          "error": "Output does not match required schema: /s: must NOT have fewer than 2 characters, /s: must match pattern \"^a\", /n: must be <= 10"
+        }
+      },
+      {
+        "data": {
+          "s": "ab",
+          "n": 5
+        },
+        "result": "ok"
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "additionalProperties false with patternProperties",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {}
+      },
+      "patternProperties": {
+        "^x-": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "a": 1,
+          "x-y": 2
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "a": 1,
+          "x-y": "s",
+          "z": 3
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have additional properties, /x-y: must be number"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "array items and bounds",
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 2
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": [
+          {
+            "id": 1
+          }
+        ],
+        "result": "ok"
+      },
+      {
+        "data": [],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have fewer than 1 items"
+        }
+      },
+      {
+        "data": [
+          {},
+          {
+            "id": 1
+          },
+          {
+            "id": 2
+          }
+        ],
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have more than 2 items, /0: must have required property 'id'"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "type list",
+    "schema": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": "a",
+        "result": "ok"
+      },
+      {
+        "data": null,
+        "result": "ok"
+      },
+      {
+        "data": 1,
+        "result": {
+          "error": "Output does not match required schema: root: must be string,null"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "nullable",
+    "schema": {
+      "type": "string",
+      "nullable": true
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": "a",
+        "result": "ok"
+      },
+      {
+        "data": null,
+        "result": "ok"
+      },
+      {
+        "data": 1,
+        "result": {
+          "error": "Output does not match required schema: root: must be string"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "boolean schema false",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": false
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "a": 1
+        },
+        "result": {
+          "error": "Output does not match required schema: /a: boolean schema is false"
+        }
+      },
+      {
+        "data": {},
+        "result": "ok"
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "properties named after the prototype",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "constructor": {
+          "type": "string"
+        },
+        "toString": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "constructor"
+      ]
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "constructor": "x",
+          "toString": 1
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "toString": "a"
+        },
+        "result": {
+          "error": "Output does not match required schema: /constructor: must be string, /toString: must be number"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "minProperties and maxProperties",
+    "schema": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 2
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {},
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have fewer than 1 properties"
+        }
+      },
+      {
+        "data": {
+          "a": 1,
+          "b": 2,
+          "c": 3
+        },
+        "result": {
+          "error": "Output does not match required schema: root: must NOT have more than 2 properties"
+        }
+      }
+    ],
+    "warnings": []
+  },
+  {
+    "name": "$id with relative $ref",
+    "schema": {
+      "$id": "http://example.com/root.json",
+      "definitions": {
+        "a": {
+          "$id": "a.json",
+          "type": "integer"
+        }
+      },
+      "properties": {
+        "x": {
+          "$ref": "a.json"
+        }
+      }
+    },
+    "build": "ok",
+    "inputs": [
+      {
+        "data": {
+          "x": 1
+        },
+        "result": "ok"
+      },
+      {
+        "data": {
+          "x": "s"
+        },
+        "result": {
+          "error": "Output does not match required schema: /x: must be integer"
+        }
+      }
+    ],
+    "warnings": [
+      "strict mode: missing type \"object\" for keyword \"properties\" at \"http://example.com/root.json#\" (strictTypes)"
+    ]
+  }
+]

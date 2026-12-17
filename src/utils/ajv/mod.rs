@@ -30,6 +30,14 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+#[cfg(test)]
+thread_local! {
+    /// The strict-mode warnings [`Ajv::compile`] printed on this thread, for
+    /// the tests to compare with Ajv's `console.warn`.
+    pub(crate) static COMPILE_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Ajv's `dist/refs/json-schema-draft-07.json`.
 fn meta_schema() -> &'static Value {
     static META_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -155,6 +163,8 @@ impl Ajv {
             let mut compiler = Compiler::new(meta_schema());
             let result = self.compile_with(&mut compiler, schema);
             for warning in compiler.take_warnings() {
+                #[cfg(test)]
+                COMPILE_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning.clone()));
                 eprintln!("{warning}");
             }
             let type_mutations = compiler.take_type_mutations();
