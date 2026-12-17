@@ -155,6 +155,7 @@ pub mod plugins;
 pub mod powershell;
 pub mod preflight_checks;
 pub mod privacy_level;
+pub mod process;
 pub mod process_env;
 pub mod process_runtime;
 pub mod process_signals;

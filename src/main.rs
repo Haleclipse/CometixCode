@@ -1642,6 +1642,116 @@ fn initialize_entrypoint(cli_args: &[String], is_non_interactive: bool) {
     );
 }
 
+/// Maps to: CC `main.tsx:1183-1186`, what `getInputPrompt` returns: `string
+/// | AsyncIterable<string>`.
+pub(crate) enum InputPrompt {
+    /// The prompt, with whatever stdin carried joined to it.
+    Text(String),
+    /// `process.stdin` itself, for stream-json input.
+    Stdin,
+}
+
+/// Maps to: CC `main.tsx:1183-1217#getInputPrompt`, which the action calls
+/// with `prompt || ''` (`:2743-2747`).
+///
+/// Stdin is read only when it is not a TTY and no argv element is `mcp`. For
+/// stream-json input it is then the input itself. Otherwise all of it is
+/// read and decoded as UTF-8 (`setEncoding('utf8')`, invalid bytes becoming
+/// U+FFFD), then joined to the prompt with a newline, each only when
+/// non-empty. When neither data nor the end arrives within 3 seconds, it
+/// stops waiting and warns on stderr.
+///
+/// The reader thread is `process.stdin` in flowing mode with that encoding:
+/// bytes that only begin a character decode to nothing and raise no `data`
+/// event, so they do not stop the 3 seconds; at the end the decoder flushes
+/// them. Node keeps draining a flowing stream after its listeners go, so
+/// after a timeout the thread keeps reading and drops what it reads. It
+/// holds the process-wide `Stdin` lock until stdin ends, so after a timeout
+/// nothing else in the process can lock stdin.
+///
+/// A read error ends the stream here. Node raises an `error` event with no
+/// `end` (CC's `uncaughtException` handler logs it), so with no data yet the
+/// 3 seconds still run out and warn, and after data the wait never settles;
+/// neither is followed.
+///
+/// Only the print path calls this so far. CC's action calls it in both
+/// modes, so an interactive launch with piped stdin starts with that text.
+pub(crate) fn get_input_prompt(prompt: &str, input_format: &str) -> InputPrompt {
+    use std::io::IsTerminal as _;
+    if !std::io::stdin().is_terminal()
+        // Input hijacking breaks MCP.
+        && !std::env::args_os().any(|arg| arg == "mcp")
+    {
+        if input_format == "stream-json" {
+            return InputPrompt::Stdin;
+        }
+        let (send, stream) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("stdin-prompt-reader".to_string())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = utils::process::ProcessStdin::lock();
+                let mut chunk = vec![0; 64 * 1024];
+                let mut pending = Vec::new();
+                loop {
+                    match stdin.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            pending.extend_from_slice(&chunk[..read]);
+                            // Node's decoder holds a lead byte and the
+                            // continuation bytes after it by bit pattern
+                            // alone, whether or not they can form a character.
+                            let begins_a_character_only = pending.first().is_some_and(|&lead| {
+                                let length = if lead & 0xE0 == 0xC0 {
+                                    2
+                                } else if lead & 0xF0 == 0xE0 {
+                                    3
+                                } else if lead & 0xF8 == 0xF0 {
+                                    4
+                                } else {
+                                    return false;
+                                };
+                                pending.len() < length
+                                    && pending[1..].iter().all(|&byte| byte & 0xC0 == 0x80)
+                            });
+                            if !begins_a_character_only {
+                                let _ = send.send(std::mem::take(&mut pending));
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                if !pending.is_empty() {
+                    let _ = send.send(pending);
+                }
+            })
+            .expect("failed to spawn stdin prompt reader");
+        let mut data = Vec::new();
+        // If no data arrives in 3s, stop waiting and warn. Stdin is likely an
+        // inherited pipe from a parent that isn't writing.
+        let timed_out = utils::process::peek_for_stdin_data(
+            &stream,
+            std::time::Duration::from_millis(3000),
+            |chunk| data.extend(chunk),
+        );
+        if timed_out {
+            eprintln!(
+                "Warning: no stdin data received in 3s, proceeding without it. If piping from a slow command, redirect stdin explicitly: < /dev/null to skip, or wait longer."
+            );
+        }
+        let data = String::from_utf8(data)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        // `[prompt, data].filter(Boolean).join('\n')`.
+        return InputPrompt::Text(match (prompt.is_empty(), data.is_empty()) {
+            (_, true) => prompt.to_string(),
+            (true, false) => data,
+            (false, false) => format!("{prompt}\n{data}"),
+        });
+    }
+    InputPrompt::Text(prompt.to_string())
+}
+
 /// Maps to: CC `main.tsx:2755-2785` — the print action's `tools` value, i.e.
 /// the `tools` argument `cli/print.ts#ask` receives and feeds `buildAllTools`
 /// as `initialTools` (`print.ts:1481`).

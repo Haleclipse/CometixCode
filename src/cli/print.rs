@@ -14,11 +14,11 @@
 
 use crate::cli::CliConfig;
 use crate::cli::structured_io::{SdkControlBridge, create_hook_callback, request_sdk_elicitation};
+use crate::main::InputPrompt;
 use crate::query_engine::{
     QueryEngine, QueryEngineConfig, QueryEngineReplayInput, QueryEngineResumeSeed,
 };
 use crate::types::message::Message;
-use std::io::Read;
 
 /// Callback lifetime carrier for CC `cli/print.ts:1129-1142` and
 /// `:2677/:4137`: register once for headless streaming, unregister on exit.
@@ -335,6 +335,25 @@ pub fn run(config: &CliConfig) -> i32 {
             return 1;
         }
     };
+    // CC `main.tsx:2218-2420`: the `--mcp-config` checks end the launch on
+    // stderr with 1 before the input is read, and servers the enterprise
+    // policy blocks are a warning on stderr (`:2325-2329`). The configured
+    // servers are read later (`resolve_headless_mcp_configs`).
+    let mcp_startup = match crate::main::resolve_mcp_startup_config(config) {
+        Ok((startup, warnings)) => {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            startup
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    // CC `main.tsx:2743-2747`, between the prompt files and the schema.
+    let input_prompt =
+        crate::main::get_input_prompt(config.prompt.as_deref().unwrap_or_default(), input_format);
     let schema = match parse_schema(config.json_schema.as_deref()) {
         Ok(schema) => schema,
         Err(error) => return fail(&error),
@@ -377,18 +396,22 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
     // Maps to CC `entrypoints/init.ts:110`, as in `main::run`.
     crate::main::start_oauth_account_info_populate(runtime.handle());
-    if input_format == "stream-json" {
-        if config.prompt.is_some() {
-            return fail("--input-format=stream-json reads user messages from stdin");
+    let prompt = match input_prompt {
+        // Only stream-json input is ever handed stdin (`main.tsx:1192-1194`).
+        InputPrompt::Text(prompt) if input_format != "stream-json" => prompt,
+        input_prompt => {
+            return runtime.block_on(run_stream_json(
+                config,
+                mcp_startup,
+                input_prompt,
+                schema,
+                user_specified_model,
+            ));
         }
-        return runtime.block_on(run_stream_json(config, schema, user_specified_model));
-    }
-
-    let prompt = match read_prompt(config) {
-        Ok(prompt) if !prompt.is_empty() => prompt,
-        Ok(_) => return fail("print mode requires a prompt on argv or stdin"),
-        Err(error) => return fail(&error),
     };
+    if input_required(prompt.is_empty(), config) {
+        return fail(INPUT_REQUIRED);
+    }
     // CC `print.ts:787-793`, after the resume load and the input check.
     let Some(verbose) = headless_verbose(config, &format) else {
         return fail(STREAM_JSON_REQUIRES_VERBOSE);
@@ -407,7 +430,7 @@ pub fn run(config: &CliConfig) -> i32 {
     register_permission_mode_status(&output);
     // An invalid `--mcp-config` is a launch error (`main.tsx:2270-2279`):
     // stderr and exit 1, before `run()` and its catch.
-    let mcp_configs = match runtime.block_on(resolve_headless_mcp_configs(config)) {
+    let mcp_configs = match runtime.block_on(resolve_headless_mcp_configs(mcp_startup)) {
         Ok(mcp_configs) => mcp_configs,
         Err(error) => {
             eprintln!("{error}");
@@ -553,6 +576,26 @@ fn text_input_stream(prompt: String) -> async_channel::Receiver<Result<Structure
     input
 }
 
+/// Maps to: CC `print.ts:5207-5225`, `getStructuredIO` with a string under
+/// stream-json input (stdin was a TTY, or an argv element is `mcp`): the
+/// `SDKUserMessage` line `StructuredIO` reads and processes like any stdin
+/// line, or no line at all when the prompt is only whitespace. `fromArray`
+/// adds no newline; the reader takes the unterminated tail as the last line
+/// (`structuredIO.ts:248-253`).
+fn structured_prompt_line(prompt: &str) -> String {
+    use crate::utils::string_utils::JsTrim as _;
+    if prompt.js_trim().is_empty() {
+        return String::new();
+    }
+    serde_json::json!({
+        "type": "user",
+        "session_id": "",
+        "message": {"role": "user", "content": prompt},
+        "parent_tool_use_id": null,
+    })
+    .to_string()
+}
+
 /// Maps to: CC `print.ts:2424-2452`, `run()`'s catch: the ask threw, so an
 /// error result goes straight to stdout through `structuredIO.write`,
 /// whatever the output format, and the process shuts down with 1
@@ -584,6 +627,21 @@ fn ask_error_result(error: &str) -> serde_json::Value {
 
 const STREAM_JSON_REQUIRES_VERBOSE: &str =
     "When using --print, --output-format=stream-json requires --verbose";
+
+const INPUT_REQUIRED: &str =
+    "Input must be provided either through stdin or as a prompt argument when using --print";
+
+/// Maps to: CC `print.ts:773-785`, after the resume load: the input is
+/// missing — an empty prompt; stdin handed over for stream-json is input
+/// whatever it carries — and no `--resume` value names a session by UUID or
+/// `.jsonl` path. A bare `--resume` (`true` in CC, `Some("")` here) names
+/// none. The `--sdk-url` exemption is not ported (no `--sdk-url`).
+fn input_required(input_is_empty: bool, config: &CliConfig) -> bool {
+    let has_valid_resume_session_id = config.resume.as_deref().is_some_and(|resume| {
+        crate::utils::session_storage::validate_uuid(resume) || resume.ends_with(".jsonl")
+    });
+    input_is_empty && !has_valid_resume_session_id
+}
 
 /// The `verbose` print runs with — CC `main.tsx:1848` `options.verbose ??
 /// getGlobalConfig().verbose` — or `None` when stream-json output lacks it
@@ -1100,19 +1158,16 @@ fn emit_load_error(message: &str, output_format: &str) {
     }
 }
 
-/// The MCP servers a headless launch starts with, the launch's
-/// configuration checked: an error is a launch error, the whole line written
-/// to stderr before the process exits 1, as `main.tsx:2270-2300` writes it.
+/// The MCP servers a headless launch starts with: the configured ones, then
+/// the `--mcp-config` servers `run` checked before reading the input
+/// (`main.tsx:2218-2420`). An error reading the configuration is a launch
+/// error, the whole line written to stderr before the process exits 1.
 /// Connecting them is [`connect_headless_mcp`] (`:3819` `connectMcpBatch`),
 /// after the organization check (`:3685`).
 async fn resolve_headless_mcp_configs(
-    config: &CliConfig,
+    startup: crate::main::McpStartupConfig,
 ) -> Result<indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>, String>
 {
-    let (startup, warnings) = crate::main::resolve_mcp_startup_config(config)?;
-    for warning in warnings {
-        crate::utils::debug::log_for_debugging(&warning);
-    }
     // CC reads `getCurrentProjectConfig()`: keyed by the project path, not cwd.
     let project = crate::utils::config::get_current_project_config();
     let mut configs = if startup.strict || startup.bare {
@@ -3388,6 +3443,8 @@ fn take_on_arrival(
 
 async fn run_stream_json(
     config: &CliConfig,
+    mcp_startup: crate::main::McpStartupConfig,
+    input_prompt: InputPrompt,
     schema: Option<serde_json::Value>,
     user_specified_model: Option<String>,
 ) -> i32 {
@@ -3405,13 +3462,20 @@ async fn run_stream_json(
         Ok(Err(())) => return 1,
         Err(error) => return fail(&error.to_string()),
     };
-    // CC `print.ts:787-793`, after `loadInitialMessages`.
+    // CC `print.ts:773-785`, after `loadInitialMessages`.
+    if input_required(
+        matches!(&input_prompt, InputPrompt::Text(prompt) if prompt.is_empty()),
+        config,
+    ) {
+        return fail(INPUT_REQUIRED);
+    }
+    // CC `print.ts:787-793`.
     if headless_verbose(config, "stream-json").is_none() {
         return fail(STREAM_JSON_REQUIRES_VERBOSE);
     }
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
-    let mcp_configs = match resolve_headless_mcp_configs(config).await {
+    let mcp_configs = match resolve_headless_mcp_configs(mcp_startup).await {
         Ok(mcp_configs) => mcp_configs,
         Err(error) => {
             eprintln!("{error}");
@@ -3481,12 +3545,21 @@ async fn run_stream_json(
     let replay_control_responses = config.replay_user_messages;
     let suggestion = SharedSuggestionState::default();
     let reader_suggestion = suggestion.clone();
+    let prompt_line = match input_prompt {
+        InputPrompt::Stdin => None,
+        InputPrompt::Text(prompt) => Some(structured_prompt_line(&prompt)),
+    };
     std::thread::Builder::new()
         .name("sdk-stdin-reader".to_string())
         .spawn(move || {
-            let mut stdin = std::io::stdin().lock();
+            let mut reader: Box<dyn std::io::BufRead> = match prompt_line {
+                None => Box::new(std::io::BufReader::new(
+                    crate::utils::process::ProcessStdin::lock(),
+                )),
+                Some(line) => Box::new(std::io::Cursor::new(line.into_bytes())),
+            };
             let mut line_number = 0usize;
-            while let Some(line) = next_stream_json_line(&mut stdin) {
+            while let Some(line) = next_stream_json_line(&mut reader) {
                 line_number += 1;
                 let Some(input) = process_line(
                     line,
@@ -5052,17 +5125,6 @@ fn control_error(request_id: &str, error: &str) {
             "error": error,
         }
     }));
-}
-
-fn read_prompt(config: &CliConfig) -> Result<String, String> {
-    if let Some(prompt) = &config.prompt {
-        return Ok(prompt.clone());
-    }
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|error| format!("failed to read stdin: {error}"))?;
-    Ok(input)
 }
 
 /// How a rejected stream-json line ends.
