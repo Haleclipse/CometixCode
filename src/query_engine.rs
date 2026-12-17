@@ -227,7 +227,7 @@ pub(crate) struct QueryEngine {
     /// The argv `--json-schema` value (CC `options.jsonSchema`).
     schema: Option<serde_json::Value>,
     /// The init-control `jsonSchema` (CC `setInitJsonSchema`,
-    /// print.ts:4450-4452 — stored unconditionally, no validation). The two
+    /// print.ts:4450-4452 — stored only when truthy, no validation). The two
     /// slots have different winners at the two CC use sites: tool creation
     /// prefers argv (print.ts:1493 `initJsonSchema && !options.jsonSchema`),
     /// the engine-level jsonSchema option prefers init (print.ts:2166
@@ -355,7 +355,8 @@ impl QueryEngine {
         let prompt = prompt.into();
         self.control.begin_user();
         self.refresh_commands_on_skill_change().await;
-        let tool_schema = self.tool_schema().cloned();
+        let (tool_schema, tool_schema_from_init) = self.tool_schema();
+        let tool_schema = tool_schema.cloned();
         let engine_schema = self.schema().cloned();
         // The history is pushed into `mutable_messages` in place, and the
         // resume state leaves its slot only where `run_query` consumes it, so
@@ -364,7 +365,7 @@ impl QueryEngine {
             config: &self.config,
             prompt,
             tool_schema,
-            tool_schema_from_init: self.schema.is_none() && self.init_schema.is_some(),
+            tool_schema_from_init,
             engine_schema,
             app_store: &mut self.app_store,
             messages: &mut self.mutable_messages,
@@ -479,23 +480,29 @@ impl QueryEngine {
 
     /// The engine-effective schema — CC print.ts:2166
     /// `getInitJsonSchema() ?? options.jsonSchema` (init wins, argv falls
-    /// back). Drives `structured_required` and the result-framing flag.
+    /// back, falsy or not). Its truthiness is `structured_required`.
     pub(crate) fn schema(&self) -> Option<&serde_json::Value> {
         self.init_schema.as_ref().or(self.schema.as_ref())
     }
 
-    /// The tool-creation schema — CC print.ts:1492-1498
-    /// `initJsonSchema && !options.jsonSchema`: the argv schema wins, the
-    /// init-control schema only creates the tool when argv had none.
-    fn tool_schema(&self) -> Option<&serde_json::Value> {
-        self.schema.as_ref().or(self.init_schema.as_ref())
+    /// The tool-creation schema and whether it is the init-control one: the
+    /// argv schema when truthy (main.tsx:2779 `if (jsonSchema)`), else the
+    /// init-control schema — print.ts:1493 `initJsonSchema &&
+    /// !options.jsonSchema`, the stored init schema being truthy already.
+    fn tool_schema(&self) -> (Option<&serde_json::Value>, bool) {
+        match self.schema.as_ref() {
+            Some(schema) if crate::utils::zod::js_to_boolean(schema) => (Some(schema), false),
+            _ => (self.init_schema.as_ref(), self.init_schema.is_some()),
+        }
     }
 
-    /// Maps to: CC `setInitJsonSchema` (print.ts:4450-4452) — the
-    /// init-control jsonSchema is stored unconditionally and unvalidated;
-    /// schema problems surface only as a silently absent tool at creation
-    /// time (main.tsx:2781-2801, telemetry-only failure branch).
+    /// Maps to: CC `bootstrap/state.ts:1411-1413` `setInitJsonSchema`, which
+    /// the initialize request calls only for a truthy `jsonSchema`
+    /// (print.ts:4450-4452; the caller checks), unvalidated. Its tool is
+    /// created at print.ts:1494-1497; an invalid schema leaves it silently
+    /// absent.
     pub(crate) fn set_init_schema(&mut self, schema: serde_json::Value) {
+        debug_assert!(crate::utils::zod::js_to_boolean(&schema));
         self.init_schema = Some(schema);
     }
 
@@ -723,9 +730,10 @@ impl QueryEngine {
         .await?;
         let app_state = store.get();
         let permission = (*app_state.tool_permission_context).clone();
+        let (tool_schema, tool_schema_from_init) = self.tool_schema();
         let tools = build_all_tools_off_executor(
-            self.tool_schema().cloned(),
-            self.schema.is_none() && self.init_schema.is_some(),
+            tool_schema.cloned(),
+            tool_schema_from_init,
             permission.clone(),
             app_state.mcp.tools.clone(),
         )
@@ -1093,14 +1101,15 @@ fn start_headless_store_watchers(store: &crate::state::store::AppStore) {
 struct QueryRunInput<'a> {
     config: &'a CliConfig,
     prompt: crate::utils::process_user_input::PromptValue,
-    /// Schema for StructuredOutput tool creation (argv wins, print.ts:1493).
+    /// Schema for StructuredOutput tool creation (a truthy argv schema wins,
+    /// print.ts:1493).
     tool_schema: Option<serde_json::Value>,
     /// Whether `tool_schema` came from the SDK `initialize` control request
     /// rather than argv `--json-schema`. Decides WHERE the tool joins the pool:
     /// argv → `main.tsx:2785` (`tools` before `buildAllTools` sorts), init →
     /// `print.ts:1492-1498` (appended after the sorted pool).
     tool_schema_from_init: bool,
-    /// Schema for `structured_required` / result framing (init wins,
+    /// Schema whose truthiness is `structured_required` (init wins,
     /// print.ts:2166).
     engine_schema: Option<serde_json::Value>,
     app_store: &'a mut Option<crate::state::store::AppStore>,
@@ -1246,7 +1255,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     let (custom_system_prompt, append_system_prompt) =
         resolve_system_prompt_overrides(config, overrides);
     let initial_main_loop_model = initial_main_loop_model(overrides);
-    let structured_required = engine_schema.is_some();
+    // QueryEngine.ts:331, :671, :1005 test `jsonSchema` for truthiness.
+    let structured_required = engine_schema
+        .as_ref()
+        .is_some_and(crate::utils::zod::js_to_boolean);
     context.tools = build_all_tools_off_executor(
         tool_schema,
         tool_schema_from_init,

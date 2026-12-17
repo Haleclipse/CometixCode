@@ -1651,7 +1651,9 @@ fn initialize_entrypoint(cli_args: &[String], is_non_interactive: bool) {
 /// if (feature('COORDINATOR_MODE') && isEnvTruthy(CLAUDE_CODE_COORDINATOR_MODE))
 ///   tools = applyCoordinatorToolFilter(tools)                        // :2757-2767
 /// if (isSyntheticOutputToolEnabled({ isNonInteractiveSession }) && options.jsonSchema)
-///   tools = [...tools, createSyntheticOutputTool(jsonSchema).tool]   // :2771-2785
+///   jsonSchema = jsonParse(options.jsonSchema)                       // :2771-2777
+/// if (jsonSchema)
+///   tools = [...tools, createSyntheticOutputTool(jsonSchema).tool]   // :2779-2785
 /// ```
 ///
 /// CC has no named function here either; the block is inline in the action.
@@ -1659,7 +1661,8 @@ fn initialize_entrypoint(cli_args: &[String], is_non_interactive: bool) {
 /// coordinator gate is `is_coordinator_mode()`, which folds the
 /// build-audience feature check in. An invalid schema yields no tool and no
 /// error (`:2796-2801`, telemetry-only branch), so `create_synthetic_output_tool`
-/// failures are swallowed here as in CC.
+/// failures are swallowed here as in CC; a primitive schema, which CC's
+/// factory throws on, also yields no tool (see the factory's deviation).
 pub(crate) fn build_headless_tools(
     permission_context: &crate::tool::ToolPermissionContext,
     argv_json_schema: Option<&serde_json::Value>,
@@ -1675,7 +1678,8 @@ pub(crate) fn build_headless_tools(
             is_non_interactive_session,
         )
     });
-    if let Some(schema) = json_schema {
+    // `:2779` `if (jsonSchema)`.
+    if let Some(schema) = json_schema.filter(|schema| crate::utils::zod::js_to_boolean(schema)) {
         // `:2780-2785` — `'tool' in syntheticOutputResult` is the Ok arm.
         if let Ok(tool) =
             crate::tools::synthetic_output_tool::create_synthetic_output_tool(schema.clone())

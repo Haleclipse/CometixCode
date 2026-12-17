@@ -3704,12 +3704,17 @@ async fn handle_control_request(
                 }
                 crate::bootstrap::state::register_hook_callbacks(registered);
             }
-            if let Some(requested_schema) = control.request.get("jsonSchema") {
-                // CC print.ts:4450-4452 stores the init-control schema
-                // unconditionally and unvalidated; an invalid schema only
-                // shows up later as a silently absent StructuredOutput tool
-                // (main.tsx:2781-2801). The argv schema still wins for tool
-                // creation (print.ts:1493) — see QueryEngine's two slots.
+            if let Some(requested_schema) = control
+                .request
+                .get("jsonSchema")
+                .filter(|schema| crate::utils::zod::js_to_boolean(schema))
+            {
+                // CC print.ts:4450-4452 `if (request.jsonSchema)
+                // setInitJsonSchema(...)`: a truthy schema is stored,
+                // unvalidated; an invalid one only shows up later as a
+                // silently absent StructuredOutput tool (print.ts:1494-1497).
+                // A truthy argv schema still wins for tool creation
+                // (print.ts:1493) — see QueryEngine's two slots.
                 engine.set_init_schema(requested_schema.clone());
             }
             // Maps to print.ts:2880 await handleInitializeRequest, followed
@@ -4420,8 +4425,8 @@ fn read_state_seed_from_control(
 /// * `permission_context` / `mcp_tools` — CC `appState.toolPermissionContext`
 ///   / `appState.mcp.tools` (`:1475-1478`).
 /// * `init_schema_tool` — CC `:1492-1498`: the SDK `initialize` jsonSchema
-///   tool, created only when argv had no `--json-schema`, appended AFTER the
-///   sorted pool.
+///   tool, created only when the parsed argv schema is falsy (or absent),
+///   appended AFTER the sorted pool.
 ///
 /// CC `:1487-1491` drops `options.permissionPromptToolName` from the pool;
 /// this port only accepts `--permission-prompt-tool=stdio` ([`run`]), which
@@ -5384,8 +5389,15 @@ fn parse_stream_assistant_history(
 /// shape or schema validation happens at the CLI boundary: an invalid schema
 /// only manifests as a silently absent StructuredOutput tool at creation
 /// time (main.tsx:2781-2801, telemetry-only failure branch).
+///
+/// CC `main.tsx:2771-2777`: `--json-schema` is parsed only when the option
+/// is truthy (an empty string leaves no schema). CC's other condition there,
+/// `isSyntheticOutputToolEnabled` (a non-interactive session), gates only
+/// the tool in Rust (`main::build_headless_tools`).
 fn parse_schema(raw: Option<&str>) -> Result<Option<serde_json::Value>, String> {
-    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
     let schema: serde_json::Value = serde_json::from_str(raw)
         .map_err(|error| format!("invalid --json-schema JSON: {error}"))?;
     Ok(Some(schema))

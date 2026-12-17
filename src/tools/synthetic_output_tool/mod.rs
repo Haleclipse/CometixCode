@@ -54,9 +54,17 @@ pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> boo
 /// `prompt()`). CC's short `description()` string ('Return structured output
 /// in the requested format', :47-49) is a UI/telemetry-side label with no
 /// Rust carrier yet.
+///
+/// Cometix-specific deviation: a schema that is neither an object nor an
+/// array (the callers pass only truthy ones: `true`, a number, a string) is
+/// no WeakMap key, so CC's `toolCache.set` (`:123`, outside the try) throws
+/// a `TypeError` out of the factory; here it creates no tool.
 pub fn create_synthetic_output_tool(
     json_schema: serde_json::Value,
 ) -> Result<crate::types::tools::Tool, String> {
+    if !json_schema.is_object() && !json_schema.is_array() {
+        return Err("Invalid value used as weak map key".to_string());
+    }
     let built = synthetic_output_build(&json_schema)?;
     Ok(crate::types::tools::Tool {
         name: SYNTHETIC_OUTPUT_TOOL_NAME.to_string(),
