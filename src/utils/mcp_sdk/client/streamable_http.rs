@@ -64,7 +64,8 @@ impl std::error::Error for AuthorizedHttpError {
     }
 }
 
-/// How [`FetchHttpClient`] fails, besides rmcp's own errors.
+/// How [`FetchHttpClient`] fails, besides rmcp's own errors — and what a
+/// fetch wrapped around it throws of its own ([`FetchHttpError::Thrown`]).
 #[derive(Debug)]
 pub(crate) enum FetchHttpError {
     /// The fetch's.
@@ -78,6 +79,10 @@ pub(crate) enum FetchHttpError {
         text: String,
         www_authenticate: Option<String>,
     },
+    /// What a fetch wrapper itself throws before or instead of a response
+    /// (CC's claude.ai proxy fetch: no token, a refresh that rejects — in
+    /// Rust also a credential store refusal); `send` rethrows it as it is.
+    Thrown(anyhow::Error),
 }
 
 impl std::fmt::Display for FetchHttpError {
@@ -90,6 +95,7 @@ impl std::fmt::Display for FetchHttpError {
                 formatter,
                 "Streamable HTTP error: Error POSTing to endpoint: {text}"
             ),
+            Self::Thrown(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -99,6 +105,7 @@ impl std::error::Error for FetchHttpError {
         match self {
             Self::Fetch(error) => Some(error),
             Self::Status { .. } => None,
+            Self::Thrown(error) => Some(error.as_ref()),
         }
     }
 }
@@ -564,6 +571,9 @@ fn lift(error: StreamableHttpError<FetchHttpError>) -> StreamableHttpError<Autho
             status,
             message: format!("Error POSTing to endpoint: {text}"),
         },
+        // Unreachable: the authorized client's inner fetch throws nothing
+        // of its own; the error keeps its text.
+        FetchHttpError::Thrown(error) => AuthorizedHttpError::Auth(error),
     })
 }
 
@@ -617,8 +627,11 @@ where
 /// A 401 the inner client reported — any 401, as the SDK's `send` and
 /// `_startOrAuthSse` take it, a challenge or not, whatever the body: a
 /// POST's status; a GET's, which rmcp's own client reports as
-/// `AuthRequired` when a `WWW-Authenticate` came with it.
-fn unauthorized_challenge(error: &StreamableHttpError<FetchHttpError>) -> Option<Option<String>> {
+/// `AuthRequired` when a `WWW-Authenticate` came with it. CC's claude.ai
+/// proxy fetch reads the same status (`response.status !== 401`).
+pub(crate) fn unauthorized_challenge(
+    error: &StreamableHttpError<FetchHttpError>,
+) -> Option<Option<String>> {
     match error {
         StreamableHttpError::Client(FetchHttpError::Status {
             status: 401,

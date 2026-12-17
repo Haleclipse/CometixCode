@@ -884,20 +884,23 @@ mod runtime {
     };
     use crate::utils::mcp_sdk::client::streamable_http::{
         AuthorizedHttpClient, AuthorizedHttpError, FetchHttpClient, FetchHttpError,
+        unauthorized_challenge,
     };
     use crate::utils::mcp_sdk::shared::transport::{
         FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
     };
+    use futures::stream::BoxStream;
     use http::{HeaderName, HeaderValue};
     use rmcp::handler::client::ClientHandler;
     use rmcp::model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientNotification,
-        CustomNotification, ElicitRequestParams as RmcpElicitRequestParams,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientJsonRpcMessage,
+        ClientNotification, CustomNotification, ElicitRequestParams as RmcpElicitRequestParams,
         ElicitResult as RmcpElicitResult, ElicitationAction as RmcpElicitationAction,
         ElicitationCapability, ErrorCode, GetPromptRequestParams, Implementation,
         InitializeRequestParams, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
         RootsCapabilities,
     };
+    use sse_stream::Sse;
     // SEP-2577 deprecates roots in the 2026-07-28 draft; CC's SDK (1.29)
     // still serves `roots/list`, on the 2025-11-25 protocol Cometix speaks.
     #[allow(deprecated)]
@@ -907,7 +910,8 @@ mod runtime {
         RunningServiceCancellationToken, ServiceError,
     };
     use rmcp::transport::streamable_http_client::{
-        StreamableHttpClientTransportConfig, StreamableHttpError,
+        SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+        StreamableHttpPostResponse,
     };
     use rmcp::transport::{
         DynamicTransportError, StreamableHttpClientTransport, TokioChildProcess,
@@ -1967,9 +1971,9 @@ mod runtime {
 
     fn claude_ai_proxy_http_config(
         url: &str,
-        token: String,
     ) -> anyhow::Result<StreamableHttpClientTransportConfig> {
-        // Maps to: CC `claudeai-proxy` StreamableHTTP options.
+        // Maps to: CC `claudeai-proxy` StreamableHTTP options; the bearer
+        // token is the fetch's ([`ClaudeAiProxyHttpClient`]).
         let headers = BTreeMap::from([
             (
                 "User-Agent".to_string(),
@@ -1986,9 +1990,276 @@ mod runtime {
             StreamableHttpClientTransportConfig::with_uri(url.to_string())
                 .custom_headers(header_map_from_strings(headers)?)
                 .reinit_on_expired_session(false)
-                .control_request_timeout(Duration::MAX)
-                .auth_header(token),
+                .control_request_timeout(Duration::MAX),
         )
+    }
+
+    /// Where [`ClaudeAiProxyHttpClient`] gets its bearer token.
+    #[derive(Clone)]
+    enum ClaudeAiProxyToken {
+        /// The claude.ai OAuth token, refreshed before each request.
+        ClaudeAi,
+        /// A fixed token, sent without refresh or retry.
+        #[cfg(test)]
+        Fixed(String),
+    }
+
+    /// Maps to: CC `services/mcp/client.ts:363-422` `createClaudeAiProxyFetch`,
+    /// the claude.ai proxy transport's fetch, as an rmcp client over the
+    /// transport's own ([`FetchHttpClient`], `wrapFetchWithTimeout` over the
+    /// global fetch): each request refreshes the OAuth token if needed and
+    /// sends the current one; a 401 is retried once when
+    /// `handleOAuth401Error` changed the token, or the token changed under
+    /// the request (another connector refreshed). The retry's answer is the
+    /// request's; only a retry that throws gives back the first 401.
+    ///
+    /// A credential store refusal (Rust's guard on credential outlets, which
+    /// CC has not) is thrown wherever it comes from, the 401 handling and the
+    /// retry's refresh included: a closed outlet never passes for a refresh
+    /// that merely failed.
+    ///
+    /// Deviations: CC's 60 s timer wraps the whole fetch, refresh and retry
+    /// included; here each HTTP request has its own. rmcp's closing DELETE,
+    /// which CC never sends, carries the current token without a refresh.
+    #[derive(Clone)]
+    struct ClaudeAiProxyHttpClient {
+        inner: FetchHttpClient,
+        token: ClaudeAiProxyToken,
+    }
+
+    type ProxyHttpResult<T> = Result<T, StreamableHttpError<FetchHttpError>>;
+
+    fn proxy_fetch_threw(error: anyhow::Error) -> StreamableHttpError<FetchHttpError> {
+        StreamableHttpError::Client(FetchHttpError::Thrown(error))
+    }
+
+    /// Whether the inner fetch rejected — no response came back — rather
+    /// than answering, as `await innerFetch(...)` throwing in `doRequest`. A
+    /// body that cannot be read or decoded came with a response: the SDK
+    /// reads it after the fetch resolved.
+    fn inner_fetch_threw(error: &StreamableHttpError<FetchHttpError>) -> bool {
+        match error {
+            StreamableHttpError::Io(_) => true,
+            StreamableHttpError::Client(FetchHttpError::Fetch(error)) => {
+                error.status().is_none() && !error.is_body() && !error.is_decode()
+            }
+            StreamableHttpError::Client(FetchHttpError::Thrown(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// A credential store refusal the proxy fetch threw.
+    fn is_credential_store_refusal(error: &StreamableHttpError<FetchHttpError>) -> bool {
+        matches!(
+            error,
+            StreamableHttpError::Client(FetchHttpError::Thrown(error))
+                if crate::utils::auth::is_credential_store_refusal(error)
+        )
+    }
+
+    impl ClaudeAiProxyHttpClient {
+        /// `doRequest`: `checkAndRefreshOAuthTokenIfNeeded()`, the current
+        /// token (none throws), the request with it. `Err` is what throws;
+        /// `Ok` holds the answer and the token sent.
+        async fn do_request<T, F, Fut>(
+            &self,
+            send: &F,
+        ) -> ProxyHttpResult<(ProxyHttpResult<T>, String)>
+        where
+            F: Fn(String) -> Fut,
+            Fut: Future<Output = ProxyHttpResult<T>>,
+        {
+            let token = match &self.token {
+                ClaudeAiProxyToken::ClaudeAi => {
+                    crate::utils::auth::check_and_refresh_oauth_token_if_needed(false)
+                        .await
+                        .map_err(proxy_fetch_threw)?;
+                    crate::utils::auth::get_claude_ai_oauth_tokens()
+                        .ok_or_else(|| {
+                            proxy_fetch_threw(anyhow::anyhow!("No claude.ai OAuth token available"))
+                        })?
+                        .access_token
+                }
+                #[cfg(test)]
+                ClaudeAiProxyToken::Fixed(token) => token.clone(),
+            };
+            match send(token.clone()).await {
+                Err(error) if inner_fetch_threw(&error) => Err(error),
+                answer => Ok((answer, token)),
+            }
+        }
+
+        /// The fetch around one request; `send` makes it with a token.
+        async fn fetch<T, F, Fut>(&self, send: F) -> ProxyHttpResult<T>
+        where
+            F: Fn(String) -> Fut,
+            Fut: Future<Output = ProxyHttpResult<T>>,
+        {
+            let (answer, sent_token) = self.do_request(&send).await?;
+            let unauthorized = match &answer {
+                Err(error) => unauthorized_challenge(error).is_some(),
+                Ok(_) => false,
+            };
+            if !unauthorized || !matches!(self.token, ClaudeAiProxyToken::ClaudeAi) {
+                return answer;
+            }
+            // `handleOAuth401Error(sentToken).catch(() => false)`: true only
+            // when the token changed.
+            let token_changed = match crate::utils::auth::handle_oauth_401_error(&sent_token).await
+            {
+                Ok(changed) => changed,
+                Err(refusal) if crate::utils::auth::is_credential_store_refusal(&refusal) => {
+                    return Err(proxy_fetch_threw(refusal));
+                }
+                Err(_) => false,
+            };
+            crate::services::analytics::log_event(
+                "tengu_mcp_claudeai_proxy_401",
+                serde_json::json!({ "tokenChanged": token_changed }),
+            );
+            if !token_changed {
+                // ELOCKED contention: another connector may have won the
+                // lockfile and refreshed — check if token changed underneath us
+                let now = crate::utils::auth::get_claude_ai_oauth_tokens()
+                    .map(|tokens| tokens.access_token);
+                if now.is_none_or(|now| now == sent_token) {
+                    return answer;
+                }
+            }
+            match self.do_request(&send).await {
+                Ok((retry_answer, _)) => retry_answer,
+                Err(refusal) if is_credential_store_refusal(&refusal) => Err(refusal),
+                // Retry itself failed (network error). Return the original
+                // 401 so the outer handler can classify it.
+                Err(_) => answer,
+            }
+        }
+    }
+
+    impl StreamableHttpClient for ClaudeAiProxyHttpClient {
+        type Error = FetchHttpError;
+
+        async fn post_message(
+            &self,
+            uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session_id: Option<Arc<str>>,
+            auth_header: Option<String>,
+            custom_headers: HashMap<HeaderName, HeaderValue>,
+        ) -> ProxyHttpResult<StreamableHttpPostResponse> {
+            self.post_message_with_max_sse_event_size(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                custom_headers,
+                usize::MAX,
+            )
+            .await
+        }
+
+        async fn post_message_with_max_sse_event_size(
+            &self,
+            uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session_id: Option<Arc<str>>,
+            _auth_header: Option<String>,
+            custom_headers: HashMap<HeaderName, HeaderValue>,
+            max_sse_event_size: usize,
+        ) -> ProxyHttpResult<StreamableHttpPostResponse> {
+            self.fetch(|token| {
+                let inner = self.inner.clone();
+                let (uri, message, session_id, custom_headers) = (
+                    Arc::clone(&uri),
+                    message.clone(),
+                    session_id.clone(),
+                    custom_headers.clone(),
+                );
+                async move {
+                    inner
+                        .post_message_with_max_sse_event_size(
+                            uri,
+                            message,
+                            session_id,
+                            Some(token),
+                            custom_headers,
+                            max_sse_event_size,
+                        )
+                        .await
+                }
+            })
+            .await
+        }
+
+        async fn delete_session(
+            &self,
+            uri: Arc<str>,
+            session_id: Arc<str>,
+            _auth_header: Option<String>,
+            custom_headers: HashMap<HeaderName, HeaderValue>,
+        ) -> ProxyHttpResult<()> {
+            let token = match &self.token {
+                ClaudeAiProxyToken::ClaudeAi => crate::utils::auth::get_claude_ai_oauth_tokens()
+                    .map(|tokens| tokens.access_token),
+                #[cfg(test)]
+                ClaudeAiProxyToken::Fixed(token) => Some(token.clone()),
+            };
+            self.inner
+                .delete_session(uri, session_id, token, custom_headers)
+                .await
+        }
+
+        async fn get_stream(
+            &self,
+            uri: Arc<str>,
+            session_id: Option<Arc<str>>,
+            last_event_id: Option<String>,
+            auth_header: Option<String>,
+            custom_headers: HashMap<HeaderName, HeaderValue>,
+        ) -> ProxyHttpResult<BoxStream<'static, Result<Sse, SseError>>> {
+            self.get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                custom_headers,
+                usize::MAX,
+            )
+            .await
+        }
+
+        async fn get_stream_with_max_sse_event_size(
+            &self,
+            uri: Arc<str>,
+            session_id: Option<Arc<str>>,
+            last_event_id: Option<String>,
+            _auth_header: Option<String>,
+            custom_headers: HashMap<HeaderName, HeaderValue>,
+            max_sse_event_size: usize,
+        ) -> ProxyHttpResult<BoxStream<'static, Result<Sse, SseError>>> {
+            self.fetch(|token| {
+                let inner = self.inner.clone();
+                let (uri, session_id, last_event_id, custom_headers) = (
+                    Arc::clone(&uri),
+                    session_id.clone(),
+                    last_event_id.clone(),
+                    custom_headers.clone(),
+                );
+                async move {
+                    inner
+                        .get_stream_with_max_sse_event_size(
+                            uri,
+                            session_id,
+                            last_event_id,
+                            Some(token),
+                            custom_headers,
+                            max_sse_event_size,
+                        )
+                        .await
+                }
+            })
+            .await
+        }
     }
 
     /// Maps to: CC `services/mcp/client.ts:800-865`, `connectToServer`'s
@@ -2084,104 +2355,37 @@ mod runtime {
         ))
     }
 
-    /// What [`serve_claude_ai_proxy_http_with_token`] fails with, for the
-    /// tests.
+    /// What the proxy transport fails with when its fetch sends `token`
+    /// unrefreshed and never retries, for the tests.
     #[cfg(test)]
     pub(super) async fn claude_ai_proxy_http_error(
         name: &str,
         proxy_url: &str,
         token: String,
     ) -> Option<anyhow::Error> {
-        serve_claude_ai_proxy_http_with_token(name, proxy_url, token)
+        serve_claude_ai_proxy_http(name, proxy_url, ClaudeAiProxyToken::Fixed(token))
             .await
             .err()
     }
 
-    async fn serve_claude_ai_proxy_http_with_token(
-        name: &str,
-        proxy_url: &str,
-        token: String,
-    ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        // Rust/rmcp transport boundary for the source's nested `doRequest`:
-        // each retry must start a new service with the bearer token it sends.
-        let transport_config = claude_ai_proxy_http_config(proxy_url, token)?;
-        let transport =
-            StreamableHttpClientTransport::with_client(streamable_http_fetch()?, transport_config);
-        let handler = CometixMcpClientHandler::new(name);
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
-    }
-
+    /// Maps to: CC `services/mcp/client.ts:884-904`, the claude.ai proxy's
+    /// Streamable HTTP transport, sending through [`ClaudeAiProxyHttpClient`],
+    /// then its connection.
     async fn serve_claude_ai_proxy_http(
         name: &str,
         proxy_url: &str,
+        token: ClaudeAiProxyToken,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        // Maps to: CC `services/mcp/client.ts:369-424`
-        // `createClaudeAiProxyFetch`: refresh before attaching the bearer token
-        // and retry once after a 401 only when the failed token changed or a
-        // force-refresh succeeded.
-        let read_access_token =
-            || crate::utils::auth::get_claude_ai_oauth_tokens().map(|tokens| tokens.access_token);
-
-        let _ = crate::utils::auth::check_and_refresh_oauth_token_if_needed(false).await?;
-        let sent_token =
-            read_access_token().ok_or_else(|| anyhow::anyhow!("No claude.ai OAuth token found"))?;
-        match serve_claude_ai_proxy_http_with_token(name, proxy_url, sent_token.clone()).await {
-            Ok(service) => Ok(service),
-            // `:394`: the fetch reads the response's status alone.
-            Err(error)
-                if matches!(
-                    fetch_http_error(&error),
-                    Some(FetchHttpError::Status { status: 401, .. })
-                ) =>
-            {
-                let token_changed =
-                    match crate::utils::auth::handle_oauth_401_error(&sent_token).await {
-                        Ok(changed) => changed,
-                        Err(gate_error)
-                            if gate_error
-                                .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
-                                .is_some() =>
-                        {
-                            return Err(gate_error);
-                        }
-                        Err(_) => false,
-                    };
-                // `:403-406`.
-                crate::services::analytics::log_event(
-                    "tengu_mcp_claudeai_proxy_401",
-                    serde_json::json!({ "tokenChanged": token_changed }),
-                );
-                let current_token =
-                    match crate::utils::auth::check_and_refresh_oauth_token_if_needed(false).await {
-                        Ok(_) => read_access_token(),
-                        Err(gate_error)
-                            if gate_error
-                                .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
-                                .is_some() =>
-                        {
-                            return Err(gate_error);
-                        }
-                        Err(_) => None,
-                    };
-                if token_changed
-                    || current_token
-                        .as_deref()
-                        .is_some_and(|now| now != sent_token)
-                {
-                    if let Some(current_token) = current_token {
-                        if let Ok(service) =
-                            serve_claude_ai_proxy_http_with_token(name, proxy_url, current_token)
-                                .await
-                        {
-                            return Ok(service);
-                        }
-                    }
-                }
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        let transport_config = claude_ai_proxy_http_config(proxy_url)?;
+        let client = ClaudeAiProxyHttpClient {
+            inner: streamable_http_fetch()?,
+            token,
+        };
+        let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+        crate::utils::log::log_mcp_debug(name, "claude.ai proxy transport created successfully");
+        let handler = CometixMcpClientHandler::new(name);
+        let timeout = Duration::from_millis(connection_timeout_ms());
+        Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
     }
 
     /// Maps to: CC `services/mcp/client.ts:619-675`, `connectToServer`'s
@@ -2362,8 +2566,20 @@ mod runtime {
                 serve_websocket_ide(name, config, url).await
             }
             Transport::ClaudeAiProxy => {
-                // Maps to: CC `services/mcp/client.ts:879-890` claude.ai-proxy
-                // branch, consuming canonical `getOauthConfig().MCP_PROXY_*`.
+                // Maps to: CC `services/mcp/client.ts:868-904`, the
+                // claude.ai-proxy branch: a claude.ai OAuth token must exist
+                // (read, not refreshed), then `getOauthConfig().MCP_PROXY_*`.
+                crate::utils::log::log_mcp_debug(
+                    name,
+                    &format!(
+                        "Initializing claude.ai proxy transport for server {}",
+                        config.id.as_deref().unwrap_or("undefined")
+                    ),
+                );
+                if crate::utils::auth::get_claude_ai_oauth_tokens().is_none() {
+                    anyhow::bail!("No claude.ai OAuth token found");
+                }
+                let oauth = crate::constants::oauth::get_oauth_config()?;
                 let id = config
                     .id
                     .as_deref()
@@ -2371,7 +2587,6 @@ mod runtime {
                     .ok_or_else(|| {
                         anyhow::anyhow!("claude.ai MCP proxy server is missing connector id")
                     })?;
-                let oauth = crate::constants::oauth::get_oauth_config()?;
                 let proxy_url = format!(
                     "{}{}",
                     oauth.mcp_proxy_url,
@@ -2383,7 +2598,11 @@ mod runtime {
                         id
                     )
                 );
-                serve_claude_ai_proxy_http(name, &proxy_url).await
+                crate::utils::log::log_mcp_debug(
+                    name,
+                    &format!("Using claude.ai proxy at {proxy_url}"),
+                );
+                serve_claude_ai_proxy_http(name, &proxy_url, ClaudeAiProxyToken::ClaudeAi).await
             }
             Transport::Sdk => Err(anyhow::anyhow!(
                 "SDK MCP servers are owned by the SDK boundary"
