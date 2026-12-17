@@ -238,9 +238,11 @@ pub fn run(config: &CliConfig) -> i32 {
         config.debug_file.clone(),
         config.debug_filter.as_deref(),
     );
-    // CC `main.tsx:883-886`, as in `main::run` (its SIGINT handler returns
-    // at once in print mode, `:887-895`, so print registers none).
+    // CC `main.tsx:883-895`, as in `main::run`: the SIGINT handler returns at
+    // once when argv has `-p`/`--print`, and exits a print session chosen by
+    // a non-TTY stdout alone, before the graceful-shutdown one.
     crate::utils::process_signals::on_exit(crate::main::reset_cursor);
+    crate::main::register_main_sigint_handler();
     crate::utils::secure_storage::keychain_prefetch::start_keychain_prefetch();
     if let Err(error) = crate::main::apply_live_startup_flags(&config.argv) {
         return fail(&error);
@@ -295,17 +297,10 @@ pub fn run(config: &CliConfig) -> i32 {
         config.session_persistence == Some(false),
     );
 
+    // The formats' choices and pairings are `cli::dispatch`'s, before the mode
+    // is chosen.
     let format = effective_output_format(config);
     let input_format = config.input_format.as_deref().unwrap_or("text");
-    if !matches!(input_format, "text" | "stream-json") {
-        return fail(&format!("invalid input format `{input_format}`"));
-    }
-    if input_format == "stream-json" && format != "stream-json" {
-        return fail("--input-format=stream-json requires output-format=stream-json");
-    }
-    if !matches!(format.as_str(), "text" | "json" | "stream-json") {
-        return fail(&format!("unsupported output format `{format}`"));
-    }
     if config.permission_prompt_tool.is_some() && format != "stream-json" {
         return fail("--permission-prompt-tool requires output-format=stream-json");
     }
@@ -316,7 +311,7 @@ pub fn run(config: &CliConfig) -> i32 {
     {
         return fail("only --permission-prompt-tool=stdio is currently supported");
     }
-    if let Err(error) = validate_headless_options(config, &format, input_format) {
+    if let Err(error) = validate_headless_options(config) {
         return fail(&error);
     }
     // CC `main.tsx:2108-2170`: the prompt files are read once, at launch,
@@ -5403,26 +5398,8 @@ fn parse_schema(raw: Option<&str>) -> Result<Option<serde_json::Value>, String> 
     Ok(Some(schema))
 }
 
-fn validate_headless_options(
-    config: &CliConfig,
-    output_format: &str,
-    input_format: &str,
-) -> Result<(), String> {
+fn validate_headless_options(config: &CliConfig) -> Result<(), String> {
     crate::main::validate_session_id_option(config)?;
-    if config.include_partial_messages && (!config.print || output_format != "stream-json") {
-        return Err(
-            "--include-partial-messages requires --print and --output-format=stream-json"
-                .to_string(),
-        );
-    }
-    if config.replay_user_messages
-        && (input_format != "stream-json" || output_format != "stream-json")
-    {
-        return Err(
-            "--replay-user-messages requires both --input-format=stream-json and --output-format=stream-json"
-                .to_string(),
-        );
-    }
     // CC `main.tsx:1440-1475` argParsers. `--max-turns` is a bare
     // `.argParser(Number)` with no check.
     if let Some(value) = config.max_budget_usd.as_deref() {
@@ -5457,7 +5434,7 @@ fn validate_headless_options(
     Ok(())
 }
 
-fn effective_output_format(config: &CliConfig) -> String {
+pub(crate) fn effective_output_format(config: &CliConfig) -> String {
     if config.stream_json {
         "stream-json".to_string()
     } else {
@@ -14917,7 +14894,7 @@ mod tests {
                 task_budget: task.map(str::to_string),
                 ..CliConfig::default()
             };
-            validate_headless_options(&config, "json", "text")
+            validate_headless_options(&config)
         };
         assert!(validate(Some("0"), None, None).is_ok());
         assert!(validate(Some("abc"), None, None).is_ok());

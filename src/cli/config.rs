@@ -1,25 +1,18 @@
-//! `CliConfig` + per-category implementation status.
+//! `CliConfig` and the options that still short-circuit.
 //!
 //! Progress table companion: `docs/ENTRY_OWNERSHIP_AUDIT.md` Batch 9.
 
 use std::path::PathBuf;
-
-/// Implementation status for a flag category or individual option.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImplStatus {
-    /// Behavior is live on the interactive path.
-    Live,
-    /// Parsed and partially applied; remaining bits still short-circuit when required.
-    Partial,
-    /// Parsed into config but must not silently no-op — dispatch exits 1.
-    Unimplemented,
-}
 
 /// Structured CLI config — Maps to CC commander options on `main.tsx`.
 #[derive(Clone, Debug, Default)]
 pub struct CliConfig {
     /// Raw argv including binary name (index 0).
     pub argv: Vec<String>,
+    /// Each occurrence of an option CC declares with `.choices(...)`, in
+    /// argv order: its commander flags and its value (`None` when argv ended
+    /// first). Commander checks each one as it parses.
+    pub choice_options: Vec<(&'static str, Option<String>)>,
 
     // --- Version / help ---
     pub show_version: bool,
@@ -139,74 +132,9 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Category-level status table (Batch 9 progress).
-    pub fn category_status(&self) -> Vec<(&'static str, ImplStatus)> {
-        vec![
-            ("version/help", ImplStatus::Live),
-            (
-                "debug/verbose",
-                if self.debug || self.debug_file.is_some() || self.verbose {
-                    ImplStatus::Live
-                } else {
-                    ImplStatus::Live
-                },
-            ),
-            ("bare", ImplStatus::Live),
-            ("print/headless", ImplStatus::Live),
-            (
-                "prompt",
-                if self.print {
-                    ImplStatus::Live
-                } else {
-                    ImplStatus::Partial
-                },
-            ),
-            ("model/thinking/effort", ImplStatus::Live),
-            ("permissions", ImplStatus::Live),
-            (
-                "session",
-                if self.fork_session && !self.print {
-                    ImplStatus::Unimplemented
-                } else if self.from_pr.is_some() {
-                    ImplStatus::Partial
-                } else if self.resume.is_some() || self.continue_session {
-                    ImplStatus::Partial
-                } else {
-                    ImplStatus::Live
-                },
-            ),
-            ("system-prompt", ImplStatus::Live),
-            ("mcp", ImplStatus::Live),
-            ("settings/dirs/agents/plugins", ImplStatus::Live),
-            ("teammate/swarm", ImplStatus::Live),
-            ("chrome", ImplStatus::Live),
-            (
-                "worktree/tmux/remote/bg/daemon/subcommands",
-                if self.subcommand.is_some()
-                    || self.worktree
-                    || self.tmux
-                    || self.remote
-                    || self.background
-                    || self.daemon
-                {
-                    ImplStatus::Unimplemented
-                } else {
-                    ImplStatus::Live
-                },
-            ),
-            (
-                "init/maintenance",
-                if self.init || self.init_only || self.maintenance {
-                    ImplStatus::Unimplemented
-                } else {
-                    ImplStatus::Live
-                },
-            ),
-        ]
-    }
-
-    /// Reasons that must short-circuit before interactive launch.
-    pub fn unimplemented_reasons(&self) -> Vec<String> {
+    /// Reasons that must short-circuit before interactive launch;
+    /// `is_non_interactive` is the session's mode (the print path).
+    pub fn unimplemented_reasons(&self, is_non_interactive: bool) -> Vec<String> {
         let mut reasons = Vec::new();
 
         // Print, text/json/stream-json framing, and StructuredOutput schemas
@@ -224,7 +152,7 @@ impl CliConfig {
         // --session-id is Live in both modes: `main::validate_session_id_option`
         // (CC `main.tsx:2023-2058`) and the setup-time `switch_session`
         // (`setup.ts:82-84`) are all CC does with it.
-        if !self.print && self.fork_session {
+        if !is_non_interactive && self.fork_session {
             reasons.push("--fork-session".to_string());
         }
 

@@ -118,9 +118,9 @@ pub fn run() -> ! {
     //
     // Position is load-bearing. CC computes this before `init()` so telemetry's
     // auth calls see it; here `parse_cli_config` + `dispatch` come next, and
-    // `dispatch` hands `--print` to `cli/print.rs` without ever entering
-    // `main::run`. Computing it any later would leave every headless session on
-    // the seed value.
+    // `dispatch` hands the non-interactive session to `cli/print.rs` without
+    // ever entering `main::run`. Computing it any later would leave every
+    // headless session on the seed value.
     crate::main::initialize_is_interactive(&args);
 
     let config = parse_cli_config(&argv);

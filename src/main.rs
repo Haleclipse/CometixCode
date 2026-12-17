@@ -1547,9 +1547,9 @@ pub(crate) fn apply_is_interactive(cli_args: &[String], stdout_is_tty: bool) {
 /// (`:1124-1165`).
 ///
 /// Called from `entrypoints/cli.rs#run` before [`crate::cli::parse_cli_config`]:
-/// `cli/dispatch.rs#dispatch` routes `--print` into `cli/print.rs` and never
-/// reaches [`run`], so anything downstream of the parser is too late for the
-/// headless session this flag exists to describe.
+/// `cli/dispatch.rs#dispatch` routes the non-interactive session this sets
+/// into `cli/print.rs` and never reaches [`run`], so anything downstream of
+/// the parser is too late for the headless session this flag describes.
 pub fn initialize_is_interactive(cli_args: &[String]) {
     use std::io::IsTerminal;
     let stdout_is_tty = std::io::stdout().is_terminal();
@@ -1784,6 +1784,25 @@ pub(crate) fn maybe_activate_brief(brief_flag: bool) {
     );
 }
 
+/// Maps to: CC `main.tsx:887-895`: SIGINT is `process.exit(0)` unless argv
+/// has `-p`/`--print` (print's own handler aborts the query then): the
+/// terminal resets Ink's exit hook writes, then the `'exit'` listeners, with
+/// no cleanup registry. Registered before `init()`'s graceful-shutdown
+/// listener, so that one never runs for SIGINT here — in the TUI and in a
+/// print session a non-TTY stdout chose alone.
+pub(crate) fn register_main_sigint_handler() {
+    utils::process_signals::on(utils::process_signals::Signal::Int, || {
+        if std::env::args().any(|arg| arg == "-p" || arg == "--print") {
+            return;
+        }
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            let _ = utils::graceful_shutdown::reset_terminal_modes();
+        }
+        utils::graceful_shutdown::force_exit(0);
+    });
+}
+
 pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
@@ -1799,20 +1818,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     utils::debug::announce_debug_startup_if_enabled();
     // CC `main.tsx:883-886`.
     utils::process_signals::on_exit(reset_cursor);
-    // CC `main.tsx:887-895`: SIGINT outside print mode is `process.exit(0)`:
-    // the terminal resets Ink's exit hook writes, then the `'exit'`
-    // listeners, with no cleanup registry. Registered before `init()`'s
-    // graceful-shutdown listener, so that one never runs for SIGINT here.
-    utils::process_signals::on(utils::process_signals::Signal::Int, || {
-        if std::env::args().any(|arg| arg == "-p" || arg == "--print") {
-            return;
-        }
-        use std::io::IsTerminal;
-        if std::io::stdout().is_terminal() {
-            let _ = utils::graceful_shutdown::reset_terminal_modes();
-        }
-        utils::graceful_shutdown::force_exit(0);
-    });
+    register_main_sigint_handler();
     // Maps to CC `main.tsx:1-25`: launch both macOS keychain reads before
     // the remaining startup work so they run in parallel, then join before
     // settings/auth initialization below. This must never run from TUI update.

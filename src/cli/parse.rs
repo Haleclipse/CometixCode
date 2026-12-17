@@ -160,10 +160,8 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             }
             "--bare" => config.bare = true,
             "-p" | "--print" => config.print = true,
-            "--stream-json" => {
-                config.stream_json = true;
-                config.print = true;
-            }
+            // Cometix's alias of `--output-format=stream-json`.
+            "--stream-json" => config.stream_json = true,
             "--include-partial-messages" => config.include_partial_messages = true,
             "--replay-user-messages" => config.replay_user_messages = true,
             "--enable-auth-status" => config.enable_auth_status = true,
@@ -230,18 +228,23 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
                     }
                 }
             }
+            // CC: the formats and the schema do not choose print mode; only
+            // the early `isNonInteractive` (`main.tsx:1107-1111`) does.
             other if other.starts_with("--output-format") => {
-                config.print = true;
                 config.output_format =
                     strip_eq("--output-format", other).or_else(|| take_value(&args, &mut index));
+                config
+                    .choice_options
+                    .push(("--output-format <format>", config.output_format.clone()));
             }
             other if other.starts_with("--input-format") => {
-                config.print = true;
                 config.input_format =
                     strip_eq("--input-format", other).or_else(|| take_value(&args, &mut index));
+                config
+                    .choice_options
+                    .push(("--input-format <format>", config.input_format.clone()));
             }
             other if other.starts_with("--json-schema") => {
-                config.print = true;
                 config.json_schema =
                     strip_eq("--json-schema", other).or_else(|| take_value(&args, &mut index));
             }
@@ -251,6 +254,9 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             other if other.starts_with("--thinking") => {
                 config.thinking =
                     strip_eq("--thinking", other).or_else(|| take_value(&args, &mut index));
+                config
+                    .choice_options
+                    .push(("--thinking <mode>", config.thinking.clone()));
             }
             other if other.starts_with("--effort") => {
                 config.effort =
@@ -470,6 +476,13 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
         config.prompt = Some(prompt);
     }
 
+    // CC `main.tsx:1971-1974` `effectiveIncludePartialMessages`: the flag, or
+    // the sandbox gateway's env switch, read once at the action's start (no
+    // settings env applies it: it is not a safe variable).
+    config.include_partial_messages |= crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES").as_deref(),
+    );
+
     config
 }
 
@@ -537,7 +550,7 @@ mod tests {
 
         let number = parse_cli_config(&argv(&["--from-pr", "123"]));
         assert_eq!(number.from_pr.as_deref(), Some("123"));
-        assert!(number.unimplemented_reasons().is_empty());
+        assert!(number.unimplemented_reasons(false).is_empty());
 
         let url = parse_cli_config(&argv(&["--from-pr=https://github.com/acme/repo/pull/9"]));
         assert_eq!(
@@ -598,6 +611,6 @@ mod tests {
         ]));
         assert_eq!(config.mcp_config, vec!["one.json", "{\"mcpServers\":{}}"]);
         assert!(config.strict_mcp_config);
-        assert!(config.unimplemented_reasons().is_empty());
+        assert!(config.unimplemented_reasons(false).is_empty());
     }
 }

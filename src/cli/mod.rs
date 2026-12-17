@@ -12,6 +12,6 @@ pub mod print;
 /// mirroring `cli/print.ts` being the only file that constructs a `StructuredIO`.
 mod structured_io;
 
-pub use config::{CliConfig, ImplStatus};
+pub use config::CliConfig;
 pub use dispatch::dispatch;
 pub use parse::parse_cli_config;
