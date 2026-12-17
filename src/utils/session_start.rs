@@ -71,11 +71,15 @@ fn hook_result_messages(results: &[AggregatedHookResult]) -> Vec<HookResultMessa
 ///
 /// `Err` is the rejection a hook batch that throws leaves it with (CC's
 /// `error.message`), for the caller to handle as CC's does.
+///
+/// `force_sync_execution` is CC's `forceSyncExecution` option (`:17`), which
+/// only `--init-only` sets (`main.tsx:3646`).
 pub async fn process_session_start_hooks(
     source: &str,
     session_id: Option<&str>,
     agent_type: Option<&str>,
     model: Option<&str>,
+    force_sync_execution: bool,
 ) -> Result<Vec<HookResultMessage>, String> {
     if crate::utils::env_utils::is_bare_mode() {
         return Ok(Vec::new());
@@ -106,6 +110,7 @@ pub async fn process_session_start_hooks(
         // CC `processSessionStartHooks` passes `undefined` for the signal
         // (`utils/sessionStart.ts:132-140`).
         None,
+        force_sync_execution,
     )
     .await;
     // CC's loop (`:132-156`) has no catch, so a batch that throws rejects
@@ -121,6 +126,71 @@ pub async fn process_session_start_hooks(
         return Err(thrown);
     }
     Ok(hook_result_messages(&results))
+}
+
+/// Maps to: CC `utils/sessionStart.ts:177-232#processSetupHooks`.
+///
+/// `--bare` runs none. Plugin hooks are loaded first unless only managed
+/// hooks are allowed. Then the Setup batch for `trigger` (`'init'` or
+/// `'maintenance'`) runs without a signal, and its messages come back in
+/// order, followed by one `hook_additional_context` attachment for all the
+/// contexts. Unlike SessionStart it neither stores an initial user message
+/// nor updates the watch paths.
+///
+/// `Err` is the rejection a batch that throws leaves it with: the loop
+/// (`:203-218`) has no catch, so nothing after it happens.
+pub async fn process_setup_hooks(
+    trigger: &str,
+    force_sync_execution: bool,
+) -> Result<Vec<HookResultMessage>, String> {
+    if crate::utils::env_utils::is_bare_mode() {
+        return Ok(Vec::new());
+    }
+    let loaded =
+        crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    if loaded.allow_managed_hooks_only {
+        crate::utils::debug::log_for_debugging(
+            "Skipping plugin hooks - allowManagedHooksOnly is enabled",
+        );
+    } else if let Err(error) = crate::utils::plugins::load_plugin_hooks::load_plugin_hooks() {
+        crate::utils::debug::log_for_debugging_with_level(
+            &format!(
+                "Warning: Failed to load plugin hooks. Setup hooks from plugins will not execute. Error: {error}"
+            ),
+            crate::utils::debug::DebugLogLevel::Warn,
+        );
+    }
+    let hooks_config = crate::services::hooks::load_hooks_config().config;
+    let results = crate::services::hooks::lifecycle::execute_setup_hooks(
+        &hooks_config,
+        trigger,
+        Vec::new(),
+        None,
+        force_sync_execution,
+    )
+    .await;
+    if let Some(thrown) = results.thrown.clone() {
+        return Err(thrown);
+    }
+    let mut messages = Vec::new();
+    let mut additional_contexts = Vec::new();
+    for result in results.iter() {
+        if let Some(message) = &result.message {
+            messages.push(message.clone());
+        }
+        if let Some(contexts) = &result.additional_contexts {
+            additional_contexts.extend(contexts.iter().cloned());
+        }
+    }
+    if !additional_contexts.is_empty() {
+        messages.push(AttachmentMessage::new(Attachment::HookAdditionalContext {
+            content: additional_contexts,
+            hook_name: "Setup".to_string(),
+            tool_use_id: "Setup".to_string(),
+            hook_event: "Setup".to_string(),
+        }));
+    }
+    Ok(messages)
 }
 
 #[cfg(test)]
@@ -179,7 +249,7 @@ mod tests {
         );
 
         let hook_messages = crate::services::hooks::block_on_hook_future(
-            process_session_start_hooks("startup", None, None, None),
+            process_session_start_hooks("startup", None, None, None, false),
         )
         .expect("no hook batch throws");
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
@@ -313,6 +383,7 @@ mod tests {
             Some("plugin-resume-session"),
             None,
             None,
+            false,
         ))
         .expect("no hook batch throws");
         assert!(messages.iter().any(|message| matches!(

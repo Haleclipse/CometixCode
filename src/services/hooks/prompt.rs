@@ -100,6 +100,7 @@ pub async fn execute_user_prompt_submit_hooks(
             abort,
             progress: None,
             messages: None,
+            force_sync_execution: false,
         },
     )
     .await

@@ -1775,6 +1775,7 @@ mod tests {
             Some("claude-sonnet"),
             capture.base_env(),
             None,
+            false,
         )
         .await;
         let session_start_input = capture.read();
@@ -1800,6 +1801,7 @@ mod tests {
             "init",
             capture.base_env(),
             None,
+            false,
         )
         .await;
         assert_key_set(
@@ -2061,6 +2063,7 @@ mod tests {
                 Some("m"),
                 capture.base_env(),
                 None,
+                false,
             )
             .await;
             let session_start = shape(capture.read());
@@ -2074,6 +2077,7 @@ mod tests {
                 Some("m"),
                 capture.base_env(),
                 None,
+                false,
             )
             .await;
             let session_start_without_agent_type = shape(capture.read());

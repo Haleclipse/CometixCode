@@ -4188,6 +4188,7 @@ fn resume(
             Some(&session_id),
             agent_type.as_deref(),
             model.as_deref(),
+            false,
         ),
     )
     .unwrap_or_else(|thrown| {

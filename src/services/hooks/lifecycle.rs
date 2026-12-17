@@ -122,6 +122,11 @@ pub(super) struct EventExecution<'a> {
     /// CC `messages?: Message[]`, which only `executeStopHooks` passes
     /// (`:3694`); a function hook needs it (`:2165-2179`).
     pub(super) messages: Option<&'a std::sync::Arc<[crate::types::message::Message]>>,
+    /// CC `forceSyncExecution?: boolean` (`:1960`, `:1971`), handed to
+    /// `execCommandHook` (`:2459`): an async hook is waited for instead of
+    /// backgrounded. Only SessionStart (`:3874`) and Setup (`:3906`) take
+    /// it, and only `--init-only` passes `true` (`main.tsx:3645-3646`).
+    pub(super) force_sync_execution: bool,
 }
 
 /// The `...createBaseHookInput(...)` spread every lifecycle builder opens with.
@@ -153,6 +158,7 @@ pub async fn execute_session_start_hooks(
     model: Option<&str>,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    force_sync_execution: bool,
 ) -> HookBatch<AggregatedHookResult> {
     // CC `createBaseHookInput(undefined, sessionId)`: the explicit session id
     // also drives `transcript_path`, and it is the ONLY builder that overrides
@@ -191,6 +197,7 @@ pub async fn execute_session_start_hooks(
             abort,
             progress: None,
             messages: None,
+            force_sync_execution,
         },
     )
     .await
@@ -202,6 +209,7 @@ pub async fn execute_setup_hooks(
     trigger: &str,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    force_sync_execution: bool,
 ) -> HookBatch<AggregatedHookResult> {
     let input = lifecycle_base_input(None, None)
         .set("hook_event_name", "Setup")
@@ -225,6 +233,7 @@ pub async fn execute_setup_hooks(
             abort,
             progress: None,
             messages: None,
+            force_sync_execution,
         },
     )
     .await
@@ -318,6 +327,7 @@ pub async fn execute_stop_hooks(
             abort,
             progress,
             messages,
+            force_sync_execution: false,
         },
     )
     .await
@@ -362,6 +372,7 @@ pub async fn execute_stop_failure_hooks(
             abort: None,
             progress: None,
             messages: None,
+            force_sync_execution: false,
         },
     )
     .await
@@ -399,6 +410,7 @@ pub async fn execute_notification_hooks(
             abort: None,
             progress: None,
             messages: None,
+            force_sync_execution: false,
         },
     )
     .await;
@@ -575,6 +587,7 @@ async fn execute_event(
         abort,
         progress,
         messages,
+        force_sync_execution,
     } = execution;
 
     // Maps to: CC `hooks.ts:1978-1999` / `:3016-3036`. SessionStart, Setup,
@@ -728,7 +741,7 @@ async fn execute_event(
                         hook.plugin_root.as_deref(),
                         hook.plugin_id.as_deref(),
                         abort,
-                        false,
+                        force_sync_execution,
                     )
                     .await;
 
@@ -1376,6 +1389,7 @@ mod tests {
                 abort: None,
                 progress: None,
                 messages: None,
+                force_sync_execution: false,
             },
         )
         .await;
@@ -1399,6 +1413,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            false,
         )
         .await
         .yielded
@@ -1543,6 +1558,7 @@ mod tests {
             Some("claude-sonnet"),
             Vec::new(),
             None,
+            false,
         )
         .await;
 
@@ -1842,8 +1858,9 @@ mod tests {
             None,
         )
         .await;
-        execute_session_start_hooks(&config, "resume", None, None, None, Vec::new(), None).await;
-        execute_setup_hooks(&config, "init", Vec::new(), None).await;
+        execute_session_start_hooks(&config, "resume", None, None, None, Vec::new(), None, false)
+            .await;
+        execute_setup_hooks(&config, "init", Vec::new(), None, false).await;
         execute_stop_failure_hooks(&config, "API boom", None, None, None, None, Vec::new()).await;
         execute_notification_hooks(&config, "hello", "permission", None, Vec::new()).await;
         execute_session_end_hooks(&config, "clear", Vec::new(), None).await;
@@ -1988,13 +2005,14 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
-                Some(&abort)
+                Some(&abort),
+                false
             )
             .await
             .is_empty()
         );
         assert!(
-            execute_setup_hooks(&config, "init", Vec::new(), Some(&abort))
+            execute_setup_hooks(&config, "init", Vec::new(), Some(&abort), false)
                 .await
                 .is_empty()
         );
@@ -2027,6 +2045,7 @@ mod tests {
                         abort: Some(&abort),
                         progress: None,
                         messages: None,
+                        force_sync_execution: false,
                     },
                 )
                 .await

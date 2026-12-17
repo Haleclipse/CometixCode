@@ -276,9 +276,9 @@ pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {
 /// - `abort_controller`: Rust carrier for CC's required `AbortSignal`; `None`
 ///   is retained only for callers that do not yet carry hook cancellation
 /// - `force_sync_execution`: CC's `forceSyncExecution` — an async hook is
-///   waited for instead of backgrounded. CC's only caller passing it is
-///   `--init-only` (`main.tsx:3643-3646`), which is not ported, so every
-///   caller here passes `false`.
+///   waited for instead of backgrounded. CC's only caller passing `true` is
+///   `--init-only` (`main.tsx:3645-3646`), through the SessionStart and Setup
+///   batches; every other caller passes `false`.
 ///
 /// The child is driven from threads of its own (see `spawn_hook_process`), so
 /// a hook moved to the background outlives the query runtime that started it,

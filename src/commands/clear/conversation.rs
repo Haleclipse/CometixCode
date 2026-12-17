@@ -309,6 +309,7 @@ pub async fn clear_conversation(params: ClearConversationParams<'_>) {
         Some(&new_session_id),
         None,
         None,
+        false,
     )
     .await
     .unwrap_or_else(|thrown| {

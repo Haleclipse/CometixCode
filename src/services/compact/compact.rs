@@ -722,6 +722,7 @@ pub async fn compact_conversation(
             None,
             None,
             context.main_loop_model.as_deref(),
+            false,
         )
         .await?;
 
@@ -984,6 +985,7 @@ pub async fn partial_compact_conversation(
             None,
             None,
             context.main_loop_model.as_deref(),
+            false,
         )
         .await?;
         let parent = if direction == PartialCompactDirection::UpTo {

@@ -1368,7 +1368,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             // with no message, and the session goes on; the settled hooks'
             // messages, context and watch paths that CC would keep are lost.
             let hook_messages = crate::utils::session_start::process_session_start_hooks(
-                "startup", None, None, None,
+                "startup", None, None, None, false,
             )
             .await
             .unwrap_or_else(|thrown| {

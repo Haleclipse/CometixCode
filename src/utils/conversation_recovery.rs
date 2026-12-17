@@ -158,6 +158,7 @@ pub fn load_conversation_for_resume(
             session_id.as_deref(),
             None,
             None,
+            false,
         ),
     )
     .unwrap_or_else(|thrown| {

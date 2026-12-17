@@ -364,7 +364,18 @@ pub fn run(config: &CliConfig) -> i32 {
         crate::plugins::bundled::init_builtin_plugins();
         crate::skills::bundled::init_bundled_skills();
     }
-    let resume_seed = if input_format == "stream-json" {
+    // CC `setup.ts:82-84`, from `setup()` at `main.tsx:2826-2836`: a valid
+    // custom ID is the session's before anything loads, `--init-only`'s
+    // hooks included.
+    if let Some(session_id) = config
+        .session_id
+        .as_ref()
+        .filter(|id| crate::utils::session_storage::validate_uuid(id))
+    {
+        crate::bootstrap::state::switch_session(session_id.clone(), None);
+    }
+    // `--init-only` ends before `runHeadless` loads anything (below).
+    let resume_seed = if input_format == "stream-json" || config.init_only {
         None
     } else {
         match load_headless_resume(config, &format) {
@@ -390,12 +401,15 @@ pub fn run(config: &CliConfig) -> i32 {
     // hand out and a background Agent in a stream-json multi-turn session dies
     // with its turn (#150, headless re-creation). This current_thread runtime
     // IS the process runtime here: it is block_on-driven for the whole session
-    // (both branches below), so tasks spawned onto its handle DO progress.
+    // (every branch below), so tasks spawned onto its handle DO progress.
     // (Secondary native-Rust precedent: grok-build registers its
     // process-lifetime handle from every agent entrypoint, idempotently.)
     crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
     // Maps to CC `entrypoints/init.ts:110`, as in `main::run`.
     crate::main::start_oauth_account_info_populate(runtime.handle());
+    if config.init_only {
+        return runtime.block_on(run_init_only(mcp_startup));
+    }
     let prompt = match input_prompt {
         // Only stream-json input is ever handed stdin (`main.tsx:1192-1194`).
         InputPrompt::Text(prompt) if input_format != "stream-json" => prompt,
@@ -914,17 +928,8 @@ fn load_headless_resume(
     output_format: &str,
 ) -> Result<Option<QueryEngineResumeSeed>, ()> {
     // `--from-pr` is read only by the interactive launch (`main.tsx:4572`);
-    // print ignores it.
-    //
-    // CC `setup.ts:82-84` with `main.tsx:2833`: a valid custom ID is the
-    // session's before anything loads.
-    if let Some(session_id) = config
-        .session_id
-        .as_ref()
-        .filter(|id| crate::utils::session_storage::validate_uuid(id))
-    {
-        crate::bootstrap::state::switch_session(session_id.clone(), None);
-    }
+    // print ignores it. A custom `--session-id` is already the session's
+    // (`run`, at setup).
 
     // CC `:4907-4986`: a `--continue` that finds nothing falls through.
     if config.continue_session
@@ -1180,6 +1185,43 @@ async fn resolve_headless_mcp_configs(
     };
     configs.extend(startup.dynamic);
     Ok(configs)
+}
+
+/// Maps to: CC `main.tsx:3643-3648`, the `--init-only` launch: the action
+/// has gone through the launch's checks, read the input and set up; it has
+/// awaited the configured MCP servers (`:3432`) but connects none in a
+/// non-interactive session (`:3458-3467`). It applies the full settings env
+/// again, runs the Setup (`'init'`) and then the SessionStart (`'startup'`)
+/// hooks with async hooks waited for, and shuts down gracefully with 0.
+///
+/// An error reading the configured servers ends it on stderr with 1, as on
+/// the text path; in CC that `await` rejecting would be an unhandled
+/// rejection like the one below.
+///
+/// A batch that throws rejects the action: CC's `unhandledRejection` handler
+/// only logs it to the diagnostics log (`gracefulShutdown.ts:313-333`, not
+/// ported), nothing after it runs, and the process ends without the
+/// graceful shutdown, so with 0 and no SessionEnd hooks, once the event loop
+/// drains (never, while a persistent FileChanged watcher runs). Here it ends
+/// with 0 at once: the batch's other hooks are killed with it, and the exit
+/// still runs the cleanup registry. Only an SDK callback hook throws, and
+/// `--init-only` never has one.
+async fn run_init_only(mcp_startup: crate::main::McpStartupConfig) -> i32 {
+    if let Err(error) = resolve_headless_mcp_configs(mcp_startup).await {
+        eprintln!("{error}");
+        return 1;
+    }
+    crate::utils::managed_env::apply_config_environment_variables();
+    let hooks = async {
+        crate::utils::session_start::process_setup_hooks("init", true).await?;
+        crate::utils::session_start::process_session_start_hooks("startup", None, None, None, true)
+            .await
+    };
+    if hooks.await.is_err() {
+        return 0;
+    }
+    crate::utils::graceful_shutdown::graceful_shutdown(0, "other");
+    0
 }
 
 /// Maps to `main.tsx:3790-3819#connectMcpBatch`: the headless launch's MCP

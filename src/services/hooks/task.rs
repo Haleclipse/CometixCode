@@ -119,6 +119,7 @@ async fn execute_task_event(
             abort,
             progress: None,
             messages: None,
+            force_sync_execution: false,
         },
     )
     .await

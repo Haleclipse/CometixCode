@@ -1227,6 +1227,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             None,
                             agent_type.as_deref(),
                             model.as_deref(),
+                            false,
                         )
                         .await
                         .unwrap_or_else(|thrown| {

@@ -104,6 +104,14 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
         argv.to_vec()
     };
 
+    // CC `main.tsx:5400-5419`: with `-p` or `--print` anywhere in argv and no
+    // `cc://` / `cc+unix://` URL, the subcommands are never registered, so
+    // commander takes their words as the prompt.
+    let print_skips_subcommands = argv.iter().any(|arg| arg == "-p" || arg == "--print")
+        && !argv
+            .iter()
+            .any(|arg| arg.starts_with("cc://") || arg.starts_with("cc+unix://"));
+
     let mut index = 0;
     let mut positional: Vec<String> = Vec::new();
 
@@ -122,7 +130,20 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             break;
         }
 
-        if let Some(sub) = SUBCOMMANDS.iter().find(|s| **s == arg) {
+        // CC `entrypoints/cli.tsx:119-126`: under `feature('BRIDGE_MODE')` the
+        // bridge words are a fast path as the first argument, taken before
+        // main.tsx sees argv, so `-p` does not turn them into the prompt there.
+        let bridge_fast_path = index == 0
+            && matches!(
+                arg.as_str(),
+                "remote-control" | "rc" | "remote" | "sync" | "bridge"
+            )
+            && crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::BridgeMode,
+            );
+        if let Some(sub) = SUBCOMMANDS.iter().find(|s| **s == arg)
+            && (bridge_fast_path || !print_skips_subcommands)
+        {
             config.subcommand = Some((*sub).to_string());
             if matches!(*sub, "remote-control" | "rc" | "remote" | "sync" | "bridge") {
                 config.remote = true;

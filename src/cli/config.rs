@@ -175,13 +175,12 @@ impl CliConfig {
             reasons.push("daemon".to_string());
         }
 
-        if self.init {
+        // CC `main.tsx:3641-3648`: `--init-only` wins, and before it the two
+        // only gate the interactive SessionStart hooks (`:3486-3490`).
+        if self.init && !self.init_only {
             reasons.push("--init".to_string());
         }
-        if self.init_only {
-            reasons.push("--init-only".to_string());
-        }
-        if self.maintenance {
+        if self.maintenance && !self.init_only {
             reasons.push("--maintenance".to_string());
         }
 
@@ -248,7 +247,7 @@ Live:
 Unimplemented (parsed, then exit 1):
       --session-id / --fork-session
       Subcommands: mcp, auth, plugin, doctor, update, …
-      --init / --init-only / --maintenance
+      --init / --maintenance
       --worktree / --tmux / --remote
 "
         );
