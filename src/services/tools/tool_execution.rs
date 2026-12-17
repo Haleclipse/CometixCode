@@ -4696,8 +4696,11 @@ mod tests {
         // The classifier's deny carries its own message; a deny without one is
         // the dialog's, which aborts the controller the hook runs under
         // (`interactiveHandler.ts:183-203`).
+        // The hook reads the resolving decision's reason (`:1077`), which a
+        // classifier deny carries as the request does.
         let mut response = PermissionPromptResponse::new(PermissionPromptChoice::Deny);
         response.decision_message = Some("blocked".to_string());
+        response.decision_reason = request.decision_reason.clone();
         let _ = check_permissions_and_call_tool_with_config_inner(
             &request,
             response,
