@@ -1528,6 +1528,61 @@ mod tests {
         assert!(parse_command_arguments("echo ${}").is_empty());
     }
 
+    /// CC `pathValidation.ts:70-108`: each `rm` path is `resolve(cwd,
+    /// cleanPath)` before the critical-path check, so the home directory
+    /// reached through `..` or `.` asks, naming the home itself; a path under
+    /// it does not. HOME is a temp directory, never the real one.
+    #[test]
+    fn a_relative_rm_that_reaches_home_asks_like_official() {
+        use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = std::env::temp_dir().join(format!("rm2-home-{}", uuid::Uuid::new_v4().simple()));
+        let project = home.join("proj");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        let home_text = home.display().to_string();
+        let _home = EnvVarGuard::set(HOME_VAR, &home);
+        let home_name = home.file_name().unwrap().to_string_lossy().to_string();
+        let asks_for_home = |arg: &str, cwd: &std::path::Path| {
+            matches!(
+                check_dangerous_removal_paths(
+                    PathCommand::Rm,
+                    &["-rf".to_string(), arg.to_string()],
+                    &cwd.display().to_string(),
+                ),
+                PermissionResult::Ask { ref message, .. }
+                    if message.contains(&format!("'{home_text}'"))
+            )
+        };
+
+        assert!(asks_for_home(&format!("../{home_name}"), &home));
+        assert!(asks_for_home(".", &home));
+        assert!(asks_for_home("..", &project));
+        assert!(matches!(
+            check_dangerous_removal_paths(
+                PathCommand::Rm,
+                &["-rf".to_string(), "./sub".to_string()],
+                &project.display().to_string(),
+            ),
+            PermissionResult::Passthrough { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// CC `pathValidation.ts` `isDangerousRemovalPath`: `/.` is the root,
+    /// `/tmp/.` is not `/tmp` as written; `/./usr` stays dangerous here
+    /// (`DEVIATION(SECURITY)`, CC reads it as safe).
+    #[test]
+    fn dot_segments_in_removal_paths_like_official() {
+        use crate::utils::permissions::path_validation::is_dangerous_removal_path;
+        assert!(is_dangerous_removal_path("/."));
+        assert!(!is_dangerous_removal_path("/tmp/."));
+        assert!(is_dangerous_removal_path("/./usr"));
+        assert!(is_dangerous_removal_path("/tmp"));
+        assert!(is_dangerous_removal_path("C:\\Windows"));
+    }
+
     #[test]
     fn dangerous_removal_paths_override_allowlike_results() {
         let result = check_dangerous_removal_paths(PathCommand::Rm, &["/".to_string()], "/tmp");

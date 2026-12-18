@@ -7980,6 +7980,131 @@ mod tests {
         );
     }
 
+    /// Caches `allowlist` as the user settings' `promptCache1h.allowlist`,
+    /// every other source empty.
+    fn settings_with_1h_allowlist(allowlist: &[&str]) {
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        for source in [
+            crate::utils::settings::SettingSource::User,
+            crate::utils::settings::SettingSource::Project,
+            crate::utils::settings::SettingSource::Local,
+            crate::utils::settings::SettingSource::Flag,
+            crate::utils::settings::SettingSource::Policy,
+        ] {
+            crate::utils::settings::settings_cache::set_cached_settings_for_source(source, None);
+        }
+        crate::utils::settings::settings_cache::set_cached_settings_for_source(
+            crate::utils::settings::SettingSource::User,
+            Some(crate::utils::settings::types::SettingsJson {
+                prompt_cache_1h: Some(crate::utils::settings::types::PromptCache1hSettings {
+                    allowlist: Some(allowlist.iter().map(|entry| entry.to_string()).collect()),
+                }),
+                ..Default::default()
+            }),
+        );
+    }
+
+    const PROVIDER_VARS: [&str; 4] = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "ENABLE_PROMPT_CACHING_1H_BEDROCK",
+    ];
+
+    /// CC `claude.ts:416-424`: the allowlist is latched in bootstrap state
+    /// on the first evaluation and kept for the session, whatever the
+    /// settings say afterwards.
+    #[test]
+    fn the_1h_allowlist_is_latched_for_the_session_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _providers: Vec<_> = PROVIDER_VARS
+            .iter()
+            .map(|name| crate::utils::test_env::EnvVarGuard::unset(name))
+            .collect();
+        crate::bootstrap::state::set_prompt_cache_1h_allowlist(None);
+        settings_with_1h_allowlist(&["sdk"]);
+        let _ = get_cache_control(None, Some("sdk"));
+        assert_eq!(
+            crate::bootstrap::state::get_prompt_cache_1h_allowlist(),
+            Some(vec!["sdk".to_string()])
+        );
+
+        settings_with_1h_allowlist(&["agent:*"]);
+        let _ = get_cache_control(None, Some("sdk"));
+        assert_eq!(
+            crate::bootstrap::state::get_prompt_cache_1h_allowlist(),
+            Some(vec!["sdk".to_string()])
+        );
+        crate::bootstrap::state::set_prompt_cache_1h_allowlist(None);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+    }
+
+    crate::utils::test_env::audience_tests!(
+        #[test]
+        fn third_party_providers_get_no_1h_ttl_from_the_allowlist_like_official
+    );
+
+    /// CC `claude.ts:395-401` with `services/analytics/config.ts:19-27`: on
+    /// Vertex, Foundry and Bedrock without its opt-in the allowlist gives no
+    /// 1h TTL, in either audience.
+    fn third_party_providers_get_no_1h_ttl_from_the_allowlist_like_official(
+        audience: crate::utils::build_profile::BuildAudience,
+    ) {
+        let _audience = crate::utils::test_env::AudienceOverrideGuard::set(audience);
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _providers: Vec<_> = PROVIDER_VARS
+            .iter()
+            .map(|name| crate::utils::test_env::EnvVarGuard::unset(name))
+            .collect();
+        settings_with_1h_allowlist(&["*"]);
+        for provider in [
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_BEDROCK",
+        ] {
+            crate::bootstrap::state::set_prompt_cache_1h_allowlist(None);
+            let _provider = crate::utils::test_env::EnvVarGuard::set(provider, "1");
+            assert_eq!(
+                get_cache_control(None, Some("sdk")).ttl,
+                None,
+                "{provider} ({audience:?})"
+            );
+        }
+        crate::bootstrap::state::set_prompt_cache_1h_allowlist(None);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+    }
+
+    /// CC `claude.ts:395-401`: Bedrock's opt-in answers before the latch, so
+    /// a first call on it gets `1h` and latches nothing.
+    #[test]
+    fn the_bedrock_opt_in_answers_before_the_latch_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _providers: Vec<_> = PROVIDER_VARS
+            .iter()
+            .map(|name| crate::utils::test_env::EnvVarGuard::unset(name))
+            .collect();
+        crate::bootstrap::state::set_prompt_cache_1h_allowlist(None);
+        settings_with_1h_allowlist(&["sdk"]);
+        let _bedrock = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
+        let _opt_in =
+            crate::utils::test_env::EnvVarGuard::set("ENABLE_PROMPT_CACHING_1H_BEDROCK", "1");
+        assert_eq!(
+            get_cache_control(None, Some("sdk")).ttl.as_deref(),
+            Some("1h")
+        );
+        assert_eq!(
+            crate::bootstrap::state::get_prompt_cache_1h_allowlist(),
+            None
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
+    }
+
     // -- configure_effort_params --
 
     // -- configure_task_budget_params --
