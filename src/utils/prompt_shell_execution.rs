@@ -288,56 +288,44 @@ fn collect_prompt_shell_matches(text: &str) -> Vec<PromptShellMatch> {
     matches
 }
 
-fn collect_block_matches(text: &str) -> Vec<PromptShellMatch> {
-    // Maps to CC `BLOCK_PATTERN = /```!\s*\n?([\s\S]*?)\n?```/g`.
-    let regex = regex::Regex::new(r"(?s)```!\s*\n?(.*?)\n?```").expect("block regex");
-    regex
-        .captures_iter(text)
-        .filter_map(|captures| {
-            let whole = captures.get(0)?;
-            let command = captures.get(1)?.as_str().trim().to_string();
+/// Maps to CC `BLOCK_PATTERN` (`promptShellExecution.ts:49`), an ECMAScript
+/// regex: `\s` is JS whitespace.
+static BLOCK_PATTERN: std::sync::LazyLock<regress::Regex> = std::sync::LazyLock::new(|| {
+    regress::Regex::new(r"```!\s*\n?([\s\S]*?)\n?```").expect("valid promptShellExecution.ts regex")
+});
+
+/// Maps to CC `INLINE_PATTERN` (`promptShellExecution.ts:56`), an ECMAScript
+/// regex with its lookbehind: `!` at the start of a line or after JS
+/// whitespace.
+static INLINE_PATTERN: std::sync::LazyLock<regress::Regex> = std::sync::LazyLock::new(|| {
+    regress::Regex::with_flags(r"(?<=^|\s)!`([^`]+)`", "m")
+        .expect("valid promptShellExecution.ts regex")
+});
+
+/// Each match of `pattern` with its command, `match[1]?.trim()` (ECMAScript
+/// whitespace), kept when non-empty (`promptShellExecution.ts:94-95`).
+fn collect_pattern_matches(pattern: &regress::Regex, text: &str) -> Vec<PromptShellMatch> {
+    pattern
+        .find_iter(text)
+        .filter_map(|found| {
+            let (start, end) = (found.start(), found.end());
+            let command = text[found.group(1)?].js_trim().to_string();
             (!command.is_empty()).then(|| PromptShellMatch {
-                start: whole.start(),
-                end: whole.end(),
-                pattern: whole.as_str().to_string(),
+                start,
+                end,
+                pattern: text[start..end].to_string(),
                 command,
             })
         })
         .collect()
 }
 
+fn collect_block_matches(text: &str) -> Vec<PromptShellMatch> {
+    collect_pattern_matches(&BLOCK_PATTERN, text)
+}
+
 fn collect_inline_matches(text: &str) -> Vec<PromptShellMatch> {
-    // Maps to CC `INLINE_PATTERN = /(?<=^|\s)!`([^`]+)`/gm`. Rust regex has
-    // no lookbehind support, so this scanner preserves the same predicate:
-    // `!` must be at the start of the text or preceded by whitespace.
-    let mut matches = Vec::new();
-    let mut cursor = 0;
-    while let Some(relative) = text[cursor..].find("!`") {
-        let start = cursor + relative;
-        let preceding_is_allowed = text[..start]
-            .chars()
-            .next_back()
-            .map(|ch| ch.is_whitespace())
-            .unwrap_or(true);
-        let command_start = start + 2;
-        let Some(command_relative_end) = text[command_start..].find('`') else {
-            break;
-        };
-        let end = command_start + command_relative_end + 1;
-        if preceding_is_allowed {
-            let command = text[command_start..end - 1].trim().to_string();
-            if !command.is_empty() {
-                matches.push(PromptShellMatch {
-                    start,
-                    end,
-                    pattern: text[start..end].to_string(),
-                    command,
-                });
-            }
-        }
-        cursor = end;
-    }
-    matches
+    collect_pattern_matches(&INLINE_PATTERN, text)
 }
 
 fn range_overlaps_any(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
@@ -360,6 +348,22 @@ mod tests {
             .map(|entry| entry.command.as_str())
             .collect::<Vec<_>>();
         assert_eq!(commands, vec!["echo inline", "echo block"]);
+    }
+
+    /// CC `INLINE_PATTERN` is a regex scan: a `!` its lookbehind refuses
+    /// does not swallow the text up to the next backtick, so a later `!`
+    /// still matches; the lookbehind's `\s` is ECMAScript whitespace (U+0085
+    /// is not), and the command's `trim()` is too (U+FEFF goes).
+    #[test]
+    fn the_inline_pattern_scans_like_the_official_regex() {
+        let matches = collect_prompt_shell_matches(
+            "a!`x !`echo later` y\u{85}!`echo nel` z !`\u{feff}echo bom`",
+        );
+        let commands = matches
+            .iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(commands, vec!["echo later", "echo bom"]);
     }
 
     /// CC's callers own the widening, so the test does what

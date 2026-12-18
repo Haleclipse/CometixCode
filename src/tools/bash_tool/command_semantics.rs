@@ -41,23 +41,42 @@ pub fn interpret_command_result(
     }
 }
 
-/// Maps to CC local `extractBaseCommand(command)`.
+/// Maps to CC local `extractBaseCommand(command)` (`commandSemantics.ts:
+/// 104-106`): `command.trim().split(/\s+/)[0] || ''`, ECMAScript whitespace.
 pub fn extract_base_command(command: &str) -> String {
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
     command
-        .trim()
-        .split_whitespace()
+        .js_trim()
+        .split(is_js_whitespace)
         .next()
         .unwrap_or_default()
         .to_string()
 }
 
-/// Maps to CC local `heuristicallyExtractBaseCommand(command)`.
+/// Maps to CC local `heuristicallyExtractBaseCommand(command)` (`:112-119`):
+/// `segments[segments.length - 1] || command`, so only an empty last segment
+/// (or none) falls back to the whole command; a blank one stays and yields
+/// `''`.
 pub fn heuristically_extract_base_command(command: &str) -> String {
     let segments = crate::utils::bash::commands::split_command_deprecated(command);
     let last_command = segments
         .last()
         .map(String::as_str)
-        .filter(|segment| !segment.trim().is_empty())
+        .filter(|segment| !segment.is_empty())
         .unwrap_or(command);
     extract_base_command(last_command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CC `extractBaseCommand` trims and splits by ECMAScript whitespace:
+    /// U+FEFF is whitespace there, U+0085 is not.
+    #[test]
+    fn the_base_command_is_split_by_ecmascript_whitespace_like_official() {
+        assert_eq!(extract_base_command("\u{feff} grep\u{a0}-r x"), "grep");
+        assert_eq!(extract_base_command("\u{85}grep x"), "\u{85}grep");
+        assert_eq!(extract_base_command("   "), "");
+    }
 }

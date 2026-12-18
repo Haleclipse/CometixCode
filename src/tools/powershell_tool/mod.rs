@@ -57,9 +57,16 @@ const ASSISTANT_BLOCKING_BUDGET_MS: u64 = 15_000;
 /// `Start-Sleep` but is not in `COMMON_ALIASES`, so both forms are listed.
 const DISALLOWED_AUTO_BACKGROUND_COMMANDS: [&str; 2] = ["start-sleep", "sleep"];
 
-/// Maps to: CC `PowerShellTool.tsx:208-213` `isAutobackgroundingAllowed`.
+/// Maps to: CC `PowerShellTool.tsx:208-213` `isAutobackgroundingAllowed`:
+/// `command.trim().split(/\s+/)[0]`, ECMAScript whitespace.
 pub fn is_autobackgrounding_allowed(command: &str) -> bool {
-    let Some(first_word) = command.split_whitespace().next() else {
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    let Some(first_word) = command
+        .js_trim()
+        .split(is_js_whitespace)
+        .next()
+        .filter(|word| !word.is_empty())
+    else {
         return true;
     };
     let canonical = read_only_validation::resolve_to_canonical(first_word);
@@ -79,37 +86,42 @@ pub fn is_autobackgrounding_allowed(command: &str) -> bool {
 /// treatment `tools/bash_tool/prompt.rs:365` records. The detector itself is
 /// ported so the gated-off branch is a wiring decision, not a missing symbol.
 pub fn detect_blocked_sleep_pattern(command: &str) -> Option<String> {
-    use regex::Regex;
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
     use std::sync::LazyLock;
 
-    // JS `/^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$/i`; JS `\d`
-    // is ASCII, hence `[0-9]`.
-    static SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+([0-9]+)\s*$")
-            .expect("valid blocked-sleep regex")
+    // JS `/^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$/i`, as an
+    // ECMAScript regex: `\s` is JS whitespace, `\d` ASCII, and `/i` without
+    // `u` folds as `Canonicalize` (no long s for `s`).
+    static SLEEP_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+        regress::Regex::with_flags(
+            r"^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$",
+            "i",
+        )
+        .expect("valid PowerShellTool.tsx blocked-sleep regex")
     });
 
-    let trimmed = command.trim();
+    let trimmed = command.js_trim();
     // First statement only — PS separators `;`, `|`, `&`, and newline. JS
     // `split(...)[0]?.trim() ?? ''`.
     let first = trimmed
         .split([';', '|', '&', '\r', '\n'])
         .next()
         .unwrap_or_default()
-        .trim();
-    let captures = SLEEP_RE.captures(first)?;
-    let secs: u64 = captures.get(1)?.as_str().parse().ok()?;
-    if secs < 2 {
+        .js_trim();
+    let found = SLEEP_RE.find(first)?;
+    // JS `parseInt(m[1], 10)` of a digit run: a Number, printed as JS does.
+    let secs = crate::utils::string_utils::js_parse_int(&first[found.group(1)?], Some(10));
+    if secs < 2.0 {
         // Sub-2s sleeps are fine (rate limiting, pacing).
         return None;
     }
+    let secs = ryu_js::Buffer::new().format(secs).to_string();
 
-    // JS `command.trim().slice(first.length)` slices the ORIGINAL trimmed
-    // string by the length of the trimmed first statement, so a first statement
-    // with inner leading whitespace shifts the cut. Reproduced by taking the
-    // same char count off the front.
-    let rest: String = trimmed.chars().skip(first.chars().count()).collect();
-    let rest = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0c', '\x0b', ';', '|', '&']);
+    // JS `command.trim().slice(first.length)`: `trimmed` starts with no
+    // whitespace, so the trimmed first statement is a prefix of it and the
+    // cut falls right after it. Then `.replace(/^[\s;|&]+/, '')`.
+    let rest = trimmed[first.len()..]
+        .trim_start_matches(|ch: char| is_js_whitespace(ch) || matches!(ch, ';' | '|' | '&'));
     Some(if rest.is_empty() {
         format!("standalone Start-Sleep {secs}")
     } else {
@@ -142,21 +154,29 @@ fn is_windows_sandbox_policy_violation() -> bool {
 pub(crate) fn is_search_or_read_powershell_command(
     command: &str,
 ) -> crate::tool::SearchOrReadCommand {
-    let trimmed = command.trim();
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    let trimmed = command.js_trim();
     if trimmed.is_empty() {
         return crate::tool::SearchOrReadCommand::default();
     }
 
+    // JS `trimmed.split(/\s*[;|]\s*/).filter(Boolean)`: the separators take
+    // the ECMAScript whitespace beside them, which trimming each part does.
     let parts = trimmed
         .split([';', '|'])
-        .map(str::trim)
+        .map(JsTrim::js_trim)
         .filter(|part| !part.is_empty());
     let mut has_search = false;
     let mut has_read = false;
     let mut has_non_neutral_command = false;
 
     for part in parts {
-        let Some(base_command) = part.split_whitespace().next() else {
+        // JS `part.trim().split(/\s+/)[0]`, skipped when empty.
+        let Some(base_command) = part
+            .split(is_js_whitespace)
+            .next()
+            .filter(|base| !base.is_empty())
+        else {
             continue;
         };
         let canonical = read_only_validation::resolve_to_canonical(base_command);
@@ -1025,6 +1045,39 @@ impl crate::tool::ToolCall for PowerShellTool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `detectBlockedSleepPattern` (`PowerShellTool.tsx:221-248`): the
+    /// command is trimmed by ECMAScript whitespace (U+FEFF goes), its regex
+    /// is ECMAScript `/i` (no long s for `s`), and the rest is cut by the
+    /// first statement's UTF-16 length.
+    #[test]
+    fn the_blocked_sleep_check_reads_the_command_like_official() {
+        assert_eq!(
+            detect_blocked_sleep_pattern("\u{feff}Start-Sleep -Seconds 5; Get-Date"),
+            Some("Start-Sleep 5 followed by: Get-Date".to_string())
+        );
+        assert_eq!(detect_blocked_sleep_pattern("\u{17f}leep 5"), None);
+        assert_eq!(
+            detect_blocked_sleep_pattern("sleep 1"),
+            None,
+            "sub-2s sleeps pass"
+        );
+        assert_eq!(
+            detect_blocked_sleep_pattern("sleep 99999999999999999999999"),
+            Some("standalone Start-Sleep 1e+23".to_string())
+        );
+    }
+
+    /// CC `isSearchOrReadPowerShellCommand` (`:136-187`) splits and trims by
+    /// ECMAScript whitespace: U+0085 does not separate a command name.
+    #[test]
+    fn the_search_or_read_classifier_splits_like_official() {
+        let read =
+            is_search_or_read_powershell_command("\u{feff}Get-Content a.txt | Select-String x");
+        assert!(read.is_search && read.is_read, "{read:?}");
+        let unknown = is_search_or_read_powershell_command("Get-Content\u{85}a.txt");
+        assert!(!unknown.is_search && !unknown.is_read, "{unknown:?}");
+    }
 
     fn sample_output(stdout: &str, stderr: &str, interrupted: bool) -> PowerShellOutput {
         PowerShellOutput {

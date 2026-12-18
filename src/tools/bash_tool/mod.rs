@@ -236,7 +236,11 @@ pub fn is_search_or_read_bash_command(command: &str) -> BashSearchReadKind {
             continue;
         }
         command_position = false;
-        let base = part.split_whitespace().next().unwrap_or_default();
+        // CC `part.trim().split(/\s+/)[0]` (`:237`), ECMAScript whitespace.
+        let base = crate::utils::string_utils::JsTrim::js_trim(part.as_str())
+            .split(crate::utils::string_utils::is_js_whitespace)
+            .next()
+            .unwrap_or_default();
         if BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base) {
             continue;
         }
@@ -279,7 +283,11 @@ fn is_silent_bash_command(command: &str) -> bool {
             continue;
         }
         command_position = false;
-        let base = part.split_whitespace().next().unwrap_or_default();
+        // CC `part.trim().split(/\s+/)[0]` (`:305`), ECMAScript whitespace.
+        let base = crate::utils::string_utils::JsTrim::js_trim(part.as_str())
+            .split(crate::utils::string_utils::is_js_whitespace)
+            .next()
+            .unwrap_or_default();
         if last_was_or && BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base) {
             continue;
         }
@@ -1126,7 +1134,11 @@ pub(crate) fn bash_output(
             None => is_image = false,
         }
     }
-    if !is_image && persisted_output_path.is_none() {
+    // Rust-only: CC's `call` has no `formatOutput` (its only caller is
+    // `notebook.ts:37`); its stdout is already capped, read back from the
+    // output file up to `getMaxOutputLength()`. The no-write pipe fallback
+    // has no output file, so this caps its stdout the same way.
+    if result.pipe_stderr.is_some() && !is_image && persisted_output_path.is_none() {
         stripped = utils::format_output(&stripped).truncated_content;
     }
 

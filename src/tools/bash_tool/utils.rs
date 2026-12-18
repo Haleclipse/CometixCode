@@ -5,17 +5,21 @@
 
 use crate::utils::shell::output_limits::get_max_output_length;
 use crate::utils::string_utils::{JsTrim as _, count_char_in_string, plural};
-use regex::Regex;
 use std::sync::LazyLock;
 
 pub use crate::utils::shell::output_limits::{
     BASH_MAX_OUTPUT_DEFAULT, BASH_MAX_OUTPUT_UPPER_LIMIT,
 };
 
-static DATA_URI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^data:([^;]+);base64,(.+)$").expect("valid data-uri regex"));
-static IMAGE_OUTPUT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^data:image/[a-z0-9.+_-]+;base64,").expect("valid image output regex")
+// Both are ECMAScript regexes (`regress`): `.` stops at every line
+// terminator, and `/i` without `u` folds as `Canonicalize` does (no
+// Kelvin sign for `k`, no long s for `s`).
+static DATA_URI_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"^data:([^;]+);base64,(.+)$").expect("valid utils.ts data-uri regex")
+});
+static IMAGE_OUTPUT_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::with_flags(r"^data:image\/[a-z0-9.+_-]+;base64,", "i")
+        .expect("valid utils.ts image output regex")
 });
 
 /// Maps to: CC `tools/BashTool/utils.ts:22-44` `stripEmptyLines(content)`.
@@ -40,7 +44,7 @@ pub fn strip_empty_lines(content: &str) -> String {
 
 /// Maps to CC `isImageOutput(content)`.
 pub fn is_image_output(content: &str) -> bool {
-    IMAGE_OUTPUT_RE.is_match(content)
+    IMAGE_OUTPUT_RE.find(content).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,12 +53,14 @@ pub struct DataUriParts {
     pub data: String,
 }
 
-/// Maps to CC `parseDataUri(s)`.
+/// Maps to CC `parseDataUri(s)` (`utils.ts:59-65`): the input's ECMAScript
+/// `trim()`, then `DATA_URI_RE`.
 pub fn parse_data_uri(value: &str) -> Option<DataUriParts> {
-    let captures = DATA_URI_RE.captures(value.trim())?;
+    let value = value.js_trim();
+    let found = DATA_URI_RE.find(value)?;
     Some(DataUriParts {
-        media_type: captures.get(1)?.as_str().to_string(),
-        data: captures.get(2)?.as_str().to_string(),
+        media_type: value[found.group(1)?].to_string(),
+        data: value[found.group(2)?].to_string(),
     })
 }
 
@@ -198,11 +204,12 @@ pub(crate) fn reset_cwd_if_outside_project(
     Ok(false)
 }
 
-/// Maps to CC `stdErrAppendShellResetMessage(stderr)`.
+/// Maps to CC `stdErrAppendShellResetMessage(stderr)` (`utils.ts:167-168`),
+/// the stderr's ECMAScript `trim()`.
 pub fn stderr_append_shell_reset_message(stderr: &str) -> String {
     format!(
         "{}\nShell cwd was reset to {}",
-        stderr.trim(),
+        stderr.js_trim(),
         crate::bootstrap::state::get_original_cwd().display()
     )
 }
@@ -274,6 +281,21 @@ fn split_at_utf16_units(value: &str, max_units: usize) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `utils.ts:49-65`: the data URI is read after an ECMAScript `trim()`
+    /// (U+FEFF goes), `(.+)$` stops at every line terminator (`\r`, U+2028),
+    /// and `isImageOutput`'s `/i` has no Unicode folding (long s is not `s`).
+    #[test]
+    fn data_uris_are_read_like_official_regexes() {
+        let parsed =
+            parse_data_uri("\u{feff}data:image/png;base64,AA\n").expect("trimmed URI parses");
+        assert_eq!(parsed.media_type, "image/png");
+        assert_eq!(parsed.data, "AA");
+        assert!(parse_data_uri("data:a;base64,A\rB").is_none());
+        assert!(parse_data_uri("data:a;base64,A\u{2028}B").is_none());
+        assert!(is_image_output("DATA:IMAGE/PNG;BASE64,AA"));
+        assert!(!is_image_output("data:image/\u{17f}vg;base64,AA"));
+    }
 
     /// CC `BashTool/utils.ts:22-44` splits on `\n` only, so CRLF output keeps
     /// the `\r` of every kept line (a `\r`-only line is empty to `trim()`),

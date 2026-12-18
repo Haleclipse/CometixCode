@@ -62,17 +62,23 @@ fn robocopy_semantic(exit_code: i32) -> CommandInterpretation {
 /// Maps to: CC `commandSemantics.ts:100-111` `extractBaseCommand`.
 ///
 /// Strips the PowerShell call operators (`&` / `.` followed by whitespace),
-/// surrounding quotes, any directory prefix, and a trailing `.exe`.
+/// surrounding quotes, any directory prefix, and a trailing `.exe`. Trims and
+/// splits by ECMAScript whitespace, as `trim()` and `\s` do.
 pub fn extract_base_command(segment: &str) -> String {
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
     let stripped = {
-        let trimmed = segment.trim_start();
-        // JS `/^[&.]\s+/` — an operator char followed by at least one space.
+        let trimmed = segment.js_trim();
+        // JS `.replace(/^[&.]\s+/, '')` — an operator char followed by at
+        // least one whitespace character, all of it removed.
         match trimmed.strip_prefix(['&', '.']) {
-            Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
-            _ => segment.trim(),
+            Some(rest) if rest.starts_with(is_js_whitespace) => {
+                rest.trim_start_matches(is_js_whitespace)
+            }
+            _ => trimmed,
         }
     };
-    let first_token = stripped.split_whitespace().next().unwrap_or_default();
+    // JS `stripped.split(/\s+/)[0] || ''`.
+    let first_token = stripped.split(is_js_whitespace).next().unwrap_or_default();
     // JS `/^["']|["']$/g` strips at most one leading and one trailing quote.
     let unquoted = first_token.strip_prefix(['"', '\'']).unwrap_or(first_token);
     let unquoted = unquoted.strip_suffix(['"', '\'']).unwrap_or(unquoted);
@@ -94,9 +100,11 @@ pub fn extract_base_command(segment: &str) -> String {
 /// deliberate heuristic (see the source note: false negatives just fall back
 /// to the default semantic).
 pub fn heuristically_extract_base_command(command: &str) -> String {
+    use crate::utils::string_utils::JsTrim;
+    // JS `command.split(/[;|]/).filter(s => s.trim())`.
     let last = command
         .split([';', '|'])
-        .filter(|segment| !segment.trim().is_empty())
+        .filter(|segment| !segment.js_trim().is_empty())
         .next_back()
         .unwrap_or(command);
     extract_base_command(last)
@@ -136,5 +144,17 @@ mod tests {
             }
         );
         assert_eq!(extract_base_command("日本語"), "日本語");
+    }
+
+    /// CC `extractBaseCommand` (`commandSemantics.ts:100-111`) trims and
+    /// splits by ECMAScript whitespace: U+FEFF goes, U+0085 stays.
+    #[test]
+    fn the_base_command_is_split_by_ecmascript_whitespace_like_official() {
+        assert_eq!(extract_base_command("\u{feff}& \u{a0}grep.exe x"), "grep");
+        assert_eq!(extract_base_command("grep\u{85}x"), "grep\u{85}x");
+        assert_eq!(
+            heuristically_extract_base_command("Get-Item a | \u{feff}rg x"),
+            "rg"
+        );
     }
 }
