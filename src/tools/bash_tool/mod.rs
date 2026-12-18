@@ -46,267 +46,122 @@ pub struct BashSearchReadKind {
     pub is_list: bool,
 }
 
-fn command_words(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && !single {
-            escaped = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '\'' && !double {
-            single = !single;
-            continue;
-        }
-        if ch == '"' && !single {
-            double = !double;
-            continue;
-        }
-        if !single && !double && (ch.is_whitespace() || "|;&>".contains(ch)) {
-            if !current.trim().is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            if "|;&>".contains(ch) {
-                let mut operator = ch.to_string();
-                if chars.peek().is_some_and(|next| {
-                    (*next == ch && matches!(ch, '|' | '&' | '>')) || (ch == '>' && *next == '&')
-                }) {
-                    operator.push(chars.next().expect("peeked operator"));
-                }
-                words.push(operator);
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-    if single || double {
-        return Vec::new();
-    }
-    if !current.trim().is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-fn collapse_syntax_is_supported(command: &str) -> bool {
-    let chars = command.chars().collect::<Vec<_>>();
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
-    let mut index = 0usize;
-    while index < chars.len() {
-        let character = chars[index];
-        if escaped {
-            escaped = false;
-            index += 1;
-            continue;
-        }
-        if character == '\\' && !single {
-            escaped = true;
-            index += 1;
-            continue;
-        }
-        if character == '\'' && !double {
-            single = !single;
-            index += 1;
-            continue;
-        }
-        if character == '"' && !single {
-            double = !double;
-            index += 1;
-            continue;
-        }
-        if !single && !double {
-            if character == '$' && chars.get(index + 1) == Some(&'(') {
-                return false;
-            }
-            if matches!(character, '<' | '>') && chars.get(index + 1) == Some(&'(') {
-                return false;
-            }
-            if character == '&' {
-                return false;
-            }
-            if character == '|' && chars.get(index + 1) == Some(&'&') {
-                return false;
-            }
-            if character == '<' {
-                if chars.get(index + 1) != Some(&'<') {
-                    return false;
-                }
-                let rest = chars[index + 2..].iter().collect::<String>();
-                let mut opening = rest.as_str();
-                let strip_tabs = opening.starts_with('-');
-                if strip_tabs {
-                    opening = &opening[1..];
-                }
-                opening = opening.trim_start_matches([' ', '\t']);
-                let (delimiter, consumed) = if let Some(value) = opening.strip_prefix('\'') {
-                    let Some(end) = value.find('\'') else {
-                        return false;
-                    };
-                    (&value[..end], end + 2)
-                } else if let Some(value) = opening.strip_prefix('"') {
-                    let Some(end) = value.find('"') else {
-                        return false;
-                    };
-                    (&value[..end], end + 2)
-                } else {
-                    let value = opening.strip_prefix('\\').unwrap_or(opening);
-                    let end = value
-                        .find(|character: char| character.is_whitespace())
-                        .unwrap_or(value.len());
-                    (&value[..end], end + usize::from(opening.starts_with('\\')))
-                };
-                if delimiter.is_empty()
-                    || !delimiter
-                        .chars()
-                        .all(|character| character == '_' || character.is_ascii_alphanumeric())
-                {
-                    return false;
-                }
-                let after_delimiter = &opening[consumed..];
-                let Some(newline) = after_delimiter.find('\n') else {
-                    return false;
-                };
-                if !after_delimiter[..newline].trim().is_empty() {
-                    return false;
-                }
-                let body = &after_delimiter[newline + 1..];
-                let mut offset = 0usize;
-                for line in body.split_inclusive('\n') {
-                    let raw = line.trim_end_matches('\n');
-                    let comparable = if strip_tabs {
-                        raw.trim_start_matches('\t')
-                    } else {
-                        raw
-                    };
-                    offset += line.len();
-                    if comparable == delimiter {
-                        // Commands after the closing marker require normal
-                        // operator parsing; conservatively keep them expanded.
-                        return body[offset..].trim().is_empty();
-                    }
-                }
-                return false;
-            }
-        }
-        index += 1;
-    }
-    true
-}
-
-/// Maps to CC `isSearchOrReadBashCommand(command)` (:198-266).
+/// Maps to CC `isSearchOrReadBashCommand(command)` (`BashTool.tsx:198-266`):
+/// over the parts `splitCommandWithOperators` gives, skipping a redirect's
+/// target and the operators; every non-neutral command must search, read or
+/// list. The port's split does not throw, so CC's `catch` has no branch here.
 pub fn is_search_or_read_bash_command(command: &str) -> BashSearchReadKind {
-    if !collapse_syntax_is_supported(command) {
-        return BashSearchReadKind::default();
-    }
-    let parts = command_words(command);
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    let parts = crate::utils::bash::commands::split_command_with_operators(command);
     if parts.is_empty() {
         return BashSearchReadKind::default();
     }
     let mut result = BashSearchReadKind::default();
-    let mut non_neutral = false;
-    let mut command_position = true;
-    let mut skip_redirect_target = false;
-    for part in parts {
-        if skip_redirect_target {
-            skip_redirect_target = false;
-            command_position = false;
+    let mut has_non_neutral_command = false;
+    let mut skip_next_as_redirect_target = false;
+    for part in &parts {
+        if skip_next_as_redirect_target {
+            skip_next_as_redirect_target = false;
             continue;
         }
         if matches!(part.as_str(), ">" | ">>" | ">&") {
-            skip_redirect_target = true;
+            skip_next_as_redirect_target = true;
             continue;
         }
-        if matches!(part.as_str(), "|" | ";" | "&&" | "||") {
-            command_position = true;
+        if matches!(part.as_str(), "||" | "&&" | "|" | ";") {
             continue;
         }
-        if !command_position {
-            continue;
-        }
-        command_position = false;
-        // CC `part.trim().split(/\s+/)[0]` (`:237`), ECMAScript whitespace.
-        let base = crate::utils::string_utils::JsTrim::js_trim(part.as_str())
-            .split(crate::utils::string_utils::is_js_whitespace)
+        // `part.trim().split(/\s+/)[0]`, ECMAScript whitespace.
+        let base_command = part
+            .js_trim()
+            .split(is_js_whitespace)
             .next()
             .unwrap_or_default();
-        if BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base) {
+        if base_command.is_empty() {
             continue;
         }
-        non_neutral = true;
-        let search = BASH_SEARCH_COMMANDS.contains(&base);
-        let read = BASH_READ_COMMANDS.contains(&base);
-        let list = BASH_LIST_COMMANDS.contains(&base);
-        if !search && !read && !list {
+        if BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base_command) {
+            continue;
+        }
+        has_non_neutral_command = true;
+        let is_part_search = BASH_SEARCH_COMMANDS.contains(&base_command);
+        let is_part_read = BASH_READ_COMMANDS.contains(&base_command);
+        let is_part_list = BASH_LIST_COMMANDS.contains(&base_command);
+        if !is_part_search && !is_part_read && !is_part_list {
             return BashSearchReadKind::default();
         }
-        result.is_search |= search;
-        result.is_read |= read;
-        result.is_list |= list;
+        result.is_search |= is_part_search;
+        result.is_read |= is_part_read;
+        result.is_list |= is_part_list;
     }
-    non_neutral.then_some(result).unwrap_or_default()
+    // Only neutral commands (e.g. just `echo foo`): not collapsible.
+    if !has_non_neutral_command {
+        return BashSearchReadKind::default();
+    }
+    result
 }
 
+/// Maps to CC `isSilentBashCommand(command)` (`BashTool.tsx:273-326`): every
+/// command but a neutral fallback after `||` is expected to print nothing.
 fn is_silent_bash_command(command: &str) -> bool {
-    if !collapse_syntax_is_supported(command) {
-        return false;
-    }
-    let parts = command_words(command);
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    let parts = crate::utils::bash::commands::split_command_with_operators(command);
     if parts.is_empty() {
         return false;
     }
-    let mut command_position = true;
-    let mut last_was_or = false;
-    let mut found = false;
-    for part in parts {
-        if matches!(part.as_str(), "|" | ";" | "&&" | "||") {
-            command_position = true;
-            last_was_or = part == "||";
+    let mut has_non_fallback_command = false;
+    let mut last_operator: Option<&str> = None;
+    let mut skip_next_as_redirect_target = false;
+    for part in &parts {
+        if skip_next_as_redirect_target {
+            skip_next_as_redirect_target = false;
             continue;
         }
         if matches!(part.as_str(), ">" | ">>" | ">&") {
-            command_position = false;
+            skip_next_as_redirect_target = true;
             continue;
         }
-        if !command_position {
+        if matches!(part.as_str(), "||" | "&&" | "|" | ";") {
+            last_operator = Some(part.as_str());
             continue;
         }
-        command_position = false;
-        // CC `part.trim().split(/\s+/)[0]` (`:305`), ECMAScript whitespace.
-        let base = crate::utils::string_utils::JsTrim::js_trim(part.as_str())
-            .split(crate::utils::string_utils::is_js_whitespace)
+        // `part.trim().split(/\s+/)[0]`, ECMAScript whitespace.
+        let base_command = part
+            .js_trim()
+            .split(is_js_whitespace)
             .next()
             .unwrap_or_default();
-        if last_was_or && BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base) {
+        if base_command.is_empty() {
             continue;
         }
-        found = true;
-        if !BASH_SILENT_COMMANDS.contains(&base) {
+        if last_operator == Some("||") && BASH_SEMANTIC_NEUTRAL_COMMANDS.contains(&base_command) {
+            continue;
+        }
+        has_non_fallback_command = true;
+        if !BASH_SILENT_COMMANDS.contains(&base_command) {
             return false;
         }
     }
-    found
+    has_non_fallback_command
 }
 
+/// Maps to CC `DISALLOWED_AUTO_BACKGROUND_COMMANDS` (`BashTool.tsx:328-330`).
+const DISALLOWED_AUTO_BACKGROUND_COMMANDS: &[&str] = &["sleep"];
+
+/// Maps to CC `isAutobackgroundingAllowed(command)` (`BashTool.tsx:518-527`):
+/// the whole first `splitCommand_DEPRECATED` command, trimmed, against the
+/// list — so a bare `sleep` is held in the foreground and `sleep 5` is not.
 fn is_auto_backgrounding_allowed(command: &str) -> bool {
-    let first = command_words(command)
-        .into_iter()
-        .take_while(|part| !matches!(part.as_str(), "|" | ";" | "&&" | "||" | ">" | ">>" | ">&"))
-        .collect::<Vec<_>>();
-    // CC compares the complete first `splitCommand_DEPRECATED` fragment to
-    // `sleep`; consequently only a bare `sleep` (not `sleep 5`) is excluded.
-    !(first.len() == 1 && first[0] == "sleep")
+    use crate::utils::string_utils::JsTrim;
+    let parts = crate::utils::bash::commands::split_command_deprecated(command);
+    let Some(base_command) = parts
+        .first()
+        .map(|part| part.js_trim())
+        .filter(|base| !base.is_empty())
+    else {
+        return true;
+    };
+    !DISALLOWED_AUTO_BACKGROUND_COMMANDS.contains(&base_command)
 }
 
 /// Prepare Bash hook `if` matching once per invocation. Maps to CC
@@ -1890,32 +1745,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC 2.1.88 `isSearchOrReadBashCommand`, `isSilentBashCommand` and
+    /// `isAutobackgroundingAllowed`, run from the source by
+    /// `tests/fixtures/oracles/generators/harness/collapse_driver.mjs` (Node
+    /// and Bun agree) over `bash-collapse-2.1.88/in.jsonl` and the commands
+    /// of `bash-commands-2.1.88/consumers.jsonl`.
     #[test]
-    fn bash_read_search_classification_rejects_executable_shell_structure() {
-        assert_eq!(
-            is_search_or_read_bash_command("cat file | head -n 1"),
-            BashSearchReadKind {
-                is_read: true,
-                ..Default::default()
-            }
-        );
-        for command in [
-            "cat $(printf file)",
-            "cat <(printf file)",
-            "cat < file",
-            "cat << EOF",
-            "cat file & echo done",
-            "cat file |& head",
-            "cat <<'EOF'\nbody\nEOF\nrm file",
-        ] {
-            assert_eq!(
-                is_search_or_read_bash_command(command),
-                BashSearchReadKind::default(),
-                "command={command:?}"
-            );
-        }
-        assert!(is_search_or_read_bash_command("cat <<'EOF'\nbody\nEOF").is_read);
-        assert!(is_search_or_read_bash_command("cat \"$(printf file)\"").is_read);
+    fn collapse_silent_and_auto_background_checks_match_the_official_oracle() {
+        let mismatches =
+            include_str!("../../../tests/fixtures/oracles/bash-collapse-2.1.88/cases.jsonl")
+                .lines()
+                .filter_map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    let command = row["s"].as_str().unwrap();
+                    let kind = is_search_or_read_bash_command(command);
+                    let actual = serde_json::json!({
+                        "s": command,
+                        "sr": [kind.is_search, kind.is_read, kind.is_list],
+                        "silent": is_silent_bash_command(command),
+                        "auto": is_auto_backgrounding_allowed(command),
+                    });
+                    (actual != row).then(|| format!("expected {row}\n  actual {actual}"))
+                })
+                .collect::<Vec<_>>();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]

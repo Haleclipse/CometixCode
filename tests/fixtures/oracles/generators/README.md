@@ -230,6 +230,17 @@ telemetry reads it, under `USER_TYPE=ant`).
   --experimental-transform-types heredoc_driver.mjs …` or `bun --preload
   ./bun_preload.ts heredoc_driver.mjs …`; it needs no project directory.
   `../heredoc-2.1.88/extract.jsonl` is a pick of its rows.
+- `collapse_driver.mjs <in.jsonl> <out.jsonl>`: per command (JSON string
+  lines), `BashTool.tsx`'s `isSearchOrReadBashCommand` (`sr`, as
+  `[isSearch, isRead, isList]`), `isSilentBashCommand` (`silent`) and
+  `isAutobackgroundingAllowed` (`auto`). The module imports the whole tool
+  UI, so the driver takes the functions and their command sets verbatim from
+  the file, transpiles them with the tree's `typescript`, and runs them on the
+  real `commands.ts` splitters. Run it as `heredoc_driver.mjs` is run;
+  `../bash-collapse-2.1.88/cases.jsonl` is its output for the commands of
+  `in.jsonl` there followed by the `s` of
+  `../bash-commands-2.1.88/consumers.jsonl`, each command once (798 rows;
+  Node 24.12 and Bun 1.4.2 agree).
 - `security_driver.mjs <in.jsonl> <out.jsonl> [start] [end]`: per command,
   `[sync, async]` of `bashCommandIsSafe_DEPRECATED` and
   `bashCommandIsSafeAsync_DEPRECATED`, each `[behavior, message,

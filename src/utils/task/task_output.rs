@@ -407,13 +407,19 @@ impl TaskOutput {
                     .store(true, Ordering::Release);
                 String::new()
             }
-            Err(error) => format!(
-                "<bash output unavailable: output file {} could not be read ({}). This usually means another Claude Code process in the same project deleted it during startup cleanup.>",
-                self.path().display(),
-                error
-                    .raw_os_error()
-                    .map_or_else(|| "unknown".to_string(), |code| code.to_string())
-            ),
+            Err(error) => {
+                // CC `String(err.code)` (`TaskOutput.ts:319-320`): the errno
+                // name, which the `fs_operations` error carries.
+                let code = crate::utils::errors::io_errno_code(&error).unwrap_or("unknown");
+                crate::utils::debug::log_for_debugging(&format!(
+                    "TaskOutput.#readStdoutFromFile: failed to read {} ({code}): Error: {error}",
+                    self.path().display()
+                ));
+                format!(
+                    "<bash output unavailable: output file {} could not be read ({code}). This usually means another Claude Code process in the same project deleted it during startup cleanup.>",
+                    self.path().display()
+                )
+            }
         }
     }
 

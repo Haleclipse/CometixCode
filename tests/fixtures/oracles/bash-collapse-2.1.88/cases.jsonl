@@ -1,0 +1,798 @@
+{"s":"cat file | head -n 1","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat $(printf file)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <(printf file)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat < file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat << EOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat file & echo done","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat file |& head","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <<'EOF'\nbody\nEOF\nrm file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <<'EOF'\nbody\nEOF","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat \"$(printf file)\"","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"ls dir && echo --- && ls dir2","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"echo hi","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo hi && true","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep -r foo src > out.txt","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"grep foo file >> out.txt","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"grep foo file 2>&1 | head","sr":[true,true,false],"silent":false,"auto":true}
+{"s":"grep foo file >& out","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"find . -name '*.rs' | xargs grep foo","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rg foo | wc -l","sr":[true,true,false],"silent":false,"auto":true}
+{"s":"cat a; ls","sr":[false,true,true],"silent":false,"auto":true}
+{"s":"ls -la; tree","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"du -sh *","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"git status","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat file | python3 -c 'print(1)'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"mkdir a && cd a","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm -f x || true","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm -f x || echo failed","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"mv a b; echo done","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cp a b > /dev/null","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"touch a | true","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"chmod +x run.sh && ./run.sh","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"export FOO=1","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"cd /tmp","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"wait","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"sleep","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep 5","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"  sleep  ","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep 5 && ls","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"true","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"   ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" cat file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"﻿cat file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"catfile","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 cat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat file # comment","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat 'a b' \"c d\"","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat file\nls","sr":[false,true,true],"silent":false,"auto":true}
+{"s":"cat file \\\n  | head","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"(cat file)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{ cat file; }","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat file && rm file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls > /dev/null && cat file","sr":[false,true,true],"silent":false,"auto":true}
+{"s":"head -n 5 a.txt; tail b.txt","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"wc -l *.rs | sort -n","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"jq . file.json","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"awk '{print $1}' file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat ${HOME}/file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat $HOME/file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"echo `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls ||","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"| cat","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat file ;","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"sleep 1 > /dev/null","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep 2>&1","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep 0 >&2","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep;ls","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep && ls","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep | cat","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep\n","sr":[false,false,false],"silent":false,"auto":false}
+{"s":"sleep 5 2>/dev/null","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"(sleep 5)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat ${a + b}","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat 'unterminated","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat file","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"rm x || :","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm x || printf x","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm -rf x || true || echo","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm x && true","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"true || rm x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a;; ls","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a >| b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a &> b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <<< x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a > >(tee x)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a\r\nls","sr":[false,true,true],"silent":false,"auto":true}
+{"s":"cat file \\\\\nls","sr":[false,true,true],"silent":false,"auto":true}
+{"s":"cat file\\\nls","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat <<'EOF'\nbody\nEOF\n| head","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"time cat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"nohup cat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"! cat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"# comment\ncat file","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep -n x a.txt 2>/dev/null | head -5","sr":[true,true,false],"silent":false,"auto":true}
+{"s":"ls -la | grep foo | wc -l","sr":[true,true,true],"silent":false,"auto":true}
+{"s":"git log --oneline | head","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat a | tee b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo a > b && cat b","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"npm #c; FOO=1 \"a b\" &1 \"$(date)\" |& 'rm' x\\\ny >&$(date) >|-n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'[#-??","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm >&2\\ 😀 \"\ncd #c &> - | ls <<< 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm !x*.txt > /dev/null #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find x\\\ny a﻿b {a,b} & 'rm' \" >|#c >| -n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":":#<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ]%;#]{:b\\😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' #c a\\ b ${HOME}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"[[\n\\1\"a>1~\\\\-\\\\\\$(#+a?`}+\\\n&\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"# ';{\\\\C> && '\\$/$@??","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1\n\" |@#\\ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls \" [a] > &1 #c\n'rm'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"#~%{|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' `date` a\tb >( #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"- }<\\$[﻿\n#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' > /dev/null {a,b} a..b & find\\) <( 1 \\; find #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'a'$\t#&\t\t}>~😀\\\\$\r&","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep =x \"#\" #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":".\\\"#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"`<<<\n'a'$<.\u000becho #\"a\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"C:\"[\f*\t^# ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"C\u000b$?|b|﻿\"a\"#{${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find ' a..b; cd; FOO=1 ' #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"**>\"%# C:\ta'&[echo ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"^(\n\n%\\\\_=,\"toString$ `😀+ &&  echo : echo #(\\ \t$-<<<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find >&2 $? a﻿b #c |& r\\m","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' 'a b' a b |& git \" \"#\"-n\nnpm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"#')","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿<{\r<1x\\$(<<<a1﻿|C:{\\'(|b#$${%`'a'\t$$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"[<😀({?$$) ?echo \r *\u000b1C:\\'\r_#*$$))\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" #;1|1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find #c x\\\ny ) && r\\m\nxargs","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<-\n*\nb😀\n|?b#&\f.${a} ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm || 'rm' /dev/null 2> #c -n && cd","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ]$$,`\\\"+C😀$$ }﻿_<<<#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm #c \\) x\\\ny & git-n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1﻿-#%{;toString<\u000b&>\\\"+*<<<a\\\"\\:C:\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed a,b #c \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep `date` -n \"a\\\"b\"; npm a﻿b \\ 1> #c | rm \"a b\" \\; 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm %x >(1 sed \"; echo \"#\" 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m & FOO=1 <&#c --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"`#^<`*}echo :|[-{!﻿😀\\\\echo x\\ \r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"#\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm a,b \\) #c ls & rm %x \\) &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"#|﻿\\\r'a'Ca\\\\\n<\\\n{)^${%!\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿${]*ax${a} \u000b 😀/\\$echo }=\n#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm #c a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<#}`'b1\t'$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm #c ( $$ || grep 😀 &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat \" \"#\" -n & FOO=1\ngit","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"] \\\n] && echo -1\"a\",_$}`\r=,)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd .claude/settings.json x\\\ny; grep \\( a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"C: \\\n=","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r1()\n#>{_\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs >|é `date`\ngitx\\\ny $(date) |& npm a bé","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd & find x\\\ny a\\ b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" x#?'\\\n'a'!'\"a\"?'\"a\".{+\"'a'^\u000b/#\r#&>","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git a﻿b a﻿b x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\$\\\n﻿\\\"😀;\t toString","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m a﻿b\nsed < <(x)%x x\\\ny a..b; timeout","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n>C~<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo $? a $?;;echo \"a\\\"b\" x\\\ny;;FOO=1 >( )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs;;cd $ 'a\\'b' & git ab é x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"(&\\\nb%","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"?{\n\\$./*\t%\ra \t^;}_\\\n\\'-%\"a\"😀>#\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"#\t$>=[$?}\\\nC","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep <<EOF\nx\nEOF \" |& cat a﻿b a..b; xargs -n a,b x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"C:b\\\nC:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat x\\\ny $ |& cd $HOME *.txt","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n,C/<<<\t$${](<(<???;;#|{\n\t<^]]'a''a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm \\( > /dev/nullx\\\ny 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?\u000b}\u000b=}?\r`echo \\\n ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep \"a\\\"b\" >(x\\\ny\ngit","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout %x &1 || npm r\\m x\\\ny $ x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep 0 'a\\'b' 1> \\\\\nls ~/x &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"*x$$(> \\\n|=(&)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m; timeout \"#\"\nr\\m x\\\ny \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":")<-\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find x\\\ny 2>&1 -n $; rm ${ 0 *.txt cat <<EOF > out\nx\nEOF )","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"timeout a..b \\)\nr\\m x\\\ny $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"/[;\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd \" \\\ngit <<'EOF'\n${}\nEOF & xargs","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"cat;;npm - \\\nxargs2 \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout x\\\ny <<EOF\nx\nEOF\nxargs < <(x){a,b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 0 /dev/null x\\\ny cd","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout && timeout \" x\\\ny 'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m #c 1> x\\\ny (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed x\\\ny 2 $? xargs --help$ #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"`}$\")*`\n-1\\\\\n\r`\f## [x\"a\"}$${(1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 -nx\\\ny & sed 'a b' 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"${\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"+&\\\\\"😀\u000b|\"%x \\\n-/^'\u000b${'${a}\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd; ls &> a b (; npm > /dev/null x\\\ny \\ %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'}]\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find x\\\ny","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"\"a\"#\f\\')\tx >}|%.#-\\x<<<\"}$\\\n^^\r${a}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout | rm | find 2> x\\\ny a﻿b a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$'1\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo $$ x\\\ny\ntimeout > ~/x;;npm ${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">﻿C:'a'` \t$ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed <&.claude/settings.json ${ ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd >& \\ <<EOF\nx\nEOF || ls; echo a﻿b 1>\"$(date)\" =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 1 --help 2>&1 ${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git ab \\) !x |& ls 😀 é > /dev/null{a,b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find *.txt ${; xargs > &1\"#\" /dev/null < <(x) \"a\\\"b\"\ncat $(date) >( 2 \\)","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"rm a..b )\n'rm';;echo 2>=x >| .claude/settings.json","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"${;%]\\$ 1{)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":",$$>?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"b&$|b>:<?\u000b_😀 ${&$ ->a﻿{|%\r$?{)1$?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep aba && xargs \\ $? <<'EOF'\n${}\nEOF cd <<-EOF\n\tx\n\tEOF `date`","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 $(date) ${ 2>&1 a,b & timeout a..b\ngrep \\( ' 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo >>$HOME 0 ${ |& grep & npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">,${a}& 'a'\\-${a}\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m1 \";;'rm' <<'EOF'\n${}\nEOF a b > &1\\;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" && '\\\"\u000b/;$?1 && )\t)'> \n\\\n\"{ \t<?'<}/\u000b-'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\f|(*\n\u000b\\\n+${\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 2> &1😀; timeout >>/dev/null $HOME >& \"$(date)\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep a\tb && FOO=1 < <(x) &1 >> $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd é 2>[a]","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"rm \\)\" $;;cd $(date) && npm ${ *.txt [a]","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"grep >&~/x ab |& xargs & grep","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"_*aa😀${a} ${${\r>-'<a$&#?;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find \"x\" y >& $(date) \\;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls ${ a && 'rm' [a];;'rm'","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"npm || find <<'EOF'\n${}\nEOF 0 a﻿b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls 1>$? (a;;timeout #c =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"_ ﻿(_${>toString#\f&${a}\r%😀<<<(.{toString\\\n~<b1 ${a} ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm!x |& 'rm' /dev/null ${\nsed [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\"\t1>a$$ \f>\\\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm'😀 ${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'a'\t \"a\"-)?\\$;<<<>?\t\\\n1echo {]{<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 < ${HOME} 1>$?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"_${\r<<<1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 &> *.txt ) a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout -; git ${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \t|${_ \t && ,\\$'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed {a,b}a..b |& git 0 a﻿b .claude/settings.json sed <<'EOF'\n${}\nEOF 2> &1 a\tb 'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿C\u000b'${a}^!${)\t$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat %x &> {a,b}$$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat &1 <<EOF > out\nx\nEOF-n & echo 'a\\'b'\"x\" y <<'EOF'\n${}\nEOF & echo >> !x >| 'a b'","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"😀 <>\"?\"a\"\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"?${-[ \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs <<'EOF'\n${}\nEOF \\( FOO=1 >|${HOME} 1 |& cat'a b' 2 #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm >|' \" {a,b} | rm\" \"$(date)\"; ls\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo `date` a..b && cd < <(x) ${ (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout 0 > /dev/null \"$(date)\" |& rm${*.txt 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n=b}${.","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ﻿\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \r﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\t ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"  ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"  ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t  ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ﻿\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\t\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \u000b﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"  ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿\r\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b﻿﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t\u000b\f﻿ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm'\\) ~/x - & echo |& sed ( *.txt[a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm \\\\ <<EOF\nx\nEOF \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls \\) >&2.claude/settings.json ( cat ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed < <(x) `date`\\);;r\\m","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed a﻿b 2 -n;;rm grep\\( !x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 é;;grep \\( *.txt \\( || xargs a..b 😀 \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sedab \\) /dev/null","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' \\) \\) |& npm ( a﻿b a\\ b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m a..b \\)","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"echo 2>&1 \"$(date)\" && ls\ncd é 1> \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep a \\) <<EOF > out\nx\nEOF;;sed\\\\ a\\ b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 a \\)\nFOO=1 x\\\ny =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find | grep /dev/null 0 \"a b\" && echo \\(","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"ls \\( a\tb & git 2>&1 \"a b\" <${HOME}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep 2> &1 \\) a,b ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m ${ 2 & find \\) | echo","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo npm xargs \\) 2> $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git <<'EOF'\n${}\nEOFab & 'rm' 2 | echo $$ \\)a,b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout $HOME \\) xargs \"#\" \\( \\;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm <<EOF\nx\nEOF $ >>1 || git 2> &1\\\\ ${HOME} npm !x \\) %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat \\(","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"r\\m ${ 2> \\( &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find a\\ b && git ) \\ 1> \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo *.txt && ls \"a\\\"b\" ${HOME} a || npm $HOME \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep \"#\" \\)`date`","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"rm | 'rm' a..b\ngrep \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find é \\ --help;;'rm' $(date) a b .claude/settings.json sed \"a b\" \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat `date` =x && rm\\) ' >& \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' $? <<'EOF'\n${}\nEOF | git\\) 2>a && 'rm' \\; &1 &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find \\( |& ls |& cd /dev/null 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep\\( 1> \"#\"\"#\"\ntimeout 2>-n %x | find =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find && grep&1 \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout < <(x)\"x\" y 2> \\\\ \\(;;git )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout \" ${ %x && xargs >| 😀 \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat ${ ( echo `date`; xargs a,b \\)","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"cat \\);;timeout 0 %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls 0 !x\\) & timeout\"x\" y a\tb (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \\) \"$(date)\" [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep\\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\ma b\\) (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git - \\( a,b; ls 2> a b 2 =x |& git a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' | ls - \\( $HOME & cd a\\ b [a] %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed `date` /dev/null ${ && rm `date` a\tb \\( & git ( &1 -n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls ) x\\\ny grep \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m \" 1>a\\ b a﻿b; xargs a,b >>\\) ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm 2 \\; \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m >> /dev/null $HOME \\) && ls `date` \"a b\" \"a\\\"b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":";>^_\\\\)#$$$#\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo < <(x) /dev/null > /dev/null \"#\" [a] & ls 'a b' 0 && grep $HOME 2>é \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm [a] \\) 'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm echo & ls --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 2 --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep a b --help","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"timeout npm 2>2 >&--help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep &> --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat; git || echo --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm --help","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"ls --help","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"timeout <( --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo | echo;;ls --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep a\tb --help","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"echo --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git --help a﻿b --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find && grep || cd --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm git --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo cat --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep >--help","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"xargs\ncd --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs\nr\\m --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m --help","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"cat --help","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"sed --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat ( --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout;;npm --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat && rm --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo *.txt --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo & npm ) --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m | sed ) --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm;;cd --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep >| --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed >&2 *.txt --help --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed > --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep --help","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"npm;;timeout --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find ( --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls &1 || xargs 1 --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m >| --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat >>1 --help","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"sed >&2a --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout;;sed || sed --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout;;cd | xargs --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find |& xargs <<EOF > out\nx\nEOF ( --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm && echo --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find;;sed ) 1 --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 1 --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm1 |& echo --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs a\tb --help sed <<EOF\nx\nEOF 2 --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm --help $(date) 2>${HOME} |& find <<-EOF\n\tx\n\tEOF 'a\\'b' .claude/settings.json","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm $$ \"a 'rm' `date` & cd ~/x <<EOF > out\nx\nEOF*.txt","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <<EOF\nx\nEOF 2> 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m - a..b $ |& cat ${HOME} npm <<EOF > out\nx\nEOF \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm ${ ' a; cat \\ `date` é;;find <<'EOF'\n${}\nEOF \\)","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"sed %x <& [a] <<EOF\nx\nEOF; grep","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout <<EOF\nx\nEOF; timeout (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m <<EOF > out\nx\nEOF 0 \"a b\"\nnpm a..b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 ${HOME} <<EOF > out\nx\nEOF \\);;FOO=1 ${ || echo a\\ b [a] \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm 'a b' || cd > /dev/null \"$(date)\" <<'EOF'\n${}\nEOF 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git <<'EOF'\n${}\nEOF && npm a,b | timeout > /dev/null\"'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git !x \"#\" 2 | grep <<EOF\nx\nEOF \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo <<EOF > out\nx\nEOF \"( || npm 2 >& é r\\m a,b \\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' \"a\\\"b\" <<EOF > out\nx\nEOF .claude/settings.json\nrm || grep a,b >> \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm <<'EOF'\n${}\nEOF\n'rm'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1\ngit ~/x&1 <<'EOF'\n${}\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs <<'EOF'\n${}\nEOF a,b ${HOME}\ntimeout \\; \\\\1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls <<EOF\nx\nEOF;;FOO=1; ls 1>--help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd <<EOF > out\nx\nEOF","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"find é \\ < \" && echo <<EOF > out\nx\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <<EOF > out\nx\nEOF \"a\\\"b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat /dev/null <<EOF\nx\nEOF |& npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m >& \"$(date)\" find <<-EOF\n\tx\n\tEOF > /dev/null \"a b\" >&2 ${ || 'rm'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout <<EOF\nx\nEOF xargs --help &1;;sed <<EOF\nx\nEOF ${HOME} < a\tb","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 <<<~/x <<'EOF'\n${}\nEOF;;grep `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed \\ >| $? <<-EOF\n\tx\n\tEOF |& timeout ~/xab 😀;;npm %x*.txt","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo $$ || find <<'EOF'\n${}\nEOF |& 'rm' > !x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo a b ${ && xargs <<EOF\nx\nEOF 'a\\'b' || echo","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep !x <<'EOF'\n${}\nEOF","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"npm echo <<'EOF'\n${}\nEOF $; r\\m \\ \"a\\\"b\" )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd {a,b} <<-EOF\n\tx\n\tEOF & echo","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' <<EOF\nx\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm >&2 $HOME <<'EOF'\n${}\nEOF || find 2> {a,b} #c \"$(date)\";;FOO=1\\) `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' \\) 2>&1 a <<'EOF'\n${}\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep sed $HOME \\; <<EOF\nx\nEOF || git","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls <<'EOF'\n${}\nEOF -n !x; FOO=1 < <(x) \"x\" y\\\\","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"grep | rm \"a b\" <<'EOF'\n${}\nEOF x\\\ny & npm \\","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"npm <<-EOF\n\tx\n\tEOF 2 && timeout","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat <( #c - || 'rm' & FOO=1 `date` <<EOF\nx\nEOF 1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm <<'EOF'\n${}\nEOF >& a\\ b >&2 \\( 'rm' \"#\" \"a b\" | xargs \"a b\"","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"cd *.txt a\tb timeout a <<EOF\nx\nEOF ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m é <<EOF > out\nx\nEOF --help; find =x &> \"#\" $HOME || 'rm' $ =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls \"$(date)\" a\\ b\n'rm' a..b $(date); git <<EOF > out\nx\nEOF )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo <<EOF > out\nx\nEOF;;find || cd a\\ b ~/x \"a b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm (\"x\" y;;r\\m <<'EOF'\n${}\nEOF r\\m \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm /dev/null; git <<EOF\nx\nEOF 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \"$(date)\" &> =x`date` & cat <<'EOF'\n${}\nEOF && ls #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 .claude/settings.json /dev/null <<EOF\nx\nEOF; sed \\( <<EOF\nx\nEOF#c | cd &1 <( \\ {a,b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' <<EOF\nx\nEOF && FOO=1 > &12 && grep","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed <<-EOF\n\tx\n\tEOF $HOME <& - && npm || xargs","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git | sed *.txt $ \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep && find x\\\ny \\\\ || npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed & FOO=1 | rm #c a b <& --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"&\t\\\\^\\'$$\\\\a\"a\"\\'\\'!->\\\n;\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' $ >(\\) `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm 😀 é <<-EOF\n\tx\n\tEOF | cat `date` 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat; cat a\\ b","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"$'a'`:;$\\?\u000b}^$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout #c \"#\" 1>$$\nxargs .claude/settings.json 1 && ls \"$(date)\" - ${HOME}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' 1> $(date) -n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm;;'rm' \\ $HOME \"; git\\\\ {a,b} a\tb","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git %x ${HOME};;find --help 1>!x =x 'rm' <<< $HOME <\\ '","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout 2 | timeout","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"&;'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat | cat\"","sr":[false,true,false],"silent":false,"auto":true}
+{"s":"xargs - ~/x .claude/settings.json |& 'rm' --help > &1' \\( | npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"b!;_1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls $(date) $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"/(\f<\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m[a] \\)\ngit%x < $? $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n<?_'a'\u000b,<}echo &","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find && cat /dev/null | timeout \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find 'a\\'b' - & npm <<EOF > out\nx\nEOF {a,b} >&2#c && r\\m >> 'a b' ab =x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 >&ab >& 'a b' \"x\" y || cda﻿b%x; git","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find 1> !x \"x\" y \" && cd\n'rm'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs \"$(date)\" a..b >\\; && git \"a\\\"b\" $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{>/}$\u000b${a}${a}1_,'#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat || r\\m >($(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo; sed a\tb \\) |& git","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat > -n !x;;find a\tb 2 >| =x || npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"*<<<('\n && ;+","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\\'-atoString[!|\n\u000b]😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep & echo =x 0 cat /dev/null $HOME","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat %x |& sed","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' ( \"a\\\"b\" a,b; 'rm' -n < <(x) a﻿b .claude/settings.json || timeout \"#\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed |& git --help \"$(date)\" 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs \\( && grep *.txt !x || npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find x\\\ny | r\\m %x r\\m \"x\" y $HOME 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed \" #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed ${HOME}a b \" | r\\m a,b \\(\\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\'a}\u000b| toString~1;# |}\r-}_}<-","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat $? \"$(date)\" >( .claude/settings.json sed'a\\'b' \\;\nxargs ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\\C$?  \t\n'a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs $ x\\\ny !x; git rm ( a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo || cd [a]&1 | ls $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep <<-EOF\n\tx\n\tEOF \"a b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" && .{ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"%)-|]\f[","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 \\) > &1 &1 & ls --help \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep >| a﻿b a;;cat >| \"$(date)\" timeout /dev/nulla..b \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"'&='a'_]1${\"a\"$|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"+ax>_\\'\\\"a\">$${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'\r;1;a\t\t\\\"${a}\r& && ${@)<\f^\r(C","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo )\\\"$$: \\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \"#\"'a\\'b' |& FOO=1 %x <<'EOF'\n${}\nEOF | echo ${ a,b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\f<~\"^${toString[\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git & xargs \\; 'a\\'b'a﻿b\n'rm' \"a\\\"b\" > /dev/null ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat >&2 %x \"a\\\"b\" | xargs || grep \\; 'a\\'b' --help","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'\u000b\\\\$#x>C_","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\\'﻿!\"\f\\$\\\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":";':\"\"\f\t{(😀C:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep <<-EOF\n\tx\n\tEOF =x ( && timeout 'a\\'b' <`date` & sed a..b > &1=x(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'@-","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find >&2 ab ' 😀 |& cat ab npm","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">(\\\"a\"\\'(@﻿+['a'\f \\\n<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat ' |& find |& echo a﻿b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\'﻿*?{a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git &1 | cat 2> &1 'a\\'b' \\ | find","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\\\f\\'_\\\".\u000b.\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"^'\">%|${}}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$$$)_'a':\n$?\n!'@;: ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo > &10 |& cat 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"\\\\\necho C\"a\"'${a}\\$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep $$ && echo \"a\\\"b\"/dev/null ' || ls !x 2 \"a\\\"b\"","sr":[true,false,true],"silent":false,"auto":true}
+{"s":"(|%'|\")\r\\\\@+ :toString\\\n>","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find 'a\\'b'; grep \\( find \"#\"","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"\\\n'> #?\\1-1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{ \\'\n﻿-","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat ' %x;;cat 1> -0 < ab & npm 0 %x (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"😀=﻿]\\'&}C:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f<1) <|\u000b[ C\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1\\\"C'\f\n?/","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\ra\f' ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n<<<}?%%${a}a﻿'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\\\n\\'1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd $(date) && echo 2>&1#c ' >> !x |& echo \"#\" a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$&(\\'?!=,\n,/ C:echo \f\\\n\\\"a} \\\n=\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"😀1\u000b1`'toString<-","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b,_${a}\\$'a' \\\\/-=$$?\f😀>1*:_')\f<<<1 |","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm 2> &1 !x 'a\\'b' <<-EOF\n\tx\n\tEOF; 'rm' --help | grep $(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"&${(]echo '\n[_ >{{","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 2>&1$HOME > \\ !x\ncat 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"  && +\f﻿\u000b\"$\\$'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \"-.#﻿=\\'﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t*>'\\\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm'a\\'b' \\( || grep ~/x$ a﻿b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git & git a\\ b =x' | timeout","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls $? 1 || ls 0 find 'a\\'b' < <(x) a..b \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"😀\u000b﻿*\\$'\f\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ?﻿ 😀 &😀\\'😀)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"]*\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n-.~~)@C:}=\\\n<<<|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\rb\f<(}$\"C:/$$)- \\\n1->\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n$$}}1<<<a\\1|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n<😀<#%>>\r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":")(b)\u000b\n%_; && +","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿\n |﻿',~_%﻿﻿'a'|\u000b${a})+*","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n{!\\'*\n ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n😀{ \\'*\n:|*:+","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n&|?<#?\n>\t","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n}$?}$$<`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t && \u000b)\f(\n_!?😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\\$ 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 $$ )\n'rm' \\\\a..b 1>[a] || 'rm' &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"*(\n+-~1﻿\n!!","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b\f(\n`😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f && x}﻿(-|\n>","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">$$*  )>\n}@)\"a\rtoString'a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd 1 (\necho >> $(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n \u000b!\\< \r","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n^\t+,echo &~$$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n___?#1#$?\"${a}&﻿<<<$#\\$a1﻿x,\u000b\\\\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo && ls `date` \\) < <(x) (\n'rm' 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"_{&\f\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"}<<<>] && ${a}$$??\\$*,x_+\n^'\t>>(\f\\\r\\|\r|b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n\n *>b ' && \\\\!","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \f&\n;?} 😀a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?\rC:<\u000b\na* >?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\u000b?\\\\|,<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n|=~)\n\t{ 😀~x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ﻿😀[>\n\\$<<<\r\"a\"#C:>} %=,<^'a'😀1😀'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep é {a,b} && cat $? >&2*.txt\ntimeout >> \"a b\"[a] 2>&1 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\\\"/toString -\t^\" (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<<<\n\"${a}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"﻿\n<b>:\\\"\"a\"<{)@}-\\\n\\'^%?' \n\r\"  ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"?\u000b\n%\"\t1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r*\\x\n\t ${a}\"@\\$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n \f😀+","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n{^C:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n-`\t#1*&11 }|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n\\\\$?-1toString","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n?toStringCa?a\n\n. )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":":*\n${a}\\\\=|\\'+\t${a}b${a}??#,\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" && @,}/1\\(\t< <\natoString","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?!*\\\na\f* \n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\f \necho ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<^a(|:|>($$}? \n\\$@#& \n@-'$?;_$)'a'*","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"_/\u000b?*(\n","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\n_<<< 'a'}1.\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat \"#\" <( ' $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b﻿\r$@)'echo }.@","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{<]toString|","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"a\\\n\\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed\ncd a..b >> [a] `date` git","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"= @","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 >&2a b é *.txt","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"?\\\"\\_ && <*\\\n1$$$?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout && r\\m ${HOME} $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<<<\r\f\u000b\\\"+\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\\/\\'\\\\\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls .claude/settings.json cat \" && timeout $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find a -n && npm \" && npm %x `date` a\\ b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls ab x\\\ny $;;cat < \"#\" a b 'rm' (","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep =x =x -\ncd | git [a] -n 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd é ) || sed %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm <<EOF > out\nx\nEOF $$ \\; | npm ${HOME} || sed 1 [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed \\) >&2 .claude/settings.json && npm *.txt 2 %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm x\\\ny\nxargs &1;;grep ~/x 2>2 #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"'< 1.$%=\\\n^ 😀\u000b{`$$^C_","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" echo ﻿\u000b${a}#<\\'1=`%\n?\u000ba'a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls x\\\ny >&2\"a\\\"b\" é","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"r\\m x\\\ny | rm > /dev/null ) 1 <(\\ find","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout & git","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{ }(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"${a}#_\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' 1> =x=x;;xargs - \"a\\\"b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs a﻿b <<-EOF\n\tx\n\tEOF [a] || r\\m --help ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$$\\\"/.$' 1'a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"{\u000b~toString","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"&~\"a\"\n\\\" && # .-\\'$# ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat 'a\\'b' $? > /dev/null a\tb |& git {a,b} <&\\ 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find a\tb |& cd a *.txt | cd","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs -n < [a] | timeout {a,b} 2 | 'rm' < <(x) 2 <( #c","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$_\\\n;}=&$﻿(\"#-^\"\f: $$\t^\"$$${ && \\\\ ^(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \"a\\\"b\"&1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git a,b ${HOME} [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\"&","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs\"a\\\"b\" `date` $HOME || timeout $? )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git $(date) $? &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm >& a b 'a b' rm 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed ' =x x\\\ny && finda\\ b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<\f\u000b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grepx\\\ny \"$(date)\" >& 😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1a\" && _$??\\\\ C \u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout\nrm\\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'\\\f.x$.﻿{,`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"a?%/^\r^","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git &> .claude/settings.json < \"a\\\"b\" a\\ b;;find ab |& echo -","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls ab %x >&2-n & rm ~/x \" 0","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed 😀 |& grep &1 &> %x x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' >> \\; a,b\nls a,b x\\\ny'\nfind","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm 0;;find \"x\" y ab \\\\; FOO=1 2> \"a\\\"b\" a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm > /dev/null 'a\\'b' a﻿b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \"$(date)\" ab;;echo ( &> \"#\" a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"b1>| *\r>@ =","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm 1> \\);;npm;;cat *.txt &>$HOME &>\\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">}.C:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed timeout > &1 &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm \"#\" 2>&1 a,b 2> \\)\nnpm - $HOME","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd <<EOF > out\nx\nEOF a\\ b && rm a\\ b git \"a\\\"b\" >&2)x\\\ny","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm a > /dev/null $(date); find <<< *.txt 'a\\'b' $(date);;echo 'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">\n:~","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find -n é 2 |& xargs <<-EOF\n\tx\n\tEOF > &1 ${HOME} | xargs [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout a..b ) \\; rm 2>&1'a b' $\"#\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find !x !x\"a b\" && sed [a] a b > \\;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"&>-\"{b>\r😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1\nfind > &1 `date` {a,b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 2> 1a\tb\\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' \\( $$ && grep | git \\; > .claude/settings.json \"a b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">\n1\u000b?😀a`{!{\f ~😀<  && |C%\\'%,﻿\"a\"\f!toString","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo < <(x) /dev/null a\\ b sed &>a b -n;;'rm' \"#\" 2> ' > &1 ab","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<<<$\n>xx😀>\t\"< \t\r`a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m 0 \\) 1> \"#\"","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"}\r*|>😀> &&  \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"|>&\\\\\ntoString x'C}b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat $HOME <<EOF > out\nx\nEOF $HOME","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"} -@)>\r@\t~^","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m > é - -n & xargs \" 'a b' 2>\"#\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm/dev/null$? > &1%x & r\\m || cd","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm \"a\\\"b\" && timeout$a\tb;;git x\\\ny 2>\\(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm --help;;sed $$ <<EOF\nx\nEOF && find <<< a﻿b ~/x > &1 `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs xargs a <<EOF > out\nx\nEOFx\\\ny || cat $(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm *.txt 1> \\ a﻿b && xargs >&2 $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find > /dev/nulla 'a b' cat a,b","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"echo && xargs \\\\ a,b 2> 'a b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m &> \"a\\\"b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm && cat !x' a,b; timeout .claude/settings.json > &1(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git 1 > /dev/null 2 é && rm > &1 %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' 'a b' \\) %x |& sed\\( $ | 'rm' 1>a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm x\\\ny;;'rm' > &1\"a b\" npm\\) 2 2>&1 $(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 {a,b} `date` ~/x; sed &> \"a b\" grep","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">\\\\﻿a\\'1${a}1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm git > &1 =x ( ); git a %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \t?);\"﻿% >$\r>C","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd [a] <<EOF > out\nx\nEOF | npm [a] !x |& grep .claude/settings.json","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm;;rm 'a b' > /dev/null a\\ b `date`","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m >> \"a\\\"b\" && ls \"x\" y [a] 'a b';;r\\m #c $(date) 'a\\'b'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find && FOO=1 $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs $$ ${HOME} $$\ngrep a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo 2> $$\"$(date)\" 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls $$ $HOME","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"find ab\ngit $? %x a..b; grep ${HOME} '","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"-﻿\\':!\f( && @😀$$ \\\"\\$+/1@'<<<*(a;${","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\n${<? \r$$ +};\t,\\';\\\\\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" C:$$${a}{ {`&){","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\'${'~1>$?😀\\\\)#\\\"<<< && =","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$/)#\nx\f\\_*,x]}\f\t$@","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?+\"\"}(﻿>\\\" C","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$a<<<\f_( && \u000b$(=$\r_('a'\\'\\$${),)\\\f﻿\\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":">$echo )﻿11,-_^\r|(﻿C)\\$ toString\n]1$? \\$ ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\\\${a}(|\"b _~ && \u000b/toString~}a_$?1\\)/\"a\"$$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd \"x\" y <<'EOF'\n${}\nEOF > /dev/null a..b && cat $?;;find ' [a] \"a\\\"b\"","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"<x\n$$\r[%:1\f(\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"@\"$?\\\\x b${a}<x@b1_%\nC:$/, '\\\"a\"; ${a}<<<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout ~/x &> $? && echo || sed <( x\\\ny -n %x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd\nxargs <( &1 $$;;echo 2","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"${a}{\\$-","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm\"$(date)\" [a] < (;;git - $? \"a\\\"b\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" '=\\\n@ ]$$ echo ^*😀%=﻿$$\\$%,! .","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git $ | ls >| $HOME < $? /dev/null & r\\m ${HOME}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1﻿\"a\"😀$$C: && [\f","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm >& \"#\" $? a b","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"?﻿(\\\"/})' ?'$?'a'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep ~/xa..b\necho é >& 'a\\'b' -n;;FOO=1 $? <<<~/x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" a\f\r\"a\"\"_;a#&$$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"+]1(\\\"$$﻿","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find --help$? <<-EOF\n\tx\n\tEOF","sr":[true,false,false],"silent":false,"auto":true}
+{"s":"echo {a,b} 0 /dev/null |& find $? -n && rm ~/x 'a\\'b' 2> &1a b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep >|$?;;echo","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"-\\{ ;😀*=  \\\\;>$?\"}\\\\\\\\\\$]&>","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm ab( <<-EOF\n\tx\n\tEOF\nxargs < 😀 $? & ls a #c >&$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 ) >( \"#\" >&2 ) | FOO=1 $$ .claude/settings.json","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b $?} <}\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\u000b'%{($?\t&${'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cat --help timeout %x || rm --help $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m ~/x é | npm $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" && ?\\\"\"+$$\"a\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout 1> \"a\\\"b\" || cd ~/x 2>$?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm $$ $$ a\tb","sr":[false,false,false],"silent":true,"auto":true}
+{"s":"sed | cat\"$(date)\" $(date) $(date) || 'rm' < \\) 1> $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm'$$ & cd \\( a\tb ${HOME};;grep .claude/settings.json","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo !:$$? $}\"a\"$#","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm a $$ & cd ~/x *.txt !x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo $$","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls \"$(date)\" >&2 ab >$?","sr":[false,false,true],"silent":false,"auto":true}
+{"s":"$\\\\\\\n$?\\*${\u000b|[C: ","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout &1 $?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout <<< ${\"a\\\"b\" >( a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git `date` <& 0 |& r\\m && cat \"a\\\"b\" $? !x","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?${@echo #","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' & sed ( !x(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"FOO=1 >&2 ) \"a\\\"b\" é","sr":[false,false,false],"silent":false,"auto":true}
+{"s":")\\$ && ^.","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m <<'EOF'\n${}\nEOF |& find \\\\ ) =x && timeout \"x\" y $HOME -","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"npm <$$ a..b \"#\";;echo x\\\ny é\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd | git )!x ( |& ls\"#\" [a]","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo $$\t﻿\"&!\\'","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"'rm' 'a\\'b' $HOME 'a\\'b' || rm \"#\" >( 0 -","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git 'a b' xargs &1","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls é ab;;cd |& rm ${HOME}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"sed >&2 $HOME a b\ntimeout <(`date` -","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd é $? !x & 'rm' \\( 'a\\'b'\necho$ <& \" )","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"$?\t<>_;","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"find =x \"a\\\"b\"; echo &> \"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git |& rm \"$(date)\" \"#\" <<EOF > out\nx\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout 😀 |& timeout 2> \\\\ [a] a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"+\\ (${\u000b\"a\"-\\'a","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"r\\m $(date) >| ab '","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo\\\\ ab || npm <<-EOF\n\tx\n\tEOF ${ \\);;ls $(date) {a,b}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"timeout x\\\ny >>a b && r\\m |& find a,b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"cd 2> $(date) [a] $(date)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs 2> &1\\) >( a..b || FOO=1 \"#\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"<<<\\\f﻿<<<-\r}","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"rm ( <<-EOF\n\tx\n\tEOF;;timeout .claude/settings.json é","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"a:\"😀${\r *\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"echo 2 \"x\" y $? & 'rm' a\\ b =x <<'EOF'\n${}\nEOF","sr":[false,false,false],"silent":false,"auto":true}
+{"s":";\\\n1$$'x\\\n;{\t${C)/*? <<<","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t!$?#&﻿_( !(^﻿\n!x \u000b\t ))= ~\"}'a'(","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs #c \\\\ *.txt","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"grep a\tb \\\\ #c; FOO=1 cd a\\ b >& $(date) \\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls \\\\ é \" && r\\m %x 1>\\\\ ab || git \"$(date)\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"toString^|(&/","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git \"a b\" 2>&1\"x\" y &1 | npm \\) ${ & ls","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" -,aC#&a+","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\\${<?\\\\'$?\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"ls &1 .claude/settings.json <<EOF > out\nx\nEOF || find","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"1){*\u000b|(C:","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"xargs 2 | 'rm' - <<'EOF'\n${}\nEOF --help & cat$$ \\)","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\r\r\u000b\r>(?","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"-\\<<<C\\\\","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\"a\"~${#x\\\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" \r.&toString{{\f--\"a\"","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"git 0 <<'EOF'\n${}\nEOF > /dev/null $","sr":[false,false,false],"silent":false,"auto":true}
+{"s":" ﻿\\\\1\n#+'a'*)😀","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"C;{*~\r\\\n<<;\u000b","sr":[false,false,false],"silent":false,"auto":true}
+{"s":"\t﻿\t;<{^- $","sr":[false,false,false],"silent":false,"auto":true}

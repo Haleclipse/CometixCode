@@ -37,9 +37,9 @@ impl std::error::Error for MalformedCommandError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PromptShellMatch {
-    start: usize,
-    end: usize,
+    /// `match[0]`.
     pattern: String,
+    /// `match[1]?.trim()`.
     command: String,
 }
 
@@ -51,6 +51,18 @@ struct PromptShellMatch {
 /// `loadSkillsDir.ts:375-395` (skills) and `loadPluginCommands.ts:378` — and
 /// they do not agree on the composition rule, so the choice belongs to the
 /// caller, not to this function.
+///
+/// CC `:92-140` runs every match at once (`Promise.all`), the block matches
+/// and then the inline ones, an inline match inside a block included; each
+/// replaces the first occurrence of its `match[0]` in the result
+/// (`result.replace(match[0], () => output)`), as written. Here each match
+/// runs on its own thread, and the replacements and the error follow the
+/// match order: one of the orders CC's completion order can take, where CC
+/// rejects with the first failure to settle and leaves the other commands
+/// running; this returns once every command has finished. Each thread holds
+/// a clone of the context (its stores shared, its message list copied, where
+/// CC passes the one object), and a classifier side query there starts a
+/// runtime of its own, the thread having none.
 pub fn execute_shell_commands_in_prompt(
     text: &str,
     context: &crate::tool::ToolUseContext,
@@ -62,29 +74,48 @@ pub fn execute_shell_commands_in_prompt(
         return Ok(text.to_string());
     }
 
-    let mut replacements = Vec::with_capacity(matches.len());
-    for prompt_match in matches {
-        let output = execute_prompt_shell_command(
-            &prompt_match.command,
-            &prompt_match.pattern,
-            context,
-            slash_command_name,
-            shell,
-        )?;
-        replacements.push((prompt_match.start, prompt_match.end, output));
-    }
+    // The caller's async context goes with each command (PORTING A5).
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let outputs = std::thread::scope(|scope| {
+        let runs = matches
+            .iter()
+            .map(|prompt_match| {
+                let context = context.clone();
+                let async_context = async_context.clone();
+                // The 8 MiB the REPL's heavy worker threads get; the command's
+                // permission check (the bash parser, a classifier side query
+                // on a runtime of its own) ran on the caller's thread before.
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        async_context.sync_scope(|| {
+                            execute_prompt_shell_command(
+                                &prompt_match.command,
+                                &prompt_match.pattern,
+                                &context,
+                                slash_command_name,
+                                shell,
+                            )
+                        })
+                    })
+            })
+            .collect::<Vec<_>>();
+        runs.into_iter()
+            .map(|run| match run {
+                Ok(run) => run
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // A thread that could not start fails its command as any
+                // other error would (`formatBashError`'s last branch).
+                Err(error) => Err(MalformedCommandError::new(format!("[Error]\n{error}"))),
+            })
+            .collect::<Vec<_>>()
+    });
 
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (start, end, replacement) in replacements {
-        if start < cursor {
-            continue;
-        }
-        result.push_str(&text[cursor..start]);
-        result.push_str(&replacement);
-        cursor = end;
+    let mut result = text.to_string();
+    for (prompt_match, output) in matches.iter().zip(outputs) {
+        result = result.replacen(&prompt_match.pattern, &output?, 1);
     }
-    result.push_str(&text[cursor..]);
     Ok(result)
 }
 
@@ -132,11 +163,11 @@ fn execute_prompt_shell_command(
             ) => {
                 return Err(MalformedCommandError::new(format!("[Error]\n{error}")));
             }
-            crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Deny(_) => {
-                "Permission denied"
-            }
-            crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Ask(_) => {
-                "Permission denied"
+            crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Deny(
+                request,
+            )
+            | crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Ask(request) => {
+                request.message
             }
             crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Allow {
                 ..
@@ -144,8 +175,19 @@ fn execute_prompt_shell_command(
                 unreachable!()
             }
         };
-        return Err(MalformedCommandError::new(format!(
+        // CC `promptShellExecution.ts:106-113`: the debug line names the
+        // command; the error names the pattern and the decision's message,
+        // `'Permission denied'` when it is empty.
+        crate::utils::debug::log_for_debugging(&format!(
             "Shell command permission check failed for command in {slash_command_name}: {command}. Error: {message}"
+        ));
+        let message = if message.is_empty() {
+            "Permission denied"
+        } else {
+            message.as_str()
+        };
+        return Err(MalformedCommandError::new(format!(
+            "Shell command permission check failed for pattern \"{pattern}\": {message}"
         )));
     }
 
@@ -270,21 +312,14 @@ fn format_bash_error(
     })
 }
 
+/// CC `[...blockMatches, ...inlineMatches]` (`promptShellExecution.ts:89-93`),
+/// the inline scan gated on `text.includes('!`')`, each kept when its command
+/// is non-empty (`:94-95`).
 fn collect_prompt_shell_matches(text: &str) -> Vec<PromptShellMatch> {
-    let mut matches = Vec::new();
-    matches.extend(collect_block_matches(text));
-    let block_ranges = matches
-        .iter()
-        .map(|entry| (entry.start, entry.end))
-        .collect::<Vec<_>>();
+    let mut matches = collect_block_matches(text);
     if text.contains("!`") {
-        matches.extend(
-            collect_inline_matches(text)
-                .into_iter()
-                .filter(|entry| !range_overlaps_any(entry.start, entry.end, &block_ranges)),
-        );
+        matches.extend(collect_inline_matches(text));
     }
-    matches.sort_by_key(|entry| entry.start);
     matches
 }
 
@@ -308,12 +343,9 @@ fn collect_pattern_matches(pattern: &regress::Regex, text: &str) -> Vec<PromptSh
     pattern
         .find_iter(text)
         .filter_map(|found| {
-            let (start, end) = (found.start(), found.end());
             let command = text[found.group(1)?].js_trim().to_string();
             (!command.is_empty()).then(|| PromptShellMatch {
-                start,
-                end,
-                pattern: text[start..end].to_string(),
+                pattern: text[found.start()..found.end()].to_string(),
                 command,
             })
         })
@@ -326,12 +358,6 @@ fn collect_block_matches(text: &str) -> Vec<PromptShellMatch> {
 
 fn collect_inline_matches(text: &str) -> Vec<PromptShellMatch> {
     collect_pattern_matches(&INLINE_PATTERN, text)
-}
-
-fn range_overlaps_any(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|(range_start, range_end)| start < *range_end && end > *range_start)
 }
 
 #[cfg(test)]
@@ -347,7 +373,72 @@ mod tests {
             .iter()
             .map(|entry| entry.command.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(commands, vec!["echo inline", "echo block"]);
+        // `[...blockMatches, ...inlineMatches]`: the block first.
+        assert_eq!(commands, vec!["echo block", "echo inline"]);
+    }
+
+    /// CC `promptShellExecution.ts:89-93`: an inline match inside a block is
+    /// a match too.
+    #[test]
+    fn an_inline_command_inside_a_block_is_matched_like_official() {
+        let matches = collect_prompt_shell_matches("```!\necho a !`echo b`\n```");
+        let commands = matches
+            .iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(commands, vec!["echo a !`echo b`", "echo b"]);
+    }
+
+    /// CC `promptShellExecution.ts:92-140`: each match replaces the first
+    /// occurrence of its text, so a refused `foo!`…`` ahead of the matched
+    /// one is the one replaced; and every command runs, so one failing does
+    /// not keep the others from running.
+    #[test]
+    fn every_command_runs_and_its_text_is_replaced_at_its_first_occurrence_like_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-prompt-shell-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let project = crate::utils::test_env::PinnedProjectDir::at(&root);
+        let context = context_allowing(&["Bash(printf *)", "Bash(touch *)"]);
+
+        let expanded = execute_shell_commands_in_prompt(
+            "foo!`printf x` and !`printf x`",
+            &context,
+            "/skill",
+            None,
+        )
+        .expect("allowed shell commands expand");
+        assert_eq!(expanded, "foox and !`printf x`");
+
+        // A write inside the working directory passes the path check only in
+        // acceptEdits (`pathValidation.ts:199-211`), which runs before the
+        // allow rules (`bashPermissions.ts:1106-1122`).
+        context.tool_permission_context_mut().mode =
+            crate::types::permissions::PermissionMode::AcceptEdits;
+        let error = execute_shell_commands_in_prompt(
+            "!`printf a; false` !`touch ran-anyway`",
+            &context,
+            "/skill",
+            None,
+        )
+        .expect_err("a failing command fails the expansion");
+        let ran = root.join("ran-anyway").exists();
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            error
+                .message
+                .starts_with("Shell command failed for pattern \"!`printf a; false`\""),
+            "{}",
+            error.message
+        );
+        assert!(ran, "the other command still ran");
     }
 
     /// CC `INLINE_PATTERN` is a regex scan: a `!` its lookbehind refuses
@@ -485,12 +576,12 @@ mod tests {
         )
         .expect_err("default permissions ask, so prompt shell expansion fails safely");
 
-        assert!(
-            error
-                .message
-                .contains("Shell command permission check failed")
-        );
-        assert!(error.message.contains("printf denied-output"));
+        // CC `promptShellExecution.ts:110-112`: the pattern and the ask's own
+        // message, not the debug line's `for command in …`.
+        let prefix =
+            "Shell command permission check failed for pattern \"!`printf denied-output`\": ";
+        assert!(error.message.starts_with(prefix), "{}", error.message);
+        assert!(error.message.len() > prefix.len(), "{}", error.message);
     }
 }
 
