@@ -8285,6 +8285,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     let (shell_done, shell_result) = futures::channel::oneshot::channel();
                     let shell_store = app_store_for_submit.clone();
                     let shell_command = first_command.value.clone();
+                    // CC `handlePromptSubmit.ts:419-420` makes the turn's
+                    // controller before `processUserInput`, and
+                    // `processBashCommand` runs `BashTool.call` under it
+                    // (`processBashCommand.tsx:70`, `:121-131`): Escape
+                    // aborts it like a dispatching submit's, and the abort
+                    // kills the command.
+                    let shell_abort = crate::tool::AbortController::default();
+                    submit_abort_for_submit.set(Some(shell_abort.clone()));
                     #[cfg(test)]
                     let worker_gate = tests::BASH_WORKER_GATE.lock().unwrap().take();
                     // The turn's async context goes with the work it hands
@@ -8302,8 +8310,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             "command": shell_command,
                             "dangerouslyDisableSandbox": true,
                         });
-                        let context =
+                        let mut context =
                             crate::tool::ToolUseContext::default().with_app_store(shell_store);
+                        context.abort_controller = shell_abort;
+                        // CC's `bashModeContext` setter (`processBashCommand.tsx:
+                        // 70-76`) keeps the UI the tool sets for its own progress
+                        // view, which this path does not render. Having a setter
+                        // is what lets the tool register the command as a
+                        // foreground task past its threshold (`BashTool.tsx:
+                        // 1427-1445`), whose cleanup kills it at exit.
+                        context.set_local_ui = crate::tool::SetLocalUi::new(|_| {});
                         let _ = shell_done.send(shell_async_context.sync_scope(|| {
                             crate::tools::bash_tool::bash_output(&args, &context, None, None)
                         }));
@@ -8360,6 +8376,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &*reset_loading_state,
                                 generation,
                             );
+                            // `onQueryImpl`'s `!shouldQuery` branch clears
+                            // the controller after `resetLoadingState`
+                            // (`REPL.tsx:3669-3670`). A refused `tryStart`
+                            // or a throw leaves it: the controller in the
+                            // slot may then be a later submit's.
+                            submit_abort_for_submit.set(None);
                         }
                     }
                     active_prompt_shell_command.set(None);
