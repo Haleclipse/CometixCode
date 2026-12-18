@@ -443,3 +443,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `TeamCreateTool.ts:185-186` → `utils/tasks.ts:233-241`:
+    /// `ensureTasksDir` swallows a mkdir that fails ("callers will surface
+    /// errors from subsequent operations"), so it neither throws nor makes
+    /// the directory.
+    #[test]
+    fn a_tasks_dir_that_cannot_be_made_is_no_error_like_official() {
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-team-tasks-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        // A file where the `tasks` directory would go.
+        std::fs::write(root.join("tasks"), b"not a directory").unwrap();
+
+        crate::utils::tasks::ensure_tasks_dir("phase-team");
+        let made = crate::utils::tasks::get_tasks_dir("phase-team").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(!made);
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `TeamCreateTool.ts:175` → `teamHelpers.ts:175-182`
+    /// `writeTeamFileAsync`: the `mkdir` and the `writeFile` throw Node's own
+    /// text — `mkdir` with the team directory when `teams` is read-only,
+    /// `open` with the team file when the team directory is.
+    #[cfg(unix)]
+    #[test]
+    fn a_team_file_that_cannot_be_written_throws_nodes_error_like_official() {
+        use std::os::unix::fs::PermissionsExt;
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::bootstrap::state::clear_session_created_teams();
+        crate::utils::tasks::clear_leader_team_name();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-tp-e-team-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let teams = crate::utils::env_utils::get_teams_dir();
+        std::fs::create_dir_all(&teams).unwrap();
+        let context = || {
+            crate::tool::ToolUseContext::default().with_app_store(
+                crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                ),
+            )
+        };
+
+        std::fs::set_permissions(&teams, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mkdir =
+            super::team_create_output(&serde_json::json!({"team_name": "alpha"}), &context());
+        std::fs::set_permissions(&teams, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let team_dir = teams.join("alpha");
+        std::fs::create_dir_all(&team_dir).unwrap();
+        std::fs::set_permissions(&team_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let open =
+            super::team_create_output(&serde_json::json!({"team_name": "alpha"}), &context());
+        std::fs::set_permissions(&team_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        crate::bootstrap::state::clear_session_created_teams();
+        crate::utils::tasks::clear_leader_team_name();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            mkdir.err(),
+            Some(format!(
+                "EACCES: permission denied, mkdir '{}'",
+                team_dir.display()
+            ))
+        );
+        assert_eq!(
+            open.err(),
+            Some(format!(
+                "EACCES: permission denied, open '{}'",
+                team_dir.join("config.json").display()
+            ))
+        );
+    }
+}

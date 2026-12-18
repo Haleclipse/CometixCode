@@ -787,3 +787,67 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, unix))]
+mod phase_tp_f_tests {
+    use super::*;
+
+    /// CC `file.ts:452-476`: the direct write's failure is Node's, its
+    /// `code` kept — an `ENOSPC` or `EROFS` does not lose its code to the
+    /// message wrapping, so a caller reading `code` still sees it.
+    #[test]
+    fn a_direct_write_failure_keeps_its_errno_code_like_official() {
+        let path = std::path::Path::new("/tp-f/target.txt");
+        let no_space = crate::utils::fs_operations::native_fs_error(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            "write",
+            path,
+            None,
+        );
+        assert_eq!(
+            crate::utils::errors::io_errno_code(&no_space),
+            Some("ENOSPC")
+        );
+        assert_eq!(
+            no_space.to_string(),
+            "ENOSPC: no space left on device, write"
+        );
+        let read_only = crate::utils::fs_operations::native_fs_error(
+            std::io::Error::from_raw_os_error(libc::EROFS),
+            "open",
+            path,
+            None,
+        );
+        assert_eq!(
+            crate::utils::errors::io_errno_code(&read_only),
+            Some("EROFS")
+        );
+        assert_eq!(
+            read_only.to_string(),
+            "EROFS: read-only file system, open '/tp-f/target.txt'"
+        );
+
+        // A real refusal through the same fallback: a read-only file.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-tp-f-direct-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ro.txt");
+        std::fs::write(&file, "keep").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let result = sync_write_no_follow(&file, b"new", None);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Root writes past a read-only mode.
+        if unsafe { libc::geteuid() } != 0 {
+            let error = result.unwrap_err();
+            assert_eq!(crate::utils::errors::io_errno_code(&error), Some("EACCES"));
+            assert_eq!(
+                error.to_string(),
+                format!("EACCES: permission denied, open '{}'", file.display())
+            );
+        }
+    }
+}

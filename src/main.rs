@@ -3542,3 +3542,125 @@ mod tests {
         assert!(!compute_is_non_interactive(&scanned, true));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_m_tests {
+    use super::*;
+    use crate::bootstrap::state::QuestionPreviewFormat;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    const CLIENT_ENV: [&str; 5] = [
+        "GITHUB_ACTIONS",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT",
+    ];
+
+    /// Runs `body` with every client-type input cleared, then `vars` set.
+    fn with_client_env<T>(vars: &[(&'static str, &str)], body: impl FnOnce() -> T) -> T {
+        let _cleared: Vec<_> = CLIENT_ENV
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
+        let _set: Vec<_> = vars
+            .iter()
+            .map(|(name, value)| EnvVarGuard::set(name, value))
+            .collect();
+        body()
+    }
+
+    /// CC `main.tsx:1124-1151`: `GITHUB_ACTIONS` first, then the
+    /// entrypoint's own client, then `remote` for the remote entrypoint or a
+    /// truthy session-ingress token (an empty one is `cli`).
+    #[test]
+    fn the_client_type_follows_the_entrypoint_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client = |vars: &[(&'static str, &str)]| with_client_env(vars, compute_client_type);
+        assert_eq!(
+            client(&[
+                ("GITHUB_ACTIONS", "true"),
+                ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
+            ]),
+            "github-action"
+        );
+        for (entrypoint, expected) in [
+            ("sdk-ts", "sdk-typescript"),
+            ("sdk-py", "sdk-python"),
+            ("sdk-cli", "sdk-cli"),
+            ("claude-vscode", "claude-vscode"),
+            ("local-agent", "local-agent"),
+            ("claude-desktop", "claude-desktop"),
+            ("remote", "remote"),
+            ("cli", "cli"),
+        ] {
+            assert_eq!(
+                client(&[("CLAUDE_CODE_ENTRYPOINT", entrypoint)]),
+                expected,
+                "{entrypoint}"
+            );
+        }
+        assert_eq!(
+            client(&[("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "tok")]),
+            "remote"
+        );
+        assert_eq!(client(&[("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "")]), "cli");
+        assert_eq!(client(&[]), "cli");
+    }
+
+    /// CC `main.tsx:1153-1165`: the env value wins; otherwise a client that
+    /// is not an SDK, Desktop, a local agent or CCR previews in markdown and
+    /// the rest leave the format unset. CC `bootstrap/state.ts:1234-1237`:
+    /// a `-p` session prefers third-party authentication unless its client
+    /// is the VS Code extension.
+    #[test]
+    fn preview_format_and_third_party_auth_follow_the_client_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        let print = vec!["-p".to_string(), "hi".to_string()];
+        let launch = |vars: &[(&'static str, &str)]| {
+            with_client_env(vars, || {
+                initialize_is_interactive(&print);
+                (
+                    crate::bootstrap::state::get_client_type(),
+                    crate::bootstrap::state::get_question_preview_format(),
+                    crate::bootstrap::state::prefer_third_party_authentication(),
+                )
+            })
+        };
+        assert_eq!(
+            launch(&[
+                ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+                ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "html"),
+            ])
+            .1,
+            Some(QuestionPreviewFormat::Html)
+        );
+        assert_eq!(
+            launch(&[("CLAUDE_CODE_ENTRYPOINT", "cli")]).1,
+            Some(QuestionPreviewFormat::Markdown)
+        );
+        for entrypoint in [
+            "sdk-ts",
+            "sdk-py",
+            "sdk-cli",
+            "claude-desktop",
+            "local-agent",
+            "remote",
+        ] {
+            assert_eq!(
+                launch(&[("CLAUDE_CODE_ENTRYPOINT", entrypoint)]).1,
+                None,
+                "{entrypoint}"
+            );
+        }
+        let (client, _, prefers) = launch(&[("CLAUDE_CODE_ENTRYPOINT", "claude-vscode")]);
+        assert_eq!((client.as_str(), prefers), ("claude-vscode", false));
+        let (client, _, prefers) = launch(&[("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")]);
+        assert_eq!((client.as_str(), prefers), ("sdk-typescript", true));
+    }
+}

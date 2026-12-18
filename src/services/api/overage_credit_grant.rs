@@ -132,3 +132,93 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use super::*;
+    use crate::utils::config::{AccountInfo, GlobalConfig};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    fn config_with(cache: serde_json::Value) -> GlobalConfig {
+        GlobalConfig {
+            oauth_account: Some(AccountInfo {
+                organization_uuid: Some("org-1".to_string()),
+                ..Default::default()
+            }),
+            overage_credit_grant_cache: Some(cache),
+            ..Default::default()
+        }
+    }
+
+    /// RV-2. CC `overageCreditGrant.ts:47-54`: the current org's entry is
+    /// read alone, so another org's malformed entry does not hide it;
+    /// `Date.now() - cached.timestamp` is JS arithmetic, so a missing
+    /// timestamp (NaN) never goes stale while `null` (0) always has.
+    #[test]
+    fn the_cached_grant_reads_its_own_org_and_timestamp_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-overage-grant-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Anthropic auth on: no external key or token, first party, and no
+        // host managed `apiKeyHelper` (which would turn it off).
+        let _guards = [
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir),
+            EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", dir.join("managed")),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN"),
+            EnvVarGuard::unset("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"),
+            EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+        ];
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let info = serde_json::json!({
+            "available": true,
+            "eligible": true,
+            "granted": false,
+            "amount_minor_units": 1000,
+            "currency": "USD"
+        });
+        let expected = OverageCreditGrantInfo {
+            available: true,
+            eligible: true,
+            granted: false,
+            amount_minor_units: Some(1000),
+            currency: Some("USD".to_string()),
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        // A minute either side of the hour, well clear of the boundary.
+        let fresh = now - CACHE_TTL_MS + 60_000;
+        let stale = now - CACHE_TTL_MS - 60_000;
+        let read = |cache: serde_json::Value| {
+            crate::utils::config::replace_test_global_config(Some(config_with(cache)));
+            get_cached_overage_credit_grant()
+        };
+        let previous = crate::utils::config::replace_test_global_config(None);
+
+        let beside_malformed = read(serde_json::json!({
+            "org-1": {"info": info, "timestamp": fresh},
+            "org-2": "not an entry",
+            "org-3": {"info": 7, "timestamp": "never"},
+        }));
+        let fresh_entry = read(serde_json::json!({"org-1": {"info": info, "timestamp": fresh}}));
+        let stale_entry = read(serde_json::json!({"org-1": {"info": info, "timestamp": stale}}));
+        let no_timestamp = read(serde_json::json!({"org-1": {"info": info}}));
+        let null_timestamp = read(serde_json::json!({"org-1": {"info": info, "timestamp": null}}));
+
+        crate::utils::config::replace_test_global_config(previous);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(beside_malformed.as_ref(), Some(&expected));
+        assert_eq!(fresh_entry.as_ref(), Some(&expected));
+        assert_eq!(stale_entry, None);
+        assert_eq!(no_timestamp.as_ref(), Some(&expected));
+        assert_eq!(null_timestamp, None);
+    }
+}

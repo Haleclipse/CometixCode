@@ -3139,3 +3139,290 @@ mod tests {
         ));
     }
 }
+
+/// TP-4: the file checks take each tool's path as its `getPath` gives it
+/// (CC `filesystem.ts:1030-1185`, `:1205-1411`), POSIX spellings.
+#[cfg(all(test, unix))]
+mod phase_tp_f_tests {
+    use super::*;
+    use crate::tool::ToolCall as _;
+    use crate::types::permissions::PermissionRuleValue;
+    use crate::utils::permissions::permissions::{
+        HasPermissionsToUseToolParams, HasPermissionsToUseToolResult, has_permissions_to_use_tool,
+    };
+    use crate::utils::test_env::{TEST_ENV_LOCK, TempProjectDir};
+
+    fn context_with(
+        mode: PermissionMode,
+        behavior: PermissionBehavior,
+        tool: &str,
+        pattern: Option<&str>,
+    ) -> ToolPermissionContext {
+        let mut context = ToolPermissionContext {
+            mode,
+            ..Default::default()
+        };
+        if let Some(pattern) = pattern {
+            let rules = match behavior {
+                PermissionBehavior::Allow => &mut context.always_allow_rules,
+                PermissionBehavior::Deny => &mut context.always_deny_rules,
+                PermissionBehavior::Ask => &mut context.always_ask_rules,
+            };
+            rules.insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(tool, Some(pattern.to_string()))],
+            );
+        }
+        context
+    }
+
+    fn decide(
+        tool: &str,
+        input: &serde_json::Value,
+        context: &ToolPermissionContext,
+    ) -> HasPermissionsToUseToolResult {
+        has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+            tool_use_id: "toolu_tp_f",
+            tool_name: tool,
+            mcp_info: None,
+            input_summary: "",
+            input,
+            context,
+            messages: &[],
+            app_store: None,
+            local_denial_tracking: None,
+            abort_signal: None,
+        })
+    }
+
+    fn tool_context(context: ToolPermissionContext) -> crate::tool::ToolUseContext {
+        crate::tool::ToolUseContext::with_permission_context(context)
+    }
+
+    /// CC `filesystem.ts:442`, `:620-665`: NotebookEdit has no
+    /// `backfillObservableInput`, so its write check sees `//<cwd>/nb.ipynb`
+    /// as given; the leading `//` makes it a sensitive file, asked even in
+    /// acceptEdits, and the classifier may approve it.
+    #[test]
+    fn a_notebook_path_with_a_leading_double_slash_is_a_sensitive_file_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let project = TempProjectDir::with_files(&[("nb.ipynb", "{}")]);
+        let raw = format!("/{}/nb.ipynb", project.path().display());
+        let context = tool_context(context_with(
+            PermissionMode::AcceptEdits,
+            PermissionBehavior::Deny,
+            "Edit",
+            None,
+        ));
+        let result = crate::tools::notebook_edit_tool::NotebookEditTool.check_permissions(
+            &serde_json::json!({"notebook_path": raw, "cell_id": "c", "new_source": "x"}),
+            &context,
+        );
+        match result {
+            PermissionResult::Ask {
+                message,
+                decision_reason:
+                    Some(PermissionDecisionReason::SafetyCheck {
+                        classifier_approvable,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(
+                    message,
+                    format!(
+                        "Claude requested permissions to edit {raw} which is a sensitive file."
+                    )
+                );
+                assert!(classifier_approvable);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// CC `GrepTool.ts:196` `path || getCwd()` and `filesystem.ts:1054`:
+    /// Grep's `//<cwd>` reaches the read check as given and is asked about
+    /// as a UNC path; a path of `.` ends in a dot (`:571-575`) and is asked
+    /// about as a suspicious Windows pattern. The prompts name the path as
+    /// written.
+    #[test]
+    fn grep_paths_are_asked_about_as_written_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let project = TempProjectDir::with_files(&[]);
+        let context = tool_context(ToolPermissionContext::default());
+        let ask = |path: &str| match crate::tools::grep_tool::GrepTool
+            .check_permissions(&serde_json::json!({"pattern": "x", "path": path}), &context)
+        {
+            PermissionResult::Ask {
+                message,
+                decision_reason,
+                ..
+            } => (message, decision_reason),
+            other => panic!("{path}: {other:?}"),
+        };
+
+        let unc = format!("/{}", project.path().display());
+        let (message, reason) = ask(&unc);
+        assert_eq!(
+            message,
+            format!(
+                "Claude requested permissions to read from {unc}, which appears to be a UNC path that could access network resources."
+            )
+        );
+        assert!(matches!(
+            reason,
+            Some(PermissionDecisionReason::Other { ref reason })
+                if reason == "UNC path detected (defense-in-depth check)"
+        ));
+
+        let (message, _) = ask(".");
+        assert_eq!(
+            message,
+            "Claude requested permissions to read from ., which contains a suspicious Windows path pattern that requires manual approval."
+        );
+    }
+
+    /// DEVIATION(SECURITY) in `check_read_permission_for_tool`: the deny
+    /// rules come before the UNC and suspicious-pattern asks, so a path
+    /// spelled to trip those asks — a trailing `/.`, a trailing space, a
+    /// leading `//` — is denied by `Read(./.env)` in bypass and auto mode
+    /// alike (CC asks, which those modes allow). The same holds for a Glob
+    /// whose absolute pattern's base is `<cwd>/secret/.`.
+    #[test]
+    fn spellings_that_trip_the_asks_are_denied_by_a_read_rule_in_every_mode() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let project = TempProjectDir::with_files(&[(".env", "S=1"), ("secret/a.txt", "a")]);
+        let cwd = project.path().display().to_string();
+        for mode in [PermissionMode::BypassPermissions, PermissionMode::Auto] {
+            let env_deny = context_with(mode, PermissionBehavior::Deny, "Read", Some("./.env"));
+            for path in [
+                format!("{cwd}/.env/."),
+                format!("{cwd}/.env "),
+                format!("/{cwd}/.env"),
+            ] {
+                assert!(
+                    matches!(
+                        decide(
+                            "Grep",
+                            &serde_json::json!({"pattern": "x", "path": path}),
+                            &env_deny
+                        ),
+                        HasPermissionsToUseToolResult::Deny(_)
+                    ),
+                    "{mode:?} {path:?}"
+                );
+                match crate::tools::grep_tool::GrepTool.check_permissions(
+                    &serde_json::json!({"pattern": "x", "path": path}),
+                    &tool_context(env_deny.clone()),
+                ) {
+                    PermissionResult::Deny { message, .. } => {
+                        assert_eq!(
+                            message,
+                            format!("Permission to read {path} has been denied.")
+                        )
+                    }
+                    other => panic!("{mode:?} {path:?}: {other:?}"),
+                }
+            }
+
+            let secret_deny =
+                context_with(mode, PermissionBehavior::Deny, "Read", Some("./secret"));
+            assert!(
+                matches!(
+                    decide(
+                        "Glob",
+                        &serde_json::json!({"pattern": format!("{cwd}/secret/./*")}),
+                        &secret_deny
+                    ),
+                    HasPermissionsToUseToolResult::Deny(_)
+                ),
+                "{mode:?} glob"
+            );
+        }
+    }
+
+    /// DEVIATION(SECURITY) in `paths_to_check`: on POSIX `//proj/x` is
+    /// `/proj/x`, so its symlink is followed as any path's and a deny on the
+    /// target holds (CC stops at the given `//` form).
+    #[test]
+    fn a_double_slash_notebook_through_a_link_to_a_denied_target_is_denied() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let project = TempProjectDir::with_files(&[("secret.ipynb", "{}")]);
+        std::os::unix::fs::symlink(
+            project.path().join("secret.ipynb"),
+            project.path().join("link.ipynb"),
+        )
+        .unwrap();
+        let raw = format!("/{}/link.ipynb", project.path().display());
+        let context = tool_context(context_with(
+            PermissionMode::AcceptEdits,
+            PermissionBehavior::Deny,
+            "Edit",
+            Some("./secret.ipynb"),
+        ));
+        let result = crate::tools::notebook_edit_tool::NotebookEditTool.check_permissions(
+            &serde_json::json!({"notebook_path": raw, "cell_id": "c", "new_source": "x"}),
+            &context,
+        );
+        assert!(
+            matches!(result, PermissionResult::Deny { .. }),
+            "{result:?}"
+        );
+    }
+
+    /// CC `LSPTool.ts:152-154`: `getPath` is `expandPath(filePath)`, so a
+    /// relative `filePath` is checked as its absolute form and the decision
+    /// is the absolute path's.
+    #[test]
+    fn an_lsp_relative_file_path_decides_as_its_absolute_form_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let project = TempProjectDir::with_files(&[("src/a.rs", "fn a() {}\n")]);
+        let absolute = project.path().join("src/a.rs").display().to_string();
+        let check = |context: &ToolPermissionContext, file_path: &str| {
+            crate::tools::lsp_tool::LspTool.check_permissions(
+                &serde_json::json!({
+                    "operation": "hover",
+                    "filePath": file_path,
+                    "line": 1,
+                    "character": 1
+                }),
+                &tool_context(context.clone()),
+            )
+        };
+
+        let denied = context_with(
+            PermissionMode::Default,
+            PermissionBehavior::Deny,
+            "Read",
+            Some("./src/a.rs"),
+        );
+        for file_path in ["src/a.rs", absolute.as_str()] {
+            match check(&denied, file_path) {
+                PermissionResult::Deny { message, .. } => assert_eq!(
+                    message,
+                    format!("Permission to read {absolute} has been denied.")
+                ),
+                other => panic!("{file_path}: {other:?}"),
+            }
+        }
+        let open = ToolPermissionContext::default();
+        assert!(matches!(
+            check(&open, "src/a.rs"),
+            PermissionResult::Allow { .. }
+        ));
+        assert!(matches!(
+            check(&open, &absolute),
+            PermissionResult::Allow { .. }
+        ));
+    }
+}

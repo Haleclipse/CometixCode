@@ -838,3 +838,47 @@ mod tests {
         assert_eq!(generate_preview("a😀b", 4), ("a😀b".to_string(), false));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_a_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `toolResultStorage.ts:250-265`, `:507-529` as Node evaluates them
+    /// on an MCP replacement (`toolExecution.ts:1493-1496`): which shapes
+    /// throw a TypeError on the way to the size, and with which text.
+    #[test]
+    fn replacement_shapes_throw_what_node_throws_like_official() {
+        const REDUCE: &str = "content.reduce is not a function";
+        const IN_NULL: &str = "Cannot use 'in' operator to search for 'type' in null";
+        let cases: Vec<(Option<serde_json::Value>, Option<&str>)> = vec![
+            (Some(json!(42)), Some(REDUCE)),
+            (Some(json!(true)), Some(REDUCE)),
+            (Some(json!({"a": 1})), Some(REDUCE)),
+            (Some(json!([null])), Some(IN_NULL)),
+            (Some(json!(["a", null])), Some(IN_NULL)),
+            (Some(json!([null, {"type": "image"}])), Some(IN_NULL)),
+            (
+                Some(json!([{"type": "text"}])),
+                Some("Cannot read properties of undefined (reading 'length')"),
+            ),
+            (
+                Some(json!([{"type": "text", "text": "a"}, {"type": "text", "text": null}])),
+                Some("Cannot read properties of null (reading 'length')"),
+            ),
+            (Some(json!([{"type": "image"}, null])), None),
+            (Some(json!([{"type": "text", "text": null}])), None),
+            (Some(json!([])), None),
+            (Some(json!([5])), None),
+            (Some(json!("txt")), None),
+            (None, None),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                tool_result_content_type_error(content.as_ref()).as_deref(),
+                expected,
+                "{content:?}"
+            );
+        }
+    }
+}

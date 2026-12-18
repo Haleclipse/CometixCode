@@ -1216,3 +1216,46 @@ mod tests {
         assert!(seen.iter().any(|line| line.ends_with("b.txt")));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+
+    /// CC `ripgrep.ts:275-279`, `:337-341`, `:385-389`: a ripgrep binary that
+    /// is not there rejects all three paths — the search, the stream and the
+    /// file count — with Node's spawn error, `spawn <file> ENOENT`. The
+    /// memoized config is set to that binary before anything in this test
+    /// process reads it.
+    #[test]
+    fn a_missing_ripgrep_rejects_every_path_with_nodes_spawn_error_like_official() {
+        let command = std::env::temp_dir()
+            .join(format!("cometix-no-rg-{}", uuid::Uuid::new_v4().simple()))
+            .join("rg")
+            .display()
+            .to_string();
+        assert!(
+            RIPGREP_CONFIG
+                .set(RipgrepConfig {
+                    mode: RipgrepMode::System,
+                    command: command.clone(),
+                    args: Vec::new(),
+                    argv0: None,
+                })
+                .is_ok(),
+            "nothing in this test process read the config first"
+        );
+        let target = std::env::temp_dir();
+        let abort = AbortController::default();
+        let expected = format!("spawn {command} ENOENT");
+
+        assert_eq!(rip_grep(&[], &target, &abort), Err(expected.clone()));
+        assert_eq!(
+            rip_grep_stream(&[], &target, &abort, |_| {}),
+            Err(expected.clone())
+        );
+        assert_eq!(
+            rip_grep_file_count(&["--files".to_string()], &target, &abort),
+            Err(expected)
+        );
+    }
+}

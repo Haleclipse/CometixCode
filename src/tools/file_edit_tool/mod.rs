@@ -1783,3 +1783,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+
+    /// CC `FileEditTool.ts:248-250` `fileContent.trim() !== ''` with JS
+    /// `trim`: a BOM is whitespace, so a BOM-only file may be created over
+    /// with an empty `old_string`; NEL (U+0085) is not, so a NEL-only file
+    /// already exists (code 3).
+    #[test]
+    fn an_empty_old_string_creates_over_a_bom_only_file_but_not_a_nel_only_one_like_official() {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-tp-f-edit-trim-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bom = root.join("bom.txt");
+        std::fs::write(&bom, "\u{feff}").unwrap();
+        let nel = root.join("nel.txt");
+        std::fs::write(&nel, "\u{85}").unwrap();
+        let validate = |path: &std::path::Path| {
+            validate_edit_input(
+                &FileEditInput {
+                    file_path: path.display().to_string(),
+                    old_string: String::new(),
+                    new_string: "content".to_string(),
+                    replace_all: false,
+                },
+                &crate::tool::ToolUseContext::default(),
+            )
+        };
+        let bom_result = validate(&bom);
+        let nel_result = validate(&nel);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(bom_result, Ok(EditValidationOk::default()));
+        assert_eq!(
+            nel_result,
+            Err(EditValidationError {
+                message: "Cannot create new file - file already exists.".to_string(),
+                error_code: 3,
+                thrown: false,
+            })
+        );
+    }
+}

@@ -1657,3 +1657,121 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `SkillTool.ts:412`: `disable-model-invocation` is `validateInput`'s
+    /// refusal (code 4); `call` runs the skill it is handed, as it does when
+    /// a hook or the SDK bypasses validation.
+    #[test]
+    fn call_runs_a_skill_only_validation_refuses_like_official() {
+        use crate::tool::{ToolCall, ValidationResult};
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = RemoveOnDrop(std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "cometix-phase-skill-hidden-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let skill = root.0.join(".claude/skills/hidden-probe");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: Hidden probe\ndisable-model-invocation: true\n---\nHidden body",
+        )
+        .unwrap();
+        let _project = PinnedProjectDir::at(&root.0);
+        crate::bootstrap::state::set_cwd_state(&root.0);
+        let context = crate::tool::ToolUseContext::default();
+        let input = serde_json::json!({"skill": "hidden-probe"});
+
+        assert!(matches!(
+            SkillTool.validate_input(&input, &context),
+            ValidationResult::Error { error_code: 4, ref message, .. }
+                if message.contains("disable-model-invocation")
+        ));
+
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-phase-skill".to_string(),
+            "toolu_phase_skill".to_string(),
+            "Skill".to_string(),
+            "hidden-probe".to_string(),
+            input.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+        let result = futures::executor::block_on(
+            SkillTool.call(&input, &request, &context, None, None, None),
+        );
+
+        assert!(
+            matches!(
+                &result.data,
+                crate::tool::ToolOutput::Skill(Output::Inline { command_name, .. })
+                    if command_name == "hidden-probe"
+            ),
+            "{:?}",
+            SkillTool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_phase_skill")
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `processSlashCommand.tsx:1096-1099`: a name `call` finds no command
+    /// for throws `Unknown command: <name>` — the bare text, no
+    /// `<tool_use_error>`, no `Error: `.
+    #[test]
+    fn call_of_an_unknown_command_throws_its_bare_text_like_official() {
+        use crate::tool::ToolCall;
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-tp-e-unknown-skill-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let input = serde_json::json!({ "skill": "no-such-skill-tp-e" });
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-skill-tp-e",
+            "toolu_skill_tp_e",
+            "Skill",
+            "no-such-skill-tp-e",
+            input.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let result = futures::executor::block_on(SkillTool.call(
+            &input,
+            &request,
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            SkillTool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_skill_tp_e"),
+            (
+                "Unknown command: no-such-skill-tp-e".to_string(),
+                crate::types::message::ToolResultStatus::Error
+            )
+        );
+    }
+}

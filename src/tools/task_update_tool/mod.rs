@@ -896,3 +896,244 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::tool::ToolCall;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// Sets a path's mode and puts the old one back on drop, so the temp
+    /// root stays removable.
+    #[cfg(unix)]
+    struct ModeGuard(std::path::PathBuf, u32);
+
+    #[cfg(unix)]
+    impl ModeGuard {
+        fn set(path: &std::path::Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let old = std::fs::metadata(path).unwrap().permissions().mode();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_path_buf(), old)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn seed(id: &str, owner: Option<&str>) {
+        let mut tasks = crate::utils::tasks::TASK_TOOL_STORE.lock().unwrap();
+        tasks.push(crate::utils::tasks::TaskRecord {
+            id: id.to_string(),
+            subject: "Run tests".to_string(),
+            description: "Run regression tests".to_string(),
+            active_form: None,
+            status: "pending".to_string(),
+            owner: owner.map(str::to_string),
+            blocks: Vec::new(),
+            blocked_by: Vec::new(),
+            metadata: None,
+        });
+    }
+
+    fn request(args: &serde_json::Value) -> crate::types::permissions::PermissionRequest {
+        crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-task-update-tp-e",
+            "toolu_task_update_tp_e",
+            "TaskUpdate",
+            "4",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        )
+    }
+
+    /// CC `TaskUpdateTool.ts:273` awaits `updateTask`, whose `writeFile`
+    /// throws Node's own error (`utils/tasks.ts:354-368`); toolExecution's
+    /// catch answers with it bare, records `Error: …` and runs
+    /// PostToolUseFailure (`toolExecution.ts:1691-1726`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_file_that_cannot_be_written_fails_the_update_with_nodes_error_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-read-only");
+        seed("4", None);
+        let list_id = crate::utils::tasks::get_task_list_id();
+        let path = crate::utils::tasks::get_task_path(&list_id, "4");
+        let _file_mode = ModeGuard::set(&path, 0o444);
+        let _dir_mode = ModeGuard::set(&crate::utils::tasks::get_tasks_dir(&list_id), 0o555);
+        let scratch = std::env::temp_dir().join(format!(
+            "cometix-task-update-eacces-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("post-tool-use-failure-ran");
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(serde_json::json!({
+                "PostToolUseFailure": [{
+                    "matcher": "TaskUpdate",
+                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                }]
+            }))
+            .unwrap();
+        let args = serde_json::json!({ "taskId": "4", "subject": "Renamed" });
+
+        let result =
+            crate::services::tools::tool_execution::check_permissions_and_call_tool_with_config(
+                &request(&args),
+                crate::types::permissions::PermissionPromptChoice::AllowOnce,
+                &crate::tool::ToolUseContext::default(),
+                None,
+                &crate::services::hooks::test_support::registered_config(&config),
+                Vec::new(),
+            )
+            .await;
+
+        let message = result.message.expect("the call answers its tool use");
+        let block = match &message.kind {
+            crate::types::message::RenderableMessageKind::User { message } => {
+                match message.first_content_block() {
+                    Some(crate::types::message::UserContent::ToolResult(block)) => block.clone(),
+                    other => panic!("expected a tool_result, got {other:?}"),
+                }
+            }
+            other => panic!("expected a user tool_result row, got {other:?}"),
+        };
+        let expected = format!("EACCES: permission denied, open '{}'", path.display());
+        assert_eq!(block.content, expected);
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+        assert!(
+            marker.exists(),
+            "PostToolUseFailure runs for a call that threw"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// CC `TaskUpdateTool.ts:300-311`: `blockTask`'s `false` for a task that
+    /// does not exist is ignored, and `updatedFields` still gains `blocks`.
+    #[test]
+    fn add_blocks_naming_a_missing_task_still_reports_blocks_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-add-blocks-missing");
+        seed("4", None);
+
+        let output = super::task_update_output(&serde_json::json!({
+            "taskId": "4",
+            "addBlocks": ["99"]
+        }))
+        .expect("a missing target throws nothing");
+
+        assert!(output.success);
+        assert_eq!(output.updated_fields, vec!["blocks".to_string()]);
+        let stored =
+            crate::utils::tasks::get_task(&crate::utils::tasks::get_task_list_id(), "4").unwrap();
+        assert!(stored.blocks.is_empty(), "nothing links to a missing task");
+    }
+
+    /// CC `TaskUpdateTool.ts:276-298`: `updates.owner &&` skips the
+    /// assignment message for an empty owner, which is still written as the
+    /// owner; a named owner gets one in its inbox.
+    #[test]
+    fn an_empty_owner_writes_no_assignment_message_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-empty-owner");
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        seed("4", None);
+        seed("5", None);
+        let list_id = crate::utils::tasks::get_task_list_id();
+
+        let empty = super::task_update_output(&serde_json::json!({
+            "taskId": "4",
+            "owner": ""
+        }))
+        .unwrap();
+        assert!(empty.success);
+        assert_eq!(empty.updated_fields, vec!["owner".to_string()]);
+        assert_eq!(
+            crate::utils::tasks::get_task(&list_id, "4")
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("")
+        );
+        assert!(
+            crate::utils::teammate_mailbox::read_mailbox("", Some(&list_id)).is_empty(),
+            "no inbox is written for an empty owner"
+        );
+
+        let named = super::task_update_output(&serde_json::json!({
+            "taskId": "5",
+            "owner": "bob"
+        }))
+        .unwrap();
+        assert!(named.success);
+        let inbox = crate::utils::teammate_mailbox::read_mailbox("bob", Some(&list_id));
+        assert_eq!(inbox.len(), 1, "a named owner is told");
+        assert!(inbox[0].text.contains("\"task_assignment\""));
+    }
+
+    /// CC `TaskUpdateTool.ts:216-224`: a delete that fails (`deleteTask`'s
+    /// `false`, `utils/tasks.ts:398-441`) answers `success: false` with no
+    /// fields and no status change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_that_fails_reports_no_fields_and_no_status_change_like_official() {
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("update-delete-fails");
+        seed("4", None);
+        let list_id = crate::utils::tasks::get_task_list_id();
+        let _dir_mode = ModeGuard::set(&crate::utils::tasks::get_tasks_dir(&list_id), 0o555);
+        let args = serde_json::json!({ "taskId": "4", "status": "deleted" });
+
+        let result = super::TaskUpdateTool
+            .call(
+                &args,
+                &request(&args),
+                &crate::tool::ToolUseContext::default(),
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        let crate::tool::ToolOutput::TaskUpdate(output) = &result.data else {
+            panic!("a failed delete is the tool's own output, not a throw");
+        };
+        assert!(!output.success);
+        assert_eq!(output.error.as_deref(), Some("Failed to delete task"));
+        assert!(output.updated_fields.is_empty());
+        assert_eq!(output.status_change, None);
+        let recorded = super::TaskUpdateTool.tool_use_result(&result.data).unwrap();
+        assert_eq!(
+            recorded,
+            serde_json::json!({
+                "success": false,
+                "taskId": "4",
+                "updatedFields": [],
+                "error": "Failed to delete task"
+            })
+        );
+        assert!(crate::utils::tasks::get_task(&list_id, "4").is_some());
+    }
+}

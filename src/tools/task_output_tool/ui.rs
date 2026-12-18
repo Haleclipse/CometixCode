@@ -356,3 +356,24 @@ mod tests {
         assert_eq!(parse_output(&value).unwrap(), output);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `TaskOutputTool.tsx:202` reads `input.task_id` alone (its
+    /// `aliases` rename the tool, not the input): `taskId`, `shell_id` and
+    /// `shellId` give no tag and no summary.
+    #[test]
+    fn task_output_reads_only_task_id_like_official() {
+        for spelling in ["taskId", "shell_id", "shellId"] {
+            let input = json!({ spelling: "task-7" });
+            assert_eq!(render_tool_use_tag(&input), None, "{spelling}");
+            assert_eq!(task_output_tool_use_summary(&input), None, "{spelling}");
+        }
+        let input = json!({"task_id": "task-7"});
+        assert_eq!(render_tool_use_tag(&input), Some("task-7".to_string()));
+        assert!(task_output_tool_use_summary(&input).is_some());
+    }
+}

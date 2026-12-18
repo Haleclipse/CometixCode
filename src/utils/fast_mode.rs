@@ -112,3 +112,52 @@ pub fn get_fast_mode_state(model: Option<&str>, fast_mode_user_enabled: bool) ->
 /// Maps to CC `clearFastModeCooldown()` (`:235-237`); with no cooldown there
 /// is nothing to clear.
 pub fn clear_fast_mode_cooldown() {}
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// FM-1. CC `fastMode.ts:38-40`, `:72-75`, `:167-176`, `:319-335`:
+    /// `CLAUDE_CODE_DISABLE_FAST_MODE` turns every gate off — no model takes
+    /// fast mode (so the SDK's `supportsFastMode`, read from
+    /// [`model_takes_fast_mode`] in `cli/print.rs`, is set for none), the
+    /// switch is unsupported and unavailable, and the state is `off`.
+    #[test]
+    fn disabling_fast_mode_turns_every_gate_off_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let models = [
+            Some("opus"),
+            Some("opus[1m]"),
+            Some("claude-opus-4-6"),
+            Some("sonnet"),
+            None,
+        ];
+
+        let enabled = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE");
+        assert!(is_fast_mode_available());
+        assert!(model_takes_fast_mode(Some("claude-opus-4-6")));
+        assert_eq!(get_fast_mode_state(Some("claude-opus-4-6"), true), "on");
+        drop(enabled);
+
+        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
+        assert!(!is_fast_mode_enabled());
+        assert!(!is_fast_mode_available());
+        assert_eq!(
+            get_fast_mode_unavailable_reason().as_deref(),
+            Some("Fast mode is not available")
+        );
+        for model in models {
+            assert!(!model_takes_fast_mode(model), "{model:?}");
+            assert!(!is_fast_mode_supported_by_model(model), "{model:?}");
+            assert_eq!(get_fast_mode_state(model, true), "off", "{model:?}");
+        }
+        assert!(!get_initial_fast_mode_setting(
+            Some("claude-opus-4-6"),
+            Some(true),
+            None
+        ));
+    }
+}

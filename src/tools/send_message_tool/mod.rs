@@ -1718,3 +1718,86 @@ mod tests {
         assert_eq!(parsed["message"]["approve"], serde_json::json!(false));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::tool::ToolCall;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `SendMessageTool.ts:191-208` `handleBroadcast`: outside a team, and
+    /// for a team whose file does not exist, the broadcast throws, and
+    /// toolExecution's catch answers with the bare text
+    /// (`toolExecution.ts:1691`).
+    #[tokio::test]
+    async fn a_broadcast_outside_a_team_or_to_a_missing_team_throws_like_official() {
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-send-message-broadcast-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _team_env = EnvVarGuard::unset("CLAUDE_CODE_TEAM_NAME");
+        crate::utils::teammate::clear_dynamic_team_context();
+        let args = serde_json::json!({
+            "to": "*",
+            "summary": "status",
+            "message": "everyone stop"
+        });
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-send-message-tp-e",
+            "toolu_send_message_tp_e",
+            "SendMessage",
+            "*",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let no_team = crate::tool::ToolUseContext::default();
+        let ghost_team = crate::tool::ToolUseContext::default().with_app_store(
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState {
+                    team_context: Some(std::sync::Arc::new(
+                        crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                            team_name: "ghost".to_string(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        for (context, expected) in [
+            (
+                &no_team,
+                "Not in a team context. Create a team with Teammate spawnTeam first, or set CLAUDE_CODE_TEAM_NAME.",
+            ),
+            (&ghost_team, "Team \"ghost\" does not exist"),
+        ] {
+            let result = super::SendMessageTool
+                .call(&args, &request, context, None, None, None)
+                .await;
+            assert_eq!(
+                super::SendMessageTool.map_tool_result_to_tool_result_block_param(
+                    &result.data,
+                    "toolu_send_message_tp_e"
+                ),
+                (
+                    expected.to_string(),
+                    crate::types::message::ToolResultStatus::Error
+                )
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

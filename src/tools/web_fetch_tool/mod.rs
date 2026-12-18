@@ -599,3 +599,185 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::tools::web_search_tool::phase_tp_d_tests::{
+        Api, Reply, api_env, message_end, message_start, text_block,
+    };
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    const TRUNCATION_NOTE: &str = "\n\n[Content truncated due to length...]";
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cometix-phase-web-fetch-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    fn text_reply(text: &str) -> Reply {
+        let mut events = vec![message_start()];
+        events.extend(text_block(0, text));
+        events.extend(message_end());
+        Reply::Sse(events)
+    }
+
+    /// The text of the one user message a request sent.
+    fn user_text(body: &serde_json::Value) -> String {
+        match &body["messages"][0]["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect(),
+            other => panic!("no user content in {other}"),
+        }
+    }
+
+    /// `applyPromptToMarkdown` against a loopback API answering `reply`,
+    /// with the request bodies it sent.
+    async fn apply(
+        markdown: &str,
+        reply: Reply,
+        abort_controller: &crate::tool::AbortController,
+    ) -> (anyhow::Result<String>, Vec<serde_json::Value>) {
+        let config_dir = scratch("apply");
+        let api = Api::start(vec![reply]).await;
+        let env = api_env(&api, &config_dir);
+        let result =
+            utils::apply_prompt_to_markdown("Summarize", markdown, abort_controller, false, false)
+                .await;
+        drop(env);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        (result, api.bodies())
+    }
+
+    /// CC `WebFetchTool/utils.ts:492-496`: the 100 000 cap counts UTF-16
+    /// code units (`content.length`). 40 000 CJK characters are 120 000
+    /// bytes but 40 000 units, so nothing is cut; 50 001 emoji are 100 002
+    /// units and keep 50 000. Where CC's `slice` would split a surrogate
+    /// pair (`a` + 50 000 emoji), the cut falls before that character.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn markdown_is_capped_by_utf16_units_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let controller = crate::tool::AbortController::default();
+        let cjk = "字".repeat(40_000);
+        let emoji = "😀".repeat(50_001);
+        let odd = format!("a{}", "😀".repeat(50_000));
+        for (markdown, kept, truncated) in [
+            (cjk.clone(), cjk.clone(), false),
+            (emoji.clone(), "😀".repeat(50_000), true),
+            (odd.clone(), format!("a{}", "😀".repeat(49_999)), true),
+        ] {
+            let (result, bodies) = apply(&markdown, text_reply("ok"), &controller).await;
+            assert_eq!(result.expect("the model answers"), "ok");
+            let sent = user_text(&bodies[0]);
+            let expected = if truncated {
+                format!("---\n{kept}{TRUNCATION_NOTE}\n---")
+            } else {
+                format!("---\n{kept}\n---")
+            };
+            assert!(
+                sent.contains(&expected),
+                "{} chars kept of {}",
+                kept.chars().count(),
+                markdown.chars().count()
+            );
+        }
+    }
+
+    /// CC `WebFetchTool.ts:264-268`: a preapproved host's `text/markdown`
+    /// under 100 000 UTF-16 units is returned as it is — non-ASCII text
+    /// counted by its units, not its bytes.
+    #[test]
+    fn preapproved_markdown_is_returned_directly_by_its_utf16_length_like_official() {
+        let url = "https://docs.python.org/3/";
+        let cjk = "字".repeat(40_000);
+        assert_eq!(
+            preapproved_markdown_direct_result(url, "text/markdown; charset=utf-8", &cjk),
+            Some(cjk.clone())
+        );
+        let long = "😀".repeat(50_000);
+        assert_eq!(
+            preapproved_markdown_direct_result(url, "text/markdown", &long),
+            None
+        );
+        assert_eq!(
+            preapproved_markdown_direct_result("https://example.com/", "text/markdown", &cjk),
+            None
+        );
+    }
+
+    /// CC `queryHaiku` hands an API error back as its reply
+    /// (`claude.ts:709-750`, `:2258-2290`), so the fetch's result is that
+    /// `API Error: …` text (`WebFetchTool/utils.ts:503-529`), not a throw.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_api_error_is_the_fetch_result_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (result, _) = apply(
+            "page",
+            Reply::Error("400 Bad Request", "invalid_request_error"),
+            &crate::tool::AbortController::default(),
+        )
+        .await;
+        let text = result.expect("an API error is the reply");
+        assert!(text.starts_with("API Error"), "{text}");
+    }
+
+    /// CC `WebFetchTool/utils.ts:522-529`: only a first block with text is
+    /// the answer; a reply whose first block is thinking is
+    /// `No response from model`.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_reply_without_a_leading_text_block_is_no_response_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = vec![message_start()];
+        events.extend([
+            serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "considering"}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ]);
+        events.extend(message_end());
+        let (result, _) = apply(
+            "page",
+            Reply::Sse(events),
+            &crate::tool::AbortController::default(),
+        )
+        .await;
+        assert_eq!(result.expect("the model answers"), "No response from model");
+    }
+
+    /// CC `applyPromptToMarkdown` goes straight to `queryHaiku`, whose
+    /// already-aborted request ends in `Request was aborted.`
+    /// (`claude.ts:741-746`).
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_already_aborted_fetch_ends_in_the_request_abort_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let controller = crate::tool::AbortController::default();
+        controller.abort();
+        let (result, _) = apply("page", text_reply("too late"), &controller).await;
+        let error = result.expect_err("an aborted request answers nothing");
+        assert!(
+            error.to_string().contains("Request was aborted."),
+            "{error:#}"
+        );
+    }
+}

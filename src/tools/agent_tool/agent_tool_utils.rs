@@ -636,3 +636,31 @@ mod tests {
         assert!(warning.contains("forced block"), "{warning}");
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    /// CC `agentToolUtils.ts:298-299`: a run that left no assistant message
+    /// throws `No assistant messages found` as it is — no terminal reason
+    /// appended.
+    #[test]
+    fn a_run_without_an_assistant_message_throws_the_bare_text_like_official() {
+        let messages = vec![crate::types::message::Message::User(
+            crate::utils::messages::create_user_message("go".to_string()),
+        )];
+
+        let error = super::finalize_agent_tool_result_from_messages(
+            &messages,
+            "agent-no-assistant",
+            "general-purpose",
+            5,
+        )
+        .err()
+        .expect("no assistant message is an error");
+
+        assert_eq!(error.to_string(), "No assistant messages found");
+        assert_eq!(
+            crate::utils::tool_errors::format_error(&error),
+            "No assistant messages found"
+        );
+    }
+}

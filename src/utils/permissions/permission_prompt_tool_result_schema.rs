@@ -587,3 +587,57 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `permissionPromptToolResultToPermissionDecision`: the decision
+    /// reason's `toolResult` is the parsed answer, so its
+    /// `updatedPermissions` keep CC's shape (`types/permissions.ts:98-131`) —
+    /// `{type: 'addRules', …}`, `{type: 'setMode', …}` — not externally
+    /// tagged variants.
+    #[test]
+    fn the_sdk_answers_updated_permissions_keep_the_official_shape_in_the_reason_like_official() {
+        let updates = json!([
+            {"type": "addRules", "destination": "session", "behavior": "allow",
+             "rules": [{"toolName": "Bash", "ruleContent": "ls"}]},
+            {"type": "setMode", "destination": "session", "mode": "acceptEdits"}
+        ]);
+        let output = permission_prompt_tool_output_from_official_json(&json!({
+            "behavior": "allow",
+            "updatedInput": {"command": "ls"},
+            "updatedPermissions": updates.clone(),
+            "toolUseID": "toolu_1"
+        }))
+        .expect("allow output");
+        let tool = Tool {
+            name: "PermissionPrompt".to_string(),
+            input_schema: json!({"type": "object"}),
+            ..Default::default()
+        };
+
+        let normalized = permission_prompt_tool_result_to_permission_decision(
+            output,
+            &tool,
+            &json!({"command": "ls"}),
+        );
+
+        let PermissionDecision::Allow {
+            decision_reason:
+                Some(PermissionDecisionReason::PermissionPromptTool {
+                    permission_prompt_tool_name,
+                    tool_result,
+                }),
+            ..
+        } = normalized.decision
+        else {
+            panic!("an allow with the prompt tool's reason");
+        };
+        assert_eq!(permission_prompt_tool_name, "PermissionPrompt");
+        assert_eq!(tool_result["updatedPermissions"], updates, "{tool_result}");
+        assert_eq!(tool_result["behavior"], "allow", "{tool_result}");
+        assert_eq!(tool_result["toolUseID"], "toolu_1", "{tool_result}");
+    }
+}

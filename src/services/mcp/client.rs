@@ -10160,3 +10160,334 @@ rl.on('line', line => {
         assert_eq!(routes(&server), ["GET /sse"]);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type CallReply = dyn Fn(&Value) -> Option<(u16, String)> + Send + Sync;
+
+    /// A streamable HTTP MCP server with one tool, `lookup`, that answers
+    /// each `tools/call` with what `reply` makes of the request — an HTTP
+    /// status and body — or, for `None`, holds it unanswered. Each
+    /// connection is served on its own task; `initialize`s are counted.
+    struct CallFixture {
+        url: String,
+        initializes: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for CallFixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl CallFixture {
+        async fn spawn(
+            reply: impl Fn(&Value) -> Option<(u16, String)> + Send + Sync + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind HTTP MCP fixture");
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let initializes = Arc::new(AtomicUsize::new(0));
+            let reply: Arc<CallReply> = Arc::new(reply);
+            let task = tokio::spawn({
+                let initializes = initializes.clone();
+                async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            return;
+                        };
+                        tokio::spawn(Self::answer(socket, initializes.clone(), reply.clone()));
+                    }
+                }
+            });
+            Self {
+                url,
+                initializes,
+                task,
+            }
+        }
+
+        async fn answer(
+            mut socket: tokio::net::TcpStream,
+            initializes: Arc<AtomicUsize>,
+            reply: Arc<CallReply>,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let request = loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                buffer.extend_from_slice(&chunk[..read]);
+                let raw = String::from_utf8_lossy(&buffer).to_string();
+                let Some(header_end) = raw.find("\r\n\r\n") else {
+                    if read == 0 {
+                        break raw;
+                    }
+                    continue;
+                };
+                let length = raw[..header_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if read == 0 || buffer.len() >= header_end + 4 + length {
+                    break raw;
+                }
+            };
+            let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+            let verb = head.split(' ').next().unwrap_or_default();
+            let message: Value = serde_json::from_str(body).unwrap_or_default();
+            let method = message["method"].as_str().unwrap_or_default();
+            let id = message.get("id").cloned().unwrap_or_default();
+            let respond = |status: u16, extra: &str, body: String| {
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let wire = match (verb, method) {
+                ("POST", "initialize") => {
+                    let session = initializes.fetch_add(1, Ordering::SeqCst) + 1;
+                    respond(
+                        200,
+                        &format!("Mcp-Session-Id: s{session}\r\n"),
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "call-fixture", "version": "1.0.0" }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("POST", "tools/list") => respond(
+                    200,
+                    "",
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [{
+                        "name": "lookup",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }] } })
+                    .to_string(),
+                ),
+                ("POST", "tools/call") => match reply(&message) {
+                    Some((status, body)) => respond(status, "", body),
+                    None => {
+                        // Held until the client gives up and closes.
+                        let _ = socket.read(&mut chunk).await;
+                        return;
+                    }
+                },
+                ("POST", _) => {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("DELETE", _) => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                }
+                _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = socket.write_all(wire.as_bytes()).await;
+        }
+
+        fn config(&self) -> ScopedMcpServerConfig {
+            ScopedMcpServerConfig {
+                name: None,
+                scope: crate::services::mcp::types::ConfigScope::User,
+                transport: Transport::Http,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: Some(self.url.clone()),
+                headers: std::collections::BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                ide_running_in_windows: None,
+                ide_name: None,
+                auth_token: None,
+                id: None,
+                plugin_source: None,
+            }
+        }
+    }
+
+    fn block_on(test: impl std::future::Future<Output = ()>) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    fn json_rpc_error(request: &Value, code: i64, message: &str) -> Option<(u16, String)> {
+        Some((
+            200,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": { "code": code, "message": message }
+            })
+            .to_string(),
+        ))
+    }
+
+    /// Connects `server` to `fixture` and calls its `lookup` once, as
+    /// `callMCPTool` does (`client.ts:3029-3245`).
+    async fn call_lookup(server: &str, fixture: &CallFixture) -> anyhow::Error {
+        let discovery = runtime::reconnect_mcp_server_impl(server, &fixture.config()).await;
+        let connected = discovery
+            .server
+            .as_connected()
+            .unwrap_or_else(|| panic!("connected: {:?}", discovery.server));
+        runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+            .await
+            .expect_err("the call fails")
+    }
+
+    /// CC `callMCPTool` (`client.ts:3193-3211`): `errorCode === 401` — here
+    /// a JSON-RPC error response of code 401 — throws `McpAuthError` naming
+    /// the server, with CC's message.
+    #[test]
+    fn a_json_rpc_401_from_a_tool_call_throws_mcp_auth_error_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        block_on(async {
+            const SERVER: &str = "auth-error-call-fixture";
+            let fixture =
+                CallFixture::spawn(|request| json_rpc_error(request, 401, "Unauthorized")).await;
+
+            let error = call_lookup(SERVER, &fixture).await;
+
+            let auth = error
+                .downcast_ref::<McpAuthError>()
+                .unwrap_or_else(|| panic!("an McpAuthError: {error:#}"));
+            assert_eq!(auth.server_name, SERVER);
+            assert_eq!(
+                error.to_string(),
+                format!("MCP server \"{SERVER}\" requires re-authorization (token expired)")
+            );
+            assert_eq!(
+                crate::utils::errors::js_error_string(&error),
+                format!(
+                    "McpAuthError: MCP server \"{SERVER}\" requires re-authorization (token expired)"
+                )
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+    }
+
+    /// CC's auth test is the code alone (`client.ts:3195-3198`): an HTTP
+    /// 403 is not one, and neither is a JSON-RPC error that only mentions
+    /// 401 in its message. That one reaches the caller as the SDK's
+    /// `McpError` text (`types.js:2016-2022`), the rmcp error still behind
+    /// it.
+    #[test]
+    fn a_403_or_a_message_that_only_mentions_401_is_no_auth_error_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        block_on(async {
+            const FORBIDDEN: &str = "forbidden-call-fixture";
+            let fixture = CallFixture::spawn(|_| Some((403, "forbidden".to_string()))).await;
+            let error = call_lookup(FORBIDDEN, &fixture).await;
+            assert!(
+                error.downcast_ref::<McpAuthError>().is_none(),
+                "a 403 is no auth error: {error:#}"
+            );
+            runtime::clear_server_cache(FORBIDDEN, None).await;
+
+            const MENTIONS: &str = "mentions-401-call-fixture";
+            let fixture = CallFixture::spawn(|request| {
+                json_rpc_error(request, -32603, "upstream returned 401 Unauthorized")
+            })
+            .await;
+            let error = call_lookup(MENTIONS, &fixture).await;
+            assert!(error.downcast_ref::<McpAuthError>().is_none(), "{error:#}");
+            assert_eq!(
+                error.to_string(),
+                "MCP error -32603: upstream returned 401 Unauthorized"
+            );
+            assert!(
+                error
+                    .downcast_ref::<rmcp::service::ServiceError>()
+                    .is_some(),
+                "the rmcp error is still there: {error:?}"
+            );
+            runtime::clear_server_cache(MENTIONS, None).await;
+        });
+    }
+
+    /// CC `callMCPTool` (`client.ts:3218-3231`): a JSON-RPC `-32000
+    /// Connection closed` on an `http` server clears the connection and
+    /// throws `McpSessionExpiredError`, so the next connect makes a new
+    /// session.
+    #[test]
+    fn a_json_rpc_connection_closed_on_http_clears_the_connection_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        block_on(async {
+            const SERVER: &str = "connection-closed-call-fixture";
+            let fixture =
+                CallFixture::spawn(|request| json_rpc_error(request, -32000, "Connection closed"))
+                    .await;
+
+            let error = call_lookup(SERVER, &fixture).await;
+
+            assert!(
+                error.downcast_ref::<McpSessionExpiredError>().is_some(),
+                "{error:#}"
+            );
+            assert_eq!(
+                crate::utils::errors::js_error_string(&error),
+                format!("McpSessionExpiredError: MCP server \"{SERVER}\" session expired")
+            );
+            assert_eq!(fixture.initializes.load(Ordering::SeqCst), 1);
+            let again = runtime::connect_to_server(SERVER, &fixture.config()).await;
+            assert!(again.as_connected().is_some(), "{again:?}");
+            assert_eq!(
+                fixture.initializes.load(Ordering::SeqCst),
+                2,
+                "the closed connection is not memoized"
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+    }
+
+    /// CC `client.ts:3074-3081`: a tool call past `MCP_TOOL_TIMEOUT` fails
+    /// with `MCP server "<server>" tool "<tool>" timed out after <N>s`.
+    #[test]
+    fn a_tool_call_past_its_timeout_names_the_server_and_tool_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _timeout = EnvVarGuard::set("MCP_TOOL_TIMEOUT", "1000");
+        block_on(async {
+            const SERVER: &str = "timeout-call-fixture";
+            let fixture = CallFixture::spawn(|_| None).await;
+
+            let error = call_lookup(SERVER, &fixture).await;
+
+            assert_eq!(
+                error.to_string(),
+                format!("MCP server \"{SERVER}\" tool \"lookup\" timed out after 1s")
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+    }
+}

@@ -417,3 +417,32 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_a_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions};
+
+    /// MT-1, Cometix-specific deviation from CC `commands/model/model.tsx:
+    /// 214-245`: with fast mode on, `/model` reports "Fast mode ON" only for
+    /// a model sent at fast speed (Opus 4.6), and neither "Fast mode ON" nor
+    /// "Fast mode OFF" for another one, whose switch stays on.
+    #[test]
+    fn model_reports_fast_mode_only_for_a_model_sent_fast() {
+        let _isolated = IsolatedModelOptions::locked();
+        let _fast = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE");
+        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
+        let message = |model: &str| {
+            set_model(Some(model.to_string()), true, &store)
+                .result
+                .unwrap_or_default()
+        };
+
+        let sonnet = message("sonnet");
+        assert!(sonnet.starts_with("Set model to "), "{sonnet}");
+        assert!(!sonnet.contains("Fast mode"), "{sonnet}");
+
+        let opus = message("claude-opus-4-6");
+        assert!(opus.contains(" · Fast mode ON"), "{opus}");
+    }
+}

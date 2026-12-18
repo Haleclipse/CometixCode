@@ -2485,3 +2485,140 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::tools::web_search_tool::phase_tp_d_tests::{
+        Api, Reply, api_env, message_end, message_start, text_block,
+    };
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    fn reply_ending(stop_reason: &str, blocks: Vec<serde_json::Value>) -> Reply {
+        let mut events = vec![message_start()];
+        events.extend(blocks);
+        let [mut delta, stop] = message_end();
+        delta["delta"]["stop_reason"] = serde_json::json!(stop_reason);
+        events.push(delta);
+        events.push(stop);
+        Reply::Sse(events)
+    }
+
+    /// The summary `stream_compact_summary` settles on for `replies`, and the
+    /// requests it made.
+    async fn summarize(replies: Vec<Reply>) -> (Result<String, String>, Vec<serde_json::Value>) {
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = IsolatedProjectSettings::pin();
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-phase-compact-fork-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let api = Api::start(replies).await;
+        let env = api_env(&api, &config_dir);
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let _auto = EnvVarGuard::set("DISABLE_AUTO_COMPACT", "1");
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "what changed?".into(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "the parser".into(),
+            )),
+        ];
+        let cache = crate::services::compact::auto_compact::AutoCompactCacheSafeParams {
+            system_prompt: vec!["Test system prompt".into()],
+            user_context: Default::default(),
+            system_context: Default::default(),
+            fork_context_messages: messages.clone(),
+        };
+        let context = crate::tool::ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        let result = stream_compact_summary(
+            &messages,
+            crate::utils::messages::create_user_message("Summarize the conversation".into()),
+            &context,
+            &cache,
+        )
+        .await
+        .map(|response| {
+            crate::utils::messages::get_assistant_message_text(&Message::Assistant(
+                response.assistant,
+            ))
+            .unwrap_or_default()
+        });
+        drop(env);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        (result, api.bodies())
+    }
+
+    /// CC `compact.ts:1201-1210` takes the fork's LAST assistant message
+    /// (`getLastAssistantMessage`) and only if it has text. Each content
+    /// block is its own message (`claude.ts:2171-2210`), so a reply ending in
+    /// a tool use falls back to the streaming request rather than taking the
+    /// text before it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_fork_reply_ending_in_a_tool_use_falls_back_to_streaming_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fork = Vec::from(text_block(0, "<summary>FORK TEXT</summary>"));
+        fork.extend([
+            serde_json::json!({"type": "content_block_start", "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_phase_compact",
+                    "name": "Read", "input": {}}}),
+            serde_json::json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "input_json_delta",
+                    "partial_json": "{\"file_path\": \"/tmp/x\"}"}}),
+            serde_json::json!({"type": "content_block_stop", "index": 1}),
+        ]);
+        let fallback = Vec::from(text_block(0, "<summary>FALLBACK SUMMARY</summary>"));
+
+        let (summary, requests) = summarize(vec![
+            reply_ending("tool_use", fork),
+            reply_ending("end_turn", fallback),
+        ])
+        .await;
+
+        assert_eq!(
+            summary.as_deref(),
+            Ok("<summary>FALLBACK SUMMARY</summary>")
+        );
+        assert_eq!(requests.len(), 2);
+        // The second request is the standalone stream, not a second fork
+        // turn answering the tool use (the fork has `maxTurns: 1`).
+        assert!(
+            !requests[1]["messages"].to_string().contains("tool_result"),
+            "{}",
+            requests[1]["messages"]
+        );
+    }
+
+    /// The same rule the other way: a fork reply of thinking then text ends
+    /// in the text block's message, which is the summary.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_fork_reply_ending_in_text_is_the_summary_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fork = vec![
+            serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "summing up"}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ];
+        fork.extend(text_block(1, "<summary>FORK SUMMARY</summary>"));
+
+        let (summary, requests) = summarize(vec![reply_ending("end_turn", fork)]).await;
+
+        assert_eq!(summary.as_deref(), Ok("<summary>FORK SUMMARY</summary>"));
+        assert_eq!(requests.len(), 1);
+    }
+}

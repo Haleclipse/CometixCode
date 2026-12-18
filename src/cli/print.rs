@@ -5945,6 +5945,28 @@ mod mcp_server_status_tests {
         // `scope` comes off the config regardless of transport (CC `:1694`).
         assert_eq!(ws[0]["scope"], "project");
     }
+
+    /// Maps to: CC `print.ts:1629-1638` — an http or sse config is
+    /// `{type, url, headers, oauth}` of the server's own values, so with no
+    /// headers and no oauth configured `JSON.stringify` leaves just `type`
+    /// and `url`.
+    #[test]
+    fn a_remote_config_without_headers_or_oauth_is_type_and_url_like_official() {
+        for transport in [Transport::Http, Transport::Sse] {
+            let status = statuses(vec![server(
+                "r",
+                McpServerConnectionType::Connected,
+                transport,
+            )]);
+            let config = status[0]["config"].as_object().unwrap();
+            assert_eq!(
+                config.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["type", "url"],
+                "{config:?}"
+            );
+            assert_eq!(config["url"], "https://example.test/mcp");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -13242,6 +13264,71 @@ mod tests {
             "no transcript of the prompt at {}",
             transcript.display()
         );
+    }
+
+    /// CC `print.ts:4430-4489`: `initialize` gives an agent's `model` only
+    /// when it names one (`inherit` and none are `undefined`, which
+    /// `JSON.stringify` leaves out), `settings?.outputStyle ||
+    /// DEFAULT_OUTPUT_STYLE_NAME` (an empty string is the default), and ends
+    /// in `fast_mode_state` when fast mode is available.
+    #[test]
+    fn initialize_leaves_out_inherited_models_and_ends_in_fast_mode_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("init-agents");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let agents = fixture.original.join(".claude/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let agent_file = |name: &str, model: Option<&str>| {
+            let model = model
+                .map(|model| format!("model: {model}\n"))
+                .unwrap_or_default();
+            std::fs::write(
+                agents.join(format!("{name}.md")),
+                format!("---\nname: {name}\ndescription: probe agent {name}\n{model}---\nprompt\n"),
+            )
+            .unwrap();
+        };
+        agent_file("inherits", Some("inherit"));
+        agent_file("unset", None);
+        agent_file("named", Some("haiku"));
+        std::fs::write(
+            fixture.original.join(".claude/settings.json"),
+            r#"{"outputStyle": ""}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        std::env::set_current_dir(&fixture.original).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(initialize_control_response(
+                std::sync::Arc::new(Vec::new()),
+                Some("off"),
+            ))
+            .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let agent = |name: &str| {
+            response["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no {name} in {response}"))
+        };
+        assert!(agent("inherits").get("model").is_none(), "{response}");
+        assert!(agent("unset").get("model").is_none(), "{response}");
+        assert_eq!(agent("named")["model"], "haiku");
+        assert_eq!(response["output_style"], "default");
+        assert_eq!(keys(&response).last(), Some(&"fast_mode_state"));
+        assert_eq!(response["fast_mode_state"], "off");
     }
 
     /// The lines of a print session whose SDK asked for suggestions and

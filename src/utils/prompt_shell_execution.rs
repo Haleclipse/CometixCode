@@ -465,3 +465,54 @@ mod tests {
         assert!(error.message.contains("printf denied-output"));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// CC `promptShellExecution.ts:130-135`, `:167-183`: a command the Bash
+    /// tool throws a `ShellError` for fails the expansion with
+    /// `Shell command failed for pattern "<pattern>": ` and the error's
+    /// output, its stderr under `[stderr]`.
+    #[test]
+    fn a_failing_prompt_command_fails_the_expansion_like_official() {
+        use crate::types::permissions::PermissionRuleSource;
+        use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
+
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Relative, so the path stays inside the working directory and the
+        // permission check passes it; outside it, `ls` is asked about.
+        let missing = std::path::PathBuf::from(format!(
+            "cometix-phase-prompt-shell-missing-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let context = crate::tool::ToolUseContext::default();
+        context
+            .tool_permission_context_mut()
+            .always_allow_rules
+            .insert(
+                PermissionRuleSource::Command,
+                vec![permission_rule_value_from_string("Bash(ls *)")],
+            );
+        let pattern = format!("!`ls {}`", missing.display());
+
+        let error = execute_shell_commands_in_prompt(
+            &format!("Listing: {pattern}"),
+            &context,
+            "/phase-skill",
+            None,
+        )
+        .expect_err("a failing command fails the expansion");
+
+        let prefix = format!("Shell command failed for pattern \"{pattern}\": [stderr]\n");
+        assert!(error.message.starts_with(&prefix), "{}", error.message);
+        assert!(
+            error.message.contains("No such file or directory"),
+            "{}",
+            error.message
+        );
+    }
+}

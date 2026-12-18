@@ -6056,3 +6056,74 @@ mod whitespace_filter_tests {
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use super::*;
+    use crate::types::message::{AdvisorResult, AssistantContent, AssistantMessage, Message};
+
+    fn assistant(content: Vec<AssistantContent>) -> Message {
+        Message::Assistant(AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+            usage: None,
+        })
+    }
+
+    fn content_of(message: &Message) -> &[AssistantContent] {
+        match message {
+            Message::Assistant(assistant) => &assistant.content,
+            other => panic!("expected an assistant, got {other:?}"),
+        }
+    }
+
+    /// RV-2. CC `messages.ts:5466-5493`: the `[Advisor response]`
+    /// placeholder goes in only when what is left is thinking, redacted
+    /// thinking or blank text; a web search result left alone is content.
+    #[test]
+    fn a_web_search_result_left_alone_needs_no_advisor_placeholder_like_official() {
+        let advisor_call = AssistantContent::ServerToolUse(crate::types::message::ToolUseBlock {
+            id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
+            name: "advisor".to_string(),
+            input: serde_json::json!({}),
+        });
+        let advisor_result = AssistantContent::Advisor {
+            tool_use_id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
+            content: AdvisorResult::Result {
+                text: "private advisor output".to_string(),
+            },
+        };
+        let web_search = AssistantContent::WebSearchToolResult {
+            tool_use_id: crate::types::ids::ToolUseId("srvtoolu_search".to_string()),
+            content: serde_json::json!([
+                {"type": "web_search_result", "url": "https://example.test", "title": "t",
+                 "encrypted_content": "e", "page_age": null}
+            ]),
+        };
+        let blank =
+            AssistantContent::Text(crate::types::message::TextBlockParam::placeholder(" \n"));
+
+        let stripped = strip_advisor_blocks(vec![
+            assistant(vec![
+                advisor_call.clone(),
+                advisor_result.clone(),
+                web_search.clone(),
+            ]),
+            assistant(vec![advisor_call, advisor_result, blank.clone()]),
+        ]);
+
+        assert_eq!(content_of(&stripped[0]), [web_search]);
+        assert_eq!(
+            content_of(&stripped[1]),
+            [
+                blank,
+                AssistantContent::Text(crate::types::message::TextBlockParam::placeholder(
+                    "[Advisor response]"
+                )),
+            ]
+        );
+    }
+}

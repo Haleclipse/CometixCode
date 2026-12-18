@@ -9704,3 +9704,964 @@ mod raw_image_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    fn user(text: &str) -> Message {
+        Message::User(crate::utils::messages::create_user_message(
+            text.to_string(),
+        ))
+    }
+
+    /// A first-party request with the thinking and fast-mode switches at
+    /// their defaults, the betas read afresh.
+    fn first_party_env() -> Vec<EnvVarGuard> {
+        let guards = vec![
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_THINKING"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE"),
+            EnvVarGuard::unset("CLAUDE_CODE_EXTRA_BODY"),
+        ];
+        crate::utils::betas::clear_betas_caches();
+        crate::services::analytics::growthbook::reset_growth_book();
+        guards
+    }
+
+    /// The params object the request sends for one user message.
+    fn params(thinking: &ThinkingConfig, options: &Options) -> JsonValue {
+        let system_prompt: SystemPrompt = Vec::new();
+        build_sdk_message_create_params(&[user("hi")], &system_prompt, thinking, &[], options)
+            .expect("params build")
+    }
+
+    /// The `clear_thinking_20251015` edit's `keep`, when the request carries one.
+    fn thinking_keep(thinking: &ThinkingConfig, options: &Options) -> Option<JsonValue> {
+        let plan = build_sdk_request_options_plan(&[user("hi")], thinking, &[], options)
+            .expect("request options plan");
+        plan.context_management?["edits"]
+            .as_array()?
+            .iter()
+            .find(|edit| edit["type"] == "clear_thinking_20251015")
+            .map(|edit| edit["keep"].clone())
+    }
+
+    // ---------------------------------------------------------------- RV-6
+
+    /// CC `claude.ts:1596-1598`, `:1630-1634`, `:1693-1695`: with
+    /// `CLAUDE_CODE_DISABLE_THINKING` there is no thinking — no `thinking`
+    /// param, `temperature: 1`, and no clear-thinking edit.
+    #[test]
+    fn disabled_thinking_sends_temperature_one_and_no_thinking_edit_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        // SDK / print sessions keep thinking summaries, so the clear-thinking
+        // edit is sent when there is thinking (`betas.ts:270-277`).
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let options = Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let thinking = ThinkingConfig::Enabled {
+            budget_tokens: Some(1024),
+        };
+
+        let on = params(&thinking, &options);
+        assert!(on.get("thinking").is_some(), "{on}");
+        assert!(on.get("temperature").is_none(), "{on}");
+        assert_eq!(
+            thinking_keep(&thinking, &options),
+            Some(serde_json::json!("all"))
+        );
+
+        let _off = EnvVarGuard::set("CLAUDE_CODE_DISABLE_THINKING", "1");
+        let off = params(&thinking, &options);
+        assert!(off.get("thinking").is_none(), "{off}");
+        assert_eq!(off["temperature"].as_f64(), Some(1.0), "{off}");
+        assert_eq!(thinking_keep(&thinking, &options), None);
+    }
+
+    /// CC `claude.ts:1604-1613`: a model that supports adaptive thinking
+    /// always gets `{type: 'adaptive'}`, whatever budget the setting holds.
+    #[test]
+    fn an_adaptive_model_sends_adaptive_whatever_the_budget_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let options = Options::new(
+            "claude-opus-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        assert!(model_supports_adaptive_thinking("claude-opus-4-6"));
+
+        let body = params(
+            &ThinkingConfig::Enabled {
+                budget_tokens: Some(10_000),
+            },
+            &options,
+        );
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        assert!(body.get("temperature").is_none(), "{body}");
+    }
+
+    /// CC `claude.ts:1614-1628`, `context.ts:219-221`: with
+    /// `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` an adaptive model gets a
+    /// budget — the setting's, or the model's ceiling less one
+    /// (`getMaxThinkingTokensForModel`, 127999 for Opus 4.6) — kept below
+    /// `max_tokens`.
+    #[test]
+    fn disabling_adaptive_thinking_sends_a_budget_below_max_tokens_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let _no_adaptive = EnvVarGuard::set("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1");
+        let options = Options::new(
+            "claude-opus-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let max_tokens = i64::from(get_max_output_tokens_for_model("claude-opus-4-6"));
+        assert_eq!(
+            crate::utils::context::get_max_thinking_tokens_for_model("claude-opus-4-6"),
+            127_999
+        );
+
+        let ceiling = params(&ThinkingConfig::Adaptive, &options);
+        assert_eq!(
+            ceiling["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": (max_tokens - 1).min(127_999)})
+        );
+        assert_eq!(ceiling["max_tokens"].as_i64(), Some(max_tokens));
+
+        let set = params(
+            &ThinkingConfig::Enabled {
+                budget_tokens: Some(10_000),
+            },
+            &options,
+        );
+        assert_eq!(
+            set["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 10_000.min(max_tokens - 1)})
+        );
+    }
+
+    /// CC `claude.ts:1596-1603`, `:1693-1695`: thinking that is not
+    /// disabled is still `hasThinking` on a model without thinking support,
+    /// so neither `thinking` nor `temperature` goes.
+    #[test]
+    fn a_model_without_thinking_gets_neither_thinking_nor_temperature_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let model = "claude-3-5-haiku-20241022";
+        assert!(!model_supports_thinking(model));
+        let options = Options::new(model.to_string(), "repl_main_thread".to_string());
+
+        let body = params(
+            &ThinkingConfig::Enabled {
+                budget_tokens: Some(1024),
+            },
+            &options,
+        );
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("temperature").is_none(), "{body}");
+    }
+
+    // ---------------------------------------------------------------- RV-7
+
+    const MINUTE_MS: i64 = 60 * 1000;
+
+    /// CC `claude.ts:1444-1456`, `apiMicrocompact.ts`: an agentic query that
+    /// finds the last API completion more than an hour old latches the
+    /// clear-thinking edit to one turn, and from then on every query keeps
+    /// one turn, a fresh completion and a non-agentic query alike.
+    #[test]
+    fn an_hour_idle_agentic_query_latches_one_thinking_turn_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let thinking = ThinkingConfig::Enabled {
+            budget_tokens: Some(1024),
+        };
+        let agentic = Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let classifier = Options::new("claude-sonnet-4-6".to_string(), "auto_mode".to_string());
+        let one_turn = serde_json::json!({"type": "thinking_turns", "value": 1});
+        let now = chrono::Utc::now().timestamp_millis();
+
+        crate::bootstrap::state::set_last_api_completion_timestamp(now - 61 * MINUTE_MS);
+        assert_eq!(thinking_keep(&thinking, &agentic), Some(one_turn.clone()));
+        assert_eq!(
+            crate::bootstrap::state::get_thinking_clear_latched(),
+            Some(true)
+        );
+
+        crate::bootstrap::state::set_last_api_completion_timestamp(now);
+        assert_eq!(
+            thinking_keep(&thinking, &classifier),
+            Some(one_turn.clone())
+        );
+        assert_eq!(thinking_keep(&thinking, &agentic), Some(one_turn));
+    }
+
+    /// CC `claude.ts:1442-1446`: only an agentic query latches, so a
+    /// classifier call after an hour's idle keeps every thinking turn and
+    /// leaves the latch unset for the main thread to set.
+    #[test]
+    fn a_non_agentic_query_never_latches_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let thinking = ThinkingConfig::Enabled {
+            budget_tokens: Some(1024),
+        };
+        let classifier = Options::new("claude-sonnet-4-6".to_string(), "auto_mode".to_string());
+        let agentic = Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        crate::bootstrap::state::set_last_api_completion_timestamp(now - 61 * MINUTE_MS);
+
+        assert_eq!(
+            thinking_keep(&thinking, &classifier),
+            Some(serde_json::json!("all"))
+        );
+        assert_eq!(crate::bootstrap::state::get_thinking_clear_latched(), None);
+
+        assert_eq!(
+            thinking_keep(&thinking, &agentic),
+            Some(serde_json::json!({"type": "thinking_turns", "value": 1}))
+        );
+    }
+
+    /// CC `systemPromptSections.ts:65-68` → `state.ts:1740-1749`: clearing
+    /// the prompt sections (`/clear`, `/compact`) clears the latch, so a
+    /// query after a fresh completion keeps every thinking turn again.
+    #[test]
+    fn clearing_the_prompt_sections_rearms_keep_all_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = first_party_env();
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let thinking = ThinkingConfig::Enabled {
+            budget_tokens: Some(1024),
+        };
+        let agentic = Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        crate::bootstrap::state::set_thinking_clear_latched(true);
+        crate::bootstrap::state::set_last_api_completion_timestamp(
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert_eq!(
+            thinking_keep(&thinking, &agentic),
+            Some(serde_json::json!({"type": "thinking_turns", "value": 1}))
+        );
+
+        crate::constants::system_prompt_sections::clear_system_prompt_sections();
+
+        assert_eq!(crate::bootstrap::state::get_thinking_clear_latched(), None);
+        assert_eq!(
+            thinking_keep(&thinking, &agentic),
+            Some(serde_json::json!("all"))
+        );
+    }
+
+    // ---------------------------------------------- loopback Messages endpoint
+
+    /// One scripted reply of [`Stub`]; past the script every request gets
+    /// [`Reply::Ok`].
+    #[derive(Clone)]
+    enum Reply {
+        /// A one-text-block message: SSE for a streaming request, a JSON body
+        /// otherwise.
+        Ok,
+        /// An error body of `kind` and `message` under `status`, with
+        /// `headers` (each `name: value\r\n`) added.
+        Error {
+            status: &'static str,
+            kind: &'static str,
+            message: &'static str,
+            headers: &'static str,
+        },
+    }
+
+    fn not_found() -> Reply {
+        Reply::Error {
+            status: "404 Not Found",
+            kind: "not_found_error",
+            message: "not found",
+            headers: "",
+        }
+    }
+
+    /// What one request carried: its header block, lower-cased, and its
+    /// body, parsed with its key order.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        headers: String,
+        body: JsonValue,
+    }
+
+    impl Seen {
+        fn betas(&self) -> String {
+            self.headers
+                .lines()
+                .find_map(|line| line.strip_prefix("anthropic-beta:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+
+        fn has_fast_header(&self) -> bool {
+            self.betas()
+                .split(',')
+                .any(|beta| beta.trim() == FAST_MODE_BETA_HEADER)
+        }
+    }
+
+    struct Stub {
+        base_url: String,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Stub {
+        async fn start(replies: Vec<Reply>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let record = seen.clone();
+            let server = tokio::spawn(async move {
+                let mut replies = replies.into_iter();
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    let body_start = loop {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            break None;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        {
+                            break Some(end + 4);
+                        }
+                    };
+                    let Some(body_start) = body_start else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < body_start + length {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    let body: JsonValue =
+                        serde_json::from_slice(&request[body_start..]).unwrap_or(JsonValue::Null);
+                    let streaming = body["stream"] == true;
+                    record
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(Seen { headers, body });
+                    let response = match replies.next().unwrap_or(Reply::Ok) {
+                        Reply::Ok if streaming => {
+                            let events = [
+                                serde_json::json!({"type":"message_start","message":{"id":"msg_phase_tp_b","type":"message","role":"assistant","model":"claude-opus-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                                serde_json::json!({"type":"content_block_stop","index":0}),
+                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+                                serde_json::json!({"type":"message_stop"}),
+                            ]
+                            .iter()
+                            .map(|event| {
+                                format!(
+                                    "event: {}\ndata: {event}\n\n",
+                                    event["type"].as_str().unwrap()
+                                )
+                            })
+                            .collect::<String>();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nrequest-id: req_phase_tp_b\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{events}",
+                                events.len()
+                            )
+                        }
+                        Reply::Ok => {
+                            let body = serde_json::json!({
+                                "id": "msg_phase_tp_b",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "claude-opus-4-6",
+                                "content": [{"type": "text", "text": "ok"}],
+                                "stop_reason": "end_turn",
+                                "stop_sequence": null,
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        Reply::Error {
+                            status,
+                            kind,
+                            message,
+                            headers,
+                        } => {
+                            let body = serde_json::json!({
+                                "type": "error",
+                                "error": {"type": kind, "message": message}
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                base_url,
+                seen,
+                server,
+            }
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// The environment for a request to `stub`: an external auth token (no
+    /// keychain, no OAuth), a config directory of its own, first party, the
+    /// retry and fast-mode switches at their defaults.
+    fn stub_env(stub: &Stub, config_dir: &std::path::Path) -> Vec<EnvVarGuard> {
+        std::fs::create_dir_all(config_dir).unwrap();
+        let mut guards = first_party_env();
+        guards.extend([
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "test-token"),
+            EnvVarGuard::set("ANTHROPIC_BASE_URL", &stub.base_url),
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", config_dir),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"),
+            EnvVarGuard::unset("CLAUDE_CODE_MAX_RETRIES"),
+            EnvVarGuard::unset("CLAUDE_CODE_UNATTENDED_RETRY"),
+        ]);
+        crate::bootstrap::state::reset_auth_file_descriptor_caches_for_testing();
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        guards
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cometix-phase-tp-b-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    /// Runs one query to its end and names what reached the caller.
+    async fn ask(thinking: &ThinkingConfig, options: &Options) -> Vec<&'static str> {
+        let system_prompt: SystemPrompt = Vec::new();
+        let mut rx =
+            query_model_with_streaming(&[user("hi")], &system_prompt, thinking, &[], options)
+                .await
+                .expect("the stream opens");
+        let mut seen = Vec::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                QueryModelStreamItem::Assistant(_) => seen.push("assistant"),
+                QueryModelStreamItem::SystemError(_) => seen.push("error"),
+                QueryModelStreamItem::StreamingFallback => seen.push("streaming fallback"),
+                QueryModelStreamItem::ModelFallback { .. } => seen.push("model fallback"),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// RV-6. CC `claude.ts:3241-3291`, `sessionTitle.ts:79-130`: `queryHaiku`
+    /// and the session title run with thinking disabled, so their requests
+    /// carry no `thinking` and `temperature: 1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_haiku_and_the_session_title_send_no_thinking_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("haiku");
+        let stub = Stub::start(Vec::new()).await;
+        let _env = stub_env(&stub, &config_dir);
+
+        let options = Options::new(
+            crate::utils::model::model::get_small_fast_model(),
+            "side_question".to_string(),
+        );
+        query_haiku(&vec!["system".to_string()], "hello", None, &options)
+            .await
+            .expect("query_haiku answers");
+        let _ = crate::utils::session_title::generate_session_title(
+            "fix the login bug",
+            &crate::tool::AbortController::default(),
+        )
+        .await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(seen.len(), 2, "{seen:#?}");
+        for request in &seen {
+            assert!(request.body.get("thinking").is_none(), "{}", request.body);
+            assert_eq!(
+                request.body["temperature"].as_f64(),
+                Some(1.0),
+                "{}",
+                request.body
+            );
+        }
+    }
+
+    /// RV-6. CC `claude.ts:853-868`, `:3364-3392`, `withRetry.ts:385-427`:
+    /// the non-streaming fallback rebuilds each attempt from its retry
+    /// context, so after a context overflow an adaptive model still sends
+    /// `adaptive` with the overridden `max_tokens`, under the API name of
+    /// `options.model` (no `[1m]` on the wire).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_non_streaming_fallback_keeps_adaptive_under_the_overflow_override_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fallback-adaptive");
+        let stub = Stub::start(vec![
+            not_found(),
+            Reply::Error {
+                status: "400 Bad Request",
+                kind: "invalid_request_error",
+                message: "input length and `max_tokens` exceed context limit: 195000 + 8000 > 200000",
+                headers: "",
+            },
+            Reply::Ok,
+        ])
+        .await;
+        let _env = stub_env(&stub, &config_dir);
+        let options = Options::new(
+            "claude-opus-4-6[1m]".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        assert!(model_supports_adaptive_thinking("claude-opus-4-6[1m]"));
+
+        let reached = ask(&ThinkingConfig::Adaptive, &options).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["streaming fallback", "assistant"]);
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        assert_eq!(seen[0].body["stream"], true);
+        assert_eq!(seen[2].body["stream"], false);
+        // 200000 - 195000 - 1000.
+        assert_eq!(seen[2].body["max_tokens"].as_i64(), Some(4000));
+        assert_eq!(
+            seen[2].body["thinking"],
+            serde_json::json!({"type": "adaptive"})
+        );
+        for request in &seen {
+            assert_eq!(request.body["model"], "claude-opus-4-6", "{}", request.body);
+        }
+    }
+
+    /// RV-6. As above with `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING`: the
+    /// budget is `min(override - 1, ceiling)`, then capped with `max_tokens`
+    /// at 64000 (`adjustParamsForNonStreaming`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_non_streaming_fallback_caps_the_overridden_budget_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fallback-budget");
+        let stub = Stub::start(vec![
+            not_found(),
+            Reply::Error {
+                status: "400 Bad Request",
+                kind: "invalid_request_error",
+                message: "input length and `max_tokens` exceed context limit: 100000 + 128000 > 200000",
+                headers: "",
+            },
+            Reply::Ok,
+        ])
+        .await;
+        let _env = stub_env(&stub, &config_dir);
+        let _no_adaptive = EnvVarGuard::set("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1");
+        let options = Options::new(
+            "claude-opus-4-6[1m]".to_string(),
+            "repl_main_thread".to_string(),
+        );
+
+        let reached = ask(&ThinkingConfig::Adaptive, &options).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["streaming fallback", "assistant"]);
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        // The override is 200000 - 100000 - 1000 = 99000; the budget
+        // min(98999, 127999) = 98999 is capped with `max_tokens` at 64000.
+        assert_eq!(
+            seen[2].body["max_tokens"].as_i64(),
+            Some(i64::from(MAX_NON_STREAMING_TOKENS))
+        );
+        assert_eq!(
+            seen[2].body["thinking"],
+            serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": i64::from(MAX_NON_STREAMING_TOKENS) - 1
+            })
+        );
+        assert_eq!(seen[2].body["model"], "claude-opus-4-6");
+    }
+
+    // ---------------------------------------------------------------- FM-1
+
+    fn fast(model: &str, on: bool) -> Options {
+        let mut options = Options::new(model.to_string(), "repl_main_thread".to_string());
+        options.fast_mode = Some(on);
+        options
+    }
+
+    /// CC `claude.ts:1398-1429`, `:1643-1658`, `:1727`, `state.ts:1716-1749`:
+    /// fast mode on Opus 4.6 sends `speed: 'fast'` last and the fast-mode
+    /// beta; once sent, the header is latched for the session, so after
+    /// `/fast off` it still goes without `speed`, until `/clear` clears it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_mode_sends_speed_last_and_latches_its_header_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-latch");
+        let stub = Stub::start(Vec::new()).await;
+        let _env = stub_env(&stub, &config_dir);
+
+        let on = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", true)).await;
+        let off = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", false)).await;
+        crate::commands::clear::caches::clear_session_caches(&std::collections::HashSet::new());
+        let cleared = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", false)).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        for reached in [&on, &off, &cleared] {
+            assert_eq!(*reached, ["assistant"]);
+        }
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        let first = seen[0].body.as_object().unwrap();
+        assert_eq!(first.keys().last().map(String::as_str), Some("speed"));
+        assert_eq!(first["speed"], "fast");
+        assert!(seen[0].has_fast_header(), "{}", seen[0].betas());
+
+        assert!(seen[1].body.get("speed").is_none(), "{}", seen[1].body);
+        assert!(seen[1].has_fast_header(), "{}", seen[1].betas());
+
+        assert!(seen[2].body.get("speed").is_none(), "{}", seen[2].body);
+        assert!(!seen[2].has_fast_header(), "{}", seen[2].betas());
+    }
+
+    /// `utils/fast_mode.rs` `model_takes_fast_mode` (CC
+    /// `isFastModeSupportedByModel` on the wire, `claude.ts:1402`): with the
+    /// switch on, a model other than Opus 4.6 goes without `speed` and
+    /// without the header, and latches nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_mode_on_sonnet_sends_neither_speed_nor_header_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-sonnet");
+        let stub = Stub::start(Vec::new()).await;
+        let _env = stub_env(&stub, &config_dir);
+
+        let reached = ask(&ThinkingConfig::Disabled, &fast("claude-sonnet-4-6", true)).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["assistant"]);
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].body.get("speed").is_none(), "{}", seen[0].body);
+        assert!(!seen[0].has_fast_header(), "{}", seen[0].betas());
+        assert_eq!(
+            crate::bootstrap::state::get_fast_mode_header_latched(),
+            None
+        );
+    }
+
+    fn fast_mode_refused() -> Reply {
+        Reply::Error {
+            status: "400 Bad Request",
+            kind: "invalid_request_error",
+            message: "Fast mode is not enabled for your organization",
+            headers: "",
+        }
+    }
+
+    /// CC `withRetry.ts:310-314` (Cometix-specific deviation: no
+    /// `handleFastModeRejectedByAPI`): a refusal of fast mode sends the next
+    /// attempt at standard speed, the switch and `settings.fastMode` left as
+    /// they were, and the next query starts at fast speed again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fast_mode_refusal_retries_the_stream_at_standard_speed_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-refused");
+        let stub = Stub::start(vec![fast_mode_refused(), Reply::Ok]).await;
+        let _env = stub_env(&stub, &config_dir);
+        let options = fast("claude-opus-4-6", true);
+
+        let refused = ask(&ThinkingConfig::Disabled, &options).await;
+        let next = ask(&ThinkingConfig::Disabled, &options).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let settings_written = config_dir.join("settings.json").exists();
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(refused, ["assistant"]);
+        assert_eq!(next, ["assistant"]);
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        assert_eq!(seen[0].body["speed"], "fast");
+        assert!(seen[1].body.get("speed").is_none(), "{}", seen[1].body);
+        assert_eq!(seen[2].body["speed"], "fast");
+        assert_eq!(options.fast_mode, Some(true));
+        assert!(!settings_written, "settings.fastMode is not written");
+    }
+
+    /// As above for the non-streaming fallback (`claude.ts:2650-2660` passes
+    /// `fastMode`): its first attempt goes fast, the refused one's retry at
+    /// standard speed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fast_mode_refusal_retries_the_fallback_at_standard_speed_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-refused-fallback");
+        let stub = Stub::start(vec![not_found(), fast_mode_refused(), Reply::Ok]).await;
+        let _env = stub_env(&stub, &config_dir);
+
+        let reached = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", true)).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let settings_written = config_dir.join("settings.json").exists();
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["streaming fallback", "assistant"]);
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        assert_eq!(seen[1].body["stream"], false);
+        assert_eq!(seen[1].body["speed"], "fast");
+        assert_eq!(seen[2].body["stream"], false);
+        assert!(seen[2].body.get("speed").is_none(), "{}", seen[2].body);
+        assert!(!settings_written, "settings.fastMode is not written");
+    }
+
+    /// CC `withRetry.ts:267-282`: a 429 carrying
+    /// `anthropic-ratelimit-unified-overage-disabled-reason` — empty or not —
+    /// is an overage refusal, retried at once at standard speed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overage_refusal_retries_at_standard_speed_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-overage");
+        let stub = Stub::start(vec![
+            Reply::Error {
+                status: "429 Too Many Requests",
+                kind: "rate_limit_error",
+                message: "rate limited",
+                headers: "anthropic-ratelimit-unified-overage-disabled-reason:\r\n",
+            },
+            Reply::Ok,
+        ])
+        .await;
+        let _env = stub_env(&stub, &config_dir);
+
+        let reached = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", true)).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["assistant"]);
+        assert_eq!(seen.len(), 2, "{seen:#?}");
+        assert_eq!(seen[0].body["speed"], "fast");
+        assert!(seen[1].body.get("speed").is_none(), "{}", seen[1].body);
+    }
+
+    /// CC `withRetry.ts:284-305` (Cometix-specific deviation: no cooldown):
+    /// a 429 asking to wait less than 20 s is waited out at fast speed; one
+    /// asking for 60 s is retried at once at standard speed, and the next
+    /// query is fast again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rate_limit_keeps_fast_only_for_a_short_wait_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-retry-after");
+        let rate_limited = |headers| Reply::Error {
+            status: "429 Too Many Requests",
+            kind: "rate_limit_error",
+            message: "rate limited",
+            headers,
+        };
+        let stub = Stub::start(vec![
+            rate_limited("retry-after: 1\r\n"),
+            Reply::Ok,
+            rate_limited("retry-after: 60\r\n"),
+            Reply::Ok,
+            Reply::Ok,
+        ])
+        .await;
+        let _env = stub_env(&stub, &config_dir);
+        let options = fast("claude-opus-4-6", true);
+
+        let short = ask(&ThinkingConfig::Disabled, &options).await;
+        let started = std::time::Instant::now();
+        let long = ask(&ThinkingConfig::Disabled, &options).await;
+        let long_took = started.elapsed();
+        let next = ask(&ThinkingConfig::Disabled, &options).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        for reached in [&short, &long, &next] {
+            assert_eq!(*reached, ["assistant"]);
+        }
+        assert_eq!(seen.len(), 5, "{seen:#?}");
+        assert_eq!(seen[0].body["speed"], "fast");
+        assert_eq!(seen[1].body["speed"], "fast");
+        assert_eq!(seen[2].body["speed"], "fast");
+        assert!(seen[3].body.get("speed").is_none(), "{}", seen[3].body);
+        // Retried at once: a 60 s wait would show here.
+        assert!(
+            long_took < std::time::Duration::from_secs(30),
+            "{long_took:?}"
+        );
+        assert_eq!(seen[4].body["speed"], "fast");
+    }
+
+    /// CC `fastMode.ts:38-40`: `CLAUDE_CODE_DISABLE_FAST_MODE` turns fast
+    /// mode off on the wire, `speed` and header both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabling_fast_mode_sends_no_speed_and_no_header_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let config_dir = scratch_dir("fast-disabled");
+        let stub = Stub::start(Vec::new()).await;
+        let _env = stub_env(&stub, &config_dir);
+        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
+
+        let reached = ask(&ThinkingConfig::Disabled, &fast("claude-opus-4-6", true)).await;
+        let seen = stub.seen();
+        drop(stub);
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert_eq!(reached, ["assistant"]);
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].body.get("speed").is_none(), "{}", seen[0].body);
+        assert!(!seen[0].has_fast_header(), "{}", seen[0].betas());
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+
+    fn assistant(text: &str) -> AssistantMessage {
+        AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::Text(
+                text.to_string().into(),
+            )],
+            model: Some("claude-test".to_string()),
+            stop_reason: None,
+            usage: None,
+        }
+    }
+
+    fn api_error() -> SystemApiErrorMessage {
+        SystemApiErrorMessage {
+            content: "API Error: Claude's response exceeded the output token maximum".to_string(),
+            api_error: "max_output_tokens".to_string(),
+            error: String::new(),
+            error_details: None,
+        }
+    }
+
+    /// CC `claude.ts:736-739` keeps the last assistant-typed message, and the
+    /// API-error message `queryModel` yields after a reply's blocks
+    /// (`:2258-2290`) is one: an error after the reply is the answer, an
+    /// assistant after the error replaces it. The port returns the former as
+    /// `QueryModelApiErrorMessage`, whose text is the collector's old one.
+    #[tokio::test]
+    async fn the_last_of_a_reply_and_an_api_error_is_the_answer_like_official() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send(QueryModelStreamItem::Assistant(assistant("reply")))
+            .await
+            .unwrap();
+        tx.send(QueryModelStreamItem::SystemError(api_error()))
+            .await
+            .unwrap();
+        drop(tx);
+        let error = collect_query_model_stream_to_final_assistant(&mut rx, None)
+            .await
+            .expect_err("the error came last");
+        let api_error_message = error
+            .downcast_ref::<QueryModelApiErrorMessage>()
+            .expect("a typed API-error reply");
+        assert_eq!(api_error_message.0, api_error());
+        assert_eq!(
+            error.to_string(),
+            "queryModelWithoutStreaming failed: API Error: Claude's response exceeded the output token maximum"
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send(QueryModelStreamItem::SystemError(api_error()))
+            .await
+            .unwrap();
+        tx.send(QueryModelStreamItem::Assistant(assistant("reply")))
+            .await
+            .unwrap();
+        drop(tx);
+        let message = collect_query_model_stream_to_final_assistant(&mut rx, None)
+            .await
+            .expect("the reply came last");
+        assert!(matches!(
+            message.content.as_slice(),
+            [crate::types::message::AssistantContent::Text(text)] if text == "reply"
+        ));
+    }
+}

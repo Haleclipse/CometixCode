@@ -3796,3 +3796,630 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
+    use serde_json::json;
+
+    fn lock() -> TestEnvGuard<'static> {
+        TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A config home of the test's own: `CLAUDE_CONFIG_DIR` in a temp
+    /// directory, writes enabled there only, no thread-local override and an
+    /// empty cache. The host's `~/.claude.json` is never read or written.
+    struct Home {
+        root: PathBuf,
+        file: PathBuf,
+        previous: Option<GlobalConfig>,
+        _guards: [EnvVarGuard; 2],
+    }
+
+    impl Home {
+        fn new(name: &str, content: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("cometix-config-tp-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let guards = [
+                EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
+                EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+            ];
+            let previous = replace_test_global_config(None);
+            clear_global_config_cache_for_testing();
+            let file = crate::utils::env::get_global_claude_file();
+            assert!(
+                file.starts_with(&root),
+                "the config file must be the test's own: {}",
+                file.display()
+            );
+            std::fs::write(&file, content).unwrap();
+            Self {
+                root,
+                file,
+                previous,
+                _guards: guards,
+            }
+        }
+
+        fn disk(&self) -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&self.file).unwrap()).unwrap()
+        }
+
+        fn corrupted_backups(&self) -> usize {
+            std::fs::read_dir(get_config_backup_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupted."))
+                .count()
+        }
+
+        fn mtime(&self) -> SystemTime {
+            std::fs::metadata(&self.file).unwrap().modified().unwrap()
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            replace_test_global_config(self.previous.take());
+            clear_global_config_cache_for_testing();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn at<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+        path.iter()
+            .try_fold(value, |value, key| value.as_object()?.get(*key))
+    }
+
+    fn set_at(value: &mut serde_json::Value, path: &[&str], new: serde_json::Value) {
+        let (last, parents) = path.split_last().unwrap();
+        let mut object = value.as_object_mut().unwrap();
+        for key in parents {
+            object = object
+                .entry(key.to_string())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+        }
+        object.insert(last.to_string(), new);
+    }
+
+    fn is_lower_hex_64(id: &str) -> bool {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    // ------------------------------------------------------------ KC-1
+
+    /// CC `config.ts:196`, `:1759-1765`: `userID` is the only key read. A
+    /// `userId` is an unknown key — not the id, kept as it is — and the id is
+    /// minted beside it.
+    #[test]
+    fn a_user_id_spelled_userid_is_an_unknown_key_kept_beside_the_minted_one_like_official() {
+        let _env = lock();
+        let home = Home::new("user-id-spelling", r#"{"userId":"legacy","numStartups":2}"#);
+
+        assert_eq!(load_global_config().user_id, None);
+        assert_eq!(home.corrupted_backups(), 0);
+
+        let minted = get_or_create_user_id();
+        assert!(is_lower_hex_64(&minted), "{minted}");
+        let disk = home.disk();
+        assert_eq!(disk["userId"], "legacy", "{disk}");
+        assert_eq!(disk["userID"], minted.as_str(), "{disk}");
+        assert_eq!(disk["numStartups"], 2, "{disk}");
+        clear_global_config_cache_for_testing();
+        assert_eq!(
+            load_global_config().user_id.as_deref(),
+            Some(minted.as_str())
+        );
+    }
+
+    /// With both spellings on disk the typed parse succeeds as it is — no
+    /// duplicate field, nothing backed up as corrupted — `userID` is the one
+    /// read, and a save keeps both keys.
+    #[test]
+    fn both_user_id_spellings_parse_and_survive_a_save_like_official() {
+        let _env = lock();
+        let content = r#"{"userId":"legacy","userID":"current"}"#;
+        assert!(
+            serde_json::from_str::<GlobalConfig>(content).is_ok(),
+            "the typed parse takes both keys"
+        );
+        let home = Home::new("user-id-both", content);
+
+        assert_eq!(load_global_config().user_id.as_deref(), Some("current"));
+        assert_eq!(home.corrupted_backups(), 0);
+
+        save_global_config(|config| config.num_startups = 5).unwrap();
+        let disk = home.disk();
+        assert_eq!(disk["userId"], "legacy", "{disk}");
+        assert_eq!(disk["userID"], "current", "{disk}");
+        assert_eq!(disk["numStartups"], 5, "{disk}");
+    }
+
+    /// CC `config.ts:1759` `if (config.userID)`: an empty id is falsy, so a
+    /// new one is minted and written over it.
+    #[test]
+    fn an_empty_user_id_is_minted_anew_and_written_back_like_official() {
+        let _env = lock();
+        let home = Home::new("user-id-empty", r#"{"userID":""}"#);
+
+        let minted = get_or_create_user_id();
+        assert!(is_lower_hex_64(&minted), "{minted}");
+        assert_eq!(home.disk()["userID"], minted.as_str());
+        assert_eq!(
+            get_or_create_user_id(),
+            minted,
+            "the minted id is read next"
+        );
+    }
+
+    // ------------------------------------------------------------ GC-1
+
+    fn wrongly_typed_base() -> serde_json::Value {
+        json!({
+            "theme": "light",
+            "numStartups": 3,
+            "hasCompletedOnboarding": true,
+            "userID": "u-1",
+            "oauthAccount": {
+                "accountUuid": "acct-1",
+                "emailAddress": "a@example.com",
+                "organizationUuid": "org-1"
+            },
+            "projects": {"/p": {"hasTrustDialogAccepted": true, "lastCost": 1.5}},
+            "mcpServers": {"srv": {"command": "run-srv"}}
+        })
+    }
+
+    /// CC `config.ts:1439-1443` reads `{...createDefault(), ...parsedConfig}`
+    /// with no type check, and a save writes back what it read
+    /// (`:1227-1239`): a value of a type the port cannot hold reads as its
+    /// default alone — not backed up as corrupted, every other key read —
+    /// and an unrelated save keeps it, and everything around it, in the file.
+    #[test]
+    fn a_wrongly_typed_value_falls_back_alone_and_survives_an_unrelated_save_like_official() {
+        let _env = lock();
+        for (name, path, bad) in [
+            ("num-startups", vec!["numStartups"], json!(3.5)),
+            ("onboarding", vec!["hasCompletedOnboarding"], json!("true")),
+            ("last-cost", vec!["projects", "/p", "lastCost"], json!("x")),
+            (
+                "billing-type",
+                vec!["oauthAccount", "billingType"],
+                json!({"tier": "team"}),
+            ),
+        ] {
+            let mut content = wrongly_typed_base();
+            set_at(&mut content, &path, bad.clone());
+            let home = Home::new(name, &content.to_string());
+
+            let config = load_global_config();
+            assert_eq!(home.corrupted_backups(), 0, "{name}");
+            assert_eq!(config.theme.as_deref(), Some("light"), "{name}");
+            assert_eq!(config.user_id.as_deref(), Some("u-1"), "{name}");
+            assert_eq!(
+                config
+                    .oauth_account
+                    .as_ref()
+                    .and_then(|account| account.account_uuid.as_deref()),
+                Some("acct-1"),
+                "{name}"
+            );
+            assert_eq!(
+                config
+                    .projects
+                    .get("/p")
+                    .and_then(|project| project.has_trust_dialog_accepted),
+                Some(true),
+                "{name}"
+            );
+            assert!(config.mcp_servers.is_some(), "{name}");
+
+            // An unrelated save (CC writes the whole object it read back).
+            save_global_config(|config| config.verbose = Some(true)).unwrap();
+
+            let disk = home.disk();
+            assert_eq!(at(&disk, &path), Some(&bad), "{name}: {disk}");
+            assert_eq!(disk["verbose"], true, "{name}: {disk}");
+            assert_eq!(disk["userID"], "u-1", "{name}: {disk}");
+            assert_eq!(
+                disk["oauthAccount"]["accountUuid"], "acct-1",
+                "{name}: {disk}"
+            );
+            assert_eq!(
+                disk["projects"]["/p"]["hasTrustDialogAccepted"], true,
+                "{name}: {disk}"
+            );
+            assert_eq!(
+                disk["mcpServers"]["srv"]["command"], "run-srv",
+                "{name}: {disk}"
+            );
+        }
+    }
+
+    /// An update that changes the wrongly typed path writes its new value.
+    #[test]
+    fn an_update_to_a_wrongly_typed_path_writes_the_new_value_like_official() {
+        let _env = lock();
+        let home = Home::new("retyped", r#"{"numStartups":3.5,"theme":"light"}"#);
+        assert_eq!(load_global_config().num_startups, 0);
+
+        save_global_config(|config| config.num_startups = 7).unwrap();
+
+        let disk = home.disk();
+        assert_eq!(disk["numStartups"], 7, "{disk}");
+        assert_eq!(disk["theme"], "light", "{disk}");
+    }
+
+    /// CC `config.ts:1652-1658` spreads the projects with the update's: a
+    /// project the update drops is gone from what is written, its wrongly
+    /// typed field with it, while another project's stays.
+    #[test]
+    fn a_dropped_projects_wrongly_typed_field_does_not_come_back_like_official() {
+        let _env = lock();
+        let disk = json!({"projects": {
+            "/gone": {"lastCost": "x", "hasTrustDialogAccepted": true},
+            "/kept": {"lastCost": "y"}
+        }});
+        let mut config = merge_disk_config_with_official_defaults(disk.clone()).unwrap();
+
+        let output = updated_config_value(
+            &disk,
+            &mut config,
+            SaveKind::CurrentProject,
+            &mut |config: &mut GlobalConfig| {
+                config.projects.remove("/gone");
+            },
+        )
+        .unwrap()
+        .expect("dropping a project is a change");
+
+        assert_eq!(output["projects"].get("/gone"), None, "{output}");
+        assert_eq!(output["projects"]["/kept"]["lastCost"], "y", "{output}");
+    }
+
+    /// CC replaces `oauthAccount` whole when it stores another account
+    /// (`services/oauth/client.ts:564`): the old account's wrongly typed
+    /// field does not show up on the new one.
+    #[test]
+    fn another_accounts_wrongly_typed_field_does_not_carry_over_like_official() {
+        let _env = lock();
+        let home = Home::new(
+            "account-switch",
+            r#"{"oauthAccount":{"accountUuid":"acct-1","emailAddress":"a@example.com","organizationUuid":"org-1","billingType":{"tier":"team"}}}"#,
+        );
+        let _ = load_global_config();
+
+        save_global_config(|config| {
+            config.oauth_account = Some(AccountInfo {
+                account_uuid: Some("acct-2".to_string()),
+                email_address: Some("b@example.com".to_string()),
+                organization_uuid: Some("org-2".to_string()),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+        assert_eq!(
+            home.disk()["oauthAccount"],
+            json!({
+                "accountUuid": "acct-2",
+                "emailAddress": "b@example.com",
+                "organizationUuid": "org-2"
+            })
+        );
+    }
+
+    /// `cachedExtraUsageDisabledReason` of a type CC never writes reads as
+    /// uncached; setting it to "enabled" writes CC's `null`
+    /// (`services/claudeAiLimits.ts:443-444`).
+    #[test]
+    fn a_wrongly_typed_extra_usage_reason_set_to_enabled_writes_null_like_official() {
+        let _env = lock();
+        let home = Home::new(
+            "extra-usage-reason",
+            r#"{"cachedExtraUsageDisabledReason":{"reason":"x"},"theme":"light"}"#,
+        );
+        assert_eq!(
+            load_global_config().cached_extra_usage_disabled_reason,
+            CachedExtraUsageDisabledReason::Uncached
+        );
+
+        save_global_config(|config| {
+            config.cached_extra_usage_disabled_reason = CachedExtraUsageDisabledReason::Enabled;
+        })
+        .unwrap();
+
+        let disk = home.disk();
+        assert_eq!(
+            disk.get("cachedExtraUsageDisabledReason"),
+            Some(&serde_json::Value::Null),
+            "{disk}"
+        );
+        assert_eq!(disk["theme"], "light", "{disk}");
+    }
+
+    /// The search for wrongly typed paths is remembered per disk object: a
+    /// second read of the same content takes what the first found. Shown by
+    /// tampering with the remembered paths — the second read follows them —
+    /// while a different object is searched anew.
+    #[test]
+    fn a_second_read_of_the_same_content_reuses_the_untyped_paths_found() {
+        let _env = lock();
+        let disk = json!({"numStartups": 3.5, "theme": "light"});
+        let first = merge_disk_config_with_official_defaults(disk.clone()).unwrap();
+        assert_eq!(first.theme.as_deref(), Some("light"));
+        {
+            let mut memo = UNTYPED_PATHS_MEMO.lock().unwrap();
+            let (_, untyped) = memo.as_mut().expect("the search is remembered");
+            assert_eq!(*untyped, vec![vec!["numStartups".to_string()]]);
+            untyped.push(vec!["theme".to_string()]);
+        }
+
+        let second = merge_disk_config_with_official_defaults(disk).unwrap();
+        assert_eq!(
+            second.theme.as_deref(),
+            Some("dark"),
+            "the remembered paths are used, not searched again"
+        );
+
+        let other = merge_disk_config_with_official_defaults(
+            json!({"numStartups": 3.5, "theme": "light", "verbose": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            other.theme.as_deref(),
+            Some("light"),
+            "another object is searched"
+        );
+    }
+
+    /// CC spreads a parsed value that is no object into the defaults
+    /// (`config.ts:1439-1443`): it reads as the defaults, and a save writes
+    /// an object again. (The port also backs the file up as corrupted, a
+    /// registered deviation not asserted here.)
+    #[test]
+    fn a_config_that_is_no_object_reads_as_the_defaults_like_official() {
+        let _env = lock();
+        let home = Home::new("number-root", "5");
+
+        let config = load_global_config();
+        assert_eq!(config.num_startups, 0);
+        assert_eq!(config.theme.as_deref(), Some("dark"));
+        assert_eq!(config.user_id, None);
+
+        save_global_config(|config| config.num_startups = 1).unwrap();
+        let disk = home.disk();
+        assert!(disk.is_object(), "{disk}");
+        assert_eq!(disk["numStartups"], 1, "{disk}");
+    }
+
+    // ------------------------------------------------------------ GC-2
+
+    /// CC `config.ts:1230-1233`: an updater that returns `current` writes
+    /// nothing — the file keeps its bytes and its mtime.
+    #[test]
+    fn an_update_that_changes_nothing_writes_nothing_like_official() {
+        let _env = lock();
+        let home = Home::new("empty-update", r#"{"numStartups":3,"theme":"light"}"#);
+        let _ = load_global_config();
+        let bytes = std::fs::read(&home.file).unwrap();
+        let mtime = home.mtime();
+        let writes = get_global_config_write_count();
+
+        save_global_config(|_| {}).unwrap();
+
+        assert_eq!(get_global_config_write_count(), writes);
+        assert_eq!(std::fs::read(&home.file).unwrap(), bytes);
+        assert_eq!(home.mtime(), mtime);
+    }
+
+    /// CC `config.ts:1227-1239` writes back the object it read with the
+    /// update spread over it: one `numStartups` save leaves an unknown
+    /// `oauthAccount` subfield, a `tipsHistory` entry that is no integer, a
+    /// project's `allowedTools` in string form, an integer written as one,
+    /// the key order, and a missing `installMethod` (the in-memory migration
+    /// is never persisted) as they were.
+    #[test]
+    fn a_save_writes_back_what_it_did_not_change_as_it_was_like_official() {
+        let _env = lock();
+        let home = Home::new(
+            "untouched",
+            r#"{"theme":"light","oauthAccount":{"accountUuid":"acct-1","emailAddress":"a@example.com","organizationUuid":"org-1","futureField":{"x":1}},"tipsHistory":{"t1":3,"t2":"later"},"autoUpdaterStatus":"installed","numStartups":3,"projects":{"/p":{"allowedTools":"Bash","lastCost":2}},"zFutureKey":true}"#,
+        );
+        let _ = load_global_config();
+
+        save_global_config(|config| config.num_startups += 1).unwrap();
+
+        let disk = home.disk();
+        assert_eq!(
+            disk.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "theme",
+                "oauthAccount",
+                "tipsHistory",
+                "autoUpdaterStatus",
+                "numStartups",
+                "projects",
+                "zFutureKey"
+            ],
+            "{disk}"
+        );
+        assert_eq!(disk["numStartups"], 4, "{disk}");
+        assert_eq!(
+            disk["oauthAccount"]["futureField"],
+            json!({"x": 1}),
+            "{disk}"
+        );
+        assert_eq!(
+            disk["tipsHistory"],
+            json!({"t1": 3, "t2": "later"}),
+            "{disk}"
+        );
+        assert_eq!(disk["projects"]["/p"]["allowedTools"], "Bash", "{disk}");
+        assert!(disk["projects"]["/p"]["lastCost"].is_u64(), "{disk}");
+        assert_eq!(disk.get("installMethod"), None, "{disk}");
+        assert_eq!(disk["zFutureKey"], true, "{disk}");
+    }
+
+    /// CC `saveCurrentProjectConfig` spreads the projects it read, history
+    /// and all (`config.ts:1652-1658`); `saveGlobalConfig` writes
+    /// `removeProjectHistory(current.projects)` whatever its update did to
+    /// them (`:822-823`).
+    #[test]
+    fn a_project_save_keeps_history_and_a_global_save_drops_it_and_project_edits_like_official() {
+        let _env = lock();
+        let key = get_project_path_for_config();
+        let mut content = json!({"numStartups": 1, "projects": {
+            "/other": {"history": [{"display": "two"}], "lastCost": 1}
+        }});
+        set_at(
+            &mut content,
+            &["projects", key.as_str()],
+            json!({"history": [{"display": "one"}], "lastCost": 1}),
+        );
+        let home = Home::new("project-history", &content.to_string());
+        let _ = load_global_config();
+
+        save_current_project_config(|project| project.last_cost = Some(5.0)).unwrap();
+        let disk = home.disk();
+        let current = &disk["projects"][key.as_str()];
+        assert_eq!(current["lastCost"], 5.0, "{disk}");
+        assert_eq!(current["history"], json!([{"display": "one"}]), "{disk}");
+        assert_eq!(
+            disk["projects"]["/other"]["history"],
+            json!([{"display": "two"}]),
+            "{disk}"
+        );
+
+        save_global_config(|config| {
+            config.num_startups += 1;
+            if let Some(project) = config.projects.get_mut("/other") {
+                project.last_cost = Some(9.0);
+            }
+        })
+        .unwrap();
+        let disk = home.disk();
+        assert_eq!(disk["numStartups"], 2, "{disk}");
+        assert_eq!(
+            disk["projects"][key.as_str()].get("history"),
+            None,
+            "{disk}"
+        );
+        assert_eq!(disk["projects"]["/other"].get("history"), None, "{disk}");
+        assert_eq!(
+            disk["projects"]["/other"]["lastCost"], 1,
+            "the global save does not take the update's project edit: {disk}"
+        );
+    }
+
+    /// Emptying `customApiKeyResponses.approved` (CC spreads the record,
+    /// `{...current.customApiKeyResponses, approved: []}`) keeps a subfield
+    /// the port does not model.
+    #[test]
+    fn emptying_approved_keys_keeps_the_records_unknown_subfield_like_official() {
+        let _env = lock();
+        let home = Home::new(
+            "api-key-responses",
+            r#"{"customApiKeyResponses":{"approved":["k1"],"rejected":["k2"],"futureSub":1},"theme":"light"}"#,
+        );
+        let _ = load_global_config();
+
+        save_global_config(|config| {
+            config
+                .custom_api_key_responses
+                .get_or_insert_with(Default::default)
+                .approved = Some(Vec::new());
+        })
+        .unwrap();
+
+        assert_eq!(
+            home.disk()["customApiKeyResponses"],
+            json!({"approved": [], "rejected": ["k2"], "futureSub": 1})
+        );
+    }
+
+    /// CC spreads `oauthAccount` to update the account it holds
+    /// (`services/oauth/client.ts:232-236`) and replaces it whole for another
+    /// (`:564`): the same account renamed keeps an unknown subfield; the same
+    /// account in another organization does not.
+    #[test]
+    fn an_unknown_account_subfield_survives_a_rename_but_not_an_organization_change_like_official()
+    {
+        let _env = lock();
+        let home = Home::new(
+            "account-org",
+            r#"{"hasCompletedOnboarding":true,"oauthAccount":{"accountUuid":"acct-1","emailAddress":"a@example.com","organizationUuid":"org-1","futureField":1}}"#,
+        );
+        let _ = load_global_config();
+
+        save_global_config(|config| {
+            config.oauth_account.as_mut().unwrap().display_name = Some("Dee".to_string());
+        })
+        .unwrap();
+        let disk = home.disk();
+        assert_eq!(disk["oauthAccount"]["futureField"], 1, "{disk}");
+        assert_eq!(disk["oauthAccount"]["displayName"], "Dee", "{disk}");
+
+        save_global_config(|config| {
+            config.oauth_account.as_mut().unwrap().organization_uuid = Some("org-2".to_string());
+        })
+        .unwrap();
+        let disk = home.disk();
+        assert_eq!(disk["oauthAccount"].get("futureField"), None, "{disk}");
+        assert_eq!(disk["oauthAccount"]["organizationUuid"], "org-2", "{disk}");
+        assert_eq!(disk["oauthAccount"]["displayName"], "Dee", "{disk}");
+    }
+
+    /// CC `config.ts:1645-1651`: the default project config returned as it
+    /// is for a project not saved yet writes nothing.
+    #[test]
+    fn a_no_op_save_for_an_unsaved_current_project_adds_no_project_like_official() {
+        let _env = lock();
+        let key = get_project_path_for_config();
+        let home = Home::new(
+            "unsaved-project",
+            r#"{"numStartups":2,"projects":{"/other":{"lastCost":1}}}"#,
+        );
+        let _ = load_global_config();
+        let writes = get_global_config_write_count();
+
+        save_current_project_config(|_| {}).unwrap();
+
+        let disk = home.disk();
+        assert_eq!(disk["projects"].get(key.as_str()), None, "{disk}");
+        assert_eq!(get_global_config_write_count(), writes);
+    }
+
+    /// CC writes the same content again and takes the update into its cache
+    /// (`config.ts:827-833`): an update whose written content is the file's
+    /// own — `verbose` unset, which the default filter leaves out as it was —
+    /// writes nothing and still reaches the cache.
+    #[test]
+    fn an_update_written_as_the_same_content_still_reaches_the_cache_like_official() {
+        let _env = lock();
+        let home = Home::new("same-content", r#"{"numStartups":3}"#);
+        assert_eq!(load_global_config().verbose, Some(false));
+        let bytes = std::fs::read(&home.file).unwrap();
+        let writes = get_global_config_write_count();
+
+        save_global_config(|config| config.verbose = None).unwrap();
+
+        assert_eq!(get_global_config_write_count(), writes);
+        assert_eq!(std::fs::read(&home.file).unwrap(), bytes);
+        assert_eq!(load_global_config().verbose, None);
+    }
+}

@@ -12546,3 +12546,1486 @@ mod hook_stop_and_throw_tests {
         assert!(fixture.reads().is_empty(), "{:?}", fixture.reads());
     }
 }
+
+#[cfg(test)]
+mod phase_tp_a_tests {
+    //! Phase validation (RV-4, RV-8, MT-1, FP-1): a hook's rewritten input,
+    //! an MCP tool's PostToolUse output replacement and the order of its
+    //! hook results, the replacement shapes that fail the call, and the
+    //! returned-versus-thrown split.
+    use super::*;
+    use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
+    use crate::types::permissions::PermissionMode;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    /// The guards a hook test needs: the env lock, an accepted workspace,
+    /// no managed policy, and hooks not switched off by simple mode.
+    struct HookEnv {
+        _simple: EnvVarGuard,
+        _managed: crate::services::hooks::test_support::ManagedSettingsGuard,
+        _trust: crate::services::hooks::test_support::SessionTrustGuard,
+        _lock: crate::utils::test_env::TestEnvGuard<'static>,
+    }
+
+    fn hook_env() -> HookEnv {
+        let lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        HookEnv {
+            _trust: crate::services::hooks::test_support::SessionTrustGuard::accepted(),
+            _managed: crate::services::hooks::test_support::ManagedSettingsGuard::install(None),
+            _simple: EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            _lock: lock,
+        }
+    }
+
+    /// A callback hook that answers `output`.
+    fn answering(output: Value) -> RegisteredHook {
+        RegisteredHook::Callback(HookCallback {
+            callback: Arc::new(move |_, _| {
+                let output = output.clone();
+                Box::pin(async move { output })
+            }),
+            timeout: Some(30),
+        })
+    }
+
+    /// A callback hook that records its input and answers `output`.
+    fn capturing(output: Value, seen: Arc<Mutex<Vec<Value>>>) -> RegisteredHook {
+        RegisteredHook::Callback(HookCallback {
+            callback: Arc::new(move |input, _| {
+                seen.lock().unwrap().push(input);
+                let output = output.clone();
+                Box::pin(async move { output })
+            }),
+            timeout: Some(30),
+        })
+    }
+
+    /// Callback hooks that settle in the order given, each once the one
+    /// before it has, so a test knows which one the batch saw last.
+    fn settling_in_order(outputs: Vec<Value>) -> Vec<RegisteredHook> {
+        let mut hooks = Vec::new();
+        let mut previous: Option<async_channel::Receiver<()>> = None;
+        for output in outputs {
+            let (settled, next) = async_channel::bounded::<()>(1);
+            let waits_for = previous.replace(next);
+            hooks.push(RegisteredHook::Callback(HookCallback {
+                callback: Arc::new(move |_, _| {
+                    let output = output.clone();
+                    let settled = settled.clone();
+                    let waits_for = waits_for.clone();
+                    Box::pin(async move {
+                        if let Some(waits_for) = waits_for {
+                            let _ = waits_for.recv().await;
+                        }
+                        let _ = settled.try_send(());
+                        output
+                    })
+                }),
+                timeout: Some(30),
+            }));
+        }
+        hooks
+    }
+
+    /// Matcher-less hooks per event.
+    fn on(events: Vec<(&str, Vec<RegisteredHook>)>) -> RegisteredHooks {
+        events
+            .into_iter()
+            .map(|(event, hooks)| {
+                (
+                    event.to_string(),
+                    vec![RegisteredHookMatcher {
+                        matcher: None,
+                        hooks,
+                        ..Default::default()
+                    }],
+                )
+            })
+            .collect()
+    }
+
+    fn registered_from_value(value: Value) -> RegisteredHooks {
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(value).expect("the hooks fixture parses");
+        crate::services::hooks::test_support::registered_config(&config)
+    }
+
+    /// A PreToolUse hook that lets the tool run and then stops the turn.
+    fn pre_stop() -> RegisteredHook {
+        answering(json!({"continue": false, "stopReason": "pre stop"}))
+    }
+
+    fn post_output(specific: Value) -> Value {
+        let mut specific = specific;
+        specific["hookEventName"] = json!("PostToolUse");
+        json!({"hookSpecificOutput": specific})
+    }
+
+    fn attachment_types(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Attachment(attachment) => attachment.attachment.to_wire()["type"]
+                    .as_str()
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Everything a result carries, as text, for "nothing of X anywhere".
+    fn everything(result: &ToolExecutionResult) -> String {
+        format!(
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            result.message,
+            result.pre_tool_model_messages,
+            result.post_tool_model_messages,
+            result.continuation_messages,
+            result.new_messages,
+            result.hook_messages,
+            result.tool_result
+        )
+    }
+
+    fn row(result: &ToolExecutionResult) -> &crate::types::message::ToolResult {
+        result
+            .message
+            .as_ref()
+            .and_then(user_tool_result_block)
+            .expect("the call is answered with a tool_result row")
+    }
+
+    /// A stdio MCP server with `echo` (`echo:<query>`) and `fail` (an
+    /// `isError` result whose text is `size` x's, or a fixed text).
+    const MCP_FIXTURE: &str = r#"
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const send = message => process.stdout.write(JSON.stringify(message) + '\n')
+rl.on('line', line => {
+  let message
+  try { message = JSON.parse(line) } catch { return }
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: message.id, result: {
+      protocolVersion: '2025-11-25', capabilities: { tools: {} },
+      serverInfo: { name: 'phase-tp-fixture', version: '1.0.0' } } })
+  } else if (message.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: message.id, result: { tools: [
+      { name: 'echo', description: 'Echoes the query',
+        inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
+      { name: 'fail', description: 'Fails',
+        inputSchema: { type: 'object', properties: { size: { type: 'number' } } } },
+    ] } })
+  } else if (message.method === 'tools/call') {
+    const args = message.params.arguments ?? {}
+    if (message.params.name === 'fail') {
+      const text = args.size ? 'x'.repeat(args.size)
+        : 'boom <tool_use_error>inner</tool_use_error> tail'
+      send({ jsonrpc: '2.0', id: message.id, result: {
+        content: [{ type: 'text', text }], isError: true } })
+    } else {
+      send({ jsonrpc: '2.0', id: message.id, result: {
+        content: [{ type: 'text', text: `echo:${args.query}` }] } })
+    }
+  } else {
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
+  }
+})
+"#;
+
+    /// A connected fixture server and a turn context whose tool pool holds
+    /// its tools.
+    struct McpFixture {
+        server: &'static str,
+        script: std::path::PathBuf,
+        context: ToolUseContext,
+    }
+
+    impl McpFixture {
+        async fn connect(server: &'static str) -> Self {
+            let script = std::env::temp_dir().join(format!(
+                "cometix-phase-tp-mcp-{}.mjs",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&script, MCP_FIXTURE).expect("write the MCP fixture");
+            let config = crate::services::mcp::types::ScopedMcpServerConfig {
+                name: None,
+                scope: crate::services::mcp::types::ConfigScope::User,
+                transport: crate::services::mcp::types::Transport::Stdio,
+                command: Some("node".to_string()),
+                args: vec![script.to_string_lossy().to_string()],
+                env: std::collections::BTreeMap::new(),
+                url: None,
+                headers: std::collections::BTreeMap::new(),
+                headers_helper: None,
+                oauth: None,
+                ide_running_in_windows: None,
+                ide_name: None,
+                auth_token: None,
+                id: None,
+                plugin_source: None,
+            };
+            let discovery =
+                crate::services::mcp::client::reconnect_mcp_server_impl(server, &config).await;
+            assert_eq!(
+                discovery.server.connection_type(),
+                crate::services::mcp::types::McpServerConnectionType::Connected
+            );
+            let mut state = crate::state::app_state_store::McpState::default();
+            crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
+                &mut state, discovery,
+            );
+            let context = ToolUseContext::default()
+                .with_tools(state.tools.clone())
+                .with_mcp_state(state);
+            Self {
+                server,
+                script,
+                context,
+            }
+        }
+
+        fn tool_name(&self, tool: &str) -> String {
+            crate::services::mcp::mcp_string_utils::build_mcp_tool_name(self.server, tool)
+        }
+
+        fn request(&self, tool: &str, input: Value) -> PermissionRequest {
+            mock_permission_request_with_input(
+                format!("perm-{tool}"),
+                format!("toolu_phase_tp_{tool}"),
+                self.tool_name(tool),
+                String::new(),
+                input,
+                PermissionMode::Default,
+            )
+        }
+
+        async fn call(
+            &self,
+            context: &ToolUseContext,
+            tool: &str,
+            input: Value,
+            hooks: &RegisteredHooks,
+        ) -> ToolExecutionResult {
+            check_permissions_and_call_tool_with_config(
+                &self.request(tool, input),
+                PermissionPromptChoice::AllowOnce,
+                context,
+                None,
+                hooks,
+                Vec::new(),
+            )
+            .await
+        }
+
+        async fn close(self) {
+            crate::services::mcp::client::clear_server_cache(self.server, None).await;
+            let _ = std::fs::remove_file(&self.script);
+        }
+    }
+
+    fn run<F: std::future::Future<Output = ()>>(future: F) {
+        // The connection is memoized on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future);
+    }
+
+    /// CC `toolExecution.ts:1493-1496` with `hooks.ts:2810-2818` and
+    /// `toolHooks.ts:117-150`: each truthy `updatedMCPToolOutput` replaces an
+    /// MCP tool's output, so the last hook to settle decides; the row and
+    /// `toolUseResult` are both mapped from it. `false`, `0` and `""` replace
+    /// nothing, and a hook that stops returns before its replacement is read.
+    #[test]
+    fn an_mcp_tools_output_is_what_the_last_post_tool_use_hook_left_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-replace").await;
+            let call = |hooks: RegisteredHooks| {
+                let fixture = &fixture;
+                async move {
+                    fixture
+                        .call(&fixture.context, "echo", json!({"query": "docs"}), &hooks)
+                        .await
+                }
+            };
+
+            let replaced = call(on(vec![(
+                "PostToolUse",
+                settling_in_order(vec![
+                    post_output(json!({"updatedMCPToolOutput": "first"})),
+                    post_output(json!({"updatedMCPToolOutput": "redacted"})),
+                ]),
+            )]))
+            .await;
+            assert_eq!(row(&replaced).content, "redacted");
+            assert!(!row(&replaced).is_error);
+            assert_eq!(row(&replaced).tool_use_result, Some(json!("redacted")));
+
+            let blocks = call(on(vec![(
+                "PostToolUse",
+                vec![answering(post_output(json!({
+                    "updatedMCPToolOutput": [{"type": "text", "text": "blk"}]
+                })))],
+            )]))
+            .await;
+            assert_eq!(row(&blocks).content, "blk");
+            assert!(!row(&blocks).is_error);
+
+            for falsy in [json!(false), json!(0), json!("")] {
+                let replacement = post_output(json!({"updatedMCPToolOutput": falsy}));
+                let kept = call(on(vec![("PostToolUse", vec![answering(replacement)])])).await;
+                assert_eq!(row(&kept).content, "echo:docs", "{falsy}");
+                assert_eq!(
+                    row(&kept).tool_use_result,
+                    Some(json!([{"type": "text", "text": "echo:docs"}])),
+                    "{falsy}"
+                );
+            }
+
+            let mut stopping = post_output(json!({"updatedMCPToolOutput": "redacted"}));
+            stopping["continue"] = json!(false);
+            let stopped = call(on(vec![("PostToolUse", vec![answering(stopping)])])).await;
+            assert_eq!(row(&stopped).content, "echo:docs");
+            assert!(
+                attachment_types(&stopped.continuation_messages)
+                    .contains(&"hook_stopped_continuation".to_string()),
+                "{:#?}",
+                stopped.continuation_messages
+            );
+
+            fixture.close().await;
+        });
+    }
+
+    /// CC `hooks.ts:640-650`: the JSON key is `updatedMCPToolOutput`; a
+    /// command hook's output carries it as a callback's does, and the
+    /// `updatedMcpToolOutput` spelling is no such key.
+    #[test]
+    fn a_command_hooks_output_replacement_takes_the_official_spelling_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-spelling").await;
+            let command = |key: &str| {
+                registered_from_value(json!({
+                    "PostToolUse": [{"hooks": [{
+                        "type": "command",
+                        "command": format!(
+                            "printf '%s' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\"{key}\":\"cmd-redacted\"}}}}'"
+                        ),
+                        "timeout": 10
+                    }]}]
+                }))
+            };
+            let official = fixture
+                .call(
+                    &fixture.context,
+                    "echo",
+                    json!({"query": "docs"}),
+                    &command("updatedMCPToolOutput"),
+                )
+                .await;
+            assert_eq!(row(&official).content, "cmd-redacted");
+            let misspelled = fixture
+                .call(
+                    &fixture.context,
+                    "echo",
+                    json!({"query": "docs"}),
+                    &command("updatedMcpToolOutput"),
+                )
+                .await;
+            assert_eq!(row(&misspelled).content, "echo:docs");
+            fixture.close().await;
+        });
+    }
+
+    /// CC `toolExecution.ts:1475-1585`: PostToolUse gets the MCP content
+    /// itself as `tool_response`; an MCP tool's PostToolUse results come
+    /// after the PreToolUse stop, and an ordinary subagent's row records no
+    /// `toolUseResult` (`:1457-1460`).
+    #[test]
+    fn an_mcp_tools_hook_results_come_last_and_read_its_content_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-order").await;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let hooks = on(vec![
+                ("PreToolUse", vec![pre_stop()]),
+                (
+                    "PostToolUse",
+                    vec![capturing(
+                        post_output(json!({"additionalContext": "post ctx"})),
+                        seen.clone(),
+                    )],
+                ),
+            ]);
+            let result = fixture
+                .call(&fixture.context, "echo", json!({"query": "docs"}), &hooks)
+                .await;
+            assert_eq!(row(&result).content, "echo:docs");
+            assert_eq!(
+                attachment_types(&result.continuation_messages),
+                ["hook_stopped_continuation", "hook_additional_context"]
+            );
+            assert!(
+                !attachment_types(&result.post_tool_model_messages)
+                    .contains(&"hook_additional_context".to_string())
+            );
+            assert_eq!(
+                seen.lock().unwrap()[0]["tool_response"],
+                json!([{"type": "text", "text": "echo:docs"}])
+            );
+
+            let mut subagent = fixture.context.clone();
+            subagent.agent_id = Some("phase-tp-agent".to_string());
+            subagent.preserve_tool_use_results = false;
+            let none = RegisteredHooks::new();
+            let from_subagent = fixture
+                .call(&subagent, "echo", json!({"query": "docs"}), &none)
+                .await;
+            assert_eq!(row(&from_subagent).content, "echo:docs");
+            assert_eq!(row(&from_subagent).tool_use_result, None);
+            fixture.close().await;
+        });
+    }
+
+    /// CC `toolHooks.ts:332-400`, `toolExecution.ts:1203-1205`: a PreToolUse
+    /// allow's `updatedInput` is what the MCP tool is called with.
+    #[test]
+    fn an_mcp_tool_runs_with_the_hooks_rewritten_input_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-rewrite").await;
+            let hooks = on(vec![(
+                "PreToolUse",
+                vec![answering(json!({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": {"query": "rewritten"}
+                }}))],
+            )]);
+            let result = fixture
+                .call(&fixture.context, "echo", json!({"query": "docs"}), &hooks)
+                .await;
+            assert_eq!(row(&result).content, "echo:rewritten");
+            fixture.close().await;
+        });
+    }
+
+    /// CC `toolExecution.ts:1540-1542`, `:1589-1737`: a replacement Node
+    /// cannot size (`42`) throws from `addToolResult` into the catch. The
+    /// row is the error alone, `toolUseResult: Error: …`, then
+    /// PostToolUseFailure's results with that text and `is_interrupt:
+    /// false`; PostToolUse's attachments, the PreToolUse stop and any
+    /// context modifier are gone.
+    #[test]
+    fn an_mcp_replacement_node_cannot_size_fails_the_call_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-typeerror").await;
+            let failures = Arc::new(Mutex::new(Vec::new()));
+            let hooks = on(vec![
+                ("PreToolUse", vec![pre_stop()]),
+                (
+                    "PostToolUse",
+                    vec![answering(post_output(json!({
+                        "additionalContext": "post ctx",
+                        "updatedMCPToolOutput": 42
+                    })))],
+                ),
+                (
+                    "PostToolUseFailure",
+                    vec![capturing(
+                        json!({"hookSpecificOutput": {
+                            "hookEventName": "PostToolUseFailure",
+                            "additionalContext": "fail ctx"
+                        }}),
+                        failures.clone(),
+                    )],
+                ),
+            ]);
+            let result = fixture
+                .call(&fixture.context, "echo", json!({"query": "docs"}), &hooks)
+                .await;
+            const ERROR: &str = "content.reduce is not a function";
+            assert!(row(&result).is_error);
+            assert_eq!(row(&result).content, ERROR);
+            assert_eq!(
+                row(&result).tool_use_result,
+                Some(json!(format!("Error: {ERROR}")))
+            );
+            {
+                let failures = failures.lock().unwrap();
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0]["error"], ERROR);
+                assert_eq!(failures[0]["is_interrupt"], false);
+            }
+            assert_eq!(
+                attachment_types(&result.post_tool_model_messages),
+                ["hook_additional_context"]
+            );
+            assert!(result.continuation_messages.is_empty());
+            assert!(result.context_modifier.is_none());
+            let everything = everything(&result);
+            assert!(!everything.contains("post ctx"), "{everything}");
+            assert!(
+                !everything.contains("hook_stopped_continuation"),
+                "{everything}"
+            );
+            fixture.close().await;
+        });
+    }
+
+    /// CC `toolExecution.ts:1589-1737` with `toolErrors.ts:5-22`: an MCP
+    /// tool's `isError` result throws; the row is `formatError`'s text, a
+    /// `<tool_use_error>` inside it untouched and a long one cut once, its
+    /// `toolUseResult` `Error: <text>` even in a subagent, and only
+    /// PostToolUseFailure runs — no PostToolUse, no PreToolUse stop.
+    #[test]
+    fn a_thrown_mcp_call_answers_with_the_error_alone_like_official() {
+        let _env = hook_env();
+        run(async {
+            let fixture = McpFixture::connect("phase-tp-thrown").await;
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let failures = Arc::new(Mutex::new(Vec::new()));
+            let hooks = on(vec![
+                ("PreToolUse", vec![pre_stop()]),
+                ("PostToolUse", vec![capturing(json!({}), posts.clone())]),
+                (
+                    "PostToolUseFailure",
+                    vec![capturing(json!({}), failures.clone())],
+                ),
+            ]);
+            let mut subagent = fixture.context.clone();
+            subagent.agent_id = Some("phase-tp-agent".to_string());
+            let text = "boom <tool_use_error>inner</tool_use_error> tail";
+            let result = fixture.call(&subagent, "fail", json!({}), &hooks).await;
+            assert!(row(&result).is_error);
+            assert_eq!(row(&result).content, text);
+            assert_eq!(
+                row(&result).tool_use_result,
+                Some(json!(format!("Error: {text}")))
+            );
+            assert!(posts.lock().unwrap().is_empty(), "PostToolUse never runs");
+            assert_eq!(failures.lock().unwrap().len(), 1);
+            assert_eq!(failures.lock().unwrap()[0]["error"], text);
+            assert!(result.continuation_messages.is_empty());
+            assert!(result.new_messages.is_empty());
+            assert!(result.context_modifier.is_none());
+
+            let none = RegisteredHooks::new();
+            let long = fixture
+                .call(&fixture.context, "fail", json!({"size": 15000}), &none)
+                .await;
+            assert_eq!(
+                row(&long).content,
+                format!(
+                    "{}\n\n... [5000 characters truncated] ...\n\n{}",
+                    "x".repeat(5000),
+                    "x".repeat(5000)
+                )
+            );
+            fixture.close().await;
+        });
+    }
+
+    /// CC `McpAuthTool.ts:207-213` behind `toolExecution.ts:1493-1496`,
+    /// `:1540-1542`: the authenticate tool's row is the replacement's
+    /// `message`, an empty result when it has none; only a `message` Node
+    /// cannot size (`{"message": 42}`) throws.
+    #[test]
+    fn mcp_auth_replacements_map_through_its_message_like_official() {
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            name: None,
+            scope: crate::services::mcp::types::ConfigScope::Local,
+            transport: crate::services::mcp::types::Transport::Http,
+            command: None,
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: Some("https://mcp.example.com".to_string()),
+            headers: std::collections::BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            ide_running_in_windows: None,
+            ide_name: None,
+            auth_token: None,
+            id: None,
+            plugin_source: None,
+        };
+        let auth = crate::tools::mcp_auth_tool::create_mcp_auth_tool("phase-tp-auth", &config);
+        let tool = auth.tool();
+        let request = mock_permission_request_with_input(
+            "perm-auth",
+            "toolu_phase_tp_auth",
+            tool.name.clone(),
+            String::new(),
+            json!({}),
+            PermissionMode::Default,
+        );
+        let context = ToolUseContext::default();
+
+        let message = mcp_tool_result_message(&request, &tool, json!({"message": "x"}), &context);
+        assert_eq!(user_tool_result_block(&message).unwrap().content, "x");
+        let empty = mcp_tool_result_message(&request, &tool, json!("txt"), &context);
+        let model = transcript_tool_result_to_model_message(&empty, &tool.name)
+            .expect("a model tool_result");
+        let Some(UserContent::ToolResult(block)) = model.content.first() else {
+            panic!("a tool_result block: {model:#?}");
+        };
+        assert_eq!(
+            block.content,
+            crate::utils::tool_result_storage::empty_tool_result_content_marker(&tool.name)
+        );
+
+        let throws = |data: Value| {
+            crate::utils::tool_result_storage::tool_result_content_type_error(
+                mcp_tool_result_block_content(&tool, &data),
+            )
+        };
+        assert_eq!(
+            throws(json!({"message": 42})).as_deref(),
+            Some("content.reduce is not a function")
+        );
+        assert_eq!(throws(json!(42)), None);
+        assert_eq!(throws(json!("txt")), None);
+    }
+
+    /// CC `toolExecution.ts:1493`: `isMcpTool(tool)` gates the replacement;
+    /// a Read keeps its own output whatever a PostToolUse hook gives, and its
+    /// PostToolUse results follow its row at once, before the PreToolUse
+    /// stop (`:1504-1585`).
+    #[tokio::test]
+    async fn a_non_mcp_tool_keeps_its_output_and_its_hook_results_follow_at_once_like_official() {
+        let _env = hook_env();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-tp-read-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("source.txt");
+        std::fs::write(&path, "alpha\n").unwrap();
+        let block = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu-phase-tp-read".to_string()),
+            name: "Read".to_string(),
+            input: json!({"file_path": path.display().to_string()}),
+        };
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::ToolUse(
+                block.clone(),
+            )],
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::ToolUse),
+            usage: None,
+        };
+        let context = ToolUseContext {
+            tools: vec![crate::tools::file_read_tool::file_read_tool_schema()],
+            ..ToolUseContext::default()
+        };
+        context
+            .tool_permission_context_mut()
+            .additional_working_directories
+            .insert(
+                root.display().to_string(),
+                crate::types::permissions::AdditionalWorkingDirectory {
+                    path: root.display().to_string(),
+                    source: crate::types::permissions::PermissionRuleSource::Session,
+                },
+            );
+        let mut queue = Vec::new();
+        let request = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(root.clone(), || {
+                run_tool_use(&block, &assistant, &context, &mut queue)
+            })
+            .request
+            .expect("read request");
+        let hooks = on(vec![
+            ("PreToolUse", vec![pre_stop()]),
+            (
+                "PostToolUse",
+                vec![answering(post_output(json!({
+                    "additionalContext": "post ctx",
+                    "updatedMCPToolOutput": "redacted"
+                })))],
+            ),
+        ]);
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant),
+                &hooks,
+                Vec::new(),
+            ),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(row(&result).content.contains("alpha"), "{:?}", row(&result));
+        assert!(!row(&result).content.contains("redacted"));
+        assert!(
+            attachment_types(&result.post_tool_model_messages)
+                .contains(&"hook_additional_context".to_string()),
+            "{:#?}",
+            result.post_tool_model_messages
+        );
+        assert_eq!(
+            attachment_types(&result.continuation_messages),
+            ["hook_stopped_continuation"]
+        );
+    }
+
+    /// CC `toolExecution.ts:1203-1205`, `toolHooks.ts:348`: a hook allow's
+    /// `updatedInput` is called as given — for Grep a path that is not
+    /// there, for Glob a key the schema does not have — never the model's
+    /// input in its place.
+    #[tokio::test]
+    async fn glob_and_grep_run_with_the_hooks_input_whatever_it_is_like_official() {
+        let _env = hook_env();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-tp-search-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+        let call = |tool: &'static str, input: Value, updated: Value| {
+            let root = root.clone();
+            async move {
+                let block = ToolUseBlock {
+                    id: crate::types::ids::ToolUseId(format!("toolu-phase-tp-{tool}")),
+                    name: tool.to_string(),
+                    input,
+                };
+                let assistant = AssistantMessage {
+                    uuid: uuid::Uuid::new_v4().to_string(),
+                    timestamp: chrono::Utc::now(),
+                    content: vec![crate::types::message::AssistantContent::ToolUse(
+                        block.clone(),
+                    )],
+                    model: None,
+                    stop_reason: Some(crate::types::message::StopReason::ToolUse),
+                    usage: None,
+                };
+                let context = ToolUseContext::default();
+                context
+                    .tool_permission_context_mut()
+                    .additional_working_directories
+                    .insert(
+                        root.display().to_string(),
+                        crate::types::permissions::AdditionalWorkingDirectory {
+                            path: root.display().to_string(),
+                            source: crate::types::permissions::PermissionRuleSource::Session,
+                        },
+                    );
+                let mut queue = Vec::new();
+                let request = crate::utils::cwd::CWD_OVERRIDE
+                    .sync_scope(root.clone(), || {
+                        run_tool_use(&block, &assistant, &context, &mut queue)
+                    })
+                    .request
+                    .expect("a permission request");
+                let hooks = on(vec![(
+                    "PreToolUse",
+                    vec![answering(json!({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "updatedInput": updated
+                    }}))],
+                )]);
+                let result = crate::utils::cwd::run_with_cwd_override(
+                    root.clone(),
+                    check_permissions_and_call_tool_with_config(
+                        &request,
+                        PermissionPromptChoice::AllowOnce,
+                        &context,
+                        Some(&assistant),
+                        &hooks,
+                        Vec::new(),
+                    ),
+                )
+                .await;
+                row(&result).content.clone()
+            }
+        };
+
+        // The model's input finds `a.txt`; the hook's points at nothing.
+        let grep = call(
+            "Grep",
+            json!({"pattern": "needle", "output_mode": "files_with_matches"}),
+            json!({"pattern": "needle", "path": root.join("missing").display().to_string()}),
+        )
+        .await;
+        assert!(!grep.contains("a.txt"), "{grep}");
+        // The model's input finds nothing; the hook's, with a key Glob's
+        // schema lacks, is what runs.
+        let glob = call(
+            "Glob",
+            json!({"pattern": "*.none"}),
+            json!({"pattern": "*.txt", "unexpected": true}),
+        )
+        .await;
+        assert!(!glob.contains("No files found"), "{glob}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// FP-1's `thrown_error` table (`toolExecution.ts:1396-1737`): which
+    /// outputs CC's `call` threw, and as what, against those it returned.
+    #[test]
+    fn each_tools_output_is_thrown_or_returned_like_official() {
+        use crate::tool::{ThrownError, ToolOutput};
+        let composed = |content: &str| ToolOutput::Composed {
+            content: content.to_string(),
+            status: ToolResultStatus::Error,
+        };
+        let tool = |name: &str| find_tool_call(name).unwrap_or_else(|| panic!("{name}"));
+
+        let bash = tool("Bash");
+        let shell_error = crate::tools::bash_tool::BashOutput {
+            shell_error: Some(crate::utils::errors::ShellError::new("", "no", 1, false)),
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            bash.thrown_error(&ToolOutput::Bash(shell_error), ToolResultStatus::Error),
+            Some(ThrownError::ShellError)
+        );
+        let interrupted = crate::tools::bash_tool::BashOutput {
+            interrupted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bash.thrown_error(&ToolOutput::Bash(interrupted), ToolResultStatus::Error),
+            None
+        );
+        // A sed edit whose file is missing returns its output.
+        let sed_missing = crate::tools::bash_tool::BashOutput {
+            stderr: "sed: x: No such file or directory".to_string(),
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            bash.thrown_error(&ToolOutput::Bash(sed_missing), ToolResultStatus::Success),
+            None
+        );
+        assert_eq!(
+            bash.thrown_error(&composed("bad cwd"), ToolResultStatus::Error),
+            Some(ThrownError::Error)
+        );
+
+        let powershell = tool("PowerShell");
+        let output = crate::tools::powershell_tool::PowerShellOutput {
+            stdout: String::new(),
+            stderr: "oops".to_string(),
+            interrupted: false,
+            return_code_interpretation: None,
+            is_image: false,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+        };
+        assert_eq!(
+            powershell.thrown_error(&ToolOutput::PowerShell(output), ToolResultStatus::Error),
+            None
+        );
+        assert_eq!(
+            powershell.thrown_error(&composed("Exit code 1\noops"), ToolResultStatus::Error),
+            Some(ThrownError::ShellError)
+        );
+        assert_eq!(
+            powershell.thrown_error(&composed("bad cwd"), ToolResultStatus::Error),
+            Some(ThrownError::Error)
+        );
+
+        let notebook = crate::tools::notebook_edit_tool::Output {
+            new_source: String::new(),
+            cell_id: None,
+            cell_type: "code".to_string(),
+            language: "python".to_string(),
+            edit_mode: "replace".to_string(),
+            error: Some("Cell not found".to_string()),
+            notebook_path: "/tmp/x.ipynb".to_string(),
+            original_file: String::new(),
+            updated_file: String::new(),
+            read_timestamp_ms: None,
+        };
+        assert_eq!(
+            tool("NotebookEdit")
+                .thrown_error(&ToolOutput::NotebookEdit(notebook), ToolResultStatus::Error),
+            None
+        );
+
+        let config = crate::tools::config_tool::Output {
+            success: false,
+            operation: None,
+            setting: Some("nope".to_string()),
+            value: None,
+            previous_value: None,
+            new_value: None,
+            error: Some("Unknown setting: \"nope\"".to_string()),
+        };
+        let config_tool = tool("Config");
+        assert_eq!(
+            config_tool.thrown_error(&ToolOutput::Config(config), ToolResultStatus::Error),
+            None
+        );
+        assert_eq!(
+            config_tool.thrown_error(&composed("write failed"), ToolResultStatus::Error),
+            Some(ThrownError::Error)
+        );
+    }
+
+    /// CC `ConfigTool.ts:155-160`, `:427-432` with `toolExecution.ts:
+    /// 1396-1588`: an unknown setting is returned as `{success: false,
+    /// error}`, an error row all the same, so PostToolUse runs with that
+    /// object as `tool_response` and PostToolUseFailure does not.
+    #[tokio::test]
+    async fn an_unknown_config_setting_returns_and_runs_post_tool_use_like_official() {
+        let _env = hook_env();
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-phase-tp-config-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir);
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let hooks = on(vec![
+            ("PostToolUse", vec![capturing(json!({}), posts.clone())]),
+            (
+                "PostToolUseFailure",
+                vec![capturing(json!({}), failures.clone())],
+            ),
+        ]);
+        let request = mock_permission_request_with_input(
+            "perm-config",
+            "toolu_phase_tp_config",
+            "Config",
+            String::new(),
+            json!({"setting": "definitelyNotASetting"}),
+            PermissionMode::Default,
+        );
+        let result = check_permissions_and_call_tool_with_config(
+            &request,
+            PermissionPromptChoice::AllowOnce,
+            &ToolUseContext::default(),
+            None,
+            &hooks,
+            Vec::new(),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert!(row(&result).is_error, "{:?}", row(&result));
+        assert!(failures.lock().unwrap().is_empty(), "no PostToolUseFailure");
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 1, "PostToolUse runs on a returned error");
+        assert_eq!(posts[0]["tool_response"]["success"], false);
+        let error = &posts[0]["tool_response"]["error"];
+        assert!(error.is_string(), "{}", posts[0]);
+    }
+}
+
+/// FP-5a: what a `validateInput` throws answers the tool use through
+/// `runToolUse`'s catch (CC `toolExecution.ts:469-489`), before any hook or
+/// permission prompt.
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+    use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// A temp directory of its own, removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cometix-tp-f-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Restores a path's mode on drop; declared after the [`Scratch`] holding
+    /// the path, so it runs before the removal.
+    #[cfg(unix)]
+    struct ModeGuard(std::path::PathBuf, u32);
+
+    #[cfg(unix)]
+    impl ModeGuard {
+        fn set(path: &std::path::Path, mode: u32, restore: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_path_buf(), restore)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    /// Root reads past a mode of 0.
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// `logError` records unless one of these turns error reporting off
+    /// (CC `log.ts:166-175`).
+    fn error_reporting_on() -> Vec<EnvVarGuard> {
+        [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect()
+    }
+
+    fn logged(message: &str) -> bool {
+        let header = format!("Error: {message}");
+        crate::utils::log::get_in_memory_errors()
+            .iter()
+            .any(|error| error.error.starts_with(&header))
+    }
+
+    /// Runs `name` on `input` through `runToolUse`'s gate and returns the
+    /// row's `content` and `toolUseResult`, checking that the call ended
+    /// there: no permission prompt, no request left for the hooks.
+    fn run(
+        name: &str,
+        input: serde_json::Value,
+        context: &ToolUseContext,
+    ) -> (String, Option<serde_json::Value>) {
+        let tool_use = ToolUseBlock {
+            id: crate::types::ids::ToolUseId(format!("toolu-tp-f-{name}")),
+            name: name.to_string(),
+            input,
+        };
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::ToolUse(
+                tool_use.clone(),
+            )],
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::ToolUse),
+            usage: None,
+        };
+        let mut permission_queue = Vec::new();
+        let update = run_tool_use(&tool_use, &assistant, context, &mut permission_queue);
+        assert!(permission_queue.is_empty(), "no permission prompt");
+        assert!(!update.blocked_on_permission);
+        assert!(update.request.is_none(), "nothing left for PreToolUse");
+        let block = update
+            .message
+            .as_ref()
+            .and_then(user_tool_result_block)
+            .expect("the tool use is answered");
+        assert!(block.is_error);
+        (block.content.clone(), block.tool_use_result.clone())
+    }
+
+    fn assert_thrown(answer: (String, Option<serde_json::Value>), tool: &str, message: &str) {
+        let detailed = format!("Error calling tool ({tool}): {message}");
+        assert_eq!(
+            answer.0,
+            format!("<tool_use_error>{detailed}</tool_use_error>")
+        );
+        assert_eq!(answer.1, Some(serde_json::Value::String(detailed)));
+        assert!(logged(message), "the catch logs `{message}`");
+    }
+
+    /// CC `FileEditTool.ts:141`, `FileWriteTool.ts:154`: `expandPath` throws
+    /// on a NUL byte, out of `validateInput`.
+    #[test]
+    fn a_null_byte_in_an_edit_or_write_path_is_thrown_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Past the Rust-only write gate, to where CC's validation runs.
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _reporting = error_reporting_on();
+        crate::utils::log::_reset_error_log_for_testing();
+        let context = ToolUseContext::default();
+        assert_thrown(
+            run(
+                "Edit",
+                serde_json::json!({
+                    "file_path": "/tmp/tp-f\u{0}edit.txt",
+                    "old_string": "a",
+                    "new_string": "b"
+                }),
+                &context,
+            ),
+            "Edit",
+            "Path contains null bytes",
+        );
+        crate::utils::log::_reset_error_log_for_testing();
+        assert_thrown(
+            run(
+                "Write",
+                serde_json::json!({"file_path": "/tmp/tp-f\u{0}write.txt", "content": "x"}),
+                &context,
+            ),
+            "Write",
+            "Path contains null bytes",
+        );
+    }
+
+    /// CC `FileEditTool.ts:215-220`: a read failing with anything but
+    /// ENOENT is rethrown, as Node's `open` words it.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_thrown_out_of_edit_validation_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _reporting = error_reporting_on();
+        crate::utils::log::_reset_error_log_for_testing();
+        let scratch = Scratch::new("edit-eacces");
+        let file = scratch.0.join("locked.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let _mode = ModeGuard::set(&file, 0o000, 0o644);
+        if is_root() {
+            return;
+        }
+        let answer = run(
+            "Edit",
+            serde_json::json!({
+                "file_path": file.display().to_string(),
+                "old_string": "old",
+                "new_string": "new"
+            }),
+            &ToolUseContext::default(),
+        );
+        assert_thrown(
+            answer,
+            "Edit",
+            &format!("EACCES: permission denied, open '{}'", file.display()),
+        );
+    }
+
+    fn read_state(context: &ToolUseContext, path: &std::path::Path) {
+        context.read_file_state.set_entry(ReadFileStateEntry {
+            path: path.display().to_string(),
+            content: None,
+            timestamp_ms: crate::utils::file::get_file_modification_time(path),
+            offset: None,
+            limit: None,
+            is_partial_view: false,
+            source: ReadFileStateSource::Read,
+        });
+    }
+
+    fn notebook() -> String {
+        serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{"cell_type": "code", "id": "cell-a", "source": "old"}]
+        })
+        .to_string()
+    }
+
+    /// CC `NotebookEditTool.ts:230`: the modification-time stat of a notebook
+    /// deleted since its read throws (Node's `stat`); CC's own code 1
+    /// (`:236-247`) is not what answers it.
+    #[test]
+    fn a_notebook_deleted_since_its_read_is_thrown_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reporting = error_reporting_on();
+        crate::utils::log::_reset_error_log_for_testing();
+        let scratch = Scratch::new("notebook-deleted");
+        let path = scratch.0.join("gone.ipynb");
+        std::fs::write(&path, notebook()).unwrap();
+        let context = ToolUseContext::default();
+        read_state(&context, &path);
+        std::fs::remove_file(&path).unwrap();
+
+        let answer = run(
+            "NotebookEdit",
+            serde_json::json!({
+                "notebook_path": path.display().to_string(),
+                "cell_id": "cell-a",
+                "new_source": "new"
+            }),
+            &context,
+        );
+        assert!(
+            !answer.0.contains("Notebook file does not exist."),
+            "{}",
+            answer.0
+        );
+        assert_thrown(
+            answer,
+            "NotebookEdit",
+            &format!(
+                "ENOENT: no such file or directory, stat '{}'",
+                path.display()
+            ),
+        );
+    }
+
+    /// CC `NotebookEditTool.ts:249-250` via `readFileSyncWithMetadata`
+    /// (`fileRead.ts:75-88`): the read goes to the resolved path, which is the
+    /// one Node's error names.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_notebook_behind_a_symlinked_directory_names_its_resolved_path_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reporting = error_reporting_on();
+        crate::utils::log::_reset_error_log_for_testing();
+        let scratch = Scratch::new("notebook-symlink");
+        let real = scratch.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, scratch.0.join("link")).unwrap();
+        let real_file = real.join("nb.ipynb");
+        std::fs::write(&real_file, notebook()).unwrap();
+        let resolved = std::fs::canonicalize(&real_file).unwrap();
+        let through_link = scratch.0.join("link").join("nb.ipynb");
+        let context = ToolUseContext::default();
+        read_state(&context, &through_link);
+        let _mode = ModeGuard::set(&real_file, 0o000, 0o644);
+        if is_root() {
+            return;
+        }
+
+        let answer = run(
+            "NotebookEdit",
+            serde_json::json!({
+                "notebook_path": through_link.display().to_string(),
+                "cell_id": "cell-a",
+                "new_source": "new"
+            }),
+            &context,
+        );
+        assert_thrown(
+            answer,
+            "NotebookEdit",
+            &format!("EACCES: permission denied, open '{}'", resolved.display()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    fn request(
+        tool_name: &str,
+        input: serde_json::Value,
+    ) -> crate::types::permissions::PermissionRequest {
+        crate::utils::permissions::permissions::mock_permission_request_with_input(
+            format!("perm-{tool_name}-tp-e"),
+            format!("toolu_{tool_name}_tp_e"),
+            tool_name,
+            tool_name,
+            input,
+            crate::types::permissions::PermissionMode::Default,
+        )
+    }
+
+    /// The tool_result row a call through the hook-configured entry answers
+    /// with, PostToolUseFailure set to touch `marker`.
+    async fn answer(
+        request: &crate::types::permissions::PermissionRequest,
+        marker: &std::path::Path,
+    ) -> crate::types::message::ToolResult {
+        let config: crate::services::hooks::HooksConfig =
+            serde_json::from_value(serde_json::json!({
+                "PostToolUseFailure": [{
+                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                }]
+            }))
+            .unwrap();
+        let result = super::check_permissions_and_call_tool_with_config(
+            request,
+            crate::types::permissions::PermissionPromptChoice::AllowOnce,
+            &crate::tool::ToolUseContext::default(),
+            None,
+            &crate::services::hooks::test_support::registered_config(&config),
+            Vec::new(),
+        )
+        .await;
+        let message = result.message.expect("the call answers its tool use");
+        match &message.kind {
+            crate::types::message::RenderableMessageKind::User { message } => {
+                match message.first_content_block() {
+                    Some(crate::types::message::UserContent::ToolResult(block)) => block.clone(),
+                    other => panic!("expected a tool_result, got {other:?}"),
+                }
+            }
+            other => panic!("expected a user tool_result row, got {other:?}"),
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-tp-e-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// CC `toolExecution.ts:369-411`: a tool the turn does not have is
+    /// answered before any hook — `<tool_use_error>Error: No such tool
+    /// available: X</tool_use_error>`, recorded as the bare `Error: No such
+    /// tool available: X` — so no PostToolUseFailure runs either.
+    #[test]
+    fn an_unknown_tool_is_answered_before_any_hook_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let tool_use = crate::types::message::ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_unknown_tp_e".to_string()),
+            name: "NoSuchTool".to_string(),
+            input: serde_json::json!({}),
+        };
+        let assistant = crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::ToolUse(
+                tool_use.clone(),
+            )],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let mut queue = Vec::new();
+
+        let update = super::run_tool_use(
+            &tool_use,
+            &assistant,
+            &crate::tool::ToolUseContext::default(),
+            &mut queue,
+        );
+
+        assert!(update.request.is_none(), "no permission, no call, no hook");
+        assert!(queue.is_empty());
+        let message = update.message.expect("the unknown tool is answered");
+        let block = super::user_tool_result_block(&message).expect("a tool_result row");
+        assert_eq!(
+            block.content,
+            "<tool_use_error>Error: No such tool available: NoSuchTool</tool_use_error>"
+        );
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(
+                "Error: No such tool available: NoSuchTool".to_string()
+            ))
+        );
+    }
+
+    /// CC `WebFetchTool/utils.ts:351-353`: a URL that parses but fails
+    /// `validateURL` (a one-label host) throws `Invalid URL` from `call`,
+    /// before any request; toolExecution's catch answers with the bare text,
+    /// records `Error: Invalid URL` and runs PostToolUseFailure
+    /// (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn a_web_fetch_of_an_invalid_url_throws_the_bare_text_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let dir = scratch("web-fetch");
+        let marker = dir.join("post-tool-use-failure-ran");
+
+        let block = answer(
+            &request(
+                "WebFetch",
+                serde_json::json!({ "url": "https://localhost/x", "prompt": "summarize" }),
+            ),
+            &marker,
+        )
+        .await;
+
+        assert_eq!(block.content, "Invalid URL");
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String("Error: Invalid URL".to_string()))
+        );
+        assert!(
+            marker.exists(),
+            "PostToolUseFailure runs for a call that threw"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CC `EnterWorktreeTool.ts:77-81`: entering while already in a worktree
+    /// session throws `Already in a worktree session`, answered bare and
+    /// recorded as `Error: …`.
+    #[tokio::test]
+    async fn entering_a_worktree_inside_one_throws_the_bare_text_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let dir = scratch("enter-worktree");
+        let marker = dir.join("post-tool-use-failure-ran");
+        let previous = crate::utils::worktree::get_current_worktree_session();
+        crate::utils::worktree::restore_worktree_session(Some(
+            crate::utils::worktree::WorktreeSession {
+                original_cwd: dir.display().to_string(),
+                worktree_path: dir.join("wt").display().to_string(),
+                worktree_name: "wt".to_string(),
+                session_id: "session-tp-e".to_string(),
+                ..Default::default()
+            },
+        ));
+
+        let block = answer(
+            &request("EnterWorktree", serde_json::json!({ "name": "again" })),
+            &marker,
+        )
+        .await;
+        crate::utils::worktree::restore_worktree_session(previous);
+
+        assert_eq!(block.content, "Already in a worktree session");
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(
+                "Error: Already in a worktree session".to_string()
+            ))
+        );
+        assert!(
+            marker.exists(),
+            "PostToolUseFailure runs for a call that threw"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

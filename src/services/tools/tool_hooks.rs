@@ -1075,3 +1075,220 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_a_tests {
+    //! Phase validation RV-5: what the post-tool hook families read of a
+    //! `continue: false`, and PermissionDenied's `retry`.
+    use super::*;
+    use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    fn request(tool_use_id: &str) -> PermissionRequest {
+        crate::utils::permissions::permissions::mock_permission_request_with_input(
+            format!("permission-{tool_use_id}"),
+            tool_use_id,
+            "Read",
+            "/tmp/input.txt",
+            json!({"file_path": "/tmp/input.txt"}),
+            crate::types::permissions::PermissionMode::Default,
+        )
+    }
+
+    fn hooks(event: &str, hooks: Vec<RegisteredHook>) -> RegisteredHooks {
+        RegisteredHooks::from([(
+            event.to_string(),
+            vec![RegisteredHookMatcher {
+                matcher: None,
+                hooks,
+                ..Default::default()
+            }],
+        )])
+    }
+
+    fn commands(event: &str, commands: &[&str]) -> RegisteredHooks {
+        let config: crate::services::hooks::HooksConfig = serde_json::from_value(json!({
+            event: [{"hooks": commands
+                .iter()
+                .map(|command| json!({"type": "command", "command": command, "timeout": 20}))
+                .collect::<Vec<_>>()}]
+        }))
+        .expect("the hooks fixture parses");
+        crate::services::hooks::test_support::registered_config(&config)
+    }
+
+    fn capturing(output: Value, seen: Arc<Mutex<Vec<Value>>>) -> RegisteredHook {
+        RegisteredHook::Callback(HookCallback {
+            callback: Arc::new(move |input, _| {
+                seen.lock().unwrap().push(input);
+                let output = output.clone();
+                Box::pin(async move { output })
+            }),
+            timeout: Some(30),
+        })
+    }
+
+    fn wires(messages: &[Message]) -> Vec<Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Attachment(attachment) => Some(attachment.attachment.to_wire()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CC `hooks.ts:2747-2756` yields a hook's `preventContinuation` first and
+    /// `toolHooks.ts:118-130` returns on it: only `hook_stopped_continuation`
+    /// comes of the stopping hook — its context and blocking error, and every
+    /// hook that settles after it, are dropped — and the summary counts the
+    /// hooks settled before it.
+    #[tokio::test]
+    async fn post_tool_use_stops_at_the_first_continue_false_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let config = commands(
+            "PostToolUse",
+            &[
+                "printf ok",
+                r#"sleep 1; printf '%s' '{"continue":false,"stopReason":"post stop","decision":"block","reason":"r","hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"stop ctx"}}'"#,
+                r#"sleep 2.5; printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"after ctx"}}'"#,
+            ],
+        );
+        let output = run_post_tool_use_hooks(
+            &request("toolu_post_stop"),
+            None,
+            Some(&json!({"file": "x"})),
+            &config,
+            &HookContext::default(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let wires = wires(&output.model_messages);
+        assert_eq!(wires.len(), 1, "{wires:#?}");
+        assert_eq!(wires[0]["type"], "hook_stopped_continuation");
+        assert_eq!(wires[0]["message"], "post stop");
+        assert!(output.prevent_continuation);
+        let rendered = format!("{:?}", output.messages);
+        assert!(!rendered.contains("stop ctx") && !rendered.contains("after ctx"));
+        let counts: Vec<usize> = output
+            .messages
+            .iter()
+            .filter_map(|message| match &message.kind {
+                RenderableMessageKind::System(SystemMessage::StopHookSummary {
+                    hook_count,
+                    ..
+                }) => Some(*hook_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [1], "only the hook settled before the stop");
+    }
+
+    /// CC `runPostToolUseFailureHooks` (`toolHooks.ts:193-321`) has no
+    /// `preventContinuation` branch: a failure hook's `continue: false` adds
+    /// no stop, and its blocking error and context go out as usual.
+    #[tokio::test]
+    async fn post_tool_use_failure_reads_past_continue_false_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let config = hooks(
+            "PostToolUseFailure",
+            vec![capturing(
+                json!({
+                    "continue": false,
+                    "stopReason": "fail stop",
+                    "decision": "block",
+                    "reason": "fail block",
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUseFailure",
+                        "additionalContext": "fail ctx"
+                    }
+                }),
+                seen,
+            )],
+        );
+        let failed = RenderableMessage::user_tool_result(
+            "row-failure",
+            "toolu_failure_continue",
+            "it broke",
+            true,
+        );
+        let output = run_post_tool_use_failure_hooks(
+            &request("toolu_failure_continue"),
+            Some(&failed),
+            false,
+            &config,
+            &HookContext::default(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let types: Vec<Value> = wires(&output.model_messages)
+            .into_iter()
+            .map(|wire| wire["type"].clone())
+            .collect();
+        let has = |kind: &str| types.contains(&json!(kind));
+        assert!(has("hook_blocking_error"), "{types:?}");
+        assert!(has("hook_additional_context"), "{types:?}");
+        assert!(!has("hook_stopped_continuation"), "{types:?}");
+        assert!(!output.prevent_continuation);
+    }
+
+    /// CC `toolExecution.ts:1075-1099`: the PermissionDenied hooks get the
+    /// classifier's reason, and of their results only `retry` is read — a
+    /// meta user message telling the model it may retry, and nothing shown.
+    #[tokio::test]
+    async fn permission_denied_reads_only_retry_and_gets_the_classifier_reason_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let config = hooks(
+            "PermissionDenied",
+            vec![capturing(
+                json!({
+                    "systemMessage": "not shown",
+                    "hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": true}
+                }),
+                seen.clone(),
+            )],
+        );
+        let reason = PermissionDecisionReason::Classifier {
+            classifier: "auto-mode".to_string(),
+            reason: "the classifier says no".to_string(),
+        };
+        let output = run_permission_denied_hooks_with_config(
+            &request("toolu_denied_retry"),
+            Some(&reason),
+            &config,
+            &HookContext::default(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(seen.lock().unwrap()[0]["reason"], "the classifier says no");
+        assert!(output.messages.is_empty(), "{:#?}", output.messages);
+        assert!(
+            matches!(
+                &output.model_messages[..],
+                [Message::User(user)] if matches!(
+                    user.content.as_slice(),
+                    [crate::types::message::UserContent::MetaText(text)]
+                        if text.text == "The PermissionDenied hook indicated this command is now approved. You may retry it if you would like."
+                )
+            ),
+            "{:#?}",
+            output.model_messages
+        );
+    }
+}

@@ -695,3 +695,56 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::tool::ToolCall;
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// CC `TaskCreateTool.ts:81` lets `createTask`'s error through: a tasks
+    /// directory it cannot write fails the call with Node's `writeFile` text
+    /// (`utils/tasks.ts:284-300`), no `Failed to create task:` prefix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_tasks_dir_fails_the_call_with_nodes_error_like_official() {
+        use std::os::unix::fs::PermissionsExt;
+        let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _temp = crate::utils::tasks::TempTaskConfig::new("create-tool-read-only");
+        let list_id = crate::utils::tasks::get_task_list_id();
+        let dir = crate::utils::tasks::get_tasks_dir(&list_id);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let args = serde_json::json!({ "subject": "Review auth", "description": "d" });
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-task-create-tp-e",
+            "toolu_task_create_tp_e",
+            "TaskCreate",
+            "Review auth",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let result = super::TaskCreateTool
+            .call(
+                &args,
+                &request,
+                &crate::tool::ToolUseContext::default(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected = format!(
+            "EACCES: permission denied, open '{}'",
+            crate::utils::tasks::get_task_path(&list_id, "1").display()
+        );
+        assert_eq!(
+            super::TaskCreateTool
+                .map_tool_result_to_tool_result_block_param(&result.data, "toolu_task_create_tp_e"),
+            (expected, crate::types::message::ToolResultStatus::Error)
+        );
+    }
+}

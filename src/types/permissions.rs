@@ -1510,3 +1510,112 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `types/permissions.ts:98-131`: serde gives a `PermissionUpdate`
+    /// CC's shape — `{type: 'addRules', destination, behavior, rules}`, a
+    /// rule without content carrying no `ruleContent` key, not an externally
+    /// tagged `{"AddRules": …}` — and reads it back.
+    #[test]
+    fn a_permission_update_serializes_in_the_official_shape_like_official() {
+        let update = PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![
+                PermissionRuleValue::new("Bash", Some("ls".to_string())),
+                PermissionRuleValue::new("Read", None),
+            ],
+        };
+        let value = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "addRules",
+                "destination": "localSettings",
+                "behavior": "allow",
+                "rules": [{"toolName": "Bash", "ruleContent": "ls"}, {"toolName": "Read"}]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<PermissionUpdate>(value).unwrap(),
+            update
+        );
+    }
+
+    /// CC's `setMode` takes an external mode (`types/permissions.ts:116-120`):
+    /// `auto` goes out as `default`.
+    #[test]
+    fn a_set_mode_update_writes_its_external_mode_like_official() {
+        let value = serde_json::to_value(PermissionUpdate::SetMode {
+            destination: PermissionUpdateDestination::Session,
+            mode: PermissionMode::Auto,
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "setMode", "destination": "session", "mode": "default"})
+        );
+    }
+
+    /// CC `types/permissions.ts:271-324`: the reasons' fields are camelCase —
+    /// `permissionPromptToolName`/`toolResult`, `hookName`/`hookSource`,
+    /// `classifierApprovable` — and read back.
+    #[test]
+    fn decision_reason_fields_carry_the_official_keys_like_official() {
+        let cases = [
+            (
+                PermissionDecisionReason::PermissionPromptTool {
+                    permission_prompt_tool_name: "mcp__host__approve".to_string(),
+                    tool_result: json!({"behavior": "allow"}),
+                },
+                json!({
+                    "type": "permissionPromptTool",
+                    "permissionPromptToolName": "mcp__host__approve",
+                    "toolResult": {"behavior": "allow"}
+                }),
+            ),
+            (
+                PermissionDecisionReason::Hook {
+                    hook_name: "PreToolUse:Bash".to_string(),
+                    hook_source: Some("userSettings".to_string()),
+                    reason: Some("r".to_string()),
+                },
+                json!({
+                    "type": "hook",
+                    "hookName": "PreToolUse:Bash",
+                    "hookSource": "userSettings",
+                    "reason": "r"
+                }),
+            ),
+            (
+                PermissionDecisionReason::SafetyCheck {
+                    reason: "sensitive".to_string(),
+                    classifier_approvable: true,
+                },
+                json!({"type": "safetyCheck", "reason": "sensitive", "classifierApprovable": true}),
+            ),
+        ];
+        for (reason, expected) in cases {
+            let value = serde_json::to_value(&reason).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(
+                serde_json::from_value::<PermissionDecisionReason>(value).unwrap(),
+                reason
+            );
+        }
+        // A hook reason without its optional keys leaves them out.
+        assert_eq!(
+            serde_json::to_value(PermissionDecisionReason::Hook {
+                hook_name: "h".to_string(),
+                hook_source: None,
+                reason: None,
+            })
+            .unwrap(),
+            json!({"type": "hook", "hookName": "h"})
+        );
+    }
+}

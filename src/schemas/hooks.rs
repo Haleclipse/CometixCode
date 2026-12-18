@@ -551,3 +551,32 @@ mod tests {
         assert_eq!(error.issues[0].path.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `schemas/hooks.ts:32-163`: a command hook's spinner text is
+    /// `statusMessage`; the object schema strips a `status` key, so it is not
+    /// read as the message, and next to `statusMessage` it fails nothing.
+    #[test]
+    fn a_hook_status_key_is_not_its_status_message_like_official() {
+        let alone: HookCommand =
+            serde_json::from_value(json!({"command": "x", "status": "s"})).unwrap();
+        assert_eq!(alone.status, None);
+
+        let both: HookCommand =
+            serde_json::from_value(json!({"command": "x", "status": "s", "statusMessage": "m"}))
+                .unwrap();
+        assert_eq!(both.status.as_deref(), Some("m"));
+
+        let parsed = crate::utils::zod::safe_parse(
+            hook_command_schema(),
+            &json!({"type": "command", "command": "x", "status": "s", "statusMessage": "m"}),
+        )
+        .expect("a stray status key fails nothing");
+        assert_eq!(parsed.get("status"), None, "{parsed}");
+        assert_eq!(parsed["statusMessage"], "m", "{parsed}");
+    }
+}

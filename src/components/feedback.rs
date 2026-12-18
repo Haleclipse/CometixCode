@@ -527,3 +527,51 @@ mod tests {
         assert!(result.disabled_by_policy);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `components/Feedback.tsx:66-78`, `:238-254`: `FeedbackData` mixes
+    /// camelCase keys with one snake_case `message_count`, and
+    /// `...(rawTranscriptJsonl && { rawTranscriptJsonl })` leaves an empty
+    /// transcript out.
+    #[test]
+    fn feedback_data_carries_the_official_keys_like_official() {
+        let data = FeedbackData {
+            latest_assistant_message_id: Some("msg_1".to_string()),
+            message_count: 3,
+            datetime: "2026-12-18T00:00:00.000Z".to_string(),
+            description: "d".to_string(),
+            platform: "darwin".to_string(),
+            git_repo: true,
+            version: Some("2.1.88".to_string()),
+            raw_transcript_jsonl: Some(String::new()),
+        };
+        let value = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "latestAssistantMessageId": "msg_1",
+                "message_count": 3,
+                "datetime": "2026-12-18T00:00:00.000Z",
+                "description": "d",
+                "platform": "darwin",
+                "gitRepo": true,
+                "version": "2.1.88"
+            })
+        );
+
+        let with_transcript = FeedbackData {
+            raw_transcript_jsonl: Some("{}\n".to_string()),
+            ..data
+        };
+        let value = serde_json::to_value(&with_transcript).unwrap();
+        assert_eq!(value["rawTranscriptJsonl"], "{}\n");
+        assert_eq!(
+            serde_json::from_value::<FeedbackData>(value).unwrap(),
+            with_transcript
+        );
+    }
+}

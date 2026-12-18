@@ -1643,3 +1643,84 @@ mod tests {
         assert_eq!(files[0].content.as_deref(), Some("three"));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_of(input: Value, result: &str) -> Vec<Value> {
+        vec![
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "id": "read-1", "name": "Read", "input": input}]}
+            }),
+            json!({
+                "type": "user",
+                "timestamp": "2026-06-13T13:40:30.000Z",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "read-1", "content": result}]}
+            }),
+        ]
+    }
+
+    /// CC `queryHelpers.ts:374-377`: `offset === undefined && limit ===
+    /// undefined`. A JSON `null` is defined, so the read is ranged and is not
+    /// cached — its result (a validation error, say) must not stand for the
+    /// whole file.
+    #[test]
+    fn a_read_with_a_null_offset_or_limit_is_not_cached_like_official() {
+        let cached = |input: Value| {
+            extract_read_files_from_messages(
+                &read_of(input, "     1\thello"),
+                "/repo",
+                crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+            )
+        };
+        assert!(cached(json!({"file_path": "a.txt", "offset": null})).is_empty());
+        assert!(cached(json!({"file_path": "a.txt", "limit": null})).is_empty());
+        let whole = cached(json!({"file_path": "a.txt"}));
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].content.as_deref(), Some("hello"));
+    }
+
+    /// CC keys the cache by `expandPath(file_path)` (`path.ts:79-84`,
+    /// `.normalize('NFC')`): a Read given in NFD is found by the NFC path an
+    /// Edit of the same file looks up.
+    #[test]
+    fn a_read_given_in_nfd_is_found_by_its_nfc_path_like_official() {
+        let nfd = "cafe\u{301}.txt";
+        let nfc = "caf\u{e9}.txt";
+        let files = extract_read_files_from_messages(
+            &read_of(json!({"file_path": nfd}), "     1\tbody"),
+            "/repo",
+            crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, format!("/repo/{nfc}"));
+        let context = crate::tool::ToolUseContext::default();
+        context.read_file_state.replace(files);
+        let edit_lookup = crate::utils::path::expand_path(nfd, Some(Path::new("/repo"))).unwrap();
+        assert_eq!(
+            context
+                .read_file_state
+                .get(&edit_lookup)
+                .and_then(|entry| entry.content),
+            Some("body".to_string())
+        );
+    }
+
+    /// CC `file.ts:325-328` `/^\s*\d+[→\t](.*)$/`: `\s` is JS whitespace (a
+    /// BOM included) and `.` stops at a line terminator, so a line holding a
+    /// `\r` or U+2028 keeps its prefix.
+    #[test]
+    fn line_number_prefixes_strip_as_the_js_regex_does_like_official() {
+        assert_eq!(strip_line_number_prefix("    12\tabc"), "abc");
+        assert_eq!(strip_line_number_prefix("\u{feff}3\tx"), "x");
+        assert_eq!(strip_line_number_prefix("7\u{2192}y"), "y");
+        assert_eq!(strip_line_number_prefix("4\ta\rb"), "4\ta\rb");
+        assert_eq!(strip_line_number_prefix("5\ta\u{2028}b"), "5\ta\u{2028}b");
+        assert_eq!(strip_line_number_prefix("5\ta\u{2029}b"), "5\ta\u{2029}b");
+        assert_eq!(strip_line_number_prefix("6 x"), "6 x");
+        assert_eq!(strip_line_number_prefix("\u{85}8\tz"), "\u{85}8\tz");
+    }
+}

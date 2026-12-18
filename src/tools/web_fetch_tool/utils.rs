@@ -930,3 +930,211 @@ mod tests {
         assert!(!markdown.contains("<h1>"));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A loopback server that answers its first connection with `response`
+    /// and tells `accepted` once the request is in. With `response` `None`
+    /// it holds the connection open without answering.
+    async fn serve_once(response: Option<Vec<u8>>) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted, on_accept) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await;
+            let _ = accepted.send(());
+            match response {
+                Some(response) => {
+                    let _ = socket.write_all(&response).await;
+                    let _ = socket.shutdown().await;
+                }
+                None => {
+                    // Held until the client gives up and closes.
+                    let _ = socket.read(&mut buffer).await;
+                }
+            }
+        });
+        (format!("http://{address}/page"), on_accept)
+    }
+
+    fn client() -> reqwest::Client {
+        // A client built straight from reqwest needs the provider the
+        // launcher installs.
+        crate::utils::tls_provider::install_crypto_provider();
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    async fn fetch_error(client: &reqwest::Client, url: &str, abort: &AbortController) -> String {
+        match get_with_permitted_redirects(client, url, abort, 0).await {
+            Ok(_) => panic!("expected the fetch to fail"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// axios `core/settle.js:21`: a status outside 2xx rejects with
+    /// `Request failed with status code <n>`.
+    #[tokio::test]
+    async fn a_404_fails_with_axios_status_text_like_official() {
+        let (url, _accepted) = serve_once(Some(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ))
+        .await;
+
+        assert_eq!(
+            fetch_error(&client(), &url, &AbortController::default()).await,
+            "Request failed with status code 404"
+        );
+    }
+
+    /// CC `WebFetchTool/utils.ts:38-47` `EgressBlockedError`: a 403 the egress
+    /// proxy marks `blocked-by-allowlist` throws its JSON message, keys in
+    /// CC's order, which the tool's error row carries as it is.
+    #[tokio::test]
+    async fn an_egress_proxy_block_throws_its_json_message_like_official() {
+        let (url, _accepted) = serve_once(Some(
+            b"HTTP/1.1 403 Forbidden\r\nx-proxy-error: blocked-by-allowlist\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ))
+        .await;
+
+        assert_eq!(
+            fetch_error(&client(), &url, &AbortController::default()).await,
+            r#"{"error_type":"EGRESS_BLOCKED","domain":"127.0.0.1","message":"Access to 127.0.0.1 is blocked by the network egress proxy."}"#
+        );
+    }
+
+    /// axios `adapters/http.js:437` (a `Content-Length` over the limit) and
+    /// `:801` (a body that grows past it): `maxContentLength size of
+    /// 10485760 exceeded`.
+    #[tokio::test]
+    async fn a_body_over_the_limit_fails_with_axios_text_like_official() {
+        let expected = format!("maxContentLength size of {MAX_HTTP_CONTENT_LENGTH} exceeded");
+
+        let (url, _accepted) = serve_once(Some(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_HTTP_CONTENT_LENGTH * 2
+            )
+            .into_bytes(),
+        ))
+        .await;
+        assert_eq!(
+            fetch_error(&client(), &url, &AbortController::default()).await,
+            expected
+        );
+
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b'x', MAX_HTTP_CONTENT_LENGTH + 1));
+        let (url, _accepted) = serve_once(Some(response)).await;
+        assert_eq!(
+            fetch_error(&client(), &url, &AbortController::default()).await,
+            expected
+        );
+    }
+
+    /// axios `adapters/http.js` timeout: `timeout of 60000ms exceeded`,
+    /// whatever cut the request short (the client here gives up sooner).
+    #[tokio::test]
+    async fn a_request_that_times_out_fails_with_axios_text_like_official() {
+        let (url, _accepted) = serve_once(None).await;
+        crate::utils::tls_provider::install_crypto_provider();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            fetch_error(&client, &url, &AbortController::default()).await,
+            "timeout of 60000ms exceeded"
+        );
+    }
+
+    /// axios `cancel/CanceledError.js:16`: an abort while the request is
+    /// out, or before it starts, rejects with `canceled`.
+    #[tokio::test]
+    async fn an_abort_fails_with_canceled_like_official() {
+        let (url, accepted) = serve_once(None).await;
+        let abort = AbortController::default();
+        let aborter = abort.clone();
+        tokio::spawn(async move {
+            if accepted.await.is_ok() {
+                aborter.abort();
+            }
+        });
+        assert_eq!(fetch_error(&client(), &url, &abort).await, "canceled");
+
+        let aborted = AbortController::default();
+        aborted.abort();
+        assert_eq!(
+            fetch_error(&client(), "http://127.0.0.1:9/page", &aborted).await,
+            "canceled"
+        );
+    }
+
+    /// CC `WebFetchTool/utils.ts:262-282`: the redirect depth is checked
+    /// before axios looks at the signal, so a request already aborted past
+    /// the limit reports `Too many redirects`.
+    #[tokio::test]
+    async fn past_the_redirect_limit_too_many_redirects_comes_first_like_official() {
+        let aborted = AbortController::default();
+        aborted.abort();
+
+        let error = match get_with_permitted_redirects(
+            &client(),
+            "https://example.com/",
+            &aborted,
+            MAX_REDIRECTS + 1,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected the redirect limit"),
+            Err(error) => error.to_string(),
+        };
+
+        assert_eq!(
+            error,
+            format!("Too many redirects (exceeded {MAX_REDIRECTS})")
+        );
+    }
+
+    /// CC `WebFetchTool/utils.ts:347-367`: the cache is read before any
+    /// request, so an aborted call still answers from it.
+    #[tokio::test]
+    async fn a_cached_url_is_returned_even_when_aborted_like_official() {
+        let url = "https://example.com/phase-tp-e-cached";
+        url_cache().lock().unwrap().insert(
+            url.to_string(),
+            CacheEntry {
+                inserted_at: Instant::now(),
+                last_access_order: 0,
+                bytes: 6,
+                code: 200,
+                code_text: "OK".to_string(),
+                content: "cached".to_string(),
+                content_type: "text/markdown".to_string(),
+                persisted_path: None,
+                persisted_size: None,
+                cache_size: 6,
+            },
+        );
+        let aborted = AbortController::default();
+        aborted.abort();
+
+        let result = get_url_markdown_content(url, &aborted).await;
+        url_cache().lock().unwrap().clear();
+
+        assert!(
+            matches!(result, Ok(UrlMarkdownContent::Fetched(_))),
+            "an aborted call answers from the cache"
+        );
+    }
+}

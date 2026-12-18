@@ -840,3 +840,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    fn new_task(subject: &str) -> NewTaskData {
+        NewTaskData {
+            subject: subject.to_string(),
+            description: "d".to_string(),
+            active_form: None,
+            status: "pending".to_string(),
+            owner: None,
+            blocks: Vec::new(),
+            blocked_by: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    /// CC `utils/tasks.ts:370-391`: `updateTask` on a task that is gone
+    /// answers `null` and writes nothing — which `TaskUpdateTool.ts:273`
+    /// ignores, so a task deleted after the tool's own read still reports
+    /// success.
+    #[test]
+    fn updating_a_task_that_is_gone_answers_none_and_writes_nothing_like_official() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _temp = TempTaskConfig::new("update-gone");
+        let list_id = get_task_list_id();
+
+        let updated = update_task(
+            &list_id,
+            "7",
+            TaskUpdatePatch {
+                subject: Some("x".to_string()),
+                ..TaskUpdatePatch::default()
+            },
+        )
+        .expect("a missing task is not an error");
+
+        assert_eq!(updated, None);
+        assert!(!get_task_path(&list_id, "7").exists());
+    }
+
+    /// CC `utils/tasks.ts:284-300`: `createTask`'s `writeFile` into a tasks
+    /// directory it cannot write throws Node's own error, which
+    /// `TaskCreateTool.ts:81` lets through unwrapped.
+    #[cfg(unix)]
+    #[test]
+    fn creating_a_task_in_a_read_only_directory_throws_nodes_open_error_like_official() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _temp = TempTaskConfig::new("create-read-only");
+        let list_id = get_task_list_id();
+        let dir = get_tasks_dir(&list_id);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = create_task(&list_id, new_task("blocked"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "EACCES: permission denied, open '{}'",
+                get_task_path(&list_id, "1").display()
+            )
+        );
+    }
+
+    /// CC `utils/tasks.ts:233-241`: `ensureTasksDir` swallows a failed
+    /// `mkdir`, and the write after it reports the failure — here a regular
+    /// file standing where the `tasks` directory should be.
+    #[test]
+    fn a_tasks_dir_that_cannot_be_made_is_reported_by_the_write_like_official() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let temp = TempTaskConfig::new("create-no-dir");
+        let list_id = get_task_list_id();
+        let tasks_root = temp.root.join("tasks");
+        std::fs::remove_dir_all(&tasks_root).unwrap();
+        std::fs::write(&tasks_root, "not a directory").unwrap();
+
+        ensure_tasks_dir(&list_id);
+        let result = create_task(&list_id, new_task("nowhere"));
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "ENOTDIR: not a directory, open '{}'",
+                get_task_path(&list_id, "1").display()
+            )
+        );
+    }
+}

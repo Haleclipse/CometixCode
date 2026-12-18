@@ -218,3 +218,191 @@ fn matches_section_header(line: &str, section_lower: &str, subsection: Option<&s
 fn is_key_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '-'
 }
+
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+
+    /// CC `utils/git/gitConfigParser.ts` `parseConfigString`: each expected
+    /// value is what CC's function returns for the input, run under Node and
+    /// Bun (identical output) — quoting and escapes, inline comments, section
+    /// case, subsection escapes and case, boolean keys, the first match.
+    #[test]
+    fn config_values_parse_as_cc_parses_them_like_official() {
+        let quoted_escapes = format!("[core]\n\thooksPath = {}\n", r#""a\"b\\c\nd\te\qf""#);
+        let bare_backslashes = format!("[core]\n\thooksPath = {} ; comment\n", r"a\b\\c");
+        let escaped_subsection = format!("{}\n\turl = esc\n", r#"[remote "a\"b"]"#);
+        let dropped_escape = format!("{}\n\turl = dropped\n", r#"[remote "a\qb"]"#);
+        let cases: Vec<(&str, &str, Option<&str>, &str, Option<&str>)> = vec![
+            (
+                "[core]\n\thooksPath = \"/a b/c\"  # tail\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("/a b/c"),
+            ),
+            (
+                quoted_escapes.as_str(),
+                "core",
+                None,
+                "hookspath",
+                Some("a\"b\\c\nd\teqf"),
+            ),
+            (
+                bare_backslashes.as_str(),
+                "core",
+                None,
+                "hooksPath",
+                Some(r"a\b\c"),
+            ),
+            (
+                "[core]\n\thooksPath = plain value   \n",
+                "core",
+                None,
+                "hooksPath",
+                Some("plain value"),
+            ),
+            (
+                "[core]\n\thooksPath = \"  spaced  \"\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("  spaced"),
+            ),
+            (
+                "[core]\n\thooksPath = \"unterminated  \n",
+                "core",
+                None,
+                "hooksPath",
+                Some("unterminated"),
+            ),
+            (
+                "[CORE]\n\tHooksPath = upper\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("upper"),
+            ),
+            (
+                "[remote \"Origin\"]\n\turl = cased\n[remote \"origin\"]\n\turl = lower\n",
+                "remote",
+                Some("origin"),
+                "url",
+                Some("lower"),
+            ),
+            (
+                escaped_subsection.as_str(),
+                "remote",
+                Some("a\"b"),
+                "url",
+                Some("esc"),
+            ),
+            (
+                dropped_escape.as_str(),
+                "remote",
+                Some("aqb"),
+                "url",
+                Some("dropped"),
+            ),
+            (
+                "[remote \"origin\"] \n\turl = trailing-after-bracket\n",
+                "remote",
+                Some("origin"),
+                "url",
+                Some("trailing-after-bracket"),
+            ),
+            (
+                "[core]\n\tbare\n\tbare = false\n",
+                "core",
+                None,
+                "bare",
+                Some("false"),
+            ),
+            ("[core]\n\tfilemode\n", "core", None, "filemode", None),
+            (
+                "[core]\n\thooksPath = first\n\thooksPath = second\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("first"),
+            ),
+            (
+                "[core]\n\thooksPath = first\n[core]\n\thooksPath = second\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("first"),
+            ),
+            (
+                "# [core]\n; hooksPath = x\n[core]\n  # c\n\thooksPath=y\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("y"),
+            ),
+            (
+                "[core \"sub\"]\n\thooksPath = sub\n[core]\n\thooksPath = main\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("main"),
+            ),
+            (
+                "[core]\n\thooksPath = \"a\"b\"c\"\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("abc"),
+            ),
+            (
+                "[core]\n\thooksPath =\n",
+                "core",
+                None,
+                "hooksPath",
+                Some(""),
+            ),
+            (
+                "[core]\r\n\thooksPath = crlf\r\n",
+                "core",
+                None,
+                "hooksPath",
+                Some("crlf"),
+            ),
+            (
+                "[core]\n\thooks_path = underscore\n",
+                "core",
+                None,
+                "hooks_path",
+                None,
+            ),
+        ];
+        let mismatches = cases
+            .iter()
+            .filter_map(|(config, section, subsection, key, expected)| {
+                let got = parse_config_string(config, section, *subsection, key);
+                (got.as_deref() != *expected)
+                    .then(|| format!("{config:?}: {got:?} != {expected:?}"))
+            })
+            .collect::<Vec<_>>();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// CC `:18-30`: the file is `<gitDir>/config`; an unreadable one is
+    /// `null`.
+    #[test]
+    fn the_value_comes_from_the_git_dirs_config_file_like_official() {
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-tp-f-git-config-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            parse_git_config_value(&dir, "core", None, "hooksPath"),
+            None
+        );
+        std::fs::write(dir.join("config"), "[core]\n\thooksPath = /h\n").unwrap();
+        let value = parse_git_config_value(&dir, "core", None, "hooksPath");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(value.as_deref(), Some("/h"));
+    }
+}

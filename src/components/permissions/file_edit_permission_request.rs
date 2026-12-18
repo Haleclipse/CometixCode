@@ -145,3 +145,40 @@ pub fn FileEditPermissionRequest(
         )
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CC `FileEditPermissionRequest.tsx:21`, `:48` read the Edit input's
+    /// snake_case keys alone: camelCase spellings, or a `path`, are missing
+    /// values — no path, empty strings, no replace-all.
+    #[test]
+    fn the_edit_dialog_reads_only_the_inputs_own_keys_like_official() {
+        let camel = json!({
+            "filePath": "/repo/a.rs",
+            "path": "/repo/b.rs",
+            "oldString": "old",
+            "newString": "new",
+            "replaceAll": true
+        });
+        assert_eq!(file_edit_permission_path(&camel), "");
+        let edit = file_edit_permission_edit(&camel);
+        assert_eq!(edit.old_string, "");
+        assert_eq!(edit.new_string, "");
+        assert!(!edit.replace_all);
+
+        let snake = json!({
+            "file_path": "/repo/a.rs",
+            "old_string": "old",
+            "new_string": "new",
+            "replace_all": true
+        });
+        assert_eq!(file_edit_permission_path(&snake), "/repo/a.rs");
+        let edit = file_edit_permission_edit(&snake);
+        assert_eq!(edit.old_string, "old");
+        assert_eq!(edit.new_string, "new");
+        assert!(edit.replace_all);
+    }
+}

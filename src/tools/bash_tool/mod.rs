@@ -2800,3 +2800,339 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::tool::ToolCall;
+    use crate::types::message::ToolResultStatus;
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// A physical scratch project, removed on drop.
+    struct Scratch {
+        root: std::path::PathBuf,
+        _project: PinnedProjectDir,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-phase-bash-{label}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let project = PinnedProjectDir::at(&root);
+            Self {
+                root,
+                _project: project,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn mapped(output: BashOutput) -> (String, ToolResultStatus) {
+        BashTool.map_tool_result_to_tool_result_block_param(
+            &crate::tool::ToolOutput::Bash(output),
+            "toolu_phase_bash",
+        )
+    }
+
+    /// CC `BashTool.tsx:967-977` throws `new ShellError('', output, code,
+    /// interrupted)` for a failing command, with the run's own output —
+    /// before the hint tags are stripped and the blank lines dropped — and
+    /// the catch answers `formatError` of it (`toolErrors.ts:5-41`):
+    /// `Exit code N` then that output.
+    #[test]
+    fn a_failing_command_answers_its_exit_code_and_raw_output_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _scratch = Scratch::new("failing");
+        let hint = r#"<claude-code-hint v="1" type="plugin" value="x@claude-plugins-official" />"#;
+        let command = format!("printf 'first\\n\\n\\nlast\\n%s\\n' '{hint}'; exit 3");
+        let output = bash_output(
+            &serde_json::json!({"command": command}),
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+        )
+        .expect("the command ran");
+
+        let shell_error = output.shell_error.clone().expect("a failing run throws");
+        assert_eq!(shell_error.code, 3);
+        assert!(!shell_error.interrupted);
+        assert!(shell_error.stdout.is_empty());
+        assert_eq!(shell_error.stderr, format!("first\n\n\nlast\n{hint}\n"));
+        assert_eq!(
+            BashTool.thrown_error(
+                &crate::tool::ToolOutput::Bash(output.clone()),
+                ToolResultStatus::Error
+            ),
+            Some(crate::tool::ThrownError::ShellError)
+        );
+        assert_eq!(
+            mapped(output),
+            (
+                format!("Exit code 3\nfirst\n\n\nlast\n{hint}"),
+                ToolResultStatus::Error
+            )
+        );
+    }
+
+    /// CC `toolErrors.ts:15-24`: past 10 000 characters the thrown error
+    /// keeps its first and last 5 000 around the count it cut.
+    #[test]
+    fn a_long_failing_output_keeps_both_ends_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _scratch = Scratch::new("long");
+        let output = bash_output(
+            &serde_json::json!({"command": "head -c 12000 /dev/zero | tr '\\0' a; exit 1"}),
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+        )
+        .expect("the command ran");
+
+        // "Exit code 1\n" and 12 000 `a`s: 12 012 characters, 2 012 cut.
+        let (content, status) = mapped(output);
+        assert_eq!(status, ToolResultStatus::Error);
+        assert_eq!(
+            content,
+            format!(
+                "Exit code 1\n{}\n\n... [2012 characters truncated] ...\n\n{}",
+                "a".repeat(4_988),
+                "a".repeat(5_000)
+            )
+        );
+    }
+
+    /// CC `BashTool.tsx:967-977` with an abort that is no user interrupt
+    /// (Escape's reason is not `'interrupt'`): the run is thrown, killed
+    /// with SIGKILL, and `formatError` puts the interrupt notice between the
+    /// exit code and the output (`toolErrors.ts:33-38`).
+    #[test]
+    fn an_escaped_command_answers_exit_137_and_the_interrupt_notice_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scratch = Scratch::new("escape");
+        let marker = scratch.root.join("started.marker");
+        let context = crate::tool::ToolUseContext::default();
+        let abort = context.abort_controller.clone();
+        let watched = marker.clone();
+        let aborter = std::thread::spawn(move || {
+            // Bounded: a command that never starts fails the test below.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !watched.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            abort.abort();
+        });
+        let output = bash_output(
+            &serde_json::json!({
+                "command": format!("echo started; touch '{}'; sleep 30", marker.display())
+            }),
+            &context,
+            None,
+            None,
+        )
+        .expect("the command ran");
+        aborter.join().unwrap();
+
+        assert_ne!(
+            context.abort_controller.reason().as_deref(),
+            Some("interrupt")
+        );
+        let shell_error = output.shell_error.clone().expect("an aborted run throws");
+        assert!(shell_error.interrupted);
+        assert_eq!(shell_error.code, 137);
+        assert_eq!(
+            mapped(output),
+            (
+                "Exit code 137\n[Request interrupted by user for tool use]\nstarted".to_string(),
+                ToolResultStatus::Error
+            )
+        );
+    }
+
+    /// CC `bashSecurity.ts:233-242` allows an empty command and nothing in
+    /// `call` refuses it: it runs, succeeds, and the empty result becomes
+    /// `(Bash completed with no output)` (`toolResultStorage.ts:250-265`).
+    #[test]
+    fn an_empty_command_runs_and_completes_with_no_output_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _scratch = Scratch::new("empty");
+        let output = bash_output(
+            &serde_json::json!({"command": ""}),
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+        )
+        .expect("an empty command runs");
+        assert!(output.shell_error.is_none());
+
+        let (content, status) = mapped(output);
+        assert_eq!(status, ToolResultStatus::Success);
+        assert!(crate::utils::tool_result_storage::is_tool_result_content_empty(&content, &[]));
+        assert_eq!(
+            crate::utils::tool_result_storage::empty_tool_result_content_marker("Bash"),
+            "(Bash completed with no output)"
+        );
+    }
+
+    /// CC `BashTool.tsx:594-601`: an approved sed edit whose file is gone
+    /// returns `{ stdout: '', stderr, interrupted: false }` — no exit code,
+    /// so the row is no error; the `Exit code 1` is only in the text.
+    #[test]
+    fn a_sed_edit_of_a_missing_file_returns_its_message_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let scratch = Scratch::new("sed-missing");
+        let missing = scratch.root.join("gone.txt");
+        let args = serde_json::json!({
+            "command": format!("sed -i 's/a/b/' {}", missing.display()),
+            "_simulatedSedEdit": {
+                "filePath": missing.display().to_string(),
+                "newContent": "b\n",
+            }
+        });
+
+        let output = futures::executor::block_on(apply_simulated_sed_edit(
+            &simulated_sed_edit_from_args(&args).unwrap(),
+            args["command"].as_str().unwrap(),
+            &crate::tool::ToolUseContext::default(),
+            None,
+        ))
+        .expect("a missing file is returned, not thrown");
+
+        let text = format!(
+            "sed: {}: No such file or directory\nExit code 1",
+            missing.display()
+        );
+        assert_eq!(output.stderr, text);
+        assert_eq!(output.exit_code, None);
+        assert!(output.shell_error.is_none());
+        assert!(!missing.exists());
+        let data = crate::tool::ToolOutput::Bash(output);
+        assert_eq!(
+            BashTool.thrown_error(&data, ToolResultStatus::Success),
+            None
+        );
+        assert_eq!(
+            BashTool.map_tool_result_to_tool_result_block_param(&data, "toolu_phase_sed"),
+            (text, ToolResultStatus::Success)
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod phase_tp_f_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Restores a path's mode on drop; declared after the [`Scratch`].
+    struct ModeGuard(std::path::PathBuf, u32);
+
+    impl ModeGuard {
+        fn set(path: &std::path::Path, mode: u32, restore: u32) -> Self {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_path_buf(), restore)
+        }
+    }
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-tp-f-sed-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn sed(path: &std::path::Path) -> Result<BashOutput, String> {
+        let command = format!("sed -i 's/a/b/' {}", path.display());
+        futures::executor::block_on(apply_simulated_sed_edit(
+            &SimulatedSedEdit {
+                file_path: path.display().to_string(),
+                new_content: "b\n".to_string(),
+            },
+            &command,
+            &crate::tool::ToolUseContext::default(),
+            None,
+        ))
+    }
+
+    /// CC `BashTool.tsx:594-601`: a read failing with anything but ENOENT
+    /// is rethrown as it is, Node's `open` error, with no `Error running
+    /// command:` in front.
+    #[test]
+    fn an_unreadable_sed_target_throws_nodes_open_error_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let dir = scratch("unreadable");
+        let file = dir.0.join("f.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        let _mode = ModeGuard::set(&file, 0o000, 0o644);
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(
+            sed(&file).unwrap_err(),
+            format!("EACCES: permission denied, open '{}'", file.display())
+        );
+    }
+
+    /// CC `BashTool.tsx:616` `writeTextContent` and `file.ts:452-476`: the
+    /// atomic write cannot create its temporary file in a read-only directory,
+    /// the direct write it falls back to cannot open a read-only file, and
+    /// that failure is thrown in Node's words.
+    #[test]
+    fn a_sed_write_refused_by_a_read_only_file_and_directory_throws_nodes_text_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let dir = scratch("read-only");
+        let file = dir.0.join("f.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        let _file_mode = ModeGuard::set(&file, 0o444, 0o644);
+        let _dir_mode = ModeGuard::set(&dir.0, 0o555, 0o755);
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(
+            sed(&file).unwrap_err(),
+            format!("EACCES: permission denied, open '{}'", file.display())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\n");
+    }
+}

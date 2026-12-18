@@ -808,3 +808,63 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn put(&self, path: &str, bytes: &str) {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// CC `gitFilesystem.ts:619-641` `readWorktreeHeadSha`: a relative
+    /// `gitdir:` resolves against the worktree, and a branch HEAD whose ref
+    /// lives only in the common dir's `packed-refs` (`:287-309`, through
+    /// `commondir`) still resolves; a symref to a missing ref is the empty
+    /// SHA, which `getOrCreateWorktree` does not resume (`worktree.ts:243-254`).
+    #[test]
+    fn a_worktree_head_resolves_through_relative_pointers_and_packed_refs_like_official() {
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "cometix-tp-f-worktree-head-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let sha = "c".repeat(40);
+        root.put("wt/.git", "gitdir: ../repo/.git/worktrees/wt\n");
+        root.put("repo/.git/worktrees/wt/HEAD", "ref: refs/heads/feature\n");
+        root.put("repo/.git/worktrees/wt/commondir", "../..\n");
+        root.put(
+            "repo/.git/packed-refs",
+            &format!("# pack-refs with: peeled fully-peeled sorted \n{sha} refs/heads/feature\n"),
+        );
+        assert_eq!(
+            read_worktree_head_sha(&root.0.join("wt")).as_deref(),
+            Some(sha.as_str())
+        );
+
+        root.put(
+            "repo/.git/worktrees/wt/HEAD",
+            "ref: refs/remotes/origin/missing\n",
+        );
+        assert_eq!(
+            read_worktree_head_sha(&root.0.join("wt")).as_deref(),
+            Some("")
+        );
+
+        // No upward walk: a plain directory is no worktree.
+        std::fs::create_dir_all(root.0.join("repo/plain")).unwrap();
+        assert_eq!(read_worktree_head_sha(&root.0.join("repo/plain")), None);
+    }
+}

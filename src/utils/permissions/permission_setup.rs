@@ -1757,3 +1757,57 @@ mod gate_tests {
         crate::utils::config::set_test_global_config(None);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_m_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `permissionSetup.ts:1411-1431`: a headless launch whose context has
+    /// bypass available ends with `gracefulShutdown(1,
+    /// 'bypass_permissions_disabled')` once the security gate is on; with the
+    /// gate off, or bypass unavailable, it goes on.
+    #[tokio::test]
+    async fn a_disabled_bypass_gate_ends_the_headless_session_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _telemetry = EnvVarGuard::unset("DISABLE_TELEMETRY");
+        let _traffic = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        let _node = EnvVarGuard::unset("NODE_ENV");
+        let _override = EnvVarGuard::unset("CLAUDE_INTERNAL_FC_OVERRIDES");
+        let available = ToolPermissionContext {
+            mode: PermissionMode::BypassPermissions,
+            is_bypass_permissions_mode_available: true,
+            ..Default::default()
+        };
+        let shutdowns = |gate: bool, context: &ToolPermissionContext| {
+            crate::services::analytics::growthbook::reset_growth_book();
+            let mut config = crate::utils::config::GlobalConfig::default();
+            config.cached_statsig_gates = Some(std::collections::HashMap::from([(
+                "tengu_disable_bypass_permissions_mode".into(),
+                gate,
+            )]));
+            crate::utils::config::set_test_global_config(Some(config));
+            crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
+            let context = context.clone();
+            async move {
+                check_and_disable_bypass_permissions(&context).await;
+                crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test()
+            }
+        };
+
+        assert_eq!(
+            shutdowns(true, &available).await,
+            vec![(1, "bypass_permissions_disabled".to_string())]
+        );
+        assert_eq!(shutdowns(false, &available).await, Vec::new());
+        let unavailable = ToolPermissionContext {
+            is_bypass_permissions_mode_available: false,
+            ..available.clone()
+        };
+        assert_eq!(shutdowns(true, &unavailable).await, Vec::new());
+        crate::utils::config::set_test_global_config(None);
+        crate::services::analytics::growthbook::reset_growth_book();
+    }
+}

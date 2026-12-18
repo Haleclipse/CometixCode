@@ -1535,3 +1535,87 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `powershellPermissions.ts:647-656` allows an empty command as safe
+    /// and `call` refuses nothing: it runs and succeeds, and the empty result
+    /// becomes `(PowerShell completed with no output)`
+    /// (`toolResultStorage.ts:250-265`). A host without PowerShell never
+    /// spawns it (`PowerShellTool.tsx:928-939`), so the test stops there.
+    #[test]
+    fn an_empty_command_runs_and_completes_with_no_output_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::shell::powershell_detection::reset_powershell_cache();
+        if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-powershell-empty-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let project = PinnedProjectDir::at(&root);
+        let args = serde_json::json!({"command": ""});
+        let request = crate::types::permissions::PermissionRequest {
+            permission_result: None,
+            id: "perm-phase-powershell".to_string(),
+            tool_use_id: "toolu_phase_powershell".to_string(),
+            tool_name: tool_name::POWERSHELL_TOOL_NAME.to_string(),
+            mcp_info: None,
+            decision_reason: None,
+            description: String::new(),
+            message: String::new(),
+            input_summary: String::new(),
+            input: args.clone(),
+            call_input: None,
+            rule: crate::types::permissions::PermissionRuleValue::new(
+                tool_name::POWERSHELL_TOOL_NAME,
+                None,
+            ),
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_compound_command: false,
+            mode: crate::types::permissions::PermissionMode::Default,
+        };
+        let context = crate::tool::ToolUseContext::default();
+        let result = futures::executor::block_on(crate::tool::ToolCall::call(
+            &PowerShellTool,
+            &args,
+            &request,
+            &context,
+            None,
+            None,
+            None,
+        ));
+        let (content, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
+            &PowerShellTool,
+            &result.data,
+            "toolu_phase_powershell",
+        );
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            crate::tool::ToolCall::thrown_error(&PowerShellTool, &result.data, status),
+            None
+        );
+        assert_eq!(status, crate::types::message::ToolResultStatus::Success);
+        assert!(crate::utils::tool_result_storage::is_tool_result_content_empty(&content, &[]));
+        assert_eq!(
+            crate::utils::tool_result_storage::empty_tool_result_content_marker(
+                tool_name::POWERSHELL_TOOL_NAME
+            ),
+            "(PowerShell completed with no output)"
+        );
+    }
+}

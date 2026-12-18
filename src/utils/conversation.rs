@@ -1816,3 +1816,45 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The transcript holds the API message as sent (CC keeps
+    /// `message.stop_reason` and `message.usage` as written): a camelCase
+    /// `stopReason` is no stop reason, an enum-style `EndTurn` is a stop
+    /// reason CC does not know, and camelCase usage keys count nothing.
+    #[test]
+    fn the_transcript_reads_only_the_apis_own_keys_like_official() {
+        assert_eq!(
+            parse_assistant_stop_reason(&json!({"message": {"stopReason": "end_turn"}})),
+            None
+        );
+        assert_eq!(
+            parse_assistant_stop_reason(&json!({"message": {"stop_reason": "end_turn"}})),
+            Some(StopReason::EndTurn)
+        );
+        assert_eq!(
+            parse_assistant_stop_reason(&json!({"message": {"stop_reason": "EndTurn"}})),
+            Some(StopReason::Other("EndTurn".to_string()))
+        );
+
+        let camel = parse_assistant_usage(&json!({"message": {"usage": {
+            "inputTokens": 5, "outputTokens": 6, "cacheReadInputTokens": 7
+        }}}))
+        .expect("a usage object");
+        assert_eq!(camel.input_tokens, 0);
+        assert_eq!(camel.output_tokens, 0);
+        assert_eq!(camel.cache_read_input_tokens, 0);
+
+        let snake = parse_assistant_usage(&json!({"message": {"usage": {
+            "input_tokens": 5, "output_tokens": 6, "cache_read_input_tokens": 7
+        }}}))
+        .expect("a usage object");
+        assert_eq!(snake.input_tokens, 5);
+        assert_eq!(snake.output_tokens, 6);
+        assert_eq!(snake.cache_read_input_tokens, 7);
+    }
+}

@@ -658,3 +658,164 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// A project directory of its own, pinned as the project root, with the
+    /// session write gate open. Modes changed by a test are put back before
+    /// the directory is removed.
+    struct Project {
+        root: std::path::PathBuf,
+        _pinned: crate::utils::test_env::PinnedProjectDir,
+        _write: EnvVarGuard,
+    }
+
+    impl Project {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-cron-write-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self {
+                _pinned: crate::utils::test_env::PinnedProjectDir::at(&root),
+                _write: EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+                root,
+            }
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in [self.root.clone(), self.root.join(".claude")] {
+                    if path.is_dir() {
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn add_durable(prompt: &str) -> Result<String, String> {
+        add_cron_task(
+            "0 9 * * *".to_string(),
+            prompt.to_string(),
+            true,
+            true,
+            None,
+        )
+    }
+
+    /// CC `cronTasks.ts:165-182`: `writeFile` straight to the file — no
+    /// temp file next to it — with `jsonStringify(body, null, 2) + '\n'`,
+    /// non-ASCII text as it is, and the task's keys in `addCronTask`'s
+    /// order (`:203-209`).
+    #[test]
+    fn a_durable_task_is_written_straight_to_the_file_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = Project::new("format");
+        let prompt = "每日站会 ☕ café \"q\"";
+
+        let id = add_durable(prompt).unwrap();
+
+        let claude = project.root.join(".claude");
+        let raw = std::fs::read_to_string(claude.join("scheduled_tasks.json")).unwrap();
+        let created_at =
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["tasks"][0]["createdAt"]
+                .as_u64()
+                .unwrap();
+        assert_eq!(
+            raw,
+            format!(
+                "{{\n  \"tasks\": [\n    {{\n      \"id\": \"{id}\",\n      \"cron\": \"0 9 * * *\",\n      \"prompt\": \"每日站会 ☕ café \\\"q\\\"\",\n      \"createdAt\": {created_at},\n      \"recurring\": true\n    }}\n  ]\n}}\n"
+            )
+        );
+        let names: Vec<String> = std::fs::read_dir(&claude)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["scheduled_tasks.json".to_string()],
+            "no temp file"
+        );
+    }
+
+    /// CC `cronTasks.ts:177-181`: `writeFile` follows a symlinked task file,
+    /// so the link stays and its target is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_task_file_stays_a_link_and_its_target_is_written_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = Project::new("symlink");
+        let claude = project.root.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let target = project.root.join("shared-tasks.json");
+        std::fs::write(&target, "{\"tasks\":[]}").unwrap();
+        let link = claude.join("scheduled_tasks.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let id = add_durable("through the link").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(std::fs::read_to_string(&target).unwrap().contains(&id));
+    }
+
+    /// CC `cronTasks.ts:170-181`: the `mkdir` and the `writeFile` throw
+    /// Node's own errors — `open` with the file's path when `.claude` is
+    /// read-only, `mkdir` with `.claude`'s path when the project root is,
+    /// and `EEXIST` when `.claude` is a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_durable_write_that_fails_throws_nodes_error_like_official() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+
+        let project = Project::new("claude-read-only");
+        let claude = project.root.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(
+            add_durable("p").unwrap_err(),
+            format!(
+                "EACCES: permission denied, open '{}'",
+                claude.join("scheduled_tasks.json").display()
+            )
+        );
+        drop(project);
+
+        let project = Project::new("root-read-only");
+        std::fs::set_permissions(&project.root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(
+            add_durable("p").unwrap_err(),
+            format!(
+                "EACCES: permission denied, mkdir '{}'",
+                project.root.join(".claude").display()
+            )
+        );
+        drop(project);
+
+        let project = Project::new("claude-is-a-file");
+        std::fs::write(project.root.join(".claude"), "not a directory").unwrap();
+        assert_eq!(
+            add_durable("p").unwrap_err(),
+            format!(
+                "EEXIST: file already exists, mkdir '{}'",
+                project.root.join(".claude").display()
+            )
+        );
+    }
+}

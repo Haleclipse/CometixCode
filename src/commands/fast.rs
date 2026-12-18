@@ -255,3 +255,33 @@ pub fn FastModePicker<'a>(
         }
     }
 }
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// FM-1. CC `commands/fast/index.ts` `isEnabled`/`isHidden` over
+    /// `isFastModeEnabled()` (`fastMode.ts:38-40`): with
+    /// `CLAUDE_CODE_DISABLE_FAST_MODE` `/fast` is disabled and hidden.
+    #[test]
+    fn disabling_fast_mode_disables_and_hides_the_fast_command_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fast = || {
+            crate::commands::commands()
+                .into_iter()
+                .find(|command| command.name == "fast")
+                .expect("/fast is declared")
+        };
+
+        let enabled = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE");
+        assert!(crate::commands::is_command_enabled(&fast()));
+        assert!(!crate::commands::is_command_hidden(&fast()));
+        drop(enabled);
+
+        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
+        assert!(!crate::commands::is_command_enabled(&fast()));
+        assert!(crate::commands::is_command_hidden(&fast()));
+    }
+}

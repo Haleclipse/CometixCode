@@ -3379,3 +3379,221 @@ mod tests {
         assert_eq!(ui_messages.len(), cap);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// CC `inProcessRunner.ts:628-656` `tryClaimNextTask`: the claim is
+    /// written, then `updateTask(…, { status: 'in_progress' })`; a write
+    /// that throws there lands in the catch, which logs it and hands out no
+    /// task. The claim's own write signals the task list (`notifyTasksUpdated`),
+    /// which is where the file is made read-only so only the second write
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_task_whose_in_progress_write_fails_is_not_handed_out_like_official() {
+        use std::os::unix::fs::PermissionsExt;
+        let _task_store_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _temp = crate::utils::tasks::TempTaskConfig::new("claim-then-fail");
+        crate::utils::tasks::TASK_TOOL_STORE.lock().unwrap().push(
+            crate::utils::tasks::TaskRecord {
+                id: "7".to_string(),
+                subject: "Review diff".to_string(),
+                description: "Check edge cases".to_string(),
+                active_form: None,
+                status: "pending".to_string(),
+                owner: None,
+                blocks: Vec::new(),
+                blocked_by: Vec::new(),
+                metadata: None,
+            },
+        );
+        let list_id = crate::utils::tasks::get_task_list_id();
+        let path = crate::utils::tasks::get_task_path(&list_id, "7");
+        let locked = path.clone();
+        let unsubscribe = crate::utils::tasks::on_tasks_updated(move || {
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444));
+        });
+
+        let handed_out = super::try_claim_next_task(&list_id, "reviewer");
+        unsubscribe();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(handed_out, None);
+        let stored = crate::utils::tasks::get_task(&list_id, "7").unwrap();
+        assert_eq!(
+            stored.owner.as_deref(),
+            Some("reviewer"),
+            "the claim stands"
+        );
+        assert_eq!(stored.status, "pending", "the in_progress write failed");
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_b_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// RV-7. CC `inProcessRunner.ts:1105-1107`: after a teammate compacts,
+    /// only the microcompact state is reset — not `runPostCompactCleanup` —
+    /// so the leader's thinking-clear latch (`state.ts:1732-1749`) and system
+    /// prompt section cache (`systemPromptSections.ts:65-68`) are still there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn teammate_compaction_keeps_the_leaders_latch_and_prompt_sections_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _window = EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-teammate-latch");
+        // Every request the compaction makes gets the same summary stream.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break Some(end + 4);
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let events = [
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_teammate_latch","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"<summary>TEAMMATE_SUMMARY</summary>"}}),
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ];
+                let response = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {}\n\n",
+                            event["type"].as_str().unwrap(),
+                            event
+                        )
+                    })
+                    .collect::<String>();
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes())
+                    .await;
+            }
+        });
+
+        // What the leader's session holds before its teammate compacts.
+        crate::bootstrap::state::set_thinking_clear_latched(true);
+        crate::bootstrap::state::set_system_prompt_section_cache_entry(
+            "phase-tp-b-leader-section",
+            Some("LEADER_SECTION".to_string()),
+        );
+
+        let identity = TeammateIdentity {
+            agent_id: "latch@alpha".to_string(),
+            agent_name: "latch".to_string(),
+            team_name: "alpha".to_string(),
+            color: Some("green".to_string()),
+            plan_mode_required: false,
+            parent_session_id: "session-parent".to_string(),
+        };
+        let leader = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        let store = leader.app_store.store_for_tasks();
+        let task_id = format!("task-latch-{}", uuid::Uuid::new_v4());
+        crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
+            crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
+                task_id: task_id.clone(),
+                identity: identity.clone(),
+                description: "runner test".to_string(),
+                prompt: "help".to_string(),
+                selected_agent: None,
+                model: None,
+                permission_mode: PermissionMode::Default,
+                tool_use_id: None,
+                abort_controller: AbortController::default(),
+                unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
+            },
+            store,
+        );
+        let mut all_messages = (0..6)
+            .map(|index| teammate_user_message(format!("older teammate turn {index}")))
+            .collect::<Vec<_>>();
+        let current_user_message = teammate_user_message("new compact-triggering turn".to_string());
+        let mut replacement_state = None;
+        let mut teammate = leader.clone().with_messages(Vec::new());
+
+        eprintln!("teammate compaction: waiting for the compaction");
+        maybe_compact_teammate_history(
+            &identity,
+            &task_id,
+            &mut all_messages,
+            &current_user_message,
+            &mut teammate,
+            &mut replacement_state,
+            store,
+        )
+        .await
+        .expect("the compaction succeeds");
+        server.abort();
+
+        assert!(
+            all_messages.iter().any(|message| matches!(
+                message,
+                Message::User(user)
+                    if crate::utils::messages::get_user_message_text(user)
+                        .is_some_and(|text| text.contains("TEAMMATE_SUMMARY"))
+            )),
+            "the teammate's history was compacted"
+        );
+        assert_eq!(
+            crate::bootstrap::state::get_thinking_clear_latched(),
+            Some(true)
+        );
+        assert_eq!(
+            crate::bootstrap::state::get_system_prompt_section_cache_entry(
+                "phase-tp-b-leader-section"
+            ),
+            Some(Some("LEADER_SECTION".to_string()))
+        );
+    }
+}

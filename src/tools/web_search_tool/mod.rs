@@ -924,3 +924,568 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod phase_tp_d_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::sync::{Arc, Mutex};
+
+    /// What the loopback Messages API answers one request with.
+    pub(crate) enum Reply {
+        /// The SSE events, then the connection closes.
+        Sse(Vec<serde_json::Value>),
+        /// The SSE events, then the connection stays open.
+        SseHeld(Vec<serde_json::Value>),
+        /// An HTTP error status with an API error body.
+        Error(&'static str, &'static str),
+    }
+
+    /// A loopback Messages API answering the requests in order, recording
+    /// each request's JSON body.
+    pub(crate) struct Api {
+        pub(crate) base_url: String,
+        bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Api {
+        pub(crate) async fn start(replies: Vec<Reply>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let recorded = bodies.clone();
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                for reply in replies {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let Some(body_start) = (loop {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            break None;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        {
+                            break Some(end + 4);
+                        }
+                    }) else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < body_start + length {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    recorded.lock().unwrap().push(
+                        serde_json::from_slice(&request[body_start..])
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                    let sse = |events: &[serde_json::Value]| {
+                        events
+                            .iter()
+                            .map(|event| {
+                                format!(
+                                    "event: {}\ndata: {event}\n\n",
+                                    event["type"].as_str().unwrap()
+                                )
+                            })
+                            .collect::<String>()
+                    };
+                    match reply {
+                        Reply::Sse(events) => {
+                            let body = sse(&events);
+                            let _ = socket
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            let _ = socket.shutdown().await;
+                        }
+                        Reply::SseHeld(events) => {
+                            let body = sse(&events);
+                            let _ = socket
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            let _ = socket.flush().await;
+                            // Kept until the server task is aborted.
+                            held.push(socket);
+                        }
+                        Reply::Error(status, kind) => {
+                            let body = serde_json::json!({
+                                "type": "error",
+                                "error": {"type": kind, "message": "phase probe"}
+                            })
+                            .to_string();
+                            let _ = socket
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            let _ = socket.shutdown().await;
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+                drop(held);
+            });
+            Self {
+                base_url,
+                bodies,
+                server,
+            }
+        }
+
+        pub(crate) fn requests(&self) -> usize {
+            self.bodies.lock().unwrap().len()
+        }
+
+        /// Every request body so far, in arrival order.
+        pub(crate) fn bodies(&self) -> Vec<serde_json::Value> {
+            self.bodies.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Api {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// The env a request needs to reach `api` and nothing else, with a test
+    /// global config in place. The caller removes `config_dir` and clears
+    /// the global config override.
+    pub(crate) fn api_env(api: &Api, config_dir: &std::path::Path) -> Vec<EnvVarGuard> {
+        std::fs::create_dir_all(config_dir).unwrap();
+        let guards = vec![
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "test-token"),
+            EnvVarGuard::set("ANTHROPIC_BASE_URL", &api.base_url),
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", config_dir),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::set("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+            EnvVarGuard::unset("CLAUDE_CODE_MAX_RETRIES"),
+        ];
+        crate::bootstrap::state::reset_auth_file_descriptor_caches_for_testing();
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        guards
+    }
+
+    pub(crate) fn message_start() -> serde_json::Value {
+        serde_json::json!({"type": "message_start", "message": {
+            "id": "msg_phase_search", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
+            "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 0}}})
+    }
+
+    pub(crate) fn message_end() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 5}}),
+            serde_json::json!({"type": "message_stop"}),
+        ]
+    }
+
+    pub(crate) fn text_block(index: usize, text: &str) -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "text", "text": ""}}),
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "text_delta", "text": text}}),
+            serde_json::json!({"type": "content_block_stop", "index": index}),
+        ]
+    }
+
+    fn server_tool_use_start(index: usize) -> serde_json::Value {
+        serde_json::json!({"type": "content_block_start", "index": index,
+            "content_block": {"type": "server_tool_use", "id": "srvtoolu_phase",
+                "name": "web_search", "input": {}}})
+    }
+
+    fn input_json_delta(index: usize, partial_json: &str) -> serde_json::Value {
+        serde_json::json!({"type": "content_block_delta", "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json}})
+    }
+
+    fn search_result_block(index: usize) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "content_block_start", "index": index,
+            "content_block": {"type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_phase",
+                "content": [
+                    {"type": "web_search_result", "title": "Rust Book",
+                        "url": "https://doc.rust-lang.org/book/",
+                        "encrypted_content": "e1", "page_age": null},
+                    {"type": "web_search_result", "title": "Rust Reference",
+                        "url": "https://doc.rust-lang.org/reference/",
+                        "encrypted_content": "e2", "page_age": null}
+                ]}}),
+            serde_json::json!({"type": "content_block_stop", "index": index}),
+        ]
+    }
+
+    /// The four-block search reply: text, the server tool use (its query in
+    /// two deltas), the search results, text.
+    fn search_reply() -> Vec<serde_json::Value> {
+        let mut events = vec![message_start()];
+        events.extend(text_block(0, "Let me search."));
+        events.push(server_tool_use_start(1));
+        events.push(input_json_delta(1, r#"{"query": "rust own"#));
+        events.push(input_json_delta(1, r#"ership"}"#));
+        events.push(serde_json::json!({"type": "content_block_stop", "index": 1}));
+        events.extend(search_result_block(2));
+        events.extend(text_block(3, "Here is what I found."));
+        events.extend(message_end());
+        events
+    }
+
+    fn hits() -> Vec<WebSearchHit> {
+        vec![
+            WebSearchHit {
+                title: "Rust Book".to_string(),
+                url: "https://doc.rust-lang.org/book/".to_string(),
+            },
+            WebSearchHit {
+                title: "Rust Reference".to_string(),
+                url: "https://doc.rust-lang.org/reference/".to_string(),
+            },
+        ]
+    }
+
+    async fn search(
+        options: crate::services::api::claude::Options,
+        on_progress: Option<crate::tool::ToolCallProgressFn<'_>>,
+        abort_controller: &crate::tool::AbortController,
+    ) -> anyhow::Result<Output> {
+        let user =
+            crate::types::message::Message::User(crate::utils::messages::create_user_message(
+                "Perform a web search for the query: rust ownership".to_string(),
+            ));
+        query_web_search_model_with_streaming(
+            &[user],
+            &vec!["You are an assistant for performing a web search tool use".to_string()],
+            &crate::utils::thinking::ThinkingConfig::Disabled,
+            &options,
+            "rust ownership",
+            "toolu_phase_search",
+            std::time::Instant::now(),
+            on_progress,
+            abort_controller,
+        )
+        .await
+    }
+
+    fn options() -> crate::services::api::claude::Options {
+        crate::services::api::claude::Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "web_search_tool".to_string(),
+        )
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cometix-phase-web-search-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    /// CC `WebSearchTool.ts:293-302` gathers the content of every assistant
+    /// message the stream yields, one per completed block on the streaming
+    /// path (`claude.ts:2171-2210`): the text before the search, the links
+    /// and the text after all reach `results`, in order. The non-streaming
+    /// fallback's one whole message gathers the same blocks.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn every_streamed_block_reaches_the_results_in_order_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("blocks");
+        let api = Api::start(vec![Reply::Sse(search_reply())]).await;
+        let _env = api_env(&api, &config_dir);
+
+        let output = search(options(), None, &crate::tool::AbortController::default())
+            .await
+            .expect("the search answers");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        let expected = vec![
+            WebSearchResultItem::Text("Let me search.".to_string()),
+            WebSearchResultItem::SearchResult(WebSearchSearchResult {
+                tool_use_id: "srvtoolu_phase".to_string(),
+                content: hits(),
+            }),
+            WebSearchResultItem::Text("Here is what I found.".to_string()),
+        ];
+        assert_eq!(output.results, expected);
+        assert_eq!(output.query, "rust ownership");
+
+        let whole_message = vec![
+            crate::types::message::AssistantContent::Text("Let me search.".to_string().into()),
+            crate::types::message::AssistantContent::ServerToolUse(
+                crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("srvtoolu_phase".to_string()),
+                    name: "web_search".to_string(),
+                    input: serde_json::json!({"query": "rust ownership"}),
+                },
+            ),
+            crate::types::message::AssistantContent::WebSearchToolResult {
+                tool_use_id: crate::types::ids::ToolUseId("srvtoolu_phase".to_string()),
+                content: serde_json::json!([
+                    {"type": "web_search_result", "title": "Rust Book",
+                        "url": "https://doc.rust-lang.org/book/"},
+                    {"type": "web_search_result", "title": "Rust Reference",
+                        "url": "https://doc.rust-lang.org/reference/"}
+                ]),
+            },
+            crate::types::message::AssistantContent::Text(
+                "Here is what I found.".to_string().into(),
+            ),
+        ];
+        assert_eq!(
+            make_output_from_search_response(&whole_message, "rust ownership", 0.0).results,
+            expected
+        );
+    }
+
+    /// CC `WebSearchTool.ts:305-387` reads its progress off the raw stream
+    /// events: the query once the gathered `input_json_delta`s hold a whole
+    /// one, then the result count when the results block starts. Each comes
+    /// once — the content previews the port also streams make none.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_progress_follows_the_raw_stream_events_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("progress");
+        let api = Api::start(vec![Reply::Sse(search_reply())]).await;
+        let _env = api_env(&api, &config_dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let on_progress = move |progress: crate::types::tools::ToolProgress| {
+            sink.lock().unwrap().push(progress);
+        };
+
+        search(
+            options(),
+            Some(&on_progress),
+            &crate::tool::AbortController::default(),
+        )
+        .await
+        .expect("the search answers");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(
+            &seen[0],
+            crate::types::tools::ToolProgress::WebSearchQueryUpdate { tool_use_id, query }
+                if tool_use_id.0 == "toolu_phase_search" && query == "rust ownership"
+        ));
+        assert!(matches!(
+            &seen[1],
+            crate::types::tools::ToolProgress::WebSearchResultsReceived {
+                tool_use_id,
+                query,
+                result_count: 2,
+            } if tool_use_id.0 == "toolu_phase_search" && query == "rust ownership"
+        ));
+    }
+
+    /// CC `WebSearchTool.ts:338-346`: a query whose escape `JSON.parse`
+    /// rejects is skipped by the catch — no progress, no error.
+    #[test]
+    fn a_query_with_an_invalid_escape_makes_no_progress_like_official() {
+        let outer = crate::types::ids::ToolUseId("toolu_phase_escape".to_string());
+        for partial_json in [r#"{"query": "a\😀b"}"#, r#"{"query": "\u12"}"#] {
+            let mut state = WebSearchProgressState::default();
+            assert!(
+                web_search_progress_from_stream_event(
+                    &server_tool_use_start(0),
+                    "fallback",
+                    &mut state,
+                    &outer,
+                )
+                .is_none()
+            );
+            assert!(
+                web_search_progress_from_stream_event(
+                    &input_json_delta(0, partial_json),
+                    "fallback",
+                    &mut state,
+                    &outer,
+                )
+                .is_none(),
+                "{partial_json}"
+            );
+            assert!(state.tool_use_queries.is_empty(), "{partial_json}");
+        }
+    }
+
+    /// CC yields an API error as an assistant message (`claude.ts:2743`,
+    /// `:2799`) and `call` gathers it like any other (`WebSearchTool.ts:
+    /// 299-302`): the result carries its `API Error: …` text.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_api_error_becomes_the_results_text_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("api-error");
+        let api = Api::start(vec![Reply::Error(
+            "400 Bad Request",
+            "invalid_request_error",
+        )])
+        .await;
+        let _env = api_env(&api, &config_dir);
+
+        let output = search(options(), None, &crate::tool::AbortController::default())
+            .await
+            .expect("an API error is gathered, not thrown");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert!(
+            matches!(
+                output.results.as_slice(),
+                [WebSearchResultItem::Text(text)] if text.starts_with("API Error")
+            ),
+            "{:?}",
+            output.results
+        );
+    }
+
+    /// CC `claude.ts:2794-2799`: a user abort ends the stream with nothing
+    /// more, and `call` answers with the blocks it already has
+    /// (`WebSearchTool.ts:390-399`) — a result, not a throw.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_user_abort_answers_with_the_blocks_received_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("abort");
+        let mut events = vec![message_start()];
+        events.extend(text_block(0, "Partial answer."));
+        events.push(server_tool_use_start(1));
+        events.push(input_json_delta(1, r#"{"query": "rust ownership"}"#));
+        let api = Api::start(vec![Reply::SseHeld(events)]).await;
+        let _env = api_env(&api, &config_dir);
+        let controller = crate::tool::AbortController::default();
+        let mut options = options();
+        options.abort_signal = Some(controller.signal());
+        // The query's progress comes after the text block's message in the
+        // stream, so by then that block is gathered; the abort lands there.
+        let aborter = controller.clone();
+        let on_progress = move |_: crate::types::tools::ToolProgress| aborter.abort();
+
+        let output = search(options, Some(&on_progress), &controller)
+            .await
+            .expect("an aborted search answers");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert!(controller.is_aborted());
+        assert_eq!(
+            output.results,
+            vec![WebSearchResultItem::Text("Partial answer.".to_string())]
+        );
+    }
+
+    /// CC `WebSearchTool.ts:390-399`: a reply with no content blocks
+    /// answers with empty results.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_empty_stream_answers_with_empty_results_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("empty");
+        let mut events = vec![message_start()];
+        events.extend(message_end());
+        let api = Api::start(vec![Reply::Sse(events)]).await;
+        let _env = api_env(&api, &config_dir);
+
+        let output = search(options(), None, &crate::tool::AbortController::default())
+            .await
+            .expect("an empty reply answers");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert!(output.results.is_empty(), "{:?}", output.results);
+        assert_eq!(api.requests(), 1);
+    }
+
+    /// CC `withRetry.ts:327-365` → `claude.ts` rethrows
+    /// `FallbackTriggeredError` out of the generator, and `call` has no catch
+    /// for it: a model fallback still throws. (The search's own source does
+    /// not retry 529s; a foreground source stands in to reach the throw.)
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_model_fallback_still_throws_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = scratch("fallback");
+        let api = Api::start(vec![
+            Reply::Error("529 Overloaded", "overloaded_error"),
+            Reply::Error("529 Overloaded", "overloaded_error"),
+            Reply::Error("529 Overloaded", "overloaded_error"),
+        ])
+        .await;
+        let _env = api_env(&api, &config_dir);
+        let _all = EnvVarGuard::set("FALLBACK_FOR_ALL_PRIMARY_MODELS", "1");
+        let mut options = crate::services::api::claude::Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        options.fallback_model = Some("claude-haiku-4-5".to_string());
+
+        let error = search(options, None, &crate::tool::AbortController::default())
+            .await
+            .expect_err("a model fallback throws");
+        crate::utils::config::set_test_global_config(None);
+        let _ = std::fs::remove_dir_all(&config_dir);
+
+        assert!(
+            error.is::<crate::services::api::with_retry::FallbackTriggeredError>(),
+            "{error:#}"
+        );
+    }
+}

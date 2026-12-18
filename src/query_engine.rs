@@ -4553,6 +4553,56 @@ mod tests {
         notify_change(SettingSource::User);
         assert_eq!(*latest.lock().unwrap(), Some(SettingSource::Flag));
     }
+
+    /// CC `print.ts:517-532`: a settings change in a headless session is
+    /// applied to the store, and `fastMode` follows the settings —
+    /// `fastMode: true` without `fastModePerSessionOptIn` — while fast mode
+    /// is available; with `CLAUDE_CODE_DISABLE_FAST_MODE=1` it is left alone.
+    #[test]
+    fn a_headless_settings_change_syncs_fast_mode_like_official() {
+        use crate::utils::settings::constants::SettingSource;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let config = std::env::temp_dir().join(format!("hl1-fast-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&config).unwrap();
+        let _config = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let fast_after = |settings: &str, disabled: bool| {
+            let _disable = if disabled {
+                crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_DISABLE_FAST_MODE", "1")
+            } else {
+                crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FAST_MODE")
+            };
+            std::fs::write(config.join("settings.json"), settings).unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let store = crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            );
+            apply_headless_settings_change(SettingSource::User, &store);
+            let state = store.get();
+            (state.settings.fast_mode, state.fast_mode)
+        };
+
+        assert_eq!(
+            fast_after(r#"{"fastMode": true}"#, false),
+            (Some(true), true)
+        );
+        assert_eq!(
+            fast_after(
+                r#"{"fastMode": true, "fastModePerSessionOptIn": true}"#,
+                false
+            ),
+            (Some(true), false)
+        );
+        assert_eq!(
+            fast_after(r#"{"fastMode": true}"#, true),
+            (Some(true), false)
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(&config);
+    }
 }
 
 #[cfg(test)]

@@ -9414,3 +9414,53 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod phase_tp_a_tests {
+    use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// RV-4, a Cometix-specific security deviation from CC
+    /// `permissions.ts:1118-1126` (which passes an input its schema rejects
+    /// with no content rule checked): the rule-only recheck a hook allow goes
+    /// through reads a Grep input with a key the strict schema lacks as it
+    /// is, so a `Read(./.env)` deny still stops a Grep of `.env`.
+    #[tokio::test]
+    async fn a_hook_allowed_grep_with_an_extra_key_still_meets_a_read_deny() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-tp-env-deny-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let context = crate::tool::ToolUseContext::default();
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new("Read", Some("./.env".into()))],
+            );
+        let tool = crate::tools::grep_tool::grep_tool_schema();
+        let env = root.join(".env").display().to_string();
+
+        for input in [
+            serde_json::json!({"pattern": "SECRET", "path": env}),
+            serde_json::json!({"pattern": "SECRET", "path": env, "unexpected": true}),
+        ] {
+            let decision = check_rule_based_permissions(&tool, &input, &context).await;
+            assert!(
+                matches!(
+                    decision,
+                    Some(crate::types::permissions::PermissionDecision::Deny { .. })
+                ),
+                "{input}: {decision:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

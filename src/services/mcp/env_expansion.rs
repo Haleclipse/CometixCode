@@ -58,3 +58,46 @@ pub fn expand_env_vars_in_string(value: &str) -> (String, Vec<String>) {
     out.push_str(rest);
     (out, missing_vars)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `envExpansion.ts:10-38`: `/\$\{([^}]+)\}/g` needs a character, so
+    /// `${}` stays as written and is not missing; `split(':-', 2)` truncates,
+    /// so `${A:-a:-b}` defaults to `a`; `${A:-}}` matches `${A:-}` (an empty
+    /// default) and leaves the second `}`.
+    #[test]
+    fn expansion_follows_the_official_regex_and_split_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _unset = EnvVarGuard::unset("COMETIX_RV1_UNSET");
+        let _set = EnvVarGuard::set("COMETIX_RV1_SET", "v");
+
+        assert_eq!(
+            expand_env_vars_in_string("a${}b"),
+            ("a${}b".to_string(), Vec::new())
+        );
+        assert_eq!(
+            expand_env_vars_in_string("${COMETIX_RV1_UNSET:-a:-b}"),
+            ("a".to_string(), Vec::new())
+        );
+        assert_eq!(
+            expand_env_vars_in_string("${COMETIX_RV1_UNSET:-}}"),
+            ("}".to_string(), Vec::new())
+        );
+        assert_eq!(
+            expand_env_vars_in_string("${COMETIX_RV1_SET:-d}"),
+            ("v".to_string(), Vec::new())
+        );
+        assert_eq!(
+            expand_env_vars_in_string("x${COMETIX_RV1_UNSET}y"),
+            (
+                "x${COMETIX_RV1_UNSET}y".to_string(),
+                vec!["COMETIX_RV1_UNSET".to_string()]
+            )
+        );
+    }
+}

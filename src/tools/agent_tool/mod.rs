@@ -5613,3 +5613,114 @@ mod tests {
         crate::utils::message_queue_manager::clear_command_queue();
     }
 }
+
+#[cfg(test)]
+mod phase_tp_e_tests {
+    use crate::utils::test_env::TEST_ENV_LOCK;
+
+    fn context_with(
+        agents: Vec<crate::tools::agent_tool::load_agents_dir::AgentDefinition>,
+    ) -> crate::tool::ToolUseContext {
+        crate::tool::ToolUseContext::default().with_agent_definitions(std::sync::Arc::new(
+            crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
+                active_agents: agents.clone(),
+                all_agents: agents,
+                failed_files: Vec::new(),
+                allowed_agent_types: None,
+            },
+        ))
+    }
+
+    fn auditor() -> crate::tools::agent_tool::load_agents_dir::AgentDefinition {
+        crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
+            "auditor",
+            "Audits code",
+            crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::ProjectSettings,
+        )
+    }
+
+    /// CC `AgentTool.tsx:518-530` over `permissions.ts:308-320`: the denial
+    /// names the deny rule's raw `source`, `userSettings` for a rule from the
+    /// user's settings file.
+    #[test]
+    fn a_user_settings_deny_rule_is_named_by_its_source_like_official() {
+        let context = context_with(vec![auditor()]);
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::UserSettings,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    super::constants::AGENT_TOOL_NAME,
+                    Some("auditor".to_string()),
+                )],
+            );
+
+        let error = super::selected_agent_definition(
+            &serde_json::json!({"description": "d", "prompt": "p", "subagent_type": "auditor"}),
+            &context,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Agent type 'auditor' has been denied by permission rule 'Agent(auditor)' from userSettings."
+        );
+    }
+
+    /// CC `AgentTool.tsx:533-536` throws for an agent that does not exist;
+    /// toolExecution's catch answers with the bare text — no
+    /// `<tool_use_error>`, no `Error: ` — and records `Error: <text>`
+    /// (`toolExecution.ts:1691-1726`).
+    #[tokio::test]
+    async fn an_agent_that_is_not_found_fails_the_call_with_its_bare_text_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let context = context_with(vec![auditor()]);
+        let args = serde_json::json!({
+            "description": "inspect",
+            "prompt": "inspect",
+            "subagent_type": "missing"
+        });
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-agent-tp-e",
+            "toolu_agent_tp_e",
+            "Agent",
+            "missing",
+            args,
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let result =
+            crate::services::tools::tool_execution::check_permissions_and_call_tool_with_config(
+                &request,
+                crate::types::permissions::PermissionPromptChoice::AllowOnce,
+                &context,
+                None,
+                &crate::services::hooks::test_support::registered_config(
+                    &crate::services::hooks::HooksConfig::new(),
+                ),
+                Vec::new(),
+            )
+            .await;
+
+        let message = result.message.expect("the call answers its tool use");
+        let block = match &message.kind {
+            crate::types::message::RenderableMessageKind::User { message } => {
+                match message.first_content_block() {
+                    Some(crate::types::message::UserContent::ToolResult(block)) => block.clone(),
+                    other => panic!("expected a tool_result, got {other:?}"),
+                }
+            }
+            other => panic!("expected a user tool_result row, got {other:?}"),
+        };
+        let expected = "Agent type 'missing' not found. Available agents: auditor";
+        assert_eq!(block.content, expected);
+        assert!(block.is_error);
+        assert_eq!(
+            block.tool_use_result,
+            Some(serde_json::Value::String(format!("Error: {expected}")))
+        );
+    }
+}

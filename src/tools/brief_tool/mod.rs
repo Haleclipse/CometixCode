@@ -455,3 +455,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod phase_tp_f_tests {
+    use super::*;
+    use crate::tool::ToolCall;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn input(path: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({
+            "message": "done",
+            "status": "normal",
+            "attachments": [path.display().to_string()]
+        })
+    }
+
+    /// CC `BriefTool/attachments.ts:33-57`: a stat failing with ENOENT or
+    /// EACCES/EPERM answers with code 1; anything else (a path through a
+    /// regular file, ENOTDIR) is rethrown as Node's `stat` words it, for
+    /// `runToolUse`'s `Error calling tool (SendUserMessage): …`.
+    #[test]
+    fn attachment_stat_failures_answer_or_throw_like_official() {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cometix-tp-f-brief-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let context = crate::tool::ToolUseContext::default();
+
+        let file = scratch.0.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("x.png");
+        assert_eq!(
+            BriefTool.validate_input(&input(&through_file), &context),
+            crate::tool::ValidationResult::Fatal {
+                message: format!(
+                    "ENOTDIR: not a directory, stat '{}'",
+                    through_file.display()
+                ),
+            }
+        );
+
+        let missing = scratch.0.join("missing.png");
+        let cwd = crate::utils::cwd::get_cwd();
+        assert_eq!(
+            BriefTool.validate_input(&input(&missing), &context),
+            crate::tool::ValidationResult::Error {
+                message: format!(
+                    "Attachment \"{}\" does not exist. Current working directory: {}.",
+                    missing.display(),
+                    cwd.display()
+                ),
+                error_code: 1,
+            }
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = scratch.0.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            let inside = locked.join("x.png");
+            std::fs::write(&inside, "x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = BriefTool.validate_input(&input(&inside), &context);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Root reads past a mode of 0.
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(
+                    result,
+                    crate::tool::ValidationResult::Error {
+                        message: format!(
+                            "Attachment \"{}\" is not accessible (permission denied).",
+                            inside.display()
+                        ),
+                        error_code: 1,
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use crate::tool::ToolCall;
+
+    /// CC `BriefTool/attachments.ts:69-80`: the call stats each attachment
+    /// again for its size, with nothing else checked. One removed since
+    /// validation throws that stat's error in Node's words, which the catch
+    /// answers with; one that became a directory goes through.
+    #[test]
+    fn an_attachment_changed_after_validation_is_stat_again_like_official() {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-brief-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, b"1234").unwrap();
+        let input = serde_json::json!({
+            "message": "done",
+            "status": "normal",
+            "attachments": [path.display().to_string()]
+        });
+        let context = crate::tool::ToolUseContext::default();
+        assert!(super::BriefTool.validate_input(&input, &context).is_ok());
+
+        std::fs::remove_file(&path).unwrap();
+        let gone = super::resolve_attachment_paths(&input);
+
+        std::fs::create_dir(&path).unwrap();
+        let directory = super::resolve_attachment_paths(&input);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            gone.unwrap_err(),
+            format!(
+                "ENOENT: no such file or directory, stat '{}'",
+                path.display()
+            )
+        );
+        let attachments = directory.expect("a directory is stat like a file");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].path, path.display().to_string());
+        assert!(!attachments[0].is_image);
+    }
+}

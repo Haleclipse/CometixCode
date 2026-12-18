@@ -118,3 +118,98 @@ pub fn process_bash_command(
         result_text: None,
     }
 }
+
+#[cfg(test)]
+mod phase_tp_d_tests {
+    use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    fn texts(result: &ProcessUserInputBaseResult) -> Vec<String> {
+        result
+            .messages
+            .iter()
+            .filter_map(|message| match &message.kind {
+                RenderableMessageKind::User { message } => Some(
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            crate::types::message::UserContent::Text(text)
+                            | crate::types::message::UserContent::MetaText(text) => {
+                                Some(text.text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CC `processBashCommand.tsx:179-189`: a command the Bash tool throws a
+    /// non-interrupted `ShellError` for shows the error's own halves, both
+    /// escaped — its stdout is empty and its stderr is the run's output
+    /// (`BashTool.tsx:967-977`). The REPL hands the error's halves over as
+    /// they are; this runs the command and builds the rows the same way.
+    #[test]
+    fn a_failing_bang_command_shows_its_escaped_error_output_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-phase-bang-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let project = PinnedProjectDir::at(&root);
+        let command = "printf 'a < b & c > d'; exit 1";
+        let output = crate::tools::bash_tool::bash_output(
+            &serde_json::json!({"command": command, "dangerouslyDisableSandbox": true}),
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+        )
+        .expect("the command ran");
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let error = output.shell_error.expect("a failing run throws");
+        assert!(!error.interrupted);
+        let result = process_bash_command(
+            command,
+            BashCommandOutcome::ShellError {
+                stdout: error.stdout,
+                stderr: error.stderr,
+            },
+            Vec::new(),
+        );
+        assert!(!result.should_query);
+        assert_eq!(
+            texts(&result).last().map(String::as_str),
+            Some("<bash-stdout></bash-stdout><bash-stderr>a &lt; b &amp; c &gt; d</bash-stderr>")
+        );
+    }
+
+    /// CC `processBashCommand.tsx:166-178`: an interrupted `ShellError` (a
+    /// timeout's kill) answers with the interruption message and no
+    /// bash-stdout/bash-stderr row.
+    #[test]
+    fn an_interrupted_bang_command_answers_with_the_interruption_like_official() {
+        let result = process_bash_command("sleep 100", BashCommandOutcome::Interrupted, Vec::new());
+        let texts = texts(&result);
+        assert!(!result.should_query);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(crate::utils::messages::INTERRUPT_MESSAGE)
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("<bash-stdout>") || text.contains("<bash-stderr>")),
+            "{texts:?}"
+        );
+        assert_eq!(texts[1], "<bash-input>sleep 100</bash-input>");
+    }
+}

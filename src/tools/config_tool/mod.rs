@@ -1219,3 +1219,53 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod phase_tp_c_tests {
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+
+    /// CC `ConfigTool.ts:326-329` spreads `[key]: finalValue` over the config
+    /// the save reads: setting `verbose` adds `verbose` to the file and
+    /// nothing else — no `null` for `teammateDefaultModel`,
+    /// `cachedExtraUsageDisabledReason`, `claudeCodeFirstTokenDate` or
+    /// `mcpServers`, whose null is a state of its own.
+    #[tokio::test]
+    async fn config_tool_verbose_adds_only_verbose_to_the_file_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
+        crate::utils::config::set_test_global_config(None);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let path = crate::utils::env::get_global_claude_file();
+        assert!(
+            path.starts_with(fixture.config_dir()),
+            "the config file must be the fixture's own: {}",
+            path.display()
+        );
+        std::fs::write(&path, r#"{"numStartups":3,"theme":"light"}"#).unwrap();
+        crate::utils::config::clear_global_config_cache_for_testing();
+
+        let output = super::config_output(
+            &serde_json::json!({"setting": "verbose", "value": true}),
+            &crate::tool::ToolUseContext::default(),
+        )
+        .await
+        .unwrap();
+        assert!(output.success, "{:?}", output.error);
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["numStartups", "theme", "verbose"],
+            "{written}"
+        );
+        assert_eq!(written["verbose"], true, "{written}");
+        crate::utils::config::clear_global_config_cache_for_testing();
+    }
+}
