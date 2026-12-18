@@ -1519,9 +1519,10 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
     // CC `ConfigurableShortcutHint action="confirm:no" context="Settings"
-    // fallback="Esc"` in the Language submenu footer (`Config.tsx:2003-2012`),
-    // i.e. `useShortcutDisplay`. The port builds the footer as one string, so
-    // the hook runs here rather than in a hint component.
+    // fallback="Esc"` in the Language submenu footer (`Config.tsx:2003-2012`)
+    // and the list footer's three states (`:2244-2249`, `:2258-2263`,
+    // `:2287-2292`), i.e. `useShortcutDisplay`. The port builds each footer as
+    // one string, so the hook runs here rather than in a hint component.
     let settings_cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
         &mut hooks,
         "confirm:no",
@@ -1537,6 +1538,25 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             crate::keybindings::types::ContextName::Confirmation,
             "Esc",
         );
+    // The list footer's other `ConfigurableShortcutHint`s (`Config.tsx:2269-2286`).
+    let settings_accept_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "select:accept",
+        crate::keybindings::types::ContextName::Settings,
+        "Space",
+    );
+    let settings_close_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "settings:close",
+        crate::keybindings::types::ContextName::Settings,
+        "Enter",
+    );
+    let settings_search_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "settings:search",
+        crate::keybindings::types::ContextName::Settings,
+        "/",
+    );
     let mounted_after_settings = props.mounted_after_settings;
     crate::keybindings::use_keybinding::use_keybinding(
         &mut hooks,
@@ -2114,6 +2134,23 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         // CC :2118-2122 `<Box flexDirection="column" gap={1}
         // marginY={insideModal ? undefined : 1}>`.
         let margin_y = if inside_modal { 0u32 } else { 1u32 };
+        // CC :2239-2294, `<Text dimColor><Byline>` of `KeyboardShortcutHint`s
+        // and `ConfigurableShortcutHint`s, each `{shortcut} to {action}`
+        // (`design-system/KeyboardShortcutHint.tsx:39-58`), as one string for
+        // the reason the Language footer gives.
+        let footer = if header_focused {
+            format!("←/→ tab to switch · ↓ to return · {settings_cancel_shortcut} to close")
+        } else if is_search_mode.get() {
+            format!(
+                "Type to filter · Enter/↓ to select · ↑ to tabs · \
+                 {settings_cancel_shortcut} to clear"
+            )
+        } else {
+            format!(
+                "{settings_accept_shortcut} to change · {settings_close_shortcut} to save · \
+                 {settings_search_shortcut} to search · {settings_cancel_shortcut} to cancel"
+            )
+        };
         element! {
             View(flex_direction: FlexDirection::Column, gap: 1, margin_top: margin_y, margin_bottom: margin_y) {
             // Maps to: CC Config.tsx:2123-2129 — `<SearchBox query isFocused
@@ -2250,16 +2287,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             }
 
             // Maps to official Config footer by focus mode (CC :2239-2294).
-            Text(
-                content: if header_focused {
-                    "←/→ tab switch · ↓ return · Esc close"
-                } else if is_search_mode.get() {
-                    "Type to filter · Enter/↓ select · ↑ tabs · Esc clear"
-                } else {
-                    "Space change · Enter save · / search · Esc cancel"
-                },
-                color: theme.inactive,
-            )
+            Text(content: footer, color: theme.inactive)
         }
         }
         .into_any()

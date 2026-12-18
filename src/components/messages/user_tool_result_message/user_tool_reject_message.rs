@@ -32,11 +32,8 @@ pub struct UserToolRejectMessageProps {
 /// The line-producing body of CC `UserToolRejectMessage.tsx:46-58` for the
 /// migrated tools whose rejected renderer emits plain copy —
 /// `tool.renderToolUseRejectedMessage(parsedInput.data, …)`; `None` falls to
-/// `FallbackToolUseRejectedMessage`.
-pub(crate) fn render_tool_use_rejected_lines(
-    tool_name: &str,
-    tool_input: Option<&serde_json::Value>,
-) -> Option<Vec<ToolRenderLine>> {
+/// `FallbackToolUseRejectedMessage`. None of them reads the input.
+pub(crate) fn render_tool_use_rejected_lines(tool_name: &str) -> Option<Vec<ToolRenderLine>> {
     if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
         // CC `AskUserQuestionTool.tsx:285-292` — ignores the input.
         return Some(crate::tools::ask_user_question_tool::ui::render_rejected_result_lines());
@@ -60,18 +57,6 @@ pub(crate) fn render_tool_use_rejected_lines(
             crate::tools::synthetic_output_tool::ui::render_rejected_message(),
             ToolRenderTone::Normal,
         )]);
-    }
-    if tool_name.eq_ignore_ascii_case("ExitPlanMode") {
-        // CC `ExitPlanModeTool/UI.tsx:77-88` — `plan ?? getPlan() ?? 'No
-        // plan found'`: the input plan first, then the session plan file,
-        // then the constant.
-        let plan = tool_input
-            .and_then(|input| input.get("plan"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| crate::utils::plans::get_plan(None))
-            .unwrap_or_else(|| "No plan found".to_string());
-        return Some(crate::tools::exit_plan_mode_tool::ui::render_rejected_result_lines(&plan));
     }
     None
 }
@@ -173,10 +158,16 @@ pub fn UserToolRejectMessage(
         }
     }
 
+    // CC `ExitPlanModeTool/UI.tsx:77-88` mounts `RejectedPlanMessage`.
+    if props.tool_name.eq_ignore_ascii_case("ExitPlanMode") {
+        return crate::tools::exit_plan_mode_tool::ui::render_tool_use_rejected_message_element(
+            props.tool_input.as_ref(),
+        );
+    }
+
     // CC `UserToolRejectMessage.tsx:46-58`: the tool's own rejected renderer
     // wins; everything else falls to `FallbackToolUseRejectedMessage`.
-    if let Some(lines) = render_tool_use_rejected_lines(&props.tool_name, props.tool_input.as_ref())
-    {
+    if let Some(lines) = render_tool_use_rejected_lines(&props.tool_name) {
         return element! {
             View(flex_direction: FlexDirection::Column) {
                 #(lines.into_iter().map(|line| {

@@ -1,8 +1,8 @@
 //! Maps to: CC components/Settings/Settings.tsx (line 116-135)
-//! CC Settings structure:
+//! CC Settings structure (the `<Tabs>` gets no `title`):
 //!   <Pane color="permission">
-//!     <Tabs title="Settings" color="permission"
-//!           initialHeaderFocused={defaultTab !== 'Config'}
+//!     <Tabs color="permission"
+//!           initialHeaderFocused={defaultTab !== 'Config' && defaultTab !== 'Gates'}
 //!           selectedTab={selectedTab} onTabChange={...}>
 //!       <Tab title="Status">...</Tab>
 //!       <Tab title="Config">...</Tab>
@@ -12,7 +12,7 @@
 //! Tab rendering (CC design-system/Tabs.tsx line 243-258):
 //!   selected + headerFocused + color → backgroundColor=color, color=inverseText
 //!   selected + !headerFocused       → inverse=true, bold=true (white bg, black text)
-//!   unselected                      → default color (dimColor implied)
+//!   unselected                      → no color, not dimmed
 
 pub mod config;
 pub mod items;
@@ -119,7 +119,8 @@ pub fn Settings<'a>(
 
     let mut should_close = hooks.use_state(|| false);
     // Maps to: CC Tabs.tsx headerFocused. /config starts with content
-    // focused (`initialHeaderFocused={defaultTab !== 'Config'}`), and ↑ from
+    // focused (`initialHeaderFocused={defaultTab !== 'Config' && defaultTab !==
+    // 'Gates'}`; the Gates tab is internal-only, `"external" === 'ant'`), and ↑ from
     // the Config search box moves focus to the tab row.
     let mut header_focused = hooks.use_state(move || initial_tab != SettingsTab::Config);
     // Maps to: official Settings `tabsHidden`, which hides the tab header
@@ -262,7 +263,7 @@ pub fn Settings<'a>(
                 Some(element! {
                     View(margin_bottom: 1u32) {
                         TabsHeader(
-                            title: Some("Settings".to_string()),
+                            title: None,
                             color: Some(theme.permission),
                             tabs: settings_tabs,
                             selected_index: tab.index(),
@@ -496,7 +497,7 @@ mod tests {
             (120, 50),
             vec![
                 KeyBatch::after(LARGE, vec![press(KeyCode::Right)]),
-                KeyBatch::after("←/→ tab switch", vec![press(KeyCode::Left)]),
+                KeyBatch::after("←/→ tab to switch", vec![press(KeyCode::Left)]),
                 KeyBatch::after(LARGE, Vec::new()),
             ],
         );
@@ -605,9 +606,9 @@ mod tests {
                 SettingsTab::Status,
                 vec![
                     ("Tab/←/→ switch tabs", KeyCode::Right),
-                    ("←/→ tab switch", KeyCode::Down),
+                    ("←/→ tab to switch", KeyCode::Down),
                     ("Type to filter", KeyCode::Esc),
-                    ("Space change", KeyCode::Esc),
+                    ("Space to change", KeyCode::Esc),
                 ],
             ),
             Some(crate::types::command::LocalCommandUiDone {

@@ -1,10 +1,11 @@
-//! Maps to: CC `utils/preflightChecks.tsx`:1-158.
+//! Maps to: CC `utils/preflightChecks.tsx`:1-152.
 //!
 //! The official module performs network checks against Anthropic/OAuth
 //! endpoints and exits the process on failure. Cometix keeps this slice
 //! render-only: callers pass an already-known result, and this module never
 //! performs network I/O, process exit, analytics, or logging side effects.
 
+use crate::components::spinner::Spinner;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -15,7 +16,7 @@ pub struct PreflightCheckResult {
     pub ssl_hint: Option<String>,
 }
 
-/// Maps to: CC `utils/preflightChecks.tsx`:85-158 `PreflightStep(...)`.
+/// Maps to: CC `utils/preflightChecks.tsx`:85-152 `PreflightStep(...)`.
 #[derive(Default, Props)]
 pub struct PreflightStepProps {
     pub result: Option<PreflightCheckResult>,
@@ -32,10 +33,12 @@ pub fn PreflightStep(props: &PreflightStepProps, hooks: Hooks) -> impl Into<AnyE
 
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32, padding_left: 1u32) {
+            // CC :115-119 `<Box paddingLeft={1}><Spinner /><Text>Checking
+            // connectivity...</Text></Box>`.
             #(if show_checking {
                 Some(element! {
                     View(padding_left: 1u32, flex_direction: FlexDirection::Row) {
-                        Text(content: "⠋ ".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
+                        Spinner()
                         Text(content: "Checking connectivity...".to_string())
                     }
                 }.into_any())

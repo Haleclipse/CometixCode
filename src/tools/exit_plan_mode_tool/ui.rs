@@ -164,9 +164,39 @@ pub fn render_result_lines(
     lines
 }
 
+/// Maps to: CC `ExitPlanModeTool/UI.tsx:77-88` `renderToolUseRejectedMessage`'s
+/// `plan ?? getPlan() ?? 'No plan found'`: the input plan first, then the
+/// session plan file, then the constant.
+pub(crate) fn rejected_plan_content(tool_input: Option<&serde_json::Value>) -> String {
+    tool_input
+        .and_then(|input| input.get("plan"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| crate::utils::plans::get_plan(None))
+        .unwrap_or_else(|| "No plan found".to_string())
+}
+
+/// Maps to: CC `ExitPlanModeTool/UI.tsx:77-88` `renderToolUseRejectedMessage`
+/// — `<Box flexDirection="column"><RejectedPlanMessage plan={planContent}
+/// /></Box>`.
+pub(crate) fn render_tool_use_rejected_message_element(
+    tool_input: Option<&serde_json::Value>,
+) -> iocraft::prelude::AnyElement<'static> {
+    use crate::components::messages::user_tool_result_message::rejected_plan_message;
+    use iocraft::prelude::*;
+    let plan = rejected_plan_content(tool_input);
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            rejected_plan_message::RejectedPlanMessage(plan: plan)
+        }
+    }
+    .into_any()
+}
+
 /// Maps to: CC `RejectedPlanMessage.tsx` — the plan renders verbatim; the
 /// `plan ?? getPlan() ?? 'No plan found'` fallback belongs to the reject
-/// leaf entry (`ExitPlanModeTool/UI.tsx:81`), not this component.
+/// leaf entry (`ExitPlanModeTool/UI.tsx:81`), not this component. The line
+/// form, for the line renderers; the message row mounts the component.
 pub fn render_rejected_result_lines(plan: &str) -> Vec<ToolRenderLine> {
     let mut lines = vec![ToolRenderLine::new(
         "User rejected Claude's plan:",
