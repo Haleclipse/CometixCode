@@ -12,6 +12,7 @@ pub mod output_limits;
 pub mod powershell_detection;
 pub mod powershell_provider;
 pub mod read_only_command_validation;
+pub mod resolve_default_shell;
 pub mod shell_provider;
 pub mod shell_tool_utils;
 pub mod spec_prefix;

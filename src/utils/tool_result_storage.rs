@@ -551,6 +551,48 @@ pub fn maybe_persist_large_tool_result_text(
         .unwrap_or_else(|_| content.to_string())
 }
 
+/// The `content` of the block [`process_tool_result_block`] returns, as its
+/// callers read it (`typeof block.content === 'string'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessedToolResultContent {
+    Text(String),
+    /// A content array: an image the tool's mapping sent as a block, which
+    /// `maybePersistLargeToolResult` keeps as it is (`hasImageBlock`).
+    Blocks,
+}
+
+/// Maps to: CC `utils/toolResultStorage.ts:205-226` `processToolResultBlock`:
+/// the tool's `mapToolResultToToolResultBlockParam`, then
+/// `maybePersistLargeToolResult` (`:272-336`) with the tool's threshold —
+/// empty content becomes the no-output marker, content past the threshold is
+/// persisted and replaced by its `<persisted-output>` message.
+///
+/// Scope: the shell tools' results. Their array content is an image block
+/// (or a Bash `structuredContent`, which their `call` never sets), found by
+/// `model_content_blocks_from_tool_output`; a text-only array, which would
+/// still meet the emptiness and size checks, does not arise.
+pub fn process_tool_result_block(
+    tool: &dyn crate::tool::ToolCall,
+    data: &crate::tool::ToolOutput,
+    tool_use_id: &str,
+) -> ProcessedToolResultContent {
+    if !crate::services::tools::tool_execution::model_content_blocks_from_tool_output(data)
+        .is_empty()
+    {
+        return ProcessedToolResultContent::Blocks;
+    }
+    let (content, _status) = tool.map_tool_result_to_tool_result_block_param(data, tool_use_id);
+    if is_tool_result_content_empty(&content, &[]) {
+        return ProcessedToolResultContent::Text(empty_tool_result_content_marker(tool.name()));
+    }
+    ProcessedToolResultContent::Text(maybe_persist_large_tool_result_text(
+        &content,
+        tool.name(),
+        tool_use_id,
+        tool.max_result_size_chars(),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyToolResultBudgetResult {
     pub messages: Vec<crate::types::message::Message>,

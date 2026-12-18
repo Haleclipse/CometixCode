@@ -6799,6 +6799,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // The `!` command running now (CC `processBashCommand`'s
     // `BashModeProgress` toolJSX); `execute_user_input` sets and clears it.
     let active_prompt_shell_command = hooks.use_state(|| Option::<String>::None);
+    // Its latest `onProgress` render (`processBashCommand.tsx:79-93`): the
+    // progress and the tool's background hint beneath it. `None` is the
+    // initial `progress={null}` view.
+    let active_prompt_shell_progress = hooks.use_state(|| {
+        Option::<crate::utils::process_user_input::process_bash_command::BashModeProgressUpdate>::None
+    });
 
     let active_query_for_on_cancel = active_query;
     let active_compact_for_on_cancel = active_compact_abort;
@@ -8075,6 +8081,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         #[cfg(test)]
         let query_probe = active_query_probe.clone();
         let mut active_prompt_shell_command = active_prompt_shell_command;
+        let mut active_prompt_shell_progress = active_prompt_shell_progress;
         let mut restored_input_for_submit = restored_input;
         let app_store_for_submit = app_store.clone();
         let prompt_submit_for_submit = prompt_submit.clone();
@@ -8279,10 +8286,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // The command's progress (`processBashCommand.tsx:58`),
                     // until its `finally` (`:202-203`) below.
                     active_prompt_shell_command.set(Some(first_command.value.clone()));
+                    active_prompt_shell_progress.set(None);
                     #[cfg(test)]
                     tests::PROMPT_SHELL_COMMANDS_STARTED
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let (shell_done, shell_result) = futures::channel::oneshot::channel();
+                    let (shell_done, mut shell_result) =
+                        futures::channel::oneshot::channel::<
+                            crate::utils::process_user_input::process_bash_command::BashCommandOutcome,
+                        >();
+                    let (shell_progress, mut shell_progress_updates) =
+                        futures::channel::mpsc::unbounded();
                     let shell_store = app_store_for_submit.clone();
                     let shell_command = first_command.value.clone();
                     // CC `handlePromptSubmit.ts:419-420` makes the turn's
@@ -8306,52 +8319,49 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         if let Some(gate) = worker_gate {
                             gate.recv().expect("the test released the shell worker");
                         }
-                        let args = serde_json::json!({
-                            "command": shell_command,
-                            "dangerouslyDisableSandbox": true,
-                        });
                         let mut context =
                             crate::tool::ToolUseContext::default().with_app_store(shell_store);
                         context.abort_controller = shell_abort;
-                        // CC's `bashModeContext` setter (`processBashCommand.tsx:
-                        // 70-76`) keeps the UI the tool sets for its own progress
-                        // view, which this path does not render. Having a setter
-                        // is what lets the tool register the command as a
-                        // foreground task past its threshold (`BashTool.tsx:
-                        // 1427-1445`), whose cleanup kills it at exit.
-                        context.set_local_ui = crate::tool::SetLocalUi::new(|_| {});
                         let _ = shell_done.send(shell_async_context.sync_scope(|| {
-                            crate::tools::bash_tool::bash_output(&args, &context, None, None)
+                            crate::utils::process_user_input::process_bash_command::execute_bash_command(
+                                &shell_command,
+                                context,
+                                |update| {
+                                    let _ = shell_progress.unbounded_send(update);
+                                },
+                            )
                         }));
                     });
+                    // Each `onProgress` call re-renders the command's view
+                    // (`processBashCommand.tsx:79-93`) until the call settles.
+                    let settled = loop {
+                        match futures::future::select(
+                            futures::StreamExt::next(&mut shell_progress_updates),
+                            &mut shell_result,
+                        )
+                        .await
+                        {
+                            futures::future::Either::Left((Some(update), _)) => {
+                                active_prompt_shell_progress.set(Some(update));
+                            }
+                            futures::future::Either::Left((None, _)) => break None,
+                            futures::future::Either::Right((outcome, _)) => break Some(outcome),
+                        }
+                    };
+                    let shell_outcome = match settled {
+                        Some(outcome) => outcome,
+                        None => shell_result.await,
+                    };
                     // A worker that ended without a result (it panicked) is
                     // CC's throw out of `processBashCommand`: no rows, and the
                     // finally still runs.
-                    if let Ok(result) = shell_result.await {
-                        // The message shapes belong to CC's
-                        // `processBashCommand.tsx`; only the execution half
-                        // stays here.
-                        use crate::utils::process_user_input::process_bash_command::{
-                            BashCommandOutcome, process_bash_command,
-                        };
-                        // A run CC's `BashTool.call` throws for comes back
-                        // with its `ShellError`; any other run returned.
-                        let outcome = match result {
-                            Ok(output) => match output.shell_error {
-                                Some(error) if error.interrupted => BashCommandOutcome::Interrupted,
-                                Some(error) => BashCommandOutcome::ShellError {
-                                    stdout: error.stdout,
-                                    stderr: error.stderr,
-                                },
-                                None => BashCommandOutcome::Completed {
-                                    stdout: output.stdout,
-                                    stderr: output.stderr,
-                                },
-                            },
-                            Err(message) => BashCommandOutcome::Failed { message },
-                        };
+                    if let Ok(outcome) = shell_outcome {
                         let processed =
-                            process_bash_command(&first_command.value, outcome, Vec::new());
+                            crate::utils::process_user_input::process_bash_command::process_bash_command(
+                                &first_command.value,
+                                outcome,
+                                Vec::new(),
+                            );
                         // `executeUserInput` clears the UI with
                         // `clearLocalJSX` (`handlePromptSubmit.ts:546-552`),
                         // then its rows reach `onQuery` (`shouldQuery`
@@ -8385,6 +8395,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                     active_prompt_shell_command.set(None);
+                    active_prompt_shell_progress.set(None);
                     finish();
                     return;
                 }
@@ -10350,6 +10361,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         plugin_callback_key,
     );
     let active_prompt_shell_command_snapshot = active_prompt_shell_command.read().clone();
+    let active_prompt_shell_progress_snapshot = active_prompt_shell_progress.read().clone();
     let exit_flow_active_snapshot = exit_flow_active.get();
     // Maps to: CC `isMessageSelectorVisible`, the input behind
     // `getFocusedInputDialog()`'s 'message-selector' (REPL.tsx:2689).
@@ -12003,13 +12015,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 None
             })
 
-            #(active_prompt_shell_command_snapshot.map(|command| element! {
-                BashModeProgress(
-                    input: command,
-                    progress: None,
-                    verbose: verbose,
-                )
-            }.into_any()))
+            // CC `processBashCommand.tsx:79-93`: `<BashModeProgress …/>`
+            // with the progress, then the setter's `jsx` beneath it.
+            #(active_prompt_shell_command_snapshot.map(|command| {
+                let (progress, background_hint) = match active_prompt_shell_progress_snapshot {
+                    Some(update) => (Some(update.progress), update.background_hint),
+                    None => (None, false),
+                };
+                element! {
+                    Fragment {
+                        BashModeProgress(
+                            input: command,
+                            progress: progress,
+                            verbose: verbose,
+                        )
+                        #(background_hint.then(|| element! {
+                            crate::tools::bash_tool::ui::BackgroundHint
+                        }))
+                    }
+                }.into_any()
+            }))
 
             #((screen.get() == Screen::Transcript).then(|| element! {
                 TranscriptModeFooter(show_all_in_transcript: show_all_in_transcript.get())

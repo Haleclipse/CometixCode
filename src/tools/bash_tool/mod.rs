@@ -470,7 +470,9 @@ pub struct BashOutput {
     /// CC `backgroundTaskId` and handoff causes.
     pub(crate) background_task_id: Option<String>,
     pub(crate) backgrounded_by_user: bool,
-    pub(crate) assistant_auto_backgrounded: bool,
+    /// CC `assistantAutoBackgrounded?`: defined only on a
+    /// `backgroundShellId` handoff, `false` included (see `ExecResult`).
+    pub(crate) assistant_auto_backgrounded: Option<bool>,
     pub(crate) dangerously_disable_sandbox: Option<bool>,
     /// CC `noOutputExpected?`: set by the main path only, like `isImage`.
     pub(crate) no_output_expected: Option<bool>,
@@ -593,13 +595,13 @@ async fn apply_simulated_sed_edit(
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BashProgressData {
-    output: String,
-    full_output: String,
-    elapsed_time_seconds: u64,
-    total_lines: usize,
-    total_bytes: Option<u64>,
+    pub(crate) output: String,
+    pub(crate) full_output: String,
+    pub(crate) elapsed_time_seconds: u64,
+    pub(crate) total_lines: usize,
+    pub(crate) total_bytes: Option<u64>,
     task_id: Option<String>,
-    timeout_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
 }
 
 enum BackgroundStart {
@@ -768,9 +770,12 @@ fn run_shell_command(
         shell_command.cleanup();
         return Ok(result);
     }
+    // CC `:1337-1345`; assistant mode cannot have handed the command off
+    // yet, so `assistantAutoBackgrounded` is still `false`.
     if let Some(id) = background_task_id.lock().ok().and_then(|id| id.clone()) {
         return Ok(crate::utils::shell_command::ExecResult {
             background_task_id: Some(id),
+            assistant_auto_backgrounded: Some(false),
             ..Default::default()
         });
     }
@@ -809,24 +814,44 @@ fn run_shell_command(
             return Ok(result);
         }
 
-        if shell_command.status() == ShellCommandStatus::Backgrounded {
-            let id = background_task_id
-                .lock()
-                .ok()
-                .and_then(|id| id.clone())
-                .unwrap_or_else(|| shell_command.task_output().task_id().to_string());
+        // CC `BashTool.tsx:1399-1407`: a `backgroundShellId` (the timeout or
+        // assistant-mode handoff) returns with `assistantAutoBackgrounded`
+        // defined.
+        if let Some(id) = background_task_id.lock().ok().and_then(|id| id.clone()) {
             return Ok(crate::utils::shell_command::ExecResult {
                 background_task_id: Some(id),
-                backgrounded_by_user: shell_command.was_backgrounded_by_user(),
-                assistant_auto_backgrounded: shell_command.was_assistant_auto_backgrounded(),
+                assistant_auto_backgrounded: Some(assistant_auto_backgrounded),
                 ..Default::default()
             });
         }
+        if shell_command.status() == ShellCommandStatus::Backgrounded {
+            // CC `:1410-1422`: Ctrl+B backgrounded the registered foreground
+            // task, whose id is the task output's.
+            if foreground_task_id.lock().is_ok_and(|id| id.is_some())
+                && shell_command.was_backgrounded_by_user()
+            {
+                return Ok(crate::utils::shell_command::ExecResult {
+                    background_task_id: Some(shell_command.task_output().task_id().to_string()),
+                    backgrounded_by_user: true,
+                    ..Default::default()
+                });
+            }
+            // CC sets `backgroundShellId` in the same step that backgrounds
+            // the command. Here the timeout handoff runs on the monitor
+            // thread, which backgrounds the command before its id reaches
+            // the slot (and Ctrl+B marks the user after backgrounding), so
+            // a backgrounded command with neither yet waits for the next
+            // poll rather than taking either return.
+            continue;
+        }
 
         let elapsed = started.elapsed();
-        let kairos_auto_background = crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::Kairos,
-        ) && crate::bootstrap::state::get_kairos_active()
+        // CC `:1283-1290` also requires the command to be running.
+        let kairos_auto_background = shell_command.status() == ShellCommandStatus::Running
+            && crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::Kairos,
+            )
+            && crate::bootstrap::state::get_kairos_active()
             && context.agent_id.is_none()
             && !background_disabled
             && crate::utils::session_storage::is_session_write_enabled()
@@ -844,7 +869,6 @@ fn run_shell_command(
                 false,
             )? {
                 BackgroundStart::Started(id) => {
-                    shell_command.mark_assistant_auto_backgrounded();
                     if let Ok(mut slot) = background_task_id.lock() {
                         *slot = Some(id);
                     }
@@ -1467,7 +1491,7 @@ impl crate::tool::ToolCall for BashTool {
                     .as_ref()
                     .map(|task_id| {
                         let path = crate::utils::task::disk_output::get_task_output_path(task_id);
-                        if output.assistant_auto_backgrounded {
+                        if output.assistant_auto_backgrounded == Some(true) {
                             format!("Command exceeded the assistant-mode blocking budget ({}s) and was moved to the background with ID: {task_id}. It is still running — you will be notified when it completes. Output is being written to: {}. In assistant mode, delegate long-running work to a subagent or use run_in_background to keep this conversation responsive.", ASSISTANT_BLOCKING_BUDGET_MS / 1000, path.display())
                         } else if output.backgrounded_by_user {
                             format!("Command was manually backgrounded by user with ID: {task_id}. Output is being written to: {}", path.display())
@@ -2362,6 +2386,12 @@ mod tests {
             None,
         )
         .expect("timed-out foreground command is backgrounded");
+        // CC `BashTool.tsx:1337-1345`: the timeout handoff's result defines
+        // `assistantAutoBackgrounded` (`false` outside assistant mode) and
+        // not `backgroundedByUser`.
+        let wire = super::ui::output_to_value(&output);
+        assert_eq!(wire["assistantAutoBackgrounded"], false);
+        assert!(wire.get("backgroundedByUser").is_none());
         let task_id = output
             .background_task_id
             .expect("timeout returns a background task ID");
@@ -2433,6 +2463,11 @@ mod tests {
             None,
         )
         .expect("explicit background command starts");
+        // CC `:1306-1312`: an explicit `run_in_background` result defines
+        // neither handoff cause.
+        let wire = super::ui::output_to_value(&output);
+        assert!(wire.get("assistantAutoBackgrounded").is_none());
+        assert!(wire.get("backgroundedByUser").is_none());
         let task_id = output.background_task_id.expect("background task ID");
         assert!(matches!(
             store.get().tasks.get(&task_id).map(|task| task.as_ref()),

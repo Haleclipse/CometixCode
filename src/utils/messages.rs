@@ -3552,7 +3552,7 @@ Read the team config to discover your teammates' names. Check the task list peri
                 let output = crate::tools::bash_tool::BashOutput {
                     stdout: content.clone(), stderr: String::new(), interrupted: false,
                     is_image: None, structured_content: None, raw_output_path: None,
-                    background_task_id: None, backgrounded_by_user: false, assistant_auto_backgrounded: false,
+                    background_task_id: None, backgrounded_by_user: false, assistant_auto_backgrounded: None,
                     dangerously_disable_sandbox: None, no_output_expected: None,
                     persisted_output_path: None, persisted_output_size: None, exit_code: None,
                     return_code_interpretation: None, command, shell_error: None,

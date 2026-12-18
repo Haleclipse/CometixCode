@@ -30,6 +30,8 @@ pub fn BashModeProgress(props: &BashModeProgressProps) -> impl Into<AnyElement<'
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             UserBashInputMessage(command: props.input.clone(), add_margin: false)
+            // CC passes `fullOutput`, `output`, `elapsedTimeSeconds` and
+            // `totalLines` only: no byte count and no timeout.
             #(if let Some(progress) = progress {
                 element! {
                     ShellProgressMessage(
@@ -37,8 +39,6 @@ pub fn BashModeProgress(props: &BashModeProgressProps) -> impl Into<AnyElement<'
                         output: progress.output,
                         elapsed_time_seconds: progress.elapsed_time_seconds,
                         total_lines: progress.total_lines,
-                        total_bytes: progress.total_bytes,
-                        timeout_ms: progress.timeout_ms,
                         verbose: props.verbose,
                     )
                 }.into_any()

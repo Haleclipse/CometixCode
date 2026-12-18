@@ -632,7 +632,7 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
         raw_output_path: optional_string("rawOutputPath")?,
         background_task_id: optional_string("backgroundTaskId")?,
         backgrounded_by_user: optional_bool("backgroundedByUser")?.unwrap_or(false),
-        assistant_auto_backgrounded: optional_bool("assistantAutoBackgrounded")?.unwrap_or(false),
+        assistant_auto_backgrounded: optional_bool("assistantAutoBackgrounded")?,
         dangerously_disable_sandbox: optional_bool("dangerouslyDisableSandbox")?,
         no_output_expected: optional_bool("noOutputExpected")?,
         persisted_output_path: optional_string("persistedOutputPath")?,
@@ -652,8 +652,10 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
 /// shape — the main `call()` construction order (`BashTool.tsx:1073-1088`),
 /// optionals omitted. `isImage` and `noOutputExpected` are written whenever
 /// set, `false` included: the main path always sets both, `applySedEdit`'s
-/// results neither (`:594-601`, `:631-638`). The carrier's other plain-bool
-/// fields omit when false, matching the common undefined path. The Rust
+/// results neither (`:594-601`, `:631-638`). `assistantAutoBackgrounded`
+/// is written whenever set, which is on a `backgroundShellId` handoff only
+/// (`:1337-1345`, `:1399-1407`). `backgroundedByUser` is only ever `true`
+/// in CC, so `false` omits it. The Rust
 /// seam fields (command/duration/exit_code) never ride the wire.
 pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
     let mut map = serde_json::Map::new();
@@ -684,10 +686,10 @@ pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
     if output.backgrounded_by_user {
         map.insert("backgroundedByUser".to_string(), serde_json::json!(true));
     }
-    if output.assistant_auto_backgrounded {
+    if let Some(auto) = output.assistant_auto_backgrounded {
         map.insert(
             "assistantAutoBackgrounded".to_string(),
-            serde_json::json!(true),
+            serde_json::json!(auto),
         );
     }
     if let Some(disabled) = output.dangerously_disable_sandbox {
@@ -728,7 +730,7 @@ mod tests {
             raw_output_path: None,
             background_task_id: None,
             backgrounded_by_user: false,
-            assistant_auto_backgrounded: false,
+            assistant_auto_backgrounded: None,
             dangerously_disable_sandbox: None,
             no_output_expected: Some(false),
             persisted_output_path: None,

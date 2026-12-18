@@ -61,8 +61,14 @@ pub struct ExecResult {
     pub code: i32,
     pub interrupted: bool,
     pub background_task_id: Option<String>,
+    /// CC `backgroundedByUser?`: only ever `true` (BashTool's Ctrl+B return,
+    /// `BashTool.tsx:1414-1421`), so `false` stands for absent.
     pub backgrounded_by_user: bool,
-    pub assistant_auto_backgrounded: bool,
+    /// CC `assistantAutoBackgrounded?`: a defined boolean only on BashTool's
+    /// `backgroundShellId` returns (`BashTool.tsx:1337-1345`, `:1399-1407`),
+    /// `false` unless assistant mode backgrounded the command; absent on
+    /// every other result, ShellCommand's own included.
+    pub assistant_auto_backgrounded: Option<bool>,
     pub output_file_path: Option<String>,
     pub output_file_size: Option<u64>,
     pub output_task_id: Option<String>,
@@ -80,7 +86,7 @@ impl Default for ExecResult {
             interrupted: false,
             background_task_id: None,
             backgrounded_by_user: false,
-            assistant_auto_backgrounded: false,
+            assistant_auto_backgrounded: None,
             output_file_path: None,
             output_file_size: None,
             output_task_id: None,
@@ -105,7 +111,6 @@ struct ShellCommandInner {
     status: Mutex<ShellCommandStatus>,
     background_task_id: Mutex<Option<String>>,
     backgrounded_by_user: AtomicBool,
-    assistant_auto_backgrounded: AtomicBool,
     kill_requested: AtomicBool,
     forced_exit_code: AtomicI32,
     timeout_callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -222,20 +227,8 @@ impl ShellCommand {
             .store(true, Ordering::Release);
     }
 
-    pub fn mark_assistant_auto_backgrounded(&self) {
-        self.inner
-            .assistant_auto_backgrounded
-            .store(true, Ordering::Release);
-    }
-
     pub fn was_backgrounded_by_user(&self) -> bool {
         self.inner.backgrounded_by_user.load(Ordering::Acquire)
-    }
-
-    pub fn was_assistant_auto_backgrounded(&self) -> bool {
-        self.inner
-            .assistant_auto_backgrounded
-            .load(Ordering::Acquire)
     }
 
     /// Maps to CC `kill()` → `#doKill()` (`ShellCommand.ts:337-347`): marks
@@ -336,7 +329,6 @@ pub fn wrap_spawn(
         status: Mutex::new(ShellCommandStatus::Running),
         background_task_id: Mutex::new(None),
         backgrounded_by_user: AtomicBool::new(false),
-        assistant_auto_backgrounded: AtomicBool::new(false),
         kill_requested: AtomicBool::new(false),
         forced_exit_code: AtomicI32::new(0),
         timeout_callback: Mutex::new(None),
@@ -697,9 +689,9 @@ fn finish_result(
         pipe_notice,
         code,
         interrupted: code == SIGKILL_EXIT,
+        // `#handleExit`'s result (`ShellCommand.ts:298-304`) carries neither
+        // handoff cause; BashTool's own returns set them.
         background_task_id: background_task_id.clone(),
-        backgrounded_by_user: inner.backgrounded_by_user.load(Ordering::Acquire),
-        assistant_auto_backgrounded: inner.assistant_auto_backgrounded.load(Ordering::Acquire),
         ..Default::default()
     };
 
@@ -783,7 +775,6 @@ fn static_command(status: ShellCommandStatus, result: ExecResult) -> ShellComman
         status: Mutex::new(status),
         background_task_id: Mutex::new(result.background_task_id.clone()),
         backgrounded_by_user: AtomicBool::new(result.backgrounded_by_user),
-        assistant_auto_backgrounded: AtomicBool::new(result.assistant_auto_backgrounded),
         kill_requested: AtomicBool::new(false),
         forced_exit_code: AtomicI32::new(result.code),
         timeout_callback: Mutex::new(None),

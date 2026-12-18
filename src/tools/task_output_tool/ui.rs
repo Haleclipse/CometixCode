@@ -151,7 +151,7 @@ pub(crate) fn render_tool_result_message(
                 raw_output_path: None,
                 background_task_id: None,
                 backgrounded_by_user: false,
-                assistant_auto_backgrounded: false,
+                assistant_auto_backgrounded: None,
                 dangerously_disable_sandbox: Some(true),
                 no_output_expected: None,
                 persisted_output_path: None,

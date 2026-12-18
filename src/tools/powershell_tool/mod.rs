@@ -284,16 +284,20 @@ pub(crate) struct PowerShellExecutionError {
     /// Set when CC `call` throws a `ShellError` (`PowerShellTool.tsx:764-771`)
     /// rather than a plain `Error`; `formatBashError` tells the two apart.
     shell_error: Option<crate::utils::errors::ShellError>,
+    /// A plain error's own message, as `errorMessage(e)` reads it.
+    message: Option<String>,
 }
 
 impl PowerShellExecutionError {
     /// A plain `throw new Error(message)` out of `call`, rendered by
     /// `formatError` (`toolErrors.ts:5-22`) as the tool result.
     fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            content: crate::utils::tool_errors::format_error(&anyhow::Error::msg(message.into())),
+            content: crate::utils::tool_errors::format_error(&anyhow::Error::msg(message.clone())),
             status: crate::types::message::ToolResultStatus::Error,
             shell_error: None,
+            message: Some(message),
         }
     }
 
@@ -304,7 +308,15 @@ impl PowerShellExecutionError {
             content: crate::utils::tool_errors::format_error(&anyhow::Error::new(error.clone())),
             status: crate::types::message::ToolResultStatus::Error,
             shell_error: Some(error),
+            message: None,
         }
+    }
+
+    /// CC `errorMessage(e)` of a plain error (`processBashCommand.tsx:197`):
+    /// its message as thrown, which `formatError` would trim, truncate, or
+    /// replace when empty. `None` for a `ShellError`.
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
     }
 
     /// Maps to CC `utils/promptShellExecution.ts` reading a shell-tool failure
@@ -526,7 +538,7 @@ pub(crate) fn powershell_output(
             persisted_output_size: None,
             background_task_id: Some(background_task_id),
             backgrounded_by_user: result.backgrounded_by_user.then_some(true),
-            assistant_auto_backgrounded: result.assistant_auto_backgrounded.then_some(true),
+            assistant_auto_backgrounded: result.assistant_auto_backgrounded,
         });
     }
 

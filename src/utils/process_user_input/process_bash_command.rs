@@ -4,18 +4,160 @@
 //! member of the `processUserInput` family, alongside `processTextPrompt` and
 //! `processSlashCommand`.
 //!
-//! Split of responsibility versus CC: upstream's function is `async` and owns
-//! shell execution itself (`BashTool.call(...)`), because `processUserInput`
-//! can await. The iocraft submit handler cannot, so the REPL keeps running the
-//! command on its own thread and hands the finished [`BashCommandOutcome`]
-//! here. What lives in this file is the part CC's file actually defines: the
-//! message shapes each outcome produces, and `shouldQuery: false` on all of
-//! them.
+//! Split of responsibility versus CC: upstream's function is `async` and
+//! awaits the shell tool's `call` between showing its progress and building
+//! the messages. The iocraft submit handler cannot block, so CC's function is
+//! cut at the await: [`execute_bash_command`] is the `call` with its
+//! `try`/`catch` (the REPL runs it on its own thread and renders the
+//! progress it reports), and [`process_bash_command`] builds the messages
+//! from the [`BashCommandOutcome`] it returns, `shouldQuery: false` on all
+//! of them.
 
 use super::ProcessUserInputBaseResult;
 use crate::constants::query_source::QuerySource;
 use crate::types::message::{RenderableMessage, RenderableMessageKind, UserMessage};
 use crate::utils::xml::escape_xml;
+
+/// One `onProgress` render of CC's `!` command (`processBashCommand.tsx:
+/// 79-93`): the `BashModeProgress` progress, and the UI the tool last set
+/// through the `bashModeContext` setter, drawn beneath it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BashModeProgressUpdate {
+    pub progress: crate::components::bash_mode_progress::BashModeShellProgress,
+    /// The setter's `jsx`: the only UI the Bash tool sets is its background
+    /// hint (`BashTool.tsx:1450-1455`), until it clears it.
+    pub background_hint: bool,
+}
+
+/// Maps to: CC `processBashCommand.tsx:43-44`, the local `usePowerShell`
+/// (not a hook): the tool-list gate, then `defaultShell`.
+pub fn use_powershell() -> bool {
+    crate::utils::shell::shell_tool_utils::is_powershell_tool_enabled()
+        && crate::utils::shell::resolve_default_shell::resolve_default_shell() == "powershell"
+}
+
+/// Maps to: CC `processBashCommand.tsx:68-203` up to the messages: the shell
+/// tool's `call` under `bashModeContext`, and what it returned or threw as
+/// an outcome. Runs on the calling thread.
+///
+/// `context` is the command's own: the REPL's store and the turn's
+/// controller. Its setter (`:70-76`) keeps what the tool sets for the next
+/// progress render; having one is also what lets Bash register the command
+/// as a foreground task past its threshold (`BashTool.tsx:1427-1445`), whose
+/// cleanup kills it at exit. PowerShell's progress loop is not ported
+/// (`run_powershell_command`), so it reports no progress.
+pub fn execute_bash_command(
+    input: &str,
+    mut context: crate::tool::ToolUseContext,
+    mut on_progress: impl FnMut(BashModeProgressUpdate),
+) -> BashCommandOutcome {
+    use std::sync::atomic::Ordering;
+    let background_hint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    context.set_local_ui = crate::tool::SetLocalUi::new({
+        let background_hint = std::sync::Arc::clone(&background_hint);
+        move |args| {
+            background_hint.store(
+                matches!(
+                    args,
+                    Some(crate::tool::LocalUiArgs {
+                        element: crate::tool::LocalUiElement::BackgroundHint,
+                        ..
+                    })
+                ),
+                Ordering::Release,
+            );
+        }
+    });
+    // User-initiated `!` commands run outside the sandbox (`:95-98`).
+    let args = serde_json::json!({
+        "command": input,
+        "dangerouslyDisableSandbox": true,
+    });
+    if use_powershell() {
+        return match crate::tools::powershell_tool::powershell_output(&args, &context) {
+            Ok(output) => {
+                let stdout = output.stdout.clone();
+                let stderr = output.stderr.clone();
+                let data = crate::tool::ToolOutput::PowerShell(
+                    crate::tools::powershell_tool::PowerShellOutput {
+                        stderr: String::new(),
+                        ..output
+                    },
+                );
+                completed(
+                    &crate::tools::powershell_tool::PowerShellTool,
+                    &data,
+                    &stdout,
+                    stderr,
+                )
+            }
+            // `catch (e)` (`:166-202`).
+            Err(error) => match error.shell_error() {
+                Some(shell_error) if shell_error.interrupted => BashCommandOutcome::Interrupted,
+                Some(shell_error) => BashCommandOutcome::ShellError {
+                    stdout: shell_error.stdout.clone(),
+                    stderr: shell_error.stderr.clone(),
+                },
+                None => BashCommandOutcome::Failed {
+                    message: error.message().unwrap_or_default().to_string(),
+                },
+            },
+        };
+    }
+    let mut progress = |data: crate::tools::bash_tool::BashProgressData| {
+        on_progress(BashModeProgressUpdate {
+            progress: crate::components::bash_mode_progress::BashModeShellProgress {
+                output: data.output,
+                full_output: data.full_output,
+                elapsed_time_seconds: Some(data.elapsed_time_seconds),
+                total_lines: Some(data.total_lines),
+                total_bytes: data.total_bytes,
+                timeout_ms: data.timeout_ms,
+            },
+            background_hint: background_hint.load(Ordering::Acquire),
+        });
+    };
+    match crate::tools::bash_tool::bash_output(&args, &context, None, Some(&mut progress)) {
+        // A run `call` throws for comes back with its `ShellError`.
+        Ok(output) => match output.shell_error {
+            Some(error) if error.interrupted => BashCommandOutcome::Interrupted,
+            Some(error) => BashCommandOutcome::ShellError {
+                stdout: error.stdout,
+                stderr: error.stderr,
+            },
+            None => {
+                let stdout = output.stdout.clone();
+                let stderr = output.stderr.clone();
+                let data = crate::tool::ToolOutput::Bash(crate::tools::bash_tool::BashOutput {
+                    stderr: String::new(),
+                    ..output
+                });
+                completed(&crate::tools::bash_tool::BashTool, &data, &stdout, stderr)
+            }
+        },
+        Err(message) => BashCommandOutcome::Failed { message },
+    }
+}
+
+/// CC `processBashCommand.tsx:139-155`: the stdout row is the content of
+/// `processToolResultBlock(shellTool, { ...data, stderr: '' }, randomUUID())`
+/// when it is a string, else the escaped raw stdout; the stderr row is the
+/// tool's own.
+fn completed(
+    tool: &dyn crate::tool::ToolCall,
+    data: &crate::tool::ToolOutput,
+    raw_stdout: &str,
+    stderr: String,
+) -> BashCommandOutcome {
+    use crate::utils::tool_result_storage::{
+        ProcessedToolResultContent, process_tool_result_block,
+    };
+    let stdout = match process_tool_result_block(tool, data, &uuid::Uuid::new_v4().to_string()) {
+        ProcessedToolResultContent::Text(content) => content,
+        ProcessedToolResultContent::Blocks => escape_xml(raw_stdout),
+    };
+    BashCommandOutcome::Completed { stdout, stderr }
+}
 
 /// What the shell did, mapped onto CC's four `processBashCommand` exits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,5 +353,93 @@ mod phase_tp_d_tests {
             "{texts:?}"
         );
         assert_eq!(texts[1], "<bash-input>sleep 100</bash-input>");
+    }
+
+    /// Runs `command` as a `!` command in a fresh project directory.
+    fn run_bang(
+        command: &str,
+        context: crate::tool::ToolUseContext,
+    ) -> (BashCommandOutcome, Vec<BashModeProgressUpdate>) {
+        let root =
+            std::env::temp_dir().join(format!("cometix-bang-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let project = PinnedProjectDir::at(&root);
+        let mut updates = Vec::new();
+        let outcome = execute_bash_command(command, context, |update| updates.push(update));
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+        (outcome, updates)
+    }
+
+    /// CC `processBashCommand.tsx:139-155`: the stdout row is the Bash tool's
+    /// processed result — its end trimmed by the mapping (`BashTool.tsx:
+    /// 798-803`), where the tool's own stdout keeps the trailing spaces — and
+    /// empty content is `maybePersistLargeToolResult`'s marker
+    /// (`toolResultStorage.ts:287-295`).
+    #[test]
+    fn a_bang_commands_stdout_row_is_the_tools_processed_result_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (outcome, _) = run_bang("printf 'hello  '", crate::tool::ToolUseContext::default());
+        assert_eq!(
+            outcome,
+            BashCommandOutcome::Completed {
+                stdout: "hello".to_string(),
+                stderr: String::new(),
+            }
+        );
+        let (outcome, _) = run_bang("true", crate::tool::ToolUseContext::default());
+        assert_eq!(
+            outcome,
+            BashCommandOutcome::Completed {
+                stdout: "(Bash completed with no output)".to_string(),
+                stderr: String::new(),
+            }
+        );
+    }
+
+    /// CC `processBashCommand.tsx:70-93`: past the threshold each progress
+    /// tick re-renders the view with the tool's progress, and the background
+    /// hint the tool set through the `bashModeContext` setter rides along
+    /// (`BashTool.tsx:1427-1456`).
+    #[test]
+    fn a_long_bang_command_reports_progress_and_the_tools_hint_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writes = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _background =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let context = crate::tool::ToolUseContext::default().with_app_store(store);
+        // Progress starts past the 2 s threshold and ticks each second
+        // (`BashTool.tsx:115`, `:1352`), so the command outlasts a few ticks.
+        let (outcome, updates) = run_bang("echo first; sleep 5; echo second", context);
+        assert_eq!(
+            outcome,
+            BashCommandOutcome::Completed {
+                stdout: "first\nsecond".to_string(),
+                stderr: String::new(),
+            }
+        );
+        let last = updates
+            .last()
+            .expect("a run past the threshold reports progress");
+        assert!(last.progress.full_output.contains("first"), "{last:?}");
+        assert!(
+            last.progress
+                .elapsed_time_seconds
+                .is_some_and(|seconds| seconds >= 2),
+            "{last:?}"
+        );
+        assert!(
+            updates.iter().all(|update| update.background_hint),
+            "{updates:?}"
+        );
     }
 }
