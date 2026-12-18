@@ -288,7 +288,13 @@ impl AsyncContextSnapshot {
 /// The three cases, in the order they are checked:
 /// 1. Ambient MULTI-thread runtime — `block_in_place` is legal and cheapest:
 ///    it moves the current worker out of the pool so the runtime keeps
-///    progressing while this thread blocks.
+///    progressing while this thread blocks. The future is then polled here
+///    by `block_on_with_own_parker`, not `Handle::block_on`: that one
+///    parks on tokio's thread-local parker, the same one an outer
+///    `Runtime::block_on` on this thread parks on — the interactive render
+///    loop under `main.rs`'s `rt.block_on` among them — and takes a wake
+///    sent to the outer loop meanwhile as a spurious one of its own; the
+///    outer loop then sleeps until something else wakes it (FWR-7).
 /// 2. Ambient CURRENT-thread runtime — blocking the only thread would deadlock
 ///    and `block_in_place` would panic, so the future is handed to a scratch
 ///    thread with its own runtime and this thread waits on the join. The
@@ -327,12 +333,68 @@ where
                 .flatten()
             }
             // Case 1.
-            _ => Some(tokio::task::block_in_place(|| handle.block_on(future))),
+            _ => Some(tokio::task::block_in_place(|| block_on_with_own_parker(future))),
         },
         // Case 3.
         Err(_) => tokio::runtime::Runtime::new()
             .ok()
             .map(|runtime| runtime.block_on(future)),
+    }
+}
+
+/// Polls `future` to completion on the calling thread, which sleeps in
+/// `std::thread::park` between polls until this call's own flag is set. The
+/// flag, not the thread's park token, says the future was woken: a nested
+/// call on the same thread may take the token, never the flag, and tokio's
+/// parker (its own mutex and condvar) is not touched at all, so a wake meant
+/// for an outer `block_on` on this thread — tokio's, or a futures executor's
+/// with its own flag — stays with it. The multi-thread runtime's workers
+/// drive its IO and timers, as they do for a future in `Handle::block_on`.
+///
+/// Unlike `Handle::block_on`, the future is polled outside the runtime's
+/// entered state (`block_in_place` left it) and with no coop budget. The
+/// handle stays current, so spawning, timers and IO work as before; tokio's
+/// guards against blocking inside async code no longer fire, though, so
+/// code under this bridge must not call `Handle::block_on`,
+/// `Runtime::block_on` or a `blocking_*` method, drop a `Runtime`, or call a
+/// tokio mpsc `try_recv` (it parks on a busy channel): each would park on
+/// tokio's shared parker again. Boxed as `Handle::block_on` boxes a large
+/// future, so a 2 MiB worker's stack does not hold it.
+fn block_on_with_own_parker<F: std::future::Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadNotify {
+        thread: std::thread::Thread,
+        woken: AtomicBool,
+    }
+
+    impl Wake for ThreadNotify {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+
+    let notify = Arc::new(ThreadNotify {
+        thread: std::thread::current(),
+        woken: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut context = Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        while !notify.woken.swap(false, Ordering::Acquire) {
+            std::thread::park();
+        }
     }
 }
 
