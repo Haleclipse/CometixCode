@@ -74,6 +74,11 @@ enum ToolWorkerEvent {
     },
 }
 
+/// CC's reason for the sibling controller's abort
+/// (`StreamingToolExecutor.ts:362` `abort('sibling_error')`), the one abort of
+/// a tool's controller that does not pass up to the query's (`:301-318`).
+const SIBLING_ERROR: &str = "sibling_error";
+
 /// Maps to: CC `services/tools/StreamingToolExecutor.ts`
 /// `class StreamingToolExecutor`.
 pub struct StreamingToolExecutor {
@@ -83,7 +88,9 @@ pub struct StreamingToolExecutor {
     has_errored: bool,
     errored_tool_description: String,
     sibling_abort_controller: AbortController,
-    discarded: bool,
+    /// Shared with each tool's abort listener, which reads it when the
+    /// tool's controller aborts (`!this.discarded`, `:310`).
+    discarded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     completion_tx: mpsc::Sender<ToolWorkerEvent>,
     completion_rx: mpsc::Receiver<ToolWorkerEvent>,
     wakeup_tx: async_channel::Sender<()>,
@@ -105,7 +112,7 @@ impl StreamingToolExecutor {
             has_errored: false,
             errored_tool_description: String::new(),
             sibling_abort_controller,
-            discarded: false,
+            discarded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             completion_tx,
             completion_rx,
             wakeup_tx,
@@ -121,7 +128,11 @@ impl StreamingToolExecutor {
 
     /// Maps to: CC `StreamingToolExecutor.discard()`.
     pub fn discard(&mut self) {
-        self.discarded = true;
+        self.discarded.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_discarded(&self) -> bool {
+        self.discarded.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Stops the tools this executor started, through the controller they
@@ -130,9 +141,11 @@ impl StreamingToolExecutor {
     /// streamed tool_uses (`yieldMissingToolResultBlocks`), the port stops
     /// those tools instead of letting them run unconsumed. CC's catch
     /// (`query.ts:955-996`) aborts nothing, so the turn does not read as
-    /// aborted to the REPL (`REPL.tsx:4006-4009`, `:2901-2918`).
+    /// aborted to the REPL (`REPL.tsx:4006-4009`, `:2901-2918`). The reason
+    /// is the sibling error's for that: it is the abort a tool's listener does
+    /// not pass up to the turn's controller.
     pub(crate) fn abort_started_tools(&self) {
-        self.sibling_abort_controller.abort();
+        self.sibling_abort_controller.abort_with_reason(SIBLING_ERROR);
     }
 
     /// Add a tool to the execution queue.
@@ -204,7 +217,7 @@ impl StreamingToolExecutor {
 
     /// Maps to: CC `StreamingToolExecutor.getCompletedResults()`.
     pub fn get_completed_results(&mut self) -> Vec<MessageUpdate> {
-        if self.discarded {
+        if self.is_discarded() {
             return Vec::new();
         }
         self.drain_completed_workers();
@@ -231,6 +244,9 @@ impl StreamingToolExecutor {
                             let live = self.tool_use_context.clone();
                             self.tool_use_context = update.new_context.clone();
                             self.tool_use_context.retain_file_read_handles_from(&live);
+                            // The snapshot holds the tool's own controller;
+                            // CC's executor context keeps the query's.
+                            self.tool_use_context.abort_controller = live.abort_controller;
                         }
                         // CC yields one live shared context. Never expose a
                         // concurrent worker's pre-merge clone to query.rs.
@@ -253,6 +269,9 @@ impl StreamingToolExecutor {
                         let live = self.tool_use_context.clone();
                         self.tool_use_context = update.new_context.clone();
                         self.tool_use_context.retain_file_read_handles_from(&live);
+                        // As above: the query's controller, not the tool's
+                        // (`execute_tool` reads it as `query_abort`).
+                        self.tool_use_context.abort_controller = live.abort_controller;
                     }
                     update.new_context = self.tool_use_context.clone();
                     results.push(update);
@@ -268,7 +287,7 @@ impl StreamingToolExecutor {
     /// Drain every remaining buffered result.
     /// Maps to: CC `StreamingToolExecutor.getRemainingResults()`.
     pub fn get_remaining_results(&mut self) -> Vec<MessageUpdate> {
-        if self.discarded {
+        if self.is_discarded() {
             return Vec::new();
         }
 
@@ -365,7 +384,7 @@ impl StreamingToolExecutor {
 
     /// Maps to: CC `StreamingToolExecutor.executeTool(...)`.
     fn execute_tool(&mut self, index: usize) {
-        if self.discarded {
+        if self.is_discarded() {
             return;
         }
 
@@ -413,6 +432,30 @@ impl StreamingToolExecutor {
             return;
         }
 
+        // CC `:301-318`: the tool's controller aborting for any reason but a
+        // sibling error — a declined permission dialog's `cancelAndAbort`
+        // (`PermissionContext.ts`) — aborts the query's controller with that
+        // reason, so the query's post-tool abort check ends the turn and the
+        // siblings take `user_interrupted`. The worker holds the listener;
+        // it is removed when the tool's run ends. A sibling abort already
+        // under way counts as the reason too: in CC it reaches the tool's
+        // controller synchronously, so a later `abort()` there is a no-op,
+        // while here another thread may abort the tool's controller between
+        // the sibling controller's flag and its listeners.
+        let pass_up = {
+            let query_abort = query_abort.clone();
+            let sibling = self.sibling_abort_controller.clone();
+            let discarded = std::sync::Arc::clone(&self.discarded);
+            context.abort_controller.add_abort_listener(move |reason| {
+                if reason != SIBLING_ERROR
+                    && !sibling.is_aborted()
+                    && !query_abort.is_aborted()
+                    && !discarded.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    query_abort.abort_with_reason(reason);
+                }
+            })
+        };
         let worker_tx = self.completion_tx.clone();
         let worker_wakeup_tx = self.wakeup_tx.clone();
         let progress_tx = self.completion_tx.clone();
@@ -437,6 +480,7 @@ impl StreamingToolExecutor {
         // task-locals must be carried across the worker thread (PORTING A5).
         let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         std::thread::spawn(move || {
+            let _pass_up = pass_up;
             let event = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -530,11 +574,19 @@ impl StreamingToolExecutor {
                 crate::utils::log::log_error(crate::utils::log::LogError::new(
                     detailed_error.clone(),
                 ));
+                // Like every update, the thrown one is taken first by
+                // `getAbortReason`'s `user_interrupted` (`execute_tool_worker`).
+                let interrupted =
+                    abort_takes_update(&self.tool_use_context.abort_controller, &tool.block.name);
                 let update = synthetic_error_update(
                     &tool.block,
                     &tool.assistant_message,
                     &self.tool_use_context,
-                    format!("<tool_use_error>{detailed_error}</tool_use_error>"),
+                    if interrupted {
+                        "User rejected tool use".to_string()
+                    } else {
+                        format!("<tool_use_error>{detailed_error}</tool_use_error>")
+                    },
                 );
                 // Read after `getAbortReason` (`:335-345`), as every result
                 // is; the sibling controller sees the query's abort and a
@@ -565,7 +617,7 @@ impl StreamingToolExecutor {
         {
             self.has_errored = true;
             self.errored_tool_description = description;
-            self.sibling_abort_controller.abort();
+            self.sibling_abort_controller.abort_with_reason(SIBLING_ERROR);
         }
         let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == completion.id) else {
             return;
@@ -670,7 +722,60 @@ impl StreamingToolExecutor {
 /// `query_abort` is the query's own controller (`toolUseContext.abortController`),
 /// which an interrupt aborts — not the per-tool child the sibling-error
 /// cascade also aborts.
+///
+/// Maps to: CC `executeTool`'s `collectResults` loop
+/// (`StreamingToolExecutor.ts:333-346`) over the tool's `runToolUse`
+/// updates. Apart from progress, which the worker sends as it comes,
+/// `runToolUse` yields them together once `checkPermissionsAndCallTool`
+/// resolves (`toolExecution.ts:558-568`), and the loop reads
+/// `getAbortReason` before the first: when the user interrupted the tool,
+/// `createSyntheticErrorMessage('user_interrupted')` (`:158-173`) answers it
+/// and the loop breaks, so the batch — hook messages, the result,
+/// PostToolUse feedback, `newMessages`, their context modifiers — is
+/// dropped. The sibling error that `getAbortReason` checks first is the
+/// executor's (`apply_completion`), the streaming fallback's needs nothing
+/// (a discarded executor yields no results). Seam: CC also reads it before
+/// each progress update, so a tool interrupted mid-run completes at its next
+/// progress — leaving the in-progress set and yielding no further progress —
+/// without waiting for its run to end; here the worker's run ends first, and
+/// its progress keeps coming through `pending_progress` until then.
 async fn execute_tool_worker(
+    block: ToolUseBlock,
+    assistant_message: AssistantMessage,
+    context: ToolUseContext,
+    query_abort: AbortController,
+) -> ToolCompletion {
+    let context_at_start = context.clone();
+    let completion = run_tool_use_in_worker(
+        block.clone(),
+        assistant_message.clone(),
+        context,
+        query_abort.clone(),
+    )
+    .await;
+    if !abort_takes_update(&query_abort, &block.name) {
+        return completion;
+    }
+    let id = completion.id;
+    let modifier = ToolContextModifier::mark_complete(id.clone());
+    ToolCompletion {
+        results: vec![synthetic_error_update(
+            &block,
+            &assistant_message,
+            &modifier.modify_context(context_at_start),
+            "User rejected tool use".to_string(),
+        )],
+        context_modifiers: vec![modifier],
+        id,
+        bash_error_description: None,
+        pre_tool_prevent_continuation: false,
+        pre_tool_stop_reason: None,
+    }
+}
+
+/// The tool use's `runToolUse` chain in the worker: the gate, the PreToolUse
+/// hooks, the permission decision and the call.
+async fn run_tool_use_in_worker(
     block: ToolUseBlock,
     assistant_message: AssistantMessage,
     mut context: ToolUseContext,
@@ -749,7 +854,7 @@ async fn execute_tool_worker(
     // threw counts for the Bash sibling cascade like any other
     // (`StreamingToolExecutor.ts:347-364`). One an abort caused never gets
     // there: `getAbortReason` (`:335-345`) takes an aborted tool's update
-    // first (see `abort_takes_update` for the seam).
+    // first (`abort_takes_update`, `execute_tool_worker`).
     if pre_tool_prepare.stop_execution {
         let aborted = abort_takes_update(&context.abort_controller, &block.name);
         let (message, tool_result) =
@@ -808,8 +913,13 @@ async fn execute_tool_worker(
             pre_tool_prepare.hook_supplied_updated_input,
         ) => required,
         _ = interrupted.aborted() => {
-            // The query's abort branch pairs the tool use with its
-            // interrupted result.
+            // `execute_tool_worker` answers a tool the user interrupted. An
+            // `'interrupt'` leaves a blocking tool's updates as they are, and
+            // with no answer here the tool use gets no result; CC keeps
+            // waiting on the dialog (REPL) or keeps the SDK request's deny
+            // (print's `'now'` command, `print.ts:1858-1863`). Registered
+            // (TPR-15). The REPL's interrupt-on-submit fires only when every
+            // running tool cancels (`handlePromptSubmit.ts:319-332`).
             let modifier = ToolContextModifier::mark_complete(id.clone());
             context_modifiers.push(modifier);
             return ToolCompletion {
@@ -1030,7 +1140,7 @@ fn progress_update(
     }
 }
 
-/// Maps to: CC `services/tools/StreamingToolExecutor.ts:153-209`
+/// Maps to: CC `services/tools/StreamingToolExecutor.ts:153-205`
 /// `StreamingToolExecutor.createSyntheticErrorMessage`.
 fn create_synthetic_error_message(
     block: &ToolUseBlock,
@@ -1044,7 +1154,7 @@ fn create_synthetic_error_message(
             .unwrap_or_else(|| reason.clone())
     };
     let content = if is_user_rejection {
-        "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.".to_string()
+        crate::utils::messages::with_memory_correction_hint(crate::utils::messages::REJECT_MESSAGE)
     } else if reason.starts_with("<tool_use_error>") {
         reason
     } else {
@@ -1053,7 +1163,7 @@ fn create_synthetic_error_message(
     // CC's synthetic message is `createUserMessage` with a tool_result block,
     // `is_error: true` for rejection and error alike, and every branch records
     // its own string as `toolUseResult` regardless of tool
-    // (`StreamingToolExecutor.ts:153-209`); reject renders from the sentinel
+    // (`StreamingToolExecutor.ts:153-205`); reject renders from the sentinel
     // content, not a stored status.
     crate::types::message::RenderableMessage::user_tool_result(
         uuid::Uuid::new_v4().to_string(),
@@ -1118,9 +1228,9 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// tool's controller does — the user's, a sibling error's, a declined
 /// dialog's — except the query's `'interrupt'` for a tool whose interrupt
 /// behavior is `'block'` (every 2.1.88 tool), whose error still cascades.
-/// Seam: the update CC then puts in its place, `createSyntheticErrorMessage`
-/// (`:153-207`), is not ported; the tool keeps its own result and only
-/// stays out of the cascade.
+/// Read on the query's controller, it is `getAbortReason`'s
+/// `user_interrupted`, whose synthetic message [`execute_tool_worker`] puts
+/// in place of the tool's updates.
 fn abort_takes_update(controller: &AbortController, tool_name: &str) -> bool {
     controller.is_aborted()
         && !(controller.reason().as_deref() == Some("interrupt")
@@ -1609,7 +1719,8 @@ pub(crate) mod streaming_hook_decision_tests {
     /// own result as an error, so it sets no `hasErrored` and cancels no
     /// sibling. Escape while a parallel Bash call's PreToolUse hook runs
     /// stops that call (`toolHooks.ts:581-601`) without turning its sibling
-    /// into `Cancelled: parallel tool call … errored`.
+    /// into `Cancelled: parallel tool call … errored`; both calls end with
+    /// `createSyntheticErrorMessage('user_interrupted')` (`:158-173`).
     #[test]
     fn escape_during_a_pre_tool_use_hook_cancels_no_parallel_sibling_like_official() {
         let _lock = TEST_ENV_LOCK
@@ -1686,11 +1797,12 @@ pub(crate) mod streaming_hook_decision_tests {
                 .all(|result| !result.content.contains("Cancelled: parallel tool call")),
             "an interrupted call cancels no sibling: {results:?}"
         );
+        let rejected = crate::utils::messages::with_memory_correction_hint(
+            crate::utils::messages::REJECT_MESSAGE,
+        );
         assert!(
-            results
-                .iter()
-                .any(|result| result.content == crate::utils::messages::CANCEL_MESSAGE),
-            "the call whose hook ran ends with the stop: {results:?}"
+            results.iter().all(|result| result.content == rejected),
+            "every interrupted call ends with the rejection: {results:?}"
         );
     }
 }
