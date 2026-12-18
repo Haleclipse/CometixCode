@@ -268,7 +268,9 @@ pub(crate) fn Onboarding<'a>(
     // preflight, which takes no keys; on the OAuth step only those its
     // login-method Select leaves (Tab, Esc), as children see keys first and
     // the Select takes Enter, as CC's does. Kept until its removal is asked
-    // for, which restores CC's.
+    // for, which restores CC's. Walked through this way, onboarding is still
+    // recorded complete in the shared global config (`complete_onboarding`),
+    // so CC skips its own onboarding, login step included.
     hooks.use_propagated_terminal_events(move |event| {
         let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
             return;

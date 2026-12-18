@@ -29,6 +29,16 @@ use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use iocraft::prelude::*;
 use std::sync::Arc;
 
+/// Maps to: CC `interactiveHelpers.tsx:59-65` `completeOnboarding`: the
+/// onboarding's `onDone` records it done, and `lastOnboardingVersion`, which
+/// nothing in 2.1.88 reads, as the running version (CC's `MACRO.VERSION`).
+pub fn complete_onboarding() {
+    let _ = crate::utils::config::save_global_config(|current| {
+        current.has_completed_onboarding = Some(true);
+        current.last_onboarding_version = Some(crate::constants::product::VERSION.to_string());
+    });
+}
+
 /// Props for [`SetupScreensHost`] — Maps to CC `showSetupScreens` render props
 /// and completion of its awaited promise.
 #[derive(Default, Props)]
@@ -313,7 +323,10 @@ fn SetupScreensHost<'a>(
                         element! {
                             crate::keybindings::keybinding_provider_setup::KeybindingSetup(key: keybinding_key.clone()) {
                                 Onboarding(
+                                    // CC `:174-177`: `completeOnboarding()`,
+                                    // then the dialog's `done()`.
                                     on_done: move |_| {
+                                        complete_onboarding();
                                         dismissed.set(true);
                                     },
                                 )
@@ -512,24 +525,26 @@ mod tests {
     /// CLAUBBIT skipping the trust dialog and the CLAUDE.md warning, and the
     /// home directory a scratch one too (Claude in Chrome's dialog checks
     /// the browsers there). Returns the frames and what each `onDone` was
-    /// given (`onboardingShown`), the written config read back at the end.
+    /// given (`onboardingShown`), the config read back from disk at the end.
     fn play_setup(
         config: serde_json::Value,
         claude_in_chrome: bool,
         demo: bool,
         batches: Vec<crate::utils::test_render::KeyBatch>,
     ) -> (crate::utils::test_render::Played, Vec<bool>, GlobalConfig) {
-        play_setup_in(config, claude_in_chrome, demo, true, &[], batches)
+        play_setup_in(config, claude_in_chrome, demo, true, &[], &[], batches)
     }
 
-    /// [`play_setup`] with CLAUBBIT as given and the project holding
-    /// `project_files` (an interactive session's).
+    /// [`play_setup`] with CLAUBBIT as given, the project holding
+    /// `project_files` (an interactive session's) and `env` set (`Some`) or
+    /// removed (`None`) under the lock.
     fn play_setup_in(
         config: serde_json::Value,
         claude_in_chrome: bool,
         demo: bool,
         claubbit: bool,
         project_files: &[(&str, &str)],
+        env: &[(&'static str, Option<&str>)],
         batches: Vec<crate::utils::test_render::KeyBatch>,
     ) -> (crate::utils::test_render::Played, Vec<bool>, GlobalConfig) {
         let _lock = TEST_ENV_LOCK
@@ -566,6 +581,13 @@ mod tests {
                 EnvVarGuard::unset("IS_DEMO")
             },
         ];
+        let _env: Vec<EnvVarGuard> = env
+            .iter()
+            .map(|&(key, value)| match value {
+                Some(value) => EnvVarGuard::set(key, value),
+                None => EnvVarGuard::unset(key),
+            })
+            .collect();
         let previous_interactive = crate::bootstrap::state::get_is_interactive();
         crate::bootstrap::state::set_is_interactive(true);
         crate::bootstrap::state::set_session_trust_accepted(false);
@@ -591,6 +613,8 @@ mod tests {
         }
         .into_any();
         let played = crate::utils::test_render::play_keys(app, (100, 30), batches);
+        // The disk, not the write-through cache.
+        crate::utils::config::clear_global_config_cache_for_testing();
         let written = load_global_config();
         crate::utils::config::clear_global_config_cache_for_testing();
         crate::utils::settings::settings_cache::reset_settings_cache();
@@ -633,6 +657,68 @@ mod tests {
         assert_eq!(done, vec![false]);
     }
 
+    /// CC `:174-177`: finishing onboarding runs `completeOnboarding()`
+    /// (`:59-65`) before setup goes on, so the config on disk records it done
+    /// with the running version, and a launch with that config skips it.
+    /// OAuth off (an auth token, no managed OAuth context), no API key, and
+    /// a terminal that is offered no terminal setup: the theme, then the
+    /// security notes.
+    #[test]
+    fn finishing_onboarding_records_its_completion_like_official() {
+        use crate::utils::test_render::KeyBatch;
+        let enter = || {
+            vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Enter,
+            ))]
+        };
+        let env = [
+            ("ANTHROPIC_AUTH_TOKEN", Some("test-token")),
+            ("ANTHROPIC_API_KEY", None),
+            ("CLAUDE_CODE_OAUTH_TOKEN", None),
+            ("ANTHROPIC_UNIX_SOCKET", None),
+            ("CLAUDE_CODE_REMOTE", None),
+            ("CLAUDE_CODE_ENTRYPOINT", None),
+            ("TERM", Some("xterm-256color")),
+            ("TERM_PROGRAM", Some("WezTerm")),
+            ("__CFBundleIdentifier", None),
+            ("CURSOR_TRACE_ID", None),
+            ("VSCODE_GIT_ASKPASS_MAIN", None),
+        ];
+        let (played, done, written) = play_setup_in(
+            serde_json::json!({}),
+            false,
+            false,
+            true,
+            &[],
+            &env,
+            vec![
+                KeyBatch::after("Choose the text style", enter()),
+                KeyBatch::after("Security notes", enter()),
+            ],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert_eq!(done, vec![true], "{last}");
+        assert_eq!(written.has_completed_onboarding, Some(true));
+        assert_eq!(
+            written.last_onboarding_version.as_deref(),
+            Some(crate::constants::product::VERSION)
+        );
+        // The next launch, with what was written.
+        let (played, done, _) = play_setup_in(
+            serde_json::to_value(&written).unwrap(),
+            false,
+            false,
+            true,
+            &[],
+            &env,
+            Vec::new(),
+        );
+        let first = played.settled[0].to_string();
+        assert!(!first.contains("Welcome to Claude Code"), "{first}");
+        assert_eq!(done, vec![false]);
+    }
+
     const MCP_JSON: (&str, &str) = (
         ".mcp.json",
         r#"{"mcpServers": {"fs": {"command": "echo"}}}"#,
@@ -658,6 +744,7 @@ mod tests {
             false,
             false,
             &[MCP_JSON],
+            &[],
             enter_after("Accessing workspace:"),
         );
         let first = played.settled[0].to_string();
