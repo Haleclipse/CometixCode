@@ -267,7 +267,10 @@ pub struct PowerShellOutput {
     pub(crate) stderr: String,
     pub(crate) interrupted: bool,
     pub(crate) return_code_interpretation: Option<String>,
-    pub(crate) is_image: bool,
+    /// CC `isImage?`: always set on the main path (`PowerShellTool.tsx:
+    /// 841-849`), so `false` is written too; the background branch
+    /// (`:708-718`) leaves it out.
+    pub(crate) is_image: Option<bool>,
     pub(crate) persisted_output_path: Option<String>,
     pub(crate) persisted_output_size: Option<u64>,
     pub(crate) background_task_id: Option<String>,
@@ -518,7 +521,7 @@ pub(crate) fn powershell_output(
             stderr: join_stderr(&result.stderr),
             interrupted: false,
             return_code_interpretation: None,
-            is_image: false,
+            is_image: None,
             persisted_output_path: None,
             persisted_output_size: None,
             background_task_id: Some(background_task_id),
@@ -613,7 +616,7 @@ pub(crate) fn powershell_output(
         interrupted: result.interrupted,
         // CC `:845` records `interpretation.message` unconditionally.
         return_code_interpretation: interpretation.message,
-        is_image,
+        is_image: Some(is_image),
         persisted_output_path,
         persisted_output_size,
         background_task_id: None,
@@ -876,7 +879,7 @@ impl crate::tool::ToolCall for PowerShellTool {
                 // (`:544-548`). The block itself rides the model path
                 // (`model_content_blocks_from_tool_output`); this is the
                 // transcript label, as for Bash.
-                if output.is_image
+                if output.is_image == Some(true)
                     && crate::tools::bash_tool::utils::build_image_tool_result(
                         &output.stdout,
                         tool_use_id,
@@ -1017,7 +1020,7 @@ mod tests {
             stderr: stderr.to_string(),
             interrupted,
             return_code_interpretation: None,
-            is_image: false,
+            is_image: Some(false),
             persisted_output_path: None,
             persisted_output_size: None,
             background_task_id: None,

@@ -556,9 +556,9 @@ pub(crate) fn render_tool_result_message(
         &super::bash_tool_result_message::BashToolResultContent {
             stdout: output.stdout.clone(),
             stderr: output.stderr.clone(),
-            is_image: output.is_image,
+            is_image: output.is_image == Some(true),
             return_code_interpretation: output.return_code_interpretation.clone(),
-            no_output_expected: output.no_output_expected,
+            no_output_expected: output.no_output_expected == Some(true),
             background_task_id: output.background_task_id.clone(),
         },
     );
@@ -627,14 +627,14 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
         stdout: map.get("stdout")?.as_str()?.to_string(),
         stderr: map.get("stderr")?.as_str()?.to_string(),
         interrupted: map.get("interrupted")?.as_bool()?,
-        is_image: optional_bool("isImage")?.unwrap_or(false),
+        is_image: optional_bool("isImage")?,
         structured_content,
         raw_output_path: optional_string("rawOutputPath")?,
         background_task_id: optional_string("backgroundTaskId")?,
         backgrounded_by_user: optional_bool("backgroundedByUser")?.unwrap_or(false),
         assistant_auto_backgrounded: optional_bool("assistantAutoBackgrounded")?.unwrap_or(false),
         dangerously_disable_sandbox: optional_bool("dangerouslyDisableSandbox")?,
-        no_output_expected: optional_bool("noOutputExpected")?.unwrap_or(false),
+        no_output_expected: optional_bool("noOutputExpected")?,
         persisted_output_path: optional_string("persistedOutputPath")?,
         persisted_output_size: match map.get("persistedOutputSize") {
             None => None,
@@ -650,8 +650,9 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
 
 /// Serializes [`super::BashOutput`] to CC's exact `toolUseResult` wire
 /// shape — the main `call()` construction order (`BashTool.tsx:1073-1088`),
-/// optionals omitted. `noOutputExpected` is always written (CC computes it
-/// unconditionally via `isSilentBashCommand`); the carrier's plain-bool
+/// optionals omitted. `isImage` and `noOutputExpected` are written whenever
+/// set, `false` included: the main path always sets both, `applySedEdit`'s
+/// results neither (`:594-601`, `:631-638`). The carrier's other plain-bool
 /// fields omit when false, matching the common undefined path. The Rust
 /// seam fields (command/duration/exit_code) never ride the wire.
 pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
@@ -662,8 +663,8 @@ pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
         "interrupted".to_string(),
         serde_json::json!(output.interrupted),
     );
-    if output.is_image {
-        map.insert("isImage".to_string(), serde_json::json!(true));
+    if let Some(is_image) = output.is_image {
+        map.insert("isImage".to_string(), serde_json::json!(is_image));
     }
     if let Some(interpretation) = output.return_code_interpretation.as_deref() {
         map.insert(
@@ -671,10 +672,12 @@ pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
             serde_json::json!(interpretation),
         );
     }
-    map.insert(
-        "noOutputExpected".to_string(),
-        serde_json::json!(output.no_output_expected),
-    );
+    if let Some(no_output_expected) = output.no_output_expected {
+        map.insert(
+            "noOutputExpected".to_string(),
+            serde_json::json!(no_output_expected),
+        );
+    }
     if let Some(task_id) = output.background_task_id.as_deref() {
         map.insert("backgroundTaskId".to_string(), serde_json::json!(task_id));
     }
@@ -720,14 +723,14 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
             interrupted: false,
-            is_image: false,
+            is_image: Some(false),
             structured_content: None,
             raw_output_path: None,
             background_task_id: None,
             backgrounded_by_user: false,
             assistant_auto_backgrounded: false,
             dangerously_disable_sandbox: None,
-            no_output_expected: false,
+            no_output_expected: Some(false),
             persisted_output_path: None,
             persisted_output_size: None,
             exit_code: None,
@@ -735,6 +738,54 @@ mod tests {
             command: String::new(),
             shell_error: None,
         }
+    }
+
+    /// CC `BashTool.tsx:1073-1088`: the main path's `Out` always carries
+    /// `isImage` and `noOutputExpected`, so `JSON.stringify` writes them as
+    /// `false` too; `applySedEdit`'s `{ stdout, stderr, interrupted }`
+    /// (`:594-601`, `:631-638`) has neither. A PostToolUse hook's
+    /// `tool_response` and the transcript's `toolUseResult` are this value.
+    #[test]
+    fn the_tool_use_result_keys_follow_the_official_construction() {
+        let keys = |value: serde_json::Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let main = output_to_value(&shell_output("hi", ""));
+        assert_eq!(
+            keys(main.clone()),
+            [
+                "stdout",
+                "stderr",
+                "interrupted",
+                "isImage",
+                "noOutputExpected"
+            ]
+        );
+        assert_eq!(main["isImage"], false);
+
+        let sed = super::super::BashOutput {
+            is_image: None,
+            no_output_expected: None,
+            ..shell_output("", "")
+        };
+        assert_eq!(
+            keys(output_to_value(&sed)),
+            ["stdout", "stderr", "interrupted"]
+        );
+        // What a transcript holds reads back as it was written.
+        assert_eq!(
+            parse_output(&output_to_value(&sed)).map(|output| output.is_image),
+            Some(None)
+        );
+        assert_eq!(
+            parse_output(&main).map(|output| (output.is_image, output.no_output_expected)),
+            Some((Some(false), Some(false)))
+        );
     }
 
     #[test]

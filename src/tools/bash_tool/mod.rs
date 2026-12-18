@@ -456,8 +456,11 @@ pub struct BashOutput {
     pub(crate) stderr: String,
     /// CC `interrupted` — abort/timeout kill. Drives `is_error` in map.
     pub(crate) interrupted: bool,
-    /// CC `isImage` — stdout is a `data:image/...;base64,...` URI.
-    pub(crate) is_image: bool,
+    /// CC `isImage?` — stdout is a `data:image/...;base64,...` URI. Optional
+    /// as in CC's `Out`: the main `call()` path always sets it
+    /// (`BashTool.tsx:1073-1088`), so `JSON.stringify` writes `false` too;
+    /// `applySedEdit`'s results (`:594-601`, `:631-638`) leave it out.
+    pub(crate) is_image: Option<bool>,
     /// CC `structuredContent` — passthrough content blocks for map early-return.
     /// Bash `call` does not populate this (same as upstream); map still honours
     /// it when present (e.g. injected/replayed Out).
@@ -469,7 +472,8 @@ pub struct BashOutput {
     pub(crate) backgrounded_by_user: bool,
     pub(crate) assistant_auto_backgrounded: bool,
     pub(crate) dangerously_disable_sandbox: Option<bool>,
-    pub(crate) no_output_expected: bool,
+    /// CC `noOutputExpected?`: set by the main path only, like `isImage`.
+    pub(crate) no_output_expected: Option<bool>,
     /// CC `persistedOutputPath` — tool-results file with full stdout.
     pub(crate) persisted_output_path: Option<String>,
     /// CC `persistedOutputSize` — original full stdout byte length.
@@ -578,10 +582,11 @@ async fn apply_simulated_sed_edit(
             is_partial_view: false,
             source: crate::utils::query_helpers::ReadFileStateSource::EditRefresh,
         });
+    // CC `:631-638` returns `{ stdout: '', stderr: '', interrupted: false }`:
+    // no `noOutputExpected`, so the result row reads "(No output)".
     Ok(BashOutput {
         exit_code: Some(0),
         command: command.to_string(),
-        no_output_expected: true,
         ..Default::default()
     })
 }
@@ -1098,7 +1103,7 @@ pub(crate) fn bash_output(
         stdout: stripped,
         stderr,
         interrupted: result.interrupted,
-        is_image,
+        is_image: Some(is_image),
         structured_content: None,
         raw_output_path: None,
         background_task_id: result.background_task_id,
@@ -1107,7 +1112,7 @@ pub(crate) fn bash_output(
         dangerously_disable_sandbox: args
             .get("dangerouslyDisableSandbox")
             .and_then(serde_json::Value::as_bool),
-        no_output_expected: is_silent_bash_command(command),
+        no_output_expected: Some(is_silent_bash_command(command)),
         persisted_output_path,
         persisted_output_size,
         exit_code: Some(result.code),
@@ -1401,7 +1406,7 @@ impl crate::tool::ToolCall for BashTool {
                 // CC: isImage → image content block for Claude. Transcript UI
                 // keeps this label (display stdout is cleared); model path
                 // clears content and attaches the image block.
-                if output.is_image {
+                if output.is_image == Some(true) {
                     if crate::tools::bash_tool::utils::build_image_tool_result(
                         &output.stdout,
                         _tool_use_id,

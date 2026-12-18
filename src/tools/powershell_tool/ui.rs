@@ -102,7 +102,7 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::PowerShel
         stderr: map.get("stderr")?.as_str()?.to_string(),
         interrupted: map.get("interrupted")?.as_bool()?,
         return_code_interpretation: optional_string("returnCodeInterpretation")?,
-        is_image: optional_bool("isImage")?.unwrap_or(false),
+        is_image: optional_bool("isImage")?,
         persisted_output_path: optional_string("persistedOutputPath")?,
         persisted_output_size: match map.get("persistedOutputSize") {
             None => None,
@@ -118,9 +118,9 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::PowerShel
 /// Serializes [`super::PowerShellOutput`] to CC's exact `toolUseResult` wire
 /// shape — the main `call()` construction order (`PowerShellTool.tsx:841-849`),
 /// with the background-branch keys after it (:709-717); optionals omitted.
-/// `isImage` omits when false, matching the Bash channel's treatment of the
-/// carrier's plain-bool fields. The Rust seam fields (command/duration_ms)
-/// never ride the wire.
+/// `isImage` is written whenever set, `false` included: the main path always
+/// sets it, the background branch does not. The Rust seam fields
+/// (command/duration_ms) never ride the wire.
 pub(crate) fn output_to_value(output: &super::PowerShellOutput) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert("stdout".to_string(), serde_json::json!(output.stdout));
@@ -135,8 +135,8 @@ pub(crate) fn output_to_value(output: &super::PowerShellOutput) -> serde_json::V
             serde_json::json!(interpretation),
         );
     }
-    if output.is_image {
-        map.insert("isImage".to_string(), serde_json::json!(true));
+    if let Some(is_image) = output.is_image {
+        map.insert("isImage".to_string(), serde_json::json!(is_image));
     }
     if let Some(path) = output.persisted_output_path.as_deref() {
         map.insert("persistedOutputPath".to_string(), serde_json::json!(path));
@@ -172,7 +172,7 @@ pub(crate) fn render_tool_result_message(
     options: ToolRenderOptions,
 ) -> Vec<ToolRenderLine> {
     // Image results return before the timeout row (UI.tsx:129-135).
-    if output.is_image {
+    if output.is_image == Some(true) {
         return vec![ToolRenderLine::new(
             "[Image data detected and sent to Claude]",
             ToolRenderTone::Inactive,
@@ -269,7 +269,7 @@ mod tests {
             stderr: stderr.to_string(),
             interrupted: false,
             return_code_interpretation: None,
-            is_image: false,
+            is_image: Some(false),
             persisted_output_path: None,
             persisted_output_size: None,
             background_task_id: None,
@@ -284,6 +284,8 @@ mod tests {
         output.return_code_interpretation = Some("meaning".to_string());
         output.background_task_id = Some("ps-9".to_string());
         output.backgrounded_by_user = Some(true);
+        // A backgrounded result carries no `isImage` (CC `PowerShellTool.tsx:708-718`).
+        output.is_image = None;
 
         let wire = output_to_value(&output);
         assert_eq!(

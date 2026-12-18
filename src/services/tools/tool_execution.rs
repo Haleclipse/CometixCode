@@ -9045,7 +9045,7 @@ pub(crate) fn model_content_blocks_from_tool_output(
                     .map(crate::types::message::ToolResultContentBlock::from_structured_value)
                     .collect();
             }
-            if output.is_image {
+            if output.is_image == Some(true) {
                 if let Some(parsed) = crate::tools::bash_tool::utils::parse_data_uri(&output.stdout)
                 {
                     return vec![crate::types::message::ToolResultContentBlock::image_base64(
@@ -9057,7 +9057,7 @@ pub(crate) fn model_content_blocks_from_tool_output(
             Vec::new()
         }
         // CC `PowerShellTool.tsx:544-548` `buildImageToolResult`, as Bash.
-        crate::tool::ToolOutput::PowerShell(output) if output.is_image => {
+        crate::tool::ToolOutput::PowerShell(output) if output.is_image == Some(true) => {
             crate::tools::bash_tool::utils::parse_data_uri(&output.stdout)
                 .map(|parsed| {
                     vec![crate::types::message::ToolResultContentBlock::image_base64(
@@ -13430,7 +13430,7 @@ rl.on('line', line => {
             stderr: "oops".to_string(),
             interrupted: false,
             return_code_interpretation: None,
-            is_image: false,
+            is_image: Some(false),
             persisted_output_path: None,
             persisted_output_size: None,
             background_task_id: None,
