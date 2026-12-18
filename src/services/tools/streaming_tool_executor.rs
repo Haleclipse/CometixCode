@@ -5,11 +5,10 @@
 //! `getRemainingResults`, `discard`) that starts eligible tools while the
 //! assistant message is still streaming and drains remaining results afterwards.
 //!
-//! This Rust port keeps the official file boundary and data model. It can run
-//! permission-preapproved tools off-thread and buffers `MessageUpdate`s for the
-//! query loop. Interactive permission requests are still surfaced back to the
-//! query actor for the existing pause/resume path instead of being awaited
-//! inside the executor like React's `useCanUseTool` promise.
+//! This Rust port keeps the official file boundary and data model. It runs
+//! each tool's `runToolUse` chain on a worker thread and buffers
+//! `MessageUpdate`s for the query loop. As in CC, an interactive permission
+//! request is awaited inside the tool's own run (`canUseTool`), on the worker.
 
 use crate::services::tools::tool_execution::{
     ToolContextModifier, find_tool_call, prepare_permission_request_before_prompt, run_tool_use,
@@ -897,40 +896,56 @@ async fn run_tool_use_in_worker(
         pre_tool_prepare.forced_choice,
         gate.forced_choice,
     );
-    // An ask the asker stops waiting on ends with the query's interrupt, the
-    // way the serial path drops it (`query.rs#wait_for_permission_decision`):
-    // the REPL row is withdrawn, the SDK request cancelled, and the engine's
-    // wrapper records the deny CC's `catch` would have returned
-    // (`query_engine.rs#wrapped_can_use_tool`). A resolution already in wins.
-    let mut interrupted = query_abort.signal();
-    let required = tokio::select! {
-        biased;
-        required = crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
-            request,
-            &context,
-            Some(&assistant_message),
-            hook_choice,
-            pre_tool_prepare.hook_supplied_updated_input,
-        ) => required,
-        _ = interrupted.aborted() => {
-            // `execute_tool_worker` answers a tool the user interrupted. An
-            // `'interrupt'` leaves a blocking tool's updates as they are, and
-            // with no answer here the tool use gets no result; CC keeps
-            // waiting on the dialog (REPL) or keeps the SDK request's deny
-            // (print's `'now'` command, `print.ts:1858-1863`). Registered
-            // (TPR-15). The REPL's interrupt-on-submit fires only when every
-            // running tool cancels (`handlePromptSubmit.ts:319-332`).
-            let modifier = ToolContextModifier::mark_complete(id.clone());
-            context_modifiers.push(modifier);
-            return ToolCompletion {
-                id,
-                results,
-                context_modifiers,
-                bash_error_description: None,
-                pre_tool_prevent_continuation,
-                pre_tool_stop_reason,
-            };
+    // A query abort whose reason takes the update (`getAbortReason`,
+    // `abort_takes_update`) ends this wait: dropping the ask withdraws the
+    // REPL row, cancels the SDK request, and the engine's wrapper records the
+    // deny CC's `catch` would have returned
+    // (`query_engine.rs#wrapped_can_use_tool`); `execute_tool_worker` then
+    // answers the tool with the rejection. (The serial path ends its wait on
+    // `QueryCommand::Abort` instead, `query.rs#wait_for_permission_decision`;
+    // each matches CC's own path.) A resolution already in wins. An
+    // `'interrupt'` of a blocking tool takes nothing (`getAbortReason`), so
+    // the ask goes on as CC's does. In print that is the `'now'` command's
+    // (`print.ts:1858-1863`): the SDK request, cancelled by its own abort
+    // check (`structured_io.rs`), settles as the `Tool permission request
+    // failed` deny the tool keeps. The REPL's dialog keeps waiting, as CC's
+    // does; the REPL interrupts on submit only when every running tool
+    // cancels (`handlePromptSubmit.ts:319-332`), and no tool on either side
+    // does. The future is dropped at the end of this block, before `context`
+    // is written below.
+    let required = {
+        let mut interrupted = query_abort.signal();
+        let mut pending = std::pin::pin!(
+            crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
+                request,
+                &context,
+                Some(&assistant_message),
+                hook_choice,
+                pre_tool_prepare.hook_supplied_updated_input,
+            )
+        );
+        let settled = tokio::select! {
+            biased;
+            required = pending.as_mut() => Some(required),
+            _ = interrupted.aborted() => None,
+        };
+        match settled {
+            Some(required) => Some(required),
+            None if !abort_takes_update(&query_abort, &block.name) => Some(pending.await),
+            None => None,
         }
+    };
+    let Some(required) = required else {
+        let modifier = ToolContextModifier::mark_complete(id.clone());
+        context_modifiers.push(modifier);
+        return ToolCompletion {
+            id,
+            results,
+            context_modifiers,
+            bash_error_description: None,
+            pre_tool_prevent_continuation,
+            pre_tool_stop_reason,
+        };
     };
     let required = match required {
         Ok(required) => required,
