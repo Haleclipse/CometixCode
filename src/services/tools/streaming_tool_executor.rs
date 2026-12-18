@@ -1694,3 +1694,418 @@ pub(crate) mod streaming_hook_decision_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_rs_c_tests {
+    //! Phase validation TPR-4: RV-5's (a)–(c) through the streaming worker,
+    //! which runs CC's `runToolUse` in the tool's own task
+    //! (`StreamingToolExecutor.ts:320-323`), and the dialog's "no" to the ask
+    //! the denial limit leaves.
+    use super::*;
+    use crate::services::hooks::{
+        HookCallback, RegisteredHook, RegisteredHookMatcher, RegisteredHooks,
+    };
+    use crate::types::message::{AssistantContent, Message, RenderableMessage, UserContent};
+    use crate::types::permissions::{PermissionDecision, PermissionDecisionReason};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const RETRY_TEXT: &str = "The PermissionDenied hook indicated this command is now approved. You may retry it if you would like.";
+
+    struct RegisteredHooksGuard(Option<RegisteredHooks>);
+
+    impl Drop for RegisteredHooksGuard {
+        fn drop(&mut self) {
+            crate::bootstrap::state::replace_registered_hooks(self.0.take().unwrap_or_default());
+        }
+    }
+
+    /// A trusted session whose only hooks are the callback `install`
+    /// registers, in a project holding `input.txt`.
+    struct Host {
+        project: TempProjectDir,
+        _registered: RegisteredHooksGuard,
+        _classifier: EnvVarGuard,
+        _simple: EnvVarGuard,
+        _managed: crate::services::hooks::test_support::ManagedSettingsGuard,
+        _trust: crate::services::hooks::test_support::SessionTrustGuard,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let host = Self {
+                _trust: crate::services::hooks::test_support::SessionTrustGuard::accepted(),
+                _managed: crate::services::hooks::test_support::ManagedSettingsGuard::install(None),
+                // Bare mode runs no hooks (`should_skip_hook_execution`).
+                _simple: EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+                // CC `toolExecution.ts:1075`: `feature('TRANSCRIPT_CLASSIFIER')`.
+                _classifier: EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1"),
+                _registered: RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks()),
+                project: TempProjectDir::with_files(&[("input.txt", "streamed input\n")]),
+            };
+            crate::services::hooks::test_support::capture_no_settings_hooks();
+            crate::utils::hooks::session_hooks::clear_all_session_hooks();
+            host
+        }
+
+        /// Registers one callback for `event` answering `output`; each input
+        /// it gets lands in `seen`.
+        fn install(&self, event: &str, output: Value, seen: Arc<Mutex<Vec<Value>>>) {
+            crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+                event.to_string(),
+                vec![RegisteredHookMatcher {
+                    matcher: None,
+                    hooks: vec![RegisteredHook::Callback(HookCallback {
+                        callback: Arc::new(move |input, _| {
+                            seen.lock().unwrap().push(input);
+                            let output = output.clone();
+                            Box::pin(async move { output })
+                        }),
+                        timeout: Some(30),
+                    })],
+                    ..Default::default()
+                }],
+            )]));
+        }
+
+        fn read_block(&self, id: &str) -> ToolUseBlock {
+            ToolUseBlock {
+                id: crate::types::ids::ToolUseId(id.into()),
+                name: "Read".into(),
+                input: json!({"file_path": self.project.path().join("input.txt")}),
+            }
+        }
+    }
+
+    fn allow() -> crate::tool::CanUseToolCallback {
+        crate::tool::CanUseToolCallback::new(|_, _, _, _, _, _| PermissionDecision::Allow {
+            updated_input: None,
+            user_modified: None,
+            decision_reason: None,
+            tool_use_id: None,
+            accept_feedback: None,
+            content_blocks: Vec::new(),
+        })
+    }
+
+    /// Runs `block` through the streaming worker with `can_use_tool` as the
+    /// context's `canUseTool`.
+    async fn stream(
+        block: ToolUseBlock,
+        tools: Vec<crate::types::tools::Tool>,
+        can_use_tool: crate::tool::CanUseToolCallback,
+    ) -> (ToolCompletion, ToolUseContext) {
+        let mut context = ToolUseContext::default();
+        context.tools = tools;
+        context.can_use_tool = can_use_tool;
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let completion = execute_tool_worker(
+            block,
+            assistant,
+            context.clone(),
+            context.abort_controller.clone(),
+        )
+        .await;
+        (completion, context)
+    }
+
+    fn tool_results(updates: &[MessageUpdate]) -> Vec<crate::types::message::ToolResult> {
+        updates
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .filter_map(|content| match content {
+                UserContent::ToolResult(block) => Some(block.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The wire types of the model-facing attachments among `updates`.
+    fn attachment_wires(updates: &[MessageUpdate]) -> Vec<Value> {
+        updates
+            .iter()
+            .filter_map(|update| match &update.model_message {
+                Some(Message::Attachment(attachment)) => Some(attachment.attachment.to_wire()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_retry_message(update: &MessageUpdate) -> bool {
+        matches!(
+            &update.model_message,
+            Some(Message::User(user)) if matches!(
+                user.content.as_slice(),
+                [UserContent::MetaText(text)] if text.text == RETRY_TEXT
+            )
+        )
+    }
+
+    /// RV-5 (a) on the streaming path — CC `hooks.ts:2747-2756`,
+    /// `toolHooks.ts:118-130`: a PostToolUse `continue: false` yields only
+    /// `hook_stopped_continuation`; the same hook's context is dropped.
+    #[tokio::test]
+    async fn a_streamed_post_tool_use_stop_yields_only_the_stop_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        host.install(
+            "PostToolUse",
+            json!({
+                "continue": false,
+                "stopReason": "post stop",
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": "stop ctx"
+                }
+            }),
+            seen.clone(),
+        );
+
+        let (completion, _) = stream(
+            host.read_block("toolu_streamed_post_stop"),
+            vec![crate::tools::file_read_tool::file_read_tool_schema()],
+            allow(),
+        )
+        .await;
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(!results[0].is_error, "{results:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "PostToolUse ran once");
+        let wires = attachment_wires(&completion.results);
+        assert!(
+            wires
+                .iter()
+                .any(|wire| wire["type"] == "hook_stopped_continuation"
+                    && wire["message"] == "post stop"),
+            "{wires:#?}"
+        );
+        assert!(
+            !wires
+                .iter()
+                .any(|wire| wire["type"] == "hook_additional_context"),
+            "the stopping hook's context is dropped: {wires:#?}"
+        );
+        assert!(!format!("{:?}", completion.results).contains("stop ctx"));
+    }
+
+    /// RV-5 (b) on the streaming path — CC `runPostToolUseFailureHooks`
+    /// (`toolHooks.ts:193-321`) has no `preventContinuation` branch: a
+    /// failure hook's `continue: false` adds no stop, and its blocking error
+    /// and context go out. The call throws `Invalid URL`
+    /// (`WebFetchTool/utils.ts:351-353`).
+    #[tokio::test]
+    async fn a_streamed_post_tool_use_failure_reads_past_continue_false_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        host.install(
+            "PostToolUseFailure",
+            json!({
+                "continue": false,
+                "stopReason": "fail stop",
+                "decision": "block",
+                "reason": "fail block",
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUseFailure",
+                    "additionalContext": "fail ctx"
+                }
+            }),
+            seen.clone(),
+        );
+        let block = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_streamed_failure_continue".into()),
+            name: "WebFetch".into(),
+            input: json!({"url": "https://localhost/x", "prompt": "summarize"}),
+        };
+
+        let (completion, _) = stream(
+            block,
+            vec![crate::tools::web_fetch_tool::web_fetch_tool_schema()],
+            allow(),
+        )
+        .await;
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].content, "Invalid URL");
+        assert!(results[0].is_error);
+        assert_eq!(seen.lock().unwrap().len(), 1, "PostToolUseFailure ran once");
+        let types: Vec<Value> = attachment_wires(&completion.results)
+            .into_iter()
+            .map(|wire| wire["type"].clone())
+            .collect();
+        let has = |kind: &str| types.contains(&json!(kind));
+        assert!(has("hook_blocking_error"), "{types:?}");
+        assert!(has("hook_additional_context"), "{types:?}");
+        assert!(!has("hook_stopped_continuation"), "{types:?}");
+    }
+
+    /// RV-5 (c) on the streaming path — CC `toolExecution.ts:1075-1099`: an
+    /// auto-mode classifier deny runs PermissionDenied with the classifier's
+    /// reason; of its result only `retry` is read, as a meta user message
+    /// after the deny's tool_result, and nothing is shown.
+    #[tokio::test]
+    async fn a_streamed_classifier_deny_runs_permission_denied_and_reads_only_retry_like_official()
+    {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        host.install(
+            "PermissionDenied",
+            json!({
+                "systemMessage": "not shown",
+                "hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": true}
+            }),
+            seen.clone(),
+        );
+        let classifier_deny =
+            crate::tool::CanUseToolCallback::new(|_, _, _, _, _, _| PermissionDecision::Deny {
+                message: "blocked by the classifier".to_string(),
+                decision_reason: PermissionDecisionReason::Classifier {
+                    classifier: "auto-mode".to_string(),
+                    reason: "the classifier says no".to_string(),
+                },
+                tool_use_id: None,
+            });
+
+        let (completion, _) = stream(
+            host.read_block("toolu_streamed_denied_retry"),
+            vec![crate::tools::file_read_tool::file_read_tool_schema()],
+            classifier_deny,
+        )
+        .await;
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error);
+        assert!(
+            results[0].content.contains("blocked by the classifier"),
+            "{results:?}"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "PermissionDenied ran once");
+        assert_eq!(seen[0]["reason"], "the classifier says no");
+        let tool_result_at = completion
+            .results
+            .iter()
+            .position(|update| update.tool_result.is_some())
+            .expect("the deny answers its tool use");
+        let retry_at = completion
+            .results
+            .iter()
+            .position(is_retry_message)
+            .expect("retry: true yields the meta user message");
+        assert!(tool_result_at < retry_at, "{:#?}", completion.results);
+        let shown: Vec<&RenderableMessage> = completion
+            .results
+            .iter()
+            .filter_map(|update| update.message.as_ref())
+            .collect();
+        assert!(
+            !format!("{shown:?}").contains("not shown"),
+            "the hook's systemMessage is not read: {shown:#?}"
+        );
+        assert!(
+            !shown.iter().any(|message| matches!(
+                &message.kind,
+                crate::types::message::RenderableMessageKind::System(
+                    crate::types::message::SystemMessage::StopHookSummary { .. }
+                )
+            )),
+            "no PermissionDenied summary row: {shown:#?}"
+        );
+    }
+
+    /// CC `permissions.ts:1045-1057` turns the classifier's deny past the
+    /// limit into an ask that keeps an `auto-mode` reason; the dialog's "no"
+    /// resolves `canUseTool` with `cancelAndAbort`'s `{behavior: 'ask',
+    /// message}` (`PermissionContext.ts:154-172`), which carries no
+    /// `decisionReason`, so `toolExecution.ts:1075-1078` runs no
+    /// PermissionDenied hook. The answer carries feedback, so the controller
+    /// stays live (`:166`): the hook stays out for the missing reason, not
+    /// for an abort.
+    #[tokio::test]
+    async fn a_streamed_dialog_no_after_the_denial_limit_runs_no_permission_denied_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        host.install(
+            "PermissionDenied",
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": true}}),
+            seen.clone(),
+        );
+        // The ask the denial limit leaves
+        // (`permissions.rs#resolve_auto_mode_classifier_decision`).
+        let mut limit_ask = crate::utils::permissions::permissions::mock_permission_request(
+            "perm-streamed-denial-limit",
+            "toolu_streamed_denial_limit",
+            "Read",
+            "input.txt",
+            crate::types::permissions::PermissionMode::Auto,
+        );
+        limit_ask.decision_reason = Some(PermissionDecisionReason::Classifier {
+            classifier: "auto-mode".to_string(),
+            reason: "3 consecutive actions were blocked. Please review the transcript before \
+                     continuing.\n\nLatest blocked action: blocked"
+                .to_string(),
+        });
+        // The REPL's `canUseTool` once its dialog answered "no".
+        let dialog_no = crate::tool::CanUseToolCallback::new(move |_, input, context, _, _, _| {
+            crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                crate::types::permissions::PermissionPromptResponse::new(
+                    crate::types::permissions::PermissionPromptChoice::Deny,
+                )
+                .with_feedback("not this file"),
+                &limit_ask,
+                input,
+                context,
+            )
+        });
+
+        let (completion, context) = stream(
+            host.read_block("toolu_streamed_denial_limit"),
+            vec![crate::tools::file_read_tool::file_read_tool_schema()],
+            dialog_no,
+        )
+        .await;
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error);
+        assert!(
+            results[0]
+                .content
+                .starts_with(crate::utils::messages::REJECT_MESSAGE_WITH_REASON_PREFIX)
+                && results[0].content.contains("not this file"),
+            "{results:?}"
+        );
+        assert!(
+            !context.abort_controller.is_aborted(),
+            "an answer with feedback aborts nothing"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the dialog's no carries no classifier reason"
+        );
+        assert!(!completion.results.iter().any(is_retry_message));
+    }
+}

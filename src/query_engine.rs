@@ -4763,3 +4763,137 @@ mod sdk_mapper_tests {
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }
+
+#[cfg(test)]
+mod phase_rs_d_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, ProcessCwd, TEST_ENV_LOCK, TempProjectDir};
+
+    fn engine() -> QueryEngine {
+        QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: headless_commands_for_tests(),
+            launch_permission: None,
+        })
+    }
+
+    /// CC `print.ts:1823-1829`: once the skill change detector reports a
+    /// skill file change (its reload clears the caches first,
+    /// `skillChangeDetector.ts:255-279`), the next ask's command table is a
+    /// fresh `getCommands(cwd())`, so a skill added mid-session is in it;
+    /// with no change reported the table stays. The detector's own emission
+    /// is its module's to test; this bumps the engine's subscription count
+    /// as that emission does.
+    #[tokio::test]
+    async fn a_skill_added_mid_session_is_in_the_next_asks_commands_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let project = TempProjectDir::with_files(&[]);
+        let _cwd = ProcessCwd::set(project.path());
+        // The command table loads plugin commands on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::skills::load_skills_dir::clear_skill_caches();
+        crate::commands::clear_commands_cache();
+        let mut engine = engine();
+        let has_skill = |engine: &QueryEngine| {
+            engine
+                .overrides
+                .commands
+                .iter()
+                .any(|command| command.name == "phase-new-skill")
+        };
+        assert!(!has_skill(&engine));
+
+        let skill = project.path().join(".claude/skills/phase-new-skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: A skill added mid-session\n---\nDo the thing.\n",
+        )
+        .unwrap();
+
+        engine.refresh_commands_on_skill_change().await;
+        assert!(!has_skill(&engine), "no change reported, no new table");
+
+        crate::skills::load_skills_dir::clear_skill_caches();
+        crate::commands::clear_commands_cache();
+        engine
+            .skill_changes
+            .as_ref()
+            .expect("a non-bare engine subscribes to skill changes")
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        engine.refresh_commands_on_skill_change().await;
+        assert!(has_skill(&engine), "the next ask's table has the new skill");
+
+        crate::skills::load_skills_dir::clear_skill_caches();
+        crate::commands::clear_commands_cache();
+    }
+
+    /// CC `main.tsx:3742-3755`: once the headless store exists, the detached
+    /// auto mode gate check runs, and with the gate closed (here by the
+    /// settings' `permissions.disableAutoMode: "disable"`) a session in auto
+    /// mode is put back to default, marked unavailable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_auto_mode_gate_puts_a_headless_auto_session_back_to_default_like_official() {
+        use crate::tool::ToolPermissionContext;
+        use crate::types::permissions::PermissionMode;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _overrides = EnvVarGuard::unset("CLAUDE_INTERNAL_FC_OVERRIDES");
+        crate::services::analytics::growthbook::reset_growth_book();
+        crate::utils::config::set_test_global_config(Some(Default::default()));
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        crate::utils::settings::settings_cache::set_session_settings_cache(
+            crate::utils::settings::validation::SettingsWithErrors {
+                settings: serde_json::from_value(
+                    serde_json::json!({"permissions": {"disableAutoMode": "disable"}}),
+                )
+                .unwrap(),
+                errors: vec![],
+                policy_settings: None,
+            },
+        );
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState {
+                tool_permission_context: Arc::new(ToolPermissionContext {
+                    mode: PermissionMode::Auto,
+                    ..Default::default()
+                }),
+                ..crate::state::app_state_store::AppState::default()
+            },
+            None,
+        );
+        let (changed, changes) = async_channel::unbounded::<()>();
+        let _listener = store.subscribe(Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
+
+        start_headless_store_watchers(&store);
+        // A check that never writes leaves the test to the harness timeout.
+        eprintln!("headless store: waiting for the auto mode gate check");
+        while store.get().tool_permission_context.mode != PermissionMode::Default {
+            changes.recv().await.expect("the store subscription ended");
+        }
+        assert_eq!(
+            store.get().tool_permission_context.is_auto_mode_available,
+            Some(false)
+        );
+
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        crate::utils::config::set_test_global_config(None);
+        crate::services::analytics::growthbook::reset_growth_book();
+    }
+}

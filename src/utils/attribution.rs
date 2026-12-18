@@ -84,3 +84,72 @@ pub fn get_attribution_texts() -> AttributionTexts {
         pr: default_attribution,
     }
 }
+
+#[cfg(test)]
+mod phase_rs_d_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// Restores the process client type a test sets.
+    struct ClientTypeGuard(String);
+
+    impl ClientTypeGuard {
+        fn set(client_type: &str) -> Self {
+            let previous = crate::bootstrap::state::get_client_type();
+            crate::bootstrap::state::set_client_type(client_type);
+            Self(previous)
+        }
+    }
+
+    impl Drop for ClientTypeGuard {
+        fn drop(&mut self) {
+            crate::bootstrap::state::set_client_type(&self.0);
+        }
+    }
+
+    /// CC `getAttributionTexts` (`utils/attribution.ts:56-67`): a remote
+    /// session attributes commits and PRs to its session URL, and to nothing
+    /// when it has no session id or is a local-dev session.
+    #[test]
+    fn a_remote_session_attributes_to_its_session_url_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _client = ClientTypeGuard::set("remote");
+        let _ingress = EnvVarGuard::unset("SESSION_INGRESS_URL");
+
+        let _id = EnvVarGuard::set("CLAUDE_CODE_REMOTE_SESSION_ID", "cse_abc");
+        assert_eq!(
+            get_attribution_texts(),
+            AttributionTexts {
+                commit: "https://claude.ai/code/session_abc".to_string(),
+                pr: "https://claude.ai/code/session_abc".to_string(),
+            }
+        );
+        {
+            let _staging =
+                EnvVarGuard::set("SESSION_INGRESS_URL", "https://ingress.staging.example");
+            assert_eq!(
+                get_attribution_texts().commit,
+                "https://claude-ai.staging.ant.dev/code/session_abc"
+            );
+        }
+        {
+            // "Skip for local dev - URLs won't persist".
+            let _local = EnvVarGuard::set("SESSION_INGRESS_URL", "http://localhost:4000");
+            assert_eq!(get_attribution_texts(), AttributionTexts::default());
+        }
+        drop(_id);
+
+        let _local_id = EnvVarGuard::set("CLAUDE_CODE_REMOTE_SESSION_ID", "session_local_1");
+        assert_eq!(get_attribution_texts(), AttributionTexts::default());
+        drop(_local_id);
+
+        // `if (remoteSessionId)`: an empty id is no id.
+        let _empty = EnvVarGuard::set("CLAUDE_CODE_REMOTE_SESSION_ID", "");
+        assert_eq!(get_attribution_texts(), AttributionTexts::default());
+        drop(_empty);
+        let _unset = EnvVarGuard::unset("CLAUDE_CODE_REMOTE_SESSION_ID");
+        assert_eq!(get_attribution_texts(), AttributionTexts::default());
+    }
+}

@@ -711,3 +711,149 @@ pub(super) fn get_full_path(id: &str, normalize: bool) -> Result<String, String>
     };
     parse_reference(&id).map(|(full_path, _)| full_path)
 }
+
+#[cfg(test)]
+mod phase_rs_a_tests {
+    use super::*;
+
+    /// npm `fast-uri` 3.0.6 `resolve(base, relative)` as Ajv calls it (no
+    /// options), run in Node 24.12 over `../SrcRef/node_modules/fast-uri`:
+    /// dot segments, authority and query references, hosts lowercased,
+    /// `skipEscape` leaving spaces and non-ASCII as they are while
+    /// unescaping `%7E`, and the fragment's `decodeURIComponent` throwing.
+    #[test]
+    fn resolve_matches_fast_uri_like_official() {
+        // base, relative, then the result or `!` and what throws.
+        const CASES: &str = "\
+http://example.com/a/b/c\t../d\thttp://example.com/a/d
+http://example.com/a/b/c\t./d#frag\thttp://example.com/a/b/d#frag
+http://example.com/a/b/c\t/x/y\thttp://example.com/x/y
+http://example.com/a/b/c\t//other.org/p\thttp://other.org/p
+http://example.com/a/b/c\t?q=1\thttp://example.com/a/b/c?q=1
+http://example.com/a/b/c\t#only\thttp://example.com/a/b/c#only
+http://example.com/a/b/c\t\thttp://example.com/a/b/c
+http://example.com/\tschema.json\thttp://example.com/schema.json
+http://Example.COM/A\tb\thttp://example.com/b
+http://example.com/a\turn:uuid:6e8bc430-9c3a-11d9-9669-0800200c9a66\turn:uuid:6e8bc430-9c3a-11d9-9669-0800200c9a66
+\tfoo.json\tfoo.json
+\t#/definitions/x\t#/definitions/x
+foo.json\tbar.json#baz\tbar.json#baz
+https://example.com/a/b/\t../../../../c\thttps://example.com/c
+http://example.com/a/b/c\tg;x?y#s\thttp://example.com/a/b/g;x?y#s
+http://example.com/a b/\tc d\thttp://example.com/a b/c d
+http://example.com/\tcafé\thttp://example.com/café
+http://example.com/\t%7Efoo\thttp://example.com/~foo
+http://example.com/a/./b/../c\t.\thttp://example.com/a/
+urn:example:root\t#x\turn:example:root#x
+http://[::1]:80/a\tb\thttp://[::1]:80/b
+http://example.com:80/a\tb\thttp://example.com:80/b
+http://example.com/a\t#%E2%82%AC\thttp://example.com/a#%E2%82%AC
+urn:\tx\turn:x
+http://a/b\turn:\turn:
+http://a/b\t../../..\thttp://a/
+http://a/\t#a%20b\thttp://a/#a%20b
+http://a/\t#%25\thttp://a/#%25
+http://a/\t#%\t!URI malformed
+http://a/\t#%E0%A4%A\t!URI malformed
+http://a/\t#%C3%28\t!URI malformed
+";
+        for line in CASES.lines() {
+            let [base, relative, expected] = line.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("three columns: {line:?}");
+            };
+            let expected = match expected.strip_prefix('!') {
+                Some(message) => Err(message.to_string()),
+                None => Ok(expected.to_string()),
+            };
+            assert_eq!(
+                resolve(base, relative),
+                expected,
+                "resolve({base:?}, {relative:?})"
+            );
+        }
+    }
+
+    /// Ajv 8.18.0 `compile/resolve.ts` `getFullPath(uriResolver, id,
+    /// normalize)` — `_getFullPath(resolver, resolver.parse(id))`, the
+    /// serialization up to `#` and then `#` — and the fragment that parse
+    /// keeps, in Node 24.12: the serialization escapes `%` again (`%7E` reads
+    /// `%257E`, `a b` reads `a%2520b`), default ports drop, the urn uuid
+    /// lowercases, and a urn without a namespace throws.
+    #[test]
+    fn get_full_path_matches_ajv_resolve_like_official() {
+        // id, the full path, then the parsed fragment (`-` for `undefined`).
+        const CASES: &str = "\
+\t#\t-
+#\t#\t
+#/\t#\t/
+http://example.com/s.json#/defs/a\thttp://example.com/s.json#\t/defs/a
+http://example.com/s.json#\thttp://example.com/s.json#\t
+http://Example.COM/s.json\thttp://example.com/s.json#\t-
+foo.json#bar\tfoo.json#\tbar
+#/definitions/x\t#\t/definitions/x
+urn:uuid:6E8BC430-9C3A-11D9-9669-0800200C9A66#a\turn:uuid:6e8bc430-9c3a-11d9-9669-0800200c9a66#\ta
+http://example.com/a b#c d\thttp://example.com/a%2520b#\tc%20d
+http://example.com/%7Ex\thttp://example.com/%257Ex#\t-
+http://example.com:80/x\thttp://example.com/x#\t-
+https://example.com:443/x#\thttps://example.com/x#\t
+café.json#/x\tcaf%25E9.json#\t/x
+mailto:x@y.z\tmailto:x@y.z#\t-
+";
+        for line in CASES.lines() {
+            let [id, full_path, fragment] = line.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("three columns: {line:?}");
+            };
+            // `normalize` only drops a trailing `#` or `#/`, which the
+            // serialization up to `#` drops anyway.
+            for normalize in [true, false] {
+                assert_eq!(
+                    get_full_path(id, normalize),
+                    Ok(full_path.to_string()),
+                    "getFullPath({id:?}, {normalize})"
+                );
+            }
+            let fragment = (fragment != "-").then(|| fragment.to_string());
+            assert_eq!(
+                parse_reference(id),
+                Ok((full_path.to_string(), fragment)),
+                "_getFullPath(parse({id:?}))"
+            );
+        }
+        for (id, message) in [
+            ("#%", "URI malformed"),
+            ("http://a/#%E0%A4%A", "URI malformed"),
+            (
+                "urn:",
+                "Cannot read properties of undefined (reading 'toLowerCase')",
+            ),
+        ] {
+            assert_eq!(get_full_path(id, true), Err(message.to_string()), "{id:?}");
+        }
+    }
+
+    /// Ajv `resolveUrl(resolver, baseId, id)`: `normalizeId(id)` drops a
+    /// trailing `#` or `#/` before fast-uri resolves it (Node 24.12).
+    #[test]
+    fn resolve_url_normalizes_the_id_like_official() {
+        for (base, id, expected) in [
+            (
+                "http://example.com/a/b",
+                "c.json#",
+                "http://example.com/a/c.json",
+            ),
+            (
+                "http://example.com/a/b",
+                "c.json#/",
+                "http://example.com/a/c.json",
+            ),
+            ("http://example.com/a/b", "#/x", "http://example.com/a/b#/x"),
+            ("", "x#", "x"),
+        ] {
+            assert_eq!(
+                resolve_url(base, id),
+                Ok(expected.to_string()),
+                "resolveUrl({base:?}, {id:?})"
+            );
+        }
+    }
+}

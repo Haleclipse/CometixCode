@@ -2033,3 +2033,38 @@ fn has_applicable_type(schema_types: &[JsonType], keyword_type: JsonType) -> boo
     schema_types.contains(&keyword_type)
         || (keyword_type == JsonType::Number && schema_types.contains(&JsonType::Integer))
 }
+
+#[cfg(test)]
+mod phase_rs_a_tests {
+    use serde_json::json;
+
+    /// The smallest production stack the validator runs on (a std thread's
+    /// default); the debug build's frames are the largest.
+    const SMALL_STACK: usize = 2 * 1024 * 1024;
+
+    fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(work)
+            .expect("spawn a 2 MiB thread")
+            .join()
+            .expect("the work finishes without overflowing its stack")
+    }
+
+    /// Data 128 levels deep against a schema that refers to itself
+    /// (`{"type": "array", "items": {"$ref": "#"}}`), on a 2 MiB thread:
+    /// Node 24.12 passes it, and so does the port without running out of
+    /// stack.
+    #[test]
+    fn data_128_levels_deep_validates_on_a_2_mib_stack() {
+        let result = on_small_stack(|| {
+            let mut schema = json!({"type": "array", "items": {"$ref": "#"}});
+            let validator = crate::utils::ajv::Ajv::new()
+                .compile(&mut schema)
+                .expect("a self-referencing schema compiles");
+            let data = (0..128).fold(json!([]), |value, _| json!([value]));
+            validator.validate(&data)
+        });
+        assert_eq!(result, Ok(Ok(())));
+    }
+}

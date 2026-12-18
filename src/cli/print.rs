@@ -15639,3 +15639,81 @@ mod sdk_mapper_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_rs_d_tests {
+    use super::*;
+    use crate::utils::settings::constants::SettingSource;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `print.ts:3720-3729`: `apply_flag_settings` goes through the
+    /// settings change detector's `notifyChange('flagSettings')`, whose
+    /// fan-out resets the settings cache before its listeners run — a
+    /// subscriber is told `flagSettings` and already reads the new value.
+    #[tokio::test]
+    async fn apply_flag_settings_notifies_flag_settings_after_the_cache_reset_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _model = EnvVarGuard::unset("ANTHROPIC_MODEL");
+        let original_flags = crate::utils::settings::get_flag_settings_inline();
+        let original_override = crate::bootstrap::state::get_main_loop_model_override();
+        crate::utils::settings::set_flag_settings_inline(None);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        // The cache now holds the settings without the flag value.
+        assert_eq!(
+            crate::utils::settings::get_initial_settings().default_shell,
+            None
+        );
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener_seen = std::sync::Arc::clone(&seen);
+        let unsubscribe = crate::utils::settings::change_detector::subscribe(std::sync::Arc::new(
+            move |source| {
+                let shell = crate::utils::settings::get_initial_settings().default_shell;
+                listener_seen.lock().unwrap().push((source, shell));
+            },
+        ));
+
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+            launch_permission: None,
+        });
+        let mut initialized = true;
+        handle_control_request(
+            ControlInput {
+                request_id: "1".to_string(),
+                request: serde_json::json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": {"defaultShell": "powershell"},
+                }),
+            },
+            &mut initialized,
+            &mut false,
+            &mut engine,
+            &SdkControlBridge::default(),
+            &ElicitationRegistered::default(),
+            &|_| {},
+            &ClaudeOAuthSlot::default(),
+        )
+        .await;
+        unsubscribe.unsubscribe();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(SettingSource::Flag, Some("powershell".to_string()))]
+        );
+
+        crate::utils::settings::set_flag_settings_inline(original_flags);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::bootstrap::state::set_main_loop_model_override(original_override);
+    }
+}

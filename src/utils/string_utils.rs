@@ -1197,3 +1197,130 @@ mod tests {
         assert_eq!(count_char_in_string("aaa", "aa", 0), 2);
     }
 }
+
+#[cfg(test)]
+mod phase_rs_a_tests {
+    use super::*;
+
+    /// ECMAScript `encodeURI` (§19.2.6.4), as Node 24.12 answers: the
+    /// reserved set and `#` stay, every other byte of the UTF-8 encoding
+    /// outside the unreserved marks is `%XX`.
+    #[test]
+    fn encode_uri_matches_node_like_official() {
+        for (input, expected) in [
+            ("", ""),
+            ("abc", "abc"),
+            ("A-Z_a.z!~*'()", "A-Z_a.z!~*'()"),
+            (";/?:@&=+$,#", ";/?:@&=+$,#"),
+            ("a b", "a%20b"),
+            ("café", "caf%C3%A9"),
+            ("€", "%E2%82%AC"),
+            ("😀", "%F0%9F%98%80"),
+            ("100%", "100%25"),
+            ("a\nb\tc", "a%0Ab%09c"),
+            ("\u{0}", "%00"),
+            ("<>\"`{}|\\^", "%3C%3E%22%60%7B%7D%7C%5C%5E"),
+            ("[]", "%5B%5D"),
+            ("ü/ö?x=ä#ß", "%C3%BC/%C3%B6?x=%C3%A4#%C3%9F"),
+            ("\u{2028}", "%E2%80%A8"),
+            ("\u{feff}", "%EF%BB%BF"),
+            ("\u{ff41}", "%EF%BD%81"),
+            ("x%y", "x%25y"),
+        ] {
+            assert_eq!(encode_uri(input), expected, "encodeURI({input:?})");
+        }
+    }
+
+    /// Annex B `escape` (§B.2.1.1), as Node 24.12 answers: per UTF-16 code
+    /// unit, `%XX` below 256 and `%uXXXX` above — a surrogate pair as two —
+    /// with `@ * _ + - . /` and the alphanumerics kept.
+    #[test]
+    fn js_escape_matches_node_like_official() {
+        for (input, expected) in [
+            ("", ""),
+            ("abc", "abc"),
+            ("A-Z_a.z!~*'()", "A-Z_a.z%21%7E*%27%28%29"),
+            (";/?:@&=+$,#", "%3B/%3F%3A@%26%3D+%24%2C%23"),
+            ("a b", "a%20b"),
+            ("café", "caf%E9"),
+            ("€", "%u20AC"),
+            ("😀", "%uD83D%uDE00"),
+            ("100%", "100%25"),
+            ("a\nb\tc", "a%0Ab%09c"),
+            ("\u{0}", "%00"),
+            ("<>\"`{}|\\^", "%3C%3E%22%60%7B%7D%7C%5C%5E"),
+            ("[]", "%5B%5D"),
+            ("ü/ö?x=ä#ß", "%FC/%F6%3Fx%3D%E4%23%DF"),
+            ("\u{2028}", "%u2028"),
+            ("\u{feff}", "%uFEFF"),
+            ("\u{ff41}", "%uFF41"),
+            ("x%y", "x%25y"),
+        ] {
+            assert_eq!(js_escape(input), expected, "escape({input:?})");
+        }
+    }
+
+    /// Annex B `unescape` (§B.2.1.2), as Node 24.12 answers: `%uXXXX` and
+    /// `%XX` in either case decode to the code unit, a surrogate pair joins,
+    /// and any `%` not starting a whole escape stays.
+    #[test]
+    fn js_unescape_matches_node_like_official() {
+        for (input, expected) in [
+            ("", ""),
+            ("abc", "abc"),
+            ("%41%42", "AB"),
+            ("%u0041", "A"),
+            ("%u20AC", "€"),
+            ("%e9", "é"),
+            ("%E9", "é"),
+            ("%", "%"),
+            ("%4", "%4"),
+            ("%G1", "%G1"),
+            ("%u12", "%u12"),
+            ("%u12G4", "%u12G4"),
+            ("%uD83D%uDE00", "😀"),
+            ("a%2Bb+c", "a+b+c"),
+            ("%25", "%"),
+            ("%u00e9x", "éx"),
+            ("100%", "100%"),
+            ("%%41", "%A"),
+        ] {
+            assert_eq!(js_unescape(input), expected, "unescape({input:?})");
+        }
+    }
+
+    /// ECMAScript `decodeURIComponent` (§19.2.6.3), as Node 24.12 answers:
+    /// `None` where it throws `URIError` — a malformed escape, a truncated
+    /// or invalid UTF-8 sequence, an encoded surrogate, an overlong form.
+    #[test]
+    fn decode_uri_component_matches_node_like_official() {
+        for (input, expected) in [
+            ("", Some("")),
+            ("abc", Some("abc")),
+            ("%41", Some("A")),
+            ("%c3%a9", Some("é")),
+            ("%C3%A9", Some("é")),
+            ("%E2%82%AC", Some("€")),
+            ("%F0%9F%98%80", Some("😀")),
+            ("%", None),
+            ("%4", None),
+            ("%G1", None),
+            ("%C3", None),
+            ("%C3%28", None),
+            ("%ED%A0%80", None),
+            ("%C0%80", None),
+            ("%FF", None),
+            ("a+b", Some("a+b")),
+            ("%2B%23%3F", Some("+#?")),
+            ("café%20x", Some("café x")),
+            ("%25", Some("%")),
+            ("%00", Some("\u{0}")),
+        ] {
+            assert_eq!(
+                decode_uri_component(input).as_deref(),
+                expected,
+                "decodeURIComponent({input:?})"
+            );
+        }
+    }
+}

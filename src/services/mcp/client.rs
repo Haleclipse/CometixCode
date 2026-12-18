@@ -10491,3 +10491,706 @@ mod phase_tp_e_tests {
         });
     }
 }
+
+/// Phase validation PMR-5 and TPR-7: the claude.ai proxy's fetch around a 401
+/// past what MCP-2 covered, and a tool call's failure lines and auth error
+/// past MCP-1.
+#[cfg(test)]
+mod phase_rs_b_tests {
+    use super::*;
+    use crate::utils::test_env::{
+        EnvVarGuard, FakeOAuthReply, FakeOAuthRequest, FakeOAuthServer, TEST_ENV_LOCK,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    fn block_on(test: impl std::future::Future<Output = ()>) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    fn reply(status: u16, body: impl Into<String>) -> FakeOAuthReply {
+        FakeOAuthReply {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    /// An MCP server's answer to `request`: `initialize`, `tools/list` and
+    /// `tools/call` (text `ok`) with `session` as the session id if given,
+    /// and 202 for a notification.
+    fn answer(request: &FakeOAuthRequest, session: Option<&str>) -> FakeOAuthReply {
+        let message: Value = serde_json::from_str(&request.body).unwrap_or_default();
+        let id = message.get("id").cloned().unwrap_or_default();
+        let result = match message["method"].as_str().unwrap_or_default() {
+            "initialize" => serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "phase-fixture", "version": "1.0.0" },
+            }),
+            "tools/list" => serde_json::json!({ "tools": [] }),
+            "tools/call" => serde_json::json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            _ => return reply(202, ""),
+        };
+        FakeOAuthReply {
+            status: 200,
+            headers: session
+                .map(|session| vec![("Mcp-Session-Id".to_string(), session.to_string())])
+                .unwrap_or_default(),
+            body: serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+        }
+    }
+
+    fn authorization(request: &FakeOAuthRequest) -> String {
+        request
+            .header("authorization")
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn json_method(request: &FakeOAuthRequest) -> String {
+        let message: Value = serde_json::from_str(&request.body).unwrap_or_default();
+        message["method"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// A claude.ai connector of id `id` and the path of its proxy, which
+    /// the running [`FakeOAuthServer`]'s OAuth configuration puts on it
+    /// (`getOauthConfig().MCP_PROXY_URL` + `MCP_PROXY_PATH`, `client.ts:880`).
+    fn proxy_connector(id: &str) -> (ScopedMcpServerConfig, String) {
+        let oauth = crate::constants::oauth::get_oauth_config().unwrap();
+        let path = oauth.mcp_proxy_path.replacen("{server_id}", id, 1);
+        let config = ScopedMcpServerConfig {
+            name: None,
+            scope: crate::services::mcp::types::ConfigScope::ClaudeAi,
+            transport: Transport::ClaudeAiProxy,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            ide_running_in_windows: None,
+            ide_name: None,
+            auth_token: None,
+            id: Some(id.to_string()),
+            plugin_source: None,
+        };
+        (config, path)
+    }
+
+    /// The `Authorization` of each request `server` saw on `path`.
+    fn sent_tokens(server: &FakeOAuthServer, method: &str, path: &str) -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.method == method && request.path == path)
+            .map(authorization)
+            .collect()
+    }
+
+    /// What the first request with `token-a` gets after the handler moved
+    /// the environment's token on to `token-b`, as another writer would.
+    fn refused_moving_the_token_on() -> FakeOAuthReply {
+        crate::utils::process_env::set("CLAUDE_CODE_OAUTH_TOKEN", "token-b");
+        reply(401, "unauthorized")
+    }
+
+    /// A retry the proxy fetch made for a 401 and that the server answered
+    /// `status`: the retry's answer is the request's (`client.ts:415-417`),
+    /// no 401, so the connect fails rather than needing auth
+    /// (`:1124-1138` reads the code) and writes no needs-auth cache entry.
+    fn a_proxy_retry_answered(status: u16, name: &str) {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = FakeOAuthServer::start();
+        let (config, path) = proxy_connector("retry");
+        server.respond_with(&format!("POST {path}"), move |request| {
+            if authorization(request) == "Bearer token-a" {
+                return refused_moving_the_token_on();
+            }
+            reply(status, "upstream failure")
+        });
+
+        block_on(async {
+            let client = runtime::connect_to_server(name, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::Failed,
+                "{client:?}"
+            );
+            runtime::clear_server_cache(name, None).await;
+        });
+
+        assert_eq!(
+            sent_tokens(&server, "POST", &path),
+            ["Bearer token-a", "Bearer token-b"]
+        );
+        assert!(!runtime::is_mcp_auth_cached(name));
+        // `handleOAuth401Error` changes no environment token
+        // (`client.ts:399-403`); the re-read found the other one.
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(event, metadata)| event == "tengu_mcp_claudeai_proxy_401"
+                    && metadata == &serde_json::json!({ "tokenChanged": false })),
+            "{:?}",
+            crate::services::analytics::queued_events_for_test()
+        );
+    }
+
+    /// PMR-5: CC `createClaudeAiProxyFetch` — a retry answered 500.
+    #[test]
+    fn a_proxy_retry_answered_500_fails_the_connection_like_official() {
+        a_proxy_retry_answered(500, "proxy-retry-500");
+    }
+
+    /// PMR-5: the same with a 403, which the proxy's transport, having no
+    /// auth provider, reads as no challenge either.
+    #[test]
+    fn a_proxy_retry_answered_403_fails_the_connection_like_official() {
+        a_proxy_retry_answered(403, "proxy-retry-403");
+    }
+
+    /// What [`RawServer`] does with a request.
+    enum RawReply {
+        /// A JSON response of this status and body.
+        Whole(u16, String),
+        /// A 200 whose body stops 64 bytes short of its `Content-Length`.
+        Truncated(String),
+        /// No response: the connection is closed.
+        Close,
+    }
+
+    /// A loopback HTTP server, on the test's runtime, for the answers a
+    /// [`FakeOAuthServer`] cannot give: each request gets what `reply` makes
+    /// of its `Authorization`, and each `Authorization` is recorded.
+    struct RawServer {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RawServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    type RawReplyFn = dyn Fn(&str) -> RawReply + Send + Sync;
+
+    impl RawServer {
+        async fn spawn(reply: impl Fn(&str) -> RawReply + Send + Sync + 'static) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the raw HTTP fixture");
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let reply: Arc<RawReplyFn> = Arc::new(reply);
+            let task = tokio::spawn({
+                let seen = Arc::clone(&seen);
+                async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            return;
+                        };
+                        tokio::spawn(Self::answer(socket, Arc::clone(&seen), Arc::clone(&reply)));
+                    }
+                }
+            });
+            Self { url, seen, task }
+        }
+
+        async fn answer(
+            mut socket: tokio::net::TcpStream,
+            seen: Arc<Mutex<Vec<String>>>,
+            reply: Arc<RawReplyFn>,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let head = loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                buffer.extend_from_slice(&chunk[..read]);
+                let raw = String::from_utf8_lossy(&buffer).to_string();
+                let Some(header_end) = raw.find("\r\n\r\n") else {
+                    if read == 0 {
+                        break raw;
+                    }
+                    continue;
+                };
+                let length = raw[..header_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if read == 0 || buffer.len() >= header_end + 4 + length {
+                    break raw[..header_end].to_string();
+                }
+            };
+            let authorization = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            seen.lock().unwrap().push(authorization.clone());
+            let (status, body, length) = match reply(&authorization) {
+                RawReply::Whole(status, body) => {
+                    let length = body.len();
+                    (status, body, length)
+                }
+                RawReply::Truncated(body) => {
+                    let length = body.len() + 64;
+                    (200, body, length)
+                }
+                RawReply::Close => return,
+            };
+            let wire = format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(wire.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// PMR-5: CC `client.ts:418-421` — a retry that throws (no response:
+    /// the connection closed) gives back the first 401, which the connect
+    /// reads as an auth error.
+    #[test]
+    fn a_proxy_retry_without_a_response_falls_back_to_the_first_401_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let _isolated = FakeOAuthServer::start();
+        let mut seen = Vec::new();
+
+        block_on(async {
+            let server = RawServer::spawn(|authorization| {
+                if authorization == "Bearer token-a" {
+                    crate::utils::process_env::set("CLAUDE_CODE_OAUTH_TOKEN", "token-b");
+                    return RawReply::Whole(401, "unauthorized".to_string());
+                }
+                RawReply::Close
+            })
+            .await;
+            let error =
+                runtime::claude_ai_proxy_http_connect_error("proxy-retry-close", &server.url)
+                    .await
+                    .expect("the connect fails");
+            assert!(runtime::is_auth_error(&error), "the first 401: {error:#}");
+            seen = server.seen.lock().unwrap().clone();
+        });
+
+        assert_eq!(seen, ["Bearer token-a", "Bearer token-b"]);
+    }
+
+    /// PMR-5: a retry answered 200 whose body ends early: the fetch
+    /// resolved, so the retry's answer stands (`client.ts:415-417`) and the
+    /// body's read fails the connect, no 401.
+    #[test]
+    fn a_proxy_retry_whose_body_ends_early_fails_on_the_body_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let _isolated = FakeOAuthServer::start();
+        let mut seen = Vec::new();
+
+        block_on(async {
+            let server = RawServer::spawn(|authorization| {
+                if authorization == "Bearer token-a" {
+                    crate::utils::process_env::set("CLAUDE_CODE_OAUTH_TOKEN", "token-b");
+                    return RawReply::Whole(401, "unauthorized".to_string());
+                }
+                RawReply::Truncated(r#"{"jsonrpc":"2.0","id":0,"res"#.to_string())
+            })
+            .await;
+            let error =
+                runtime::claude_ai_proxy_http_connect_error("proxy-retry-truncated", &server.url)
+                    .await
+                    .expect("the connect fails");
+            assert!(!runtime::is_auth_error(&error), "not the 401: {error:#}");
+            seen = server.seen.lock().unwrap().clone();
+        });
+
+        assert_eq!(seen, ["Bearer token-a", "Bearer token-b"]);
+    }
+
+    /// PMR-5: the proxy fetch wraps every request of the transport
+    /// (`client.ts:363-422`), a tool call after the connect included: its
+    /// 401 is retried with the token that changed meanwhile, and the call
+    /// goes through.
+    #[test]
+    fn a_proxy_tool_call_answered_401_is_sent_again_with_the_new_token_like_official() {
+        const SERVER: &str = "proxy-call-401";
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = FakeOAuthServer::start();
+        let (config, path) = proxy_connector("call");
+        server.respond_with(&format!("POST {path}"), |request| {
+            if json_method(request) == "tools/call" && authorization(request) == "Bearer token-a" {
+                return refused_moving_the_token_on();
+            }
+            answer(request, None)
+        });
+        server.respond(&format!("GET {path}"), 405, "");
+        server.respond(&format!("DELETE {path}"), 405, "");
+
+        block_on(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            let connected = client
+                .as_connected()
+                .unwrap_or_else(|| panic!("connected: {client:?}"));
+            let result = runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+                .await
+                .expect("the call goes through on the retry");
+            assert_eq!(result["content"][0]["text"], "ok", "{result}");
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let calls = server
+            .requests()
+            .iter()
+            .filter(|request| request.path == path && json_method(request) == "tools/call")
+            .map(authorization)
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["Bearer token-a", "Bearer token-b"]);
+    }
+
+    /// PMR-5: the transport's standing GET stream goes through the same
+    /// fetch: its 401 is retried with the new token.
+    #[test]
+    fn a_proxy_get_stream_answered_401_is_opened_again_with_the_new_token_like_official() {
+        const SERVER: &str = "proxy-get-401";
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = FakeOAuthServer::start();
+        let (config, path) = proxy_connector("stream");
+        // With a session id the transport opens its GET stream after the
+        // handshake.
+        server.respond_with(&format!("POST {path}"), |request| {
+            answer(request, Some("phase-session"))
+        });
+        let (reopened, stream_reopened) = tokio::sync::oneshot::channel::<()>();
+        let reopened = Mutex::new(Some(reopened));
+        server.respond_with(&format!("GET {path}"), move |request| {
+            if authorization(request) == "Bearer token-a" {
+                return refused_moving_the_token_on();
+            }
+            if let Some(reopened) = reopened.lock().unwrap().take() {
+                let _ = reopened.send(());
+            }
+            reply(405, "")
+        });
+        server.respond(&format!("DELETE {path}"), 405, "");
+
+        block_on(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert!(client.as_connected().is_some(), "{client:?}");
+            stream_reopened
+                .await
+                .expect("the stream is asked for again");
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(
+            sent_tokens(&server, "GET", &path)[..2],
+            ["Bearer token-a", "Bearer token-b"]
+        );
+    }
+
+    /// TPR-7: CC `client.ts:1124-1138` — the proxy's `initialize` answered
+    /// with a JSON-RPC error of code 401 (an HTTP 200, so the fetch does not
+    /// retry) is an `McpError` whose `code` is 401: the server needs auth,
+    /// through `handleRemoteAuthFailure` (`:335-361`), which writes the
+    /// needs-auth cache and counts the event.
+    #[test]
+    fn a_proxy_initialize_answered_a_json_rpc_401_needs_auth_like_official() {
+        const SERVER: &str = "proxy-json-rpc-401";
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
+        let server = FakeOAuthServer::start();
+        let (config, path) = proxy_connector("rpc");
+        server.respond_with(&format!("POST {path}"), |request| {
+            let message: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            reply(
+                200,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or_default(),
+                    "error": { "code": 401, "message": "Unauthorized" },
+                })
+                .to_string(),
+            )
+        });
+
+        block_on(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{client:?}"
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(sent_tokens(&server, "POST", &path), ["Bearer token-a"]);
+        assert!(runtime::is_mcp_auth_cached(SERVER));
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(event, metadata)| event == "tengu_mcp_server_needs_auth"
+                    && metadata["transportType"] == "claudeai-proxy")
+        );
+    }
+
+    /// The MCP debug lines logged from now on.
+    fn capture_mcp_debug() -> Arc<Mutex<Vec<String>>> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&lines);
+        crate::utils::log::attach_error_log_sink(crate::utils::log::ErrorLogSink {
+            log_error: Arc::new(|_| Ok(())),
+            log_mcp_error: Arc::new(|_, _| Ok(())),
+            log_mcp_debug: Arc::new(move |_, message| {
+                recorded.lock().unwrap().push(message.to_string());
+                Ok(())
+            }),
+            get_errors_path: Arc::new(|| Err(std::io::ErrorKind::Unsupported.into())),
+            get_mcp_logs_path: Arc::new(|_| Err(std::io::ErrorKind::Unsupported.into())),
+        })
+        .unwrap();
+        lines
+    }
+
+    /// No session ingress token from the host.
+    fn without_session_ingress(server: &FakeOAuthServer) -> [EnvVarGuard; 3] {
+        [
+            EnvVarGuard::unset("CLAUDE_CODE_SESSION_ACCESS_TOKEN"),
+            EnvVarGuard::unset("CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR"),
+            EnvVarGuard::set(
+                "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+                server.config_home().join("no-session-ingress-token"),
+            ),
+        ]
+    }
+
+    /// An `http` MCP server at `/mcp` on `server`.
+    fn http_config(server: &FakeOAuthServer) -> ScopedMcpServerConfig {
+        ScopedMcpServerConfig {
+            name: None,
+            scope: crate::services::mcp::types::ConfigScope::User,
+            transport: Transport::Http,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(format!("{}/mcp", server.base_url())),
+            headers: BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            ide_running_in_windows: None,
+            ide_name: None,
+            auth_token: None,
+            id: None,
+            plugin_source: None,
+        }
+    }
+
+    /// TPR-7: CC `callMCPTool`'s catch (`client.ts:3183-3191`) logs
+    /// `Tool '<tool>' failed after <s>s: <message>` for a call that fails.
+    #[test]
+    fn a_failed_tool_call_logs_how_long_it_ran_like_official() {
+        const SERVER: &str = "failed-call-log";
+        let lines = capture_mcp_debug();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = http_config(&server);
+        server.respond_with("POST /mcp", |request| {
+            if json_method(request) == "tools/call" {
+                let message: Value = serde_json::from_str(&request.body).unwrap_or_default();
+                return reply(
+                    200,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "error": { "code": -32603, "message": "boom" },
+                    })
+                    .to_string(),
+                );
+            }
+            answer(request, None)
+        });
+        server.respond("GET /mcp", 405, "");
+        server.respond("DELETE /mcp", 405, "");
+
+        block_on(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            let connected = client
+                .as_connected()
+                .unwrap_or_else(|| panic!("connected: {client:?}"));
+            runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+                .await
+                .expect_err("the call fails");
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let lines = lines.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with("Tool 'lookup' failed after ")
+                    && line.ends_with("s: MCP error -32603: boom")
+            }),
+            "{lines:?}"
+        );
+    }
+
+    /// TPR-7: CC `callMCPTool` (`client.ts:3193-3211`) — a tool call the
+    /// `http` transport's `auth()` cannot get past (the stored token is
+    /// refreshed, the call sent again and refused again) throws
+    /// `McpAuthError`, logs its line and counts its event. The needs-auth
+    /// cache, which CC writes at connect only (`handleRemoteAuthFailure`,
+    /// `:335-361`), is not written.
+    #[test]
+    fn a_tool_call_refused_after_a_refresh_is_an_mcp_auth_error_like_official() {
+        const SERVER: &str = "docs-call-auth";
+        let lines = capture_mcp_debug();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = http_config(&server);
+        let base = server.base_url();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let server_key = crate::services::mcp::auth::get_server_key(
+            SERVER,
+            "http",
+            config.url.as_deref().unwrap(),
+            &config.headers,
+        );
+        std::fs::write(
+            server
+                .config_home()
+                .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name()),
+            serde_json::json!({
+                "mcpOAuth": {
+                    server_key: {
+                        "serverName": SERVER,
+                        "serverUrl": config.url,
+                        "accessToken": "mcp-old",
+                        "refreshToken": "mcp-refresh-1",
+                        "expiresAt": now_ms + 3_600_000,
+                        "scope": "mcp:read",
+                        "clientId": "stored-client",
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refusal = FakeOAuthReply {
+            status: 401,
+            headers: vec![(
+                "WWW-Authenticate".to_string(),
+                format!(
+                    r#"Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp""#
+                ),
+            )],
+            body: r#"{"error":"invalid_token"}"#.to_string(),
+        };
+        server.respond_with("POST /mcp", move |request| {
+            if json_method(request) == "tools/call" {
+                return refusal.clone();
+            }
+            answer(request, None)
+        });
+        server.respond("GET /mcp", 405, "");
+        server.respond("DELETE /mcp", 405, "");
+        server.respond(
+            "GET /.well-known/oauth-protected-resource/mcp",
+            200,
+            serde_json::json!({
+                "resource": format!("{base}/mcp"),
+                "authorization_servers": [base],
+                "scopes_supported": ["mcp:read"],
+            })
+            .to_string(),
+        );
+        server.respond(
+            "GET /.well-known/oauth-authorization-server",
+            200,
+            serde_json::json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+            })
+            .to_string(),
+        );
+        server.respond(
+            "POST /token",
+            200,
+            serde_json::json!({
+                "access_token": "mcp-new",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "mcp-refresh-2",
+            })
+            .to_string(),
+        );
+
+        block_on(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            let connected = client
+                .as_connected()
+                .unwrap_or_else(|| panic!("connected: {client:?}"));
+            let error = runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+                .await
+                .expect_err("the call is refused");
+            let auth = error
+                .downcast_ref::<McpAuthError>()
+                .unwrap_or_else(|| panic!("an McpAuthError: {error:#}"));
+            assert_eq!(auth.server_name, SERVER);
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "POST" && request.path == "/token"),
+            "the transport refreshed the token"
+        );
+        let calls = requests
+            .iter()
+            .filter(|request| request.path == "/mcp" && json_method(request) == "tools/call")
+            .map(authorization)
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["Bearer mcp-old", "Bearer mcp-new"]);
+        assert!(!runtime::is_mcp_auth_cached(SERVER));
+        let lines = lines.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Tool call returned 401 Unauthorized - token may have expired"),
+            "{lines:?}"
+        );
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(event, _)| event == "tengu_mcp_tool_call_auth_error")
+        );
+    }
+}

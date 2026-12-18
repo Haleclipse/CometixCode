@@ -14029,3 +14029,141 @@ mod phase_tp_e_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod phase_rs_c_tests {
+    use super::*;
+    use crate::tool::ToolPermissionContext;
+    use crate::types::permissions::PermissionMode;
+    use crate::utils::permissions::permissions::mock_permission_request;
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    /// CC `permissions.ts:1045-1057` (`handleDenialLimitExceeded`) turns the
+    /// classifier's deny into an ask that keeps an `auto-mode` classifier
+    /// reason; the user's "no" in that dialog resolves `canUseTool` with
+    /// `cancelAndAbort`'s decision, which has no `decisionReason`
+    /// (`PermissionContext.ts:154-172`), so `toolExecution.ts:1075-1078`
+    /// runs no PermissionDenied hook. The classifier's own deny, with the
+    /// same request, does — the control that the hook is wired.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dialog_no_after_the_denial_limit_runs_no_permission_denied_hook_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _settings = IsolatedProjectSettings::pin();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+
+        let capture = std::env::temp_dir().join(format!(
+            "cometix-denial-limit-dialog-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config: RegisteredHooks = {
+            let value = serde_json::json!({
+                "PermissionDenied": [{
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "command": format!("cat > '{}'", capture.display()),
+                        "timeout": 10
+                    }]
+                }]
+            });
+            let config: crate::services::hooks::HooksConfig =
+                serde_json::from_value(value).unwrap();
+            crate::services::hooks::test_support::registered_config(&config)
+        };
+        // The ask the denial limit leaves: the classifier's reason, prefixed
+        // with the warning (`permissions.rs#resolve_auto_mode_classifier_decision`).
+        let mut request = mock_permission_request(
+            "perm-denial-limit",
+            "toolu-denial-limit",
+            "Bash",
+            "npm publish",
+            PermissionMode::Auto,
+        );
+        request.decision_reason = Some(
+            crate::utils::permissions::permission_result::PermissionDecisionReason::Classifier {
+                classifier: "auto-mode".to_string(),
+                reason: "3 consecutive actions were blocked. Please review the transcript \
+                         before continuing.\n\nLatest blocked action: blocked"
+                    .to_string(),
+            },
+        );
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
+            mode: PermissionMode::Auto,
+            ..Default::default()
+        });
+
+        let dialog_no = PermissionPromptResponse::new(PermissionPromptChoice::Deny);
+        let _ = check_permissions_and_call_tool_with_config_inner(
+            &request,
+            dialog_no,
+            &context,
+            None,
+            &config,
+            Vec::new(),
+            true,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            !capture.exists(),
+            "the dialog's no carries no classifier reason"
+        );
+
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
+            mode: PermissionMode::Auto,
+            ..Default::default()
+        });
+        let mut classifier_deny = PermissionPromptResponse::new(PermissionPromptChoice::Deny);
+        classifier_deny.decision_message = Some("blocked".to_string());
+        classifier_deny.decision_reason = request.decision_reason.clone();
+        let _ = check_permissions_and_call_tool_with_config_inner(
+            &request,
+            classifier_deny,
+            &context,
+            None,
+            &config,
+            Vec::new(),
+            true,
+            false,
+            None,
+        )
+        .await;
+        let ran = capture.exists();
+        let _ = std::fs::remove_file(&capture);
+        assert!(ran, "the classifier's deny runs the hook");
+    }
+
+    /// CC `toolExecution.ts:1694`: `isInterrupt` is `error instanceof
+    /// AbortError`. An `McpAuthError` (a tool call answered 401,
+    /// `client.ts:3194-3208`) is never one, so PostToolUseFailure gets
+    /// `is_interrupt: false` for it even with the turn aborted; a
+    /// `ShellError` likewise. A plain error counts only once aborted (the
+    /// port's documented reading of the AbortError throw sites).
+    #[test]
+    fn an_mcp_auth_error_is_never_an_interrupt_like_official() {
+        use crate::tool::ThrownError;
+        let auth = ThrownError::McpAuthError {
+            server_name: "phase-auth".to_string(),
+        };
+        let running = ToolUseContext::default();
+        let aborted = ToolUseContext::default();
+        aborted.abort_controller.abort();
+        for context in [&running, &aborted] {
+            assert!(!thrown_error_is_interrupt(&auth, context));
+            assert!(!thrown_error_is_interrupt(
+                &ThrownError::ShellError,
+                context
+            ));
+        }
+        assert!(!thrown_error_is_interrupt(&ThrownError::Error, &running));
+        assert!(thrown_error_is_interrupt(&ThrownError::Error, &aborted));
+    }
+}

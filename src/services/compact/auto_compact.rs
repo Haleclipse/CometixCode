@@ -370,3 +370,217 @@ mod tests {
         crate::utils::process_env::remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
     }
 }
+
+#[cfg(test)]
+mod phase_rs_c_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    /// Six messages of about 15k characters each: past the 50k-token auto
+    /// compact window the tests set.
+    fn long_history() -> Vec<Message> {
+        (0..6)
+            .map(|i| {
+                Message::User(crate::utils::messages::create_user_message(
+                    format!("message {i} {}", "x".repeat(15_000)).into(),
+                ))
+            })
+            .collect()
+    }
+
+    fn tracking(failures: u32) -> Option<AutoCompactTrackingState> {
+        Some(AutoCompactTrackingState {
+            compacted: false,
+            turn_counter: 0,
+            turn_id: "turn-auto".to_string(),
+            consecutive_failures: Some(failures),
+        })
+    }
+
+    /// The auto-compact window and the env it reads, as the abort test sets
+    /// them.
+    fn pin_window() -> Vec<EnvVarGuard> {
+        let mut guards = vec![EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "50000")];
+        for key in [
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+            "COMETIX_CONTEXT_COLLAPSE",
+            "CLAUDE_CODE_CONTEXT_COLLAPSE",
+            "CLAUDE_CONTEXT_COLLAPSE",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "COMETIX_MAX_TOKENS_CAP",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+            "DISABLE_ERROR_REPORTING",
+        ] {
+            guards.push(EnvVarGuard::unset(key));
+        }
+        guards
+    }
+
+    /// CC `autoCompact.ts:334-342`: a failure whose message is exactly
+    /// `ERROR_MESSAGE_USER_ABORT` (`hasExactErrorMessage`) is not logged by
+    /// that catch; the failure count still goes up. The aborted request is
+    /// still logged once below it, as in CC: `logAPIError` (`claude.ts:2776`)
+    /// calls `logError` (`logging.ts:303`) before `:2796` returns on
+    /// `APIUserAbortError`, with the SDK's `Request was aborted.`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_user_abort_is_counted_but_not_logged_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = pin_window();
+        let _project = IsolatedProjectSettings::pin();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::log::_reset_error_log_for_testing();
+        let messages = long_history();
+        let context = ToolUseContext::default();
+        context.abort_controller.abort();
+
+        let result = auto_compact_if_needed(
+            messages.clone(),
+            &context,
+            AutoCompactCacheSafeParams {
+                fork_context_messages: messages.clone(),
+                ..AutoCompactCacheSafeParams::default()
+            },
+            &QuerySource::Prompt,
+            tracking(0),
+            0,
+        )
+        .await;
+
+        assert!(!result.compacted);
+        assert_eq!(result.consecutive_failures, Some(1));
+        let logged = crate::utils::log::get_in_memory_errors();
+        assert!(
+            !logged.iter().any(|entry| entry
+                .error
+                .contains(crate::services::compact::compact::ERROR_MESSAGE_USER_ABORT)),
+            "{logged:?}"
+        );
+    }
+
+    /// CC `autoCompact.ts:334-342`: any other failure — here a summary that
+    /// starts with the API error prefix (`compact.ts:507-514`) — is logged,
+    /// and counted.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn any_other_failure_is_logged_and_counted_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = pin_window();
+        let _project = IsolatedProjectSettings::pin();
+        crate::utils::tls_provider::install_crypto_provider();
+        crate::utils::log::_reset_error_log_for_testing();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-auto-compact-error");
+        let summary = "API Error: the summary failed";
+        // Every request (the cache-sharing fork and, if it falls back, the
+        // streaming call) gets the same one-text-block reply.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break Some(end + 4);
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let events = [
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_auto_compact","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":summary}}),
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ];
+                let body = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {}\n\n",
+                            event["type"].as_str().unwrap(),
+                            event
+                        )
+                    })
+                    .collect::<String>();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let messages = long_history();
+        let context = ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+
+        eprintln!("auto compact: waiting for the failed summary");
+        let result = auto_compact_if_needed(
+            messages.clone(),
+            &context,
+            AutoCompactCacheSafeParams {
+                fork_context_messages: messages.clone(),
+                ..AutoCompactCacheSafeParams::default()
+            },
+            &QuerySource::Prompt,
+            tracking(1),
+            0,
+        )
+        .await;
+        server.abort();
+
+        assert!(!result.compacted);
+        assert_eq!(result.messages, messages);
+        assert_eq!(result.consecutive_failures, Some(2));
+        let logged = crate::utils::log::get_in_memory_errors();
+        assert!(
+            logged.iter().any(|entry| entry.error.contains(summary)),
+            "{logged:?}"
+        );
+    }
+}

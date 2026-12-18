@@ -3597,3 +3597,186 @@ mod phase_tp_b_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_rs_c_tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `runAgent.ts:532-543` → `inProcessRunner.ts:1465-1528`: an
+    /// in-process teammate whose SubagentStart batch throws — an SDK callback
+    /// answering another event's name (`hooks.ts:582-590`) — rejects its
+    /// turn's `runAgent` before any model request; the runner's catch fails
+    /// the task with that error, and the run never reaches
+    /// `writeAgentMetadata` (`runAgent.ts:738-742`), so no `.meta.json`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_teammate_whose_subagent_start_batch_throws_ends_failed_without_metadata_like_official()
+     {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        struct PersistenceRestore(bool);
+        impl Drop for PersistenceRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_session_persistence_disabled(self.0);
+            }
+        }
+        let _persistence =
+            PersistenceRestore(crate::bootstrap::state::is_session_persistence_disabled());
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert!(crate::utils::session_storage::is_session_write_enabled());
+
+        let root = std::env::temp_dir().join(format!(
+            "cometix-teammate-subagent-start-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cwd = root.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _projects =
+            crate::utils::session_storage::set_test_projects_dir_override(root.join("projects"));
+        let _project = PinnedProjectDir::at(&cwd);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session("session-teammate-subagent-start", None);
+
+        // Control: this session's writer is on, so the absence asserted below
+        // is the run's doing.
+        let control_id = "acontrol00000002";
+        crate::utils::session_storage::write_agent_metadata(
+            control_id,
+            &crate::utils::session_storage::AgentMetadata {
+                agent_type: "control".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let control_meta = crate::utils::session_storage::get_agent_transcript_path(control_id)
+            .with_extension("meta.json");
+        assert!(control_meta.exists());
+
+        let callback = crate::schemas::hooks::RegisteredHook::Callback(
+            crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse" } })
+                    })
+                }),
+                timeout: Some(5),
+            },
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+            "SubagentStart".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![callback],
+                ..Default::default()
+            }],
+        )]));
+
+        let context =
+            crate::tool::ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        let store = context.app_store.store_for_set_app_state();
+        let identity = TeammateIdentity {
+            agent_id: "reviewer@alpha".to_string(),
+            agent_name: "reviewer".to_string(),
+            team_name: "alpha".to_string(),
+            color: None,
+            plan_mode_required: false,
+            parent_session_id: crate::bootstrap::state::get_session_id().to_string(),
+        };
+        let task_id = format!("task-reviewer-{}", uuid::Uuid::new_v4());
+        let abort_controller = AbortController::default();
+        crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
+            crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
+                task_id: task_id.clone(),
+                identity: identity.clone(),
+                description: "runner test".to_string(),
+                prompt: "help".to_string(),
+                selected_agent: None,
+                model: None,
+                permission_mode: crate::types::permissions::PermissionMode::Default,
+                tool_use_id: None,
+                abort_controller: abort_controller.clone(),
+                unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
+            },
+            &store,
+        );
+        let (states, _unsubscribe) =
+            crate::tasks::in_process_teammate_task::record_teammate_states(&store, &task_id);
+        let teammate_context = crate::utils::teammate_context::create_teammate_context(
+            crate::utils::teammate_context::CreateTeammateContextConfig {
+                agent_id: identity.agent_id.clone(),
+                agent_name: identity.agent_name.clone(),
+                team_name: identity.team_name.clone(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: identity.parent_session_id.clone(),
+                abort_controller: abort_controller.clone(),
+            },
+        );
+        let config = InProcessRunnerConfig {
+            identity,
+            task_id: task_id.clone(),
+            prompt: "help".to_string(),
+            description: Some("runner test".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            allowed_tools: None,
+            agent_definition: None,
+            teammate_context,
+            tool_use_context: context,
+            abort_controller,
+            invoking_request_id: None,
+        };
+
+        let result =
+            crate::utils::cwd::run_with_cwd_override(cwd.clone(), run_in_process_teammate(config))
+                .await;
+        crate::bootstrap::state::clear_registered_hooks();
+        let expected = "Hook returned incorrect event name: expected 'SubagentStart' but got \
+             'PostToolUse'. Full stdout: {\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \
+             \"PostToolUse\"\n  }\n}";
+
+        let error = result.expect_err("the runner's catch returns after failing the task");
+        assert!(error.to_string().contains(expected), "{error}");
+        let task = states
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the failure was written");
+        assert_eq!(task.status, "failed");
+        assert_eq!(task.error.as_deref(), Some(expected));
+        let metadata = std::fs::read_dir(control_meta.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".meta.json"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            metadata,
+            vec![
+                control_meta
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            "only the control's metadata"
+        );
+
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
