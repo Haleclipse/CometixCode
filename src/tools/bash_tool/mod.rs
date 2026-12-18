@@ -489,8 +489,8 @@ pub struct BashOutput {
     /// Rust seam: the `ShellError` CC throws for this run instead of
     /// returning it (`BashTool.tsx:967-977`: a semantic error that is no user
     /// interrupt), built as CC builds it — no stdout, the run's own output
-    /// (sandbox-annotated, without the `Exit code` line the returned stdout
-    /// gets, `:943-947`) as stderr. `interrupted` cannot tell: an interrupt returns
+    /// (sandbox-annotated, without the `Exit code` line that only the
+    /// discarded accumulator gets, `:943-947`) as stderr. `interrupted` cannot tell: an interrupt returns
     /// (`is_error: interrupted`, `:843`) and an abort throws. Never rides
     /// the wire.
     pub(crate) shell_error: Option<crate::utils::errors::ShellError>,
@@ -1026,8 +1026,20 @@ pub(crate) fn bash_output(
     if let Some(pipe_stderr) = result.pipe_stderr.as_deref() {
         full_stdout.push_str(pipe_stderr);
     }
+    // CC `:866`, `:925`: the output enters an `EndTruncatingAccumulator`
+    // with its end trimmed and an EOL (`'\n'`, `:112`).
+    let mut stdout_accumulator = crate::utils::string_utils::EndTruncatingAccumulator::default();
+    stdout_accumulator.append(&format!(
+        "{}\n",
+        crate::utils::string_utils::JsTrim::js_trim_end(full_stdout.as_str())
+    ));
     let interpretation =
         command_semantics::interpret_command_result(command, result.code, &full_stdout, "");
+    // CC `:943-947`: a failure's `Exit code N` follows. A failure is thrown
+    // below, so the returned stdout never carries it.
+    if interpretation.is_error && !is_interrupt && result.code != 0 {
+        stdout_accumulator.append(&format!("Exit code {}", result.code));
+    }
     let sandboxed = should_use_sandbox::should_use_sandbox(&should_use_sandbox::SandboxInput {
         command: Some(command.to_string()),
         dangerously_disable_sandbox: args
@@ -1043,22 +1055,17 @@ pub(crate) fn bash_output(
     }
     crate::utils::sandbox::sandbox_adapter::record_sandbox_violations_from_stderr(&full_stdout);
     // CC `:967-977`: `new ShellError('', outputWithSbFailures, code,
-    // interrupted)` — the annotated output, before the `Exit code` line the
-    // accumulator gets (`:943-947`).
+    // interrupted)` — the annotated raw output, not the accumulator's.
     let shell_error = (interpretation.is_error && !is_interrupt).then(|| {
         crate::utils::errors::ShellError::new(
             String::new(),
-            full_stdout.clone(),
+            full_stdout,
             result.code,
             result.interrupted,
         )
     });
-    if interpretation.is_error && !is_interrupt && result.code != 0 {
-        if !full_stdout.is_empty() && !full_stdout.ends_with('\n') {
-            full_stdout.push('\n');
-        }
-        full_stdout.push_str(&format!("Exit code {}", result.code));
-    }
+    // CC `:984`: the accumulator's string is the stdout the rest works on.
+    let full_stdout = stdout_accumulator.to_string();
     // Maps to: CC `BashTool.tsx:876-877,950-955`. Only the main thread
     // (`preventCwdChanges = !!agentId` false) checks, after every command —
     // failed and backgrounded ones included — against the live permission
@@ -1445,16 +1452,19 @@ impl crate::tool::ToolCall for BashTool {
                     // Parse failed — fall through to text like CC's defensive path.
                 }
 
+                // CC `:798-803`: `replace(/^(\s*\n)+/, '')` then `trimEnd()`,
+                // both over ECMAScript whitespace.
+                use crate::utils::string_utils::JsTrim;
                 let mut processed_stdout = output.stdout.clone();
                 if !processed_stdout.is_empty() {
                     while let Some(rest) = processed_stdout
                         .split_once('\n')
-                        .filter(|(first, _)| first.trim().is_empty())
+                        .filter(|(first, _)| first.js_trim().is_empty())
                         .map(|(_, rest)| rest.to_string())
                     {
                         processed_stdout = rest;
                     }
-                    processed_stdout = processed_stdout.trim_end().to_string();
+                    processed_stdout = processed_stdout.js_trim_end().to_string();
                 }
 
                 // UI keeps truncated stdout; model sees <persisted-output> + path.
@@ -1478,7 +1488,7 @@ impl crate::tool::ToolCall for BashTool {
                         );
                 }
 
-                let mut error_message = output.stderr.trim().to_string();
+                let mut error_message = output.stderr.js_trim().to_string();
                 if output.interrupted {
                     if !output.stderr.is_empty() {
                         error_message.push('\n');
@@ -2707,6 +2717,40 @@ mod tests {
             None,
         )
         .expect("bash command runs")
+    }
+
+    /// CC `BashTool.tsx:925`, `:984`, `:1036`: the returned stdout is the
+    /// accumulator's — the output with its end trimmed and an EOL — with its
+    /// empty lines stripped, so the last line loses its trailing whitespace.
+    /// ECMAScript's, which keeps U+0085 where Rust's `trim_end` drops it.
+    #[test]
+    fn the_returned_stdout_is_the_accumulators_trimmed_output_like_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _scratch = ScratchProject::new();
+        let output = run_bash(
+            "printf '\\n  first  \\nlast\\302\\205 \\t'",
+            &crate::tool::ToolUseContext::default(),
+        );
+        assert!(output.shell_error.is_none());
+        assert_eq!(output.stdout, "  first  \nlast\u{85}");
+    }
+
+    /// CC `BashTool.tsx:798-803`, `:820`: the mapping drops leading blank
+    /// lines, trims the stdout's end and the stderr, all by ECMAScript
+    /// whitespace (U+FEFF in, U+0085 out).
+    #[test]
+    fn the_result_mapping_trims_by_ecmascript_whitespace_like_official() {
+        use crate::tool::ToolCall as _;
+        let output = BashOutput {
+            stdout: "\u{feff}\nkept\u{85}".to_string(),
+            stderr: "\u{85}err\u{feff}".to_string(),
+            ..Default::default()
+        };
+        let (content, _status) = BashTool.map_tool_result_to_tool_result_block_param(
+            &crate::tool::ToolOutput::Bash(output),
+            "id",
+        );
+        assert_eq!(content, "kept\u{85}\n\u{85}err");
     }
 
     /// CC `BashTool/utils.ts:167-191`: after a main-thread command the global

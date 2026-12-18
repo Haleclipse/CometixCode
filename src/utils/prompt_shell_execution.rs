@@ -11,8 +11,6 @@
 //! lives in `utils/`, while concrete shell execution remains in Bash/PowerShell
 //! tool modules and permission decisions remain in `utils/permissions`.
 
-use crate::services::tools::tool_execution::model_content_blocks_from_tool_output;
-use crate::tool::ToolCall;
 use crate::utils::frontmatter_parser::FrontmatterShell;
 use crate::utils::string_utils::JsTrim as _;
 
@@ -172,20 +170,13 @@ fn execute_bash_prompt_command(
             false,
         )),
         Ok(output) => {
-            let data = crate::tool::ToolOutput::Bash(output);
-            let (content, _status) = crate::tools::bash_tool::BashTool
-                .map_tool_result_to_tool_result_block_param(&data, "");
-            // CC `promptShellExecution.ts:123-126`: a block whose content is
-            // an array (an image, or structuredContent) gives way to
-            // `formatBashOutput(data.stdout, data.stderr)`.
-            Ok(match &data {
-                crate::tool::ToolOutput::Bash(output)
-                    if !model_content_blocks_from_tool_output(&data).is_empty() =>
-                {
-                    format_bash_output(&output.stdout, &output.stderr, false)
-                }
-                _ => content,
-            })
+            let (stdout, stderr) = (output.stdout.clone(), output.stderr.clone());
+            Ok(processed_output(
+                &crate::tools::bash_tool::BashTool,
+                &crate::tool::ToolOutput::Bash(output),
+                &stdout,
+                &stderr,
+            ))
         }
         Err(message) => Err(format_bash_error(&message, None, pattern, false)),
     }
@@ -199,19 +190,13 @@ fn execute_powershell_prompt_command(
     // CC `promptShellExecution.ts:115` `shellTool.call({ command }, context)`.
     match crate::tools::powershell_tool::powershell_output(input, context) {
         Ok(output) => {
-            let data = crate::tool::ToolOutput::PowerShell(output);
-            let (content, _status) = crate::tools::powershell_tool::PowerShellTool
-                .map_tool_result_to_tool_result_block_param(&data, "");
-            // CC `promptShellExecution.ts:123-126`, as for Bash: an image
-            // block gives way to `formatBashOutput(data.stdout, data.stderr)`.
-            Ok(match &data {
-                crate::tool::ToolOutput::PowerShell(output)
-                    if !model_content_blocks_from_tool_output(&data).is_empty() =>
-                {
-                    format_bash_output(&output.stdout, &output.stderr, false)
-                }
-                _ => content,
-            })
+            let (stdout, stderr) = (output.stdout.clone(), output.stderr.clone());
+            Ok(processed_output(
+                &crate::tools::powershell_tool::PowerShellTool,
+                &crate::tool::ToolOutput::PowerShell(output),
+                &stdout,
+                &stderr,
+            ))
         }
         Err(error) => Err(format_bash_error(
             error.content(),
@@ -219,6 +204,26 @@ fn execute_powershell_prompt_command(
             pattern,
             false,
         )),
+    }
+}
+
+/// CC `promptShellExecution.ts:116-126`: the shell tool's
+/// `processToolResultBlock(shellTool, data, randomUUID())` — mapping, empty
+/// marker, persistence past the tool's threshold — and its content when it
+/// is a string, else `formatBashOutput(data.stdout, data.stderr)` (an image
+/// block).
+fn processed_output(
+    tool: &dyn crate::tool::ToolCall,
+    data: &crate::tool::ToolOutput,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    use crate::utils::tool_result_storage::{
+        ProcessedToolResultContent, process_tool_result_block,
+    };
+    match process_tool_result_block(tool, data, &uuid::Uuid::new_v4().to_string()) {
+        ProcessedToolResultContent::Text(content) => content,
+        ProcessedToolResultContent::Blocks => format_bash_output(stdout, stderr, false),
     }
 }
 
@@ -393,6 +398,25 @@ mod tests {
         assert!(expanded.contains("block-output"));
         assert!(!expanded.contains("!`"));
         assert!(!expanded.contains("```!"));
+    }
+
+    /// CC `promptShellExecution.ts:116-126`: the replacement is the Bash
+    /// tool's `processToolResultBlock` content — its end trimmed by
+    /// ECMAScript whitespace (U+0085 stays), and
+    /// `maybePersistLargeToolResult`'s marker for empty output. `true` is
+    /// read-only and needs no rule.
+    #[test]
+    fn a_prompt_command_expands_to_the_tools_processed_result_like_official() {
+        let context = context_allowing(&["Bash(printf *)"]);
+        let expanded = execute_shell_commands_in_prompt(
+            "A !`printf 'kept\\302\\205 '` B !`true` C",
+            &context,
+            "/skill",
+            None,
+        )
+        .expect("allowed shell commands expand");
+
+        assert_eq!(expanded, "A kept\u{85} B (Bash completed with no output) C");
     }
 
     /// CC's prompt shell expansion runs PowerShell through

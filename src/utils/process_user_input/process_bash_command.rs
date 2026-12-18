@@ -373,9 +373,9 @@ mod phase_tp_d_tests {
     }
 
     /// CC `processBashCommand.tsx:139-155`: the stdout row is the Bash tool's
-    /// processed result — its end trimmed by the mapping (`BashTool.tsx:
-    /// 798-803`), where the tool's own stdout keeps the trailing spaces — and
-    /// empty content is `maybePersistLargeToolResult`'s marker
+    /// processed result — its end trimmed (by the tool's accumulator,
+    /// `BashTool.tsx:925`, and again by the mapping, `:798-803`) — and empty
+    /// content is `maybePersistLargeToolResult`'s marker
     /// (`toolResultStorage.ts:287-295`).
     #[test]
     fn a_bang_commands_stdout_row_is_the_tools_processed_result_like_official() {

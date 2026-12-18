@@ -300,12 +300,14 @@ fn per_message_budget_limit_from_feature_value(value: Option<&serde_json::Value>
     }
 }
 
-/// Maps to CC `utils/toolResultStorage.ts` `isToolResultContentEmpty(...)`.
+/// Maps to CC `utils/toolResultStorage.ts` `isToolResultContentEmpty(...)`
+/// (`:250-265`): a string is empty when its ECMAScript `trim()` is.
 pub fn is_tool_result_content_empty(
     content: &str,
     content_blocks: &[crate::types::message::ToolResultContentBlock],
 ) -> bool {
-    content_blocks.is_empty() && content.trim().is_empty()
+    use crate::utils::string_utils::JsTrim;
+    content_blocks.is_empty() && content.js_trim().is_empty()
 }
 
 /// The TypeError CC's `maybePersistLargeToolResult` (`:272-306`) throws on a
@@ -878,6 +880,16 @@ mod tests {
     fn preview_counts_javascript_utf16_units_without_splitting_rust_scalars() {
         assert_eq!(generate_preview("a😀b", 3), ("a😀".to_string(), true));
         assert_eq!(generate_preview("a😀b", 4), ("a😀b".to_string(), false));
+    }
+
+    /// CC `isToolResultContentEmpty` (`:250-265`) tests `content.trim()`:
+    /// ECMAScript whitespace takes U+FEFF and not U+0085, where Rust's
+    /// Unicode `White_Space` does the reverse.
+    #[test]
+    fn content_is_empty_by_ecmascript_trim() {
+        assert!(is_tool_result_content_empty(" \n\t\u{feff}\u{a0}", &[]));
+        assert!(!is_tool_result_content_empty("\u{85}", &[]));
+        assert!(!is_tool_result_content_empty(" x ", &[]));
     }
 }
 
