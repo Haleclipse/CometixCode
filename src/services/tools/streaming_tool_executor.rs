@@ -383,7 +383,8 @@ impl StreamingToolExecutor {
             .mark_in_progress_with_behavior(id.clone(), interrupt_behavior);
         self.tools[index].status = ToolStatus::Executing;
 
-        if self.has_errored || context.abort_controller.is_aborted() {
+        // CC `executeTool`'s `initialAbortReason` (`:278-292`).
+        if self.has_errored || abort_takes_update(&context.abort_controller, &block.name) {
             let reason = if self.has_errored {
                 if self.errored_tool_description.is_empty() {
                     "Cancelled: parallel tool call errored".to_string()
@@ -535,9 +536,13 @@ impl StreamingToolExecutor {
                     &self.tool_use_context,
                     format!("<tool_use_error>{detailed_error}</tool_use_error>"),
                 );
-                let bash_error_description = (tool.block.name
-                    == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME)
-                    .then(|| StreamingToolExecutor::get_tool_description(&tool.block));
+                // Read after `getAbortReason` (`:335-345`), as every result
+                // is; the sibling controller sees the query's abort and a
+                // sibling error's alike.
+                let bash_error_description =
+                    (!abort_takes_update(&self.sibling_abort_controller, &tool.block.name)
+                        && tool.block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME)
+                        .then(|| StreamingToolExecutor::get_tool_description(&tool.block));
                 self.apply_completion(ToolCompletion {
                     id: id.clone(),
                     results: vec![update],
@@ -552,7 +557,12 @@ impl StreamingToolExecutor {
 
     fn apply_completion(&mut self, completion: ToolCompletion) {
         let sibling_error_already = self.has_errored;
-        if let Some(description) = completion.bash_error_description.clone() {
+        // CC reads `hasErrored` (`getAbortReason`, `:216-218`) before a
+        // later update could name itself, so the first Bash error's
+        // description stays.
+        if let Some(description) = completion.bash_error_description.clone()
+            && !sibling_error_already
+        {
             self.has_errored = true;
             self.errored_tool_description = description;
             self.sibling_abort_controller.abort();
@@ -673,6 +683,9 @@ async fn execute_tool_worker(
     let gate = run_tool_use(&block, &assistant_message, &context, &mut permission_queue);
 
     let Some(request) = gate.request else {
+        // `run_tool_use`'s own cancel result (`toolExecution.ts:415-451`) is
+        // one an abort produced, which `getAbortReason` takes first.
+        let aborted = abort_takes_update(&context.abort_controller, &block.name);
         let modifier = ToolContextModifier::mark_complete(id.clone());
         context = modifier.modify_context(context);
         context_modifiers.push(modifier.clone());
@@ -687,8 +700,8 @@ async fn execute_tool_worker(
             forced_choice: gate.forced_choice,
             context_modifier: Some(modifier),
         };
-        let bash_error_description = (block.name
-            == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
+        let bash_error_description = (!aborted
+            && block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
             && is_error_tool_result(update.tool_result.as_ref()))
         .then(|| StreamingToolExecutor::get_tool_description(&block));
         results.push(update);
@@ -736,10 +749,9 @@ async fn execute_tool_worker(
     // threw counts for the Bash sibling cascade like any other
     // (`StreamingToolExecutor.ts:347-364`). One an abort caused never gets
     // there: `getAbortReason` (`:335-345`) takes an aborted tool's update
-    // first. Seam: its synthetic message is not ported, so that tool keeps
-    // the stop result; it only stays out of the cascade.
+    // first (see `abort_takes_update` for the seam).
     if pre_tool_prepare.stop_execution {
-        let aborted = context.abort_controller.is_aborted();
+        let aborted = abort_takes_update(&context.abort_controller, &block.name);
         let (message, tool_result) =
             crate::services::tools::tool_execution::pre_tool_use_stop_result(
                 &id,
@@ -819,6 +831,9 @@ async fn execute_tool_worker(
                 Some(&assistant_message),
                 &error,
             );
+            // As for the stop result above: a result an abort takes stays
+            // out of the Bash sibling cascade.
+            let aborted = abort_takes_update(&context.abort_controller, &block.name);
             let modifier = ToolContextModifier::mark_complete(id.clone());
             context = modifier.modify_context(context);
             context_modifiers.push(modifier.clone());
@@ -837,8 +852,8 @@ async fn execute_tool_worker(
                 id,
                 results,
                 context_modifiers,
-                bash_error_description: (block.name
-                    == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME)
+                bash_error_description: (!aborted
+                    && block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME)
                     .then(|| StreamingToolExecutor::get_tool_description(&block)),
                 pre_tool_prevent_continuation,
                 pre_tool_stop_reason,
@@ -917,7 +932,11 @@ async fn execute_tool_worker(
         // `StreamingToolExecutor.ts:391-395`.
         context_modifier: Some(modifier),
     };
-    let bash_error_description = (block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
+    // CC `StreamingToolExecutor.ts:335-364`: `getAbortReason` is read before
+    // the result, so one an abort takes counts for no Bash sibling cascade.
+    let aborted = abort_takes_update(&context.abort_controller, &block.name);
+    let bash_error_description = (!aborted
+        && block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
         && is_error_tool_result(update.tool_result.as_ref()))
     .then(|| StreamingToolExecutor::get_tool_description(&block));
     results.push(update);
@@ -1091,6 +1110,24 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         .cloned()
         .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
         .unwrap_or_else(|| "tool worker panicked".to_string())
+}
+
+/// Maps to: CC `getAbortReason` (`StreamingToolExecutor.ts:210-231`) as the
+/// Bash sibling cascade reads it (`:335-364`): whether an abort takes a
+/// tool's update before the update is read as an error. Any abort of the
+/// tool's controller does — the user's, a sibling error's, a declined
+/// dialog's — except the query's `'interrupt'` for a tool whose interrupt
+/// behavior is `'block'` (every 2.1.88 tool), whose error still cascades.
+/// Seam: the update CC then puts in its place, `createSyntheticErrorMessage`
+/// (`:153-207`), is not ported; the tool keeps its own result and only
+/// stays out of the cascade.
+fn abort_takes_update(controller: &AbortController, tool_name: &str) -> bool {
+    controller.is_aborted()
+        && !(controller.reason().as_deref() == Some("interrupt")
+            && find_tool_call(tool_name)
+                .map(|tool| tool.interrupt_behavior())
+                .unwrap_or(InterruptBehavior::Block)
+                == InterruptBehavior::Block)
 }
 
 fn is_error_tool_result(user_message: Option<&UserMessage>) -> bool {
@@ -1501,6 +1538,69 @@ pub(crate) mod streaming_hook_decision_tests {
             "the stop comes before the permission check"
         );
         assert!(reads.lock().unwrap().is_empty(), "the tool never ran");
+        assert!(completion.bash_error_description.is_none());
+    }
+
+    /// CC `getAbortReason` (`StreamingToolExecutor.ts:210-231`): any abort of
+    /// the tool's controller or an ancestor takes its update, except the
+    /// query's `'interrupt'` for a blocking tool (Bash, like every 2.1.88
+    /// tool), whose error still cascades.
+    #[test]
+    fn an_abort_takes_the_update_unless_it_interrupts_a_blocking_tool() {
+        let bash = crate::tools::bash_tool::tool_name::BASH_TOOL_NAME;
+        let query = AbortController::default();
+        let tool = AbortController::child_of(AbortController::child_of(query.clone()));
+        assert!(!abort_takes_update(&tool, bash));
+        query.abort_with_reason("interrupt");
+        assert!(
+            !abort_takes_update(&tool, bash),
+            "an interrupt takes no blocking tool"
+        );
+        let query = AbortController::default();
+        let tool = AbortController::child_of(AbortController::child_of(query.clone()));
+        query.abort();
+        assert!(abort_takes_update(&tool, bash), "the user's abort takes it");
+        let declined = AbortController::default();
+        declined.abort_with_reason("user-cancel");
+        assert!(abort_takes_update(&declined, bash));
+    }
+
+    /// CC `toolExecution.ts:415-451`, then `StreamingToolExecutor.ts:335-345`:
+    /// a Bash call that starts after the abort gets `runToolUse`'s cancel
+    /// result, which `getAbortReason` takes first, so it starts no sibling
+    /// cascade.
+    #[tokio::test]
+    async fn a_bash_call_cancelled_before_it_starts_cascades_to_no_sibling() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let context = ToolUseContext::default();
+        context.abort_controller.abort();
+        let block = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_aborted_bash".into()),
+            name: crate::tools::bash_tool::tool_name::BASH_TOOL_NAME.into(),
+            input: json!({"command": "ls"}),
+        };
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+
+        let completion = execute_tool_worker(
+            block,
+            assistant,
+            context.clone(),
+            context.abort_controller.clone(),
+        )
+        .await;
+
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].is_error, "{results:?}");
         assert!(completion.bash_error_description.is_none());
     }
 
