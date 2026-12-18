@@ -364,7 +364,7 @@ dependencies = [
 [[package]]
 name = "chalk"
 version = "0.1.0"
-source = "git+https://github.com/Haleclipse/CometixTUI#c1d8e09f0cada62bee10f465d9e7a5390e7519a0"
+source = "git+https://github.com/Haleclipse/CometixTUI#b9848c480e1d8c8117f63b7f291e85603c004e70"
 
 [[package]]
 name = "chrono"
@@ -1628,7 +1628,7 @@ dependencies = [
 [[package]]
 name = "iocraft"
 version = "0.9.1"
-source = "git+https://github.com/Haleclipse/CometixTUI#c1d8e09f0cada62bee10f465d9e7a5390e7519a0"
+source = "git+https://github.com/Haleclipse/CometixTUI#b9848c480e1d8c8117f63b7f291e85603c004e70"
 dependencies = [
  "bitflags",
  "chalk",
@@ -1648,7 +1648,7 @@ dependencies = [
 [[package]]
 name = "iocraft-macros"
 version = "0.2.4"
-source = "git+https://github.com/Haleclipse/CometixTUI#c1d8e09f0cada62bee10f465d9e7a5390e7519a0"
+source = "git+https://github.com/Haleclipse/CometixTUI#b9848c480e1d8c8117f63b7f291e85603c004e70"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

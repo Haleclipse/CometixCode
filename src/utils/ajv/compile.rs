@@ -50,7 +50,8 @@ pub(super) type NodeId = usize;
 /// The nesting at which a recursion V8 would carry on until its call stack
 /// overflows throws instead: [`STACK_OVERFLOW`], V8's `RangeError` message
 /// (JavaScriptCore adds a period). Real schemas and data stay far below it;
-/// it keeps the interpreter inside the query thread's stack.
+/// it bounds the interpreter's recursion, which runs on a stack sized for it
+/// (`super::RECURSION_STACK_SIZE`).
 pub(super) const MAX_RECURSION: usize = 512;
 pub(super) const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
@@ -2036,10 +2037,12 @@ fn has_applicable_type(schema_types: &[JsonType], keyword_type: JsonType) -> boo
 
 #[cfg(test)]
 mod phase_rs_a_tests {
-    use serde_json::json;
+    use super::STACK_OVERFLOW;
+    use serde_json::{Value, json};
 
-    /// The smallest production stack the validator runs on (a std thread's
-    /// default); the debug build's frames are the largest.
+    /// The smallest production stack a caller of the public entry points has
+    /// (a std thread's default, tokio's blocking pool); the debug build's
+    /// frames are the largest.
     const SMALL_STACK: usize = 2 * 1024 * 1024;
 
     fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -2049,6 +2052,74 @@ mod phase_rs_a_tests {
             .expect("spawn a 2 MiB thread")
             .join()
             .expect("the work finishes without overflowing its stack")
+    }
+
+    /// `d0` … `d{n-1}` each an object whose `a` is a `$ref` to the next, and
+    /// `d{n}` a string: compiling follows `n` references, one function each.
+    fn reference_chain(n: usize) -> Value {
+        let mut definitions = serde_json::Map::new();
+        for index in 0..n {
+            definitions.insert(
+                format!("d{index}"),
+                json!({
+                    "type": "object",
+                    "properties": {"a": {"$ref": format!("#/definitions/d{}", index + 1)}},
+                }),
+            );
+        }
+        definitions.insert(format!("d{n}"), json!({"type": "string"}));
+        json!({"$ref": "#/definitions/d0", "definitions": definitions})
+    }
+
+    /// `{"a": … {"a": leaf} …}`, `n` levels deep.
+    fn nested_objects(n: usize, leaf: Value) -> Value {
+        (0..n).fold(leaf, |value, _| json!({ "a": value }))
+    }
+
+    /// Phase validation FP-5d (census §18) and PMR-7: called from a 2 MiB
+    /// thread in the debug build, the depth limit, not the caller's stack,
+    /// ends a deep chain — compiling runs on a stack of its own
+    /// (`super::super::RECURSION_STACK_SIZE`); a 2 MiB caller overflowed
+    /// from 48 references before. It pins the compile side only: validating
+    /// this data is about as deep as in
+    /// `data_128_levels_deep_validates_on_a_2_mib_stack`, which passed on
+    /// the caller's stack before. Ajv 8.18.0 in Node 24.12 compiles a
+    /// 128-reference chain, passes data 128 levels deep and reports one
+    /// `must be object` at `/a`×127 for data a level short. At 255 references
+    /// Node still compiles; the port may throw V8's `RangeError` text at its
+    /// fixed depth instead (the registered deviation) — either way the thread
+    /// comes back.
+    #[test]
+    fn a_deep_reference_chain_stays_inside_a_2_mib_stack() {
+        let (deep, short) = on_small_stack(|| {
+            let mut schema = reference_chain(128);
+            let validator = crate::utils::ajv::Ajv::new()
+                .compile(&mut schema)
+                .expect("a 128-reference chain compiles");
+            let deep = validator.validate(&nested_objects(128, json!("leaf")));
+            let short = validator.validate(&nested_objects(127, json!("leaf")));
+            (deep, short)
+        });
+        assert_eq!(deep, Ok(Ok(())));
+        let errors = short.expect("no throw").expect_err("one level short fails");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].instance_path, "/a".repeat(127));
+        assert_eq!(errors[0].message, "must be object");
+
+        let outcome = on_small_stack(|| {
+            let mut schema = reference_chain(255);
+            match crate::utils::ajv::Ajv::new().compile(&mut schema) {
+                Ok(validator) => validator
+                    .validate(&nested_objects(255, json!("leaf")))
+                    .map(|result| result.is_ok()),
+                Err(message) => Err(message),
+            }
+        });
+        assert!(
+            matches!(&outcome, Ok(true))
+                || matches!(&outcome, Err(message) if message == STACK_OVERFLOW),
+            "{outcome:?}"
+        );
     }
 
     /// Data 128 levels deep against a schema that refers to itself

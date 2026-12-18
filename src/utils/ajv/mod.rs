@@ -38,6 +38,59 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The stack compiling and validating recurse on. Their depth is bounded by
+/// `compile::MAX_RECURSION` nested nodes, not by the caller's stack: a debug
+/// build spends about 52 KB per `$ref` level, and the bound allows about 255
+/// levels (≈13 MiB), where a 2 MiB thread — a std thread's default, tokio's
+/// blocking pool — overflowed from 48 levels, aborting the process (Node
+/// throws a `RangeError` instead). Only the pages used are committed, except
+/// under strict overcommit accounting, where the whole size counts.
+const RECURSION_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    /// Set on the thread [`on_recursion_stack`] runs work on, so a pass that
+    /// starts another (compiling validates the schema) stays on it.
+    static ON_RECURSION_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` — a compile or validate pass — on a thread of its own with
+/// [`RECURSION_STACK_SIZE`] of stack, in the caller's async context (PORTING
+/// A5), whatever stack the caller has. Already on such a thread, or when the
+/// thread cannot start, it runs on the current stack.
+fn on_recursion_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    if ON_RECURSION_STACK.with(std::cell::Cell::get) {
+        return work();
+    }
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let mut work = Some(work);
+    let output = std::thread::scope(|scope| {
+        let work = &mut work;
+        std::thread::Builder::new()
+            .name("cometix-ajv".to_string())
+            .stack_size(RECURSION_STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                ON_RECURSION_STACK.with(|on| on.set(true));
+                let work = work.take().expect("the work runs once");
+                async_context.sync_scope(work)
+            })
+            .inspect_err(|error| {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "[ajv] could not start a thread with a {RECURSION_STACK_SIZE}-byte stack, running on the caller's: {error}"
+                ));
+            })
+            .ok()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    });
+    match output {
+        Some(output) => output,
+        None => (work.take().expect("the thread never took the work"))(),
+    }
+}
+
 /// Ajv's `dist/refs/json-schema-draft-07.json`.
 fn meta_schema() -> &'static Value {
     static META_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -74,7 +127,7 @@ impl SchemaValidator {
     /// `validate.errors` holds when it returns false, `Err` with the message
     /// of what it throws.
     pub fn validate(&self, data: &Value) -> Result<Result<(), Vec<ValidationError>>, String> {
-        validate::validate(&self.compiled, data)
+        on_recursion_stack(|| validate::validate(&self.compiled, data))
     }
 }
 
@@ -101,7 +154,7 @@ impl Ajv {
             },
         };
         Self::get_schema(meta)?;
-        self.errors = validate::validate(meta_validator(), schema)?.err();
+        self.errors = on_recursion_stack(|| validate::validate(meta_validator(), schema))?.err();
         Ok(self.errors.is_none())
     }
 
@@ -159,22 +212,29 @@ impl Ajv {
             }
             _ => {}
         }
-        let (result, type_mutations) = {
-            let mut compiler = Compiler::new(meta_schema());
-            let result = self.compile_with(&mut compiler, schema);
-            for warning in compiler.take_warnings() {
-                #[cfg(test)]
-                COMPILE_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning.clone()));
-                eprintln!("{warning}");
+        // The warnings print here, on the caller's thread, once the pass on
+        // the recursion stack is back.
+        let (result, warnings) = on_recursion_stack(|| {
+            let (result, warnings, type_mutations) = {
+                let mut compiler = Compiler::new(meta_schema());
+                let result = self.compile_with(&mut compiler, schema);
+                let warnings = compiler.take_warnings();
+                let type_mutations = compiler.take_type_mutations();
+                (
+                    result.map(|root| compiler.into_compiled(root, schema)),
+                    warnings,
+                    type_mutations,
+                )
+            };
+            if !type_mutations.is_empty() {
+                push_null_type(schema, &type_mutations);
             }
-            let type_mutations = compiler.take_type_mutations();
-            (
-                result.map(|root| compiler.into_compiled(root, schema)),
-                type_mutations,
-            )
-        };
-        if !type_mutations.is_empty() {
-            push_null_type(schema, &type_mutations);
+            (result, warnings)
+        });
+        for warning in warnings {
+            #[cfg(test)]
+            COMPILE_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning.clone()));
+            eprintln!("{warning}");
         }
         Ok(SchemaValidator { compiled: result? })
     }
