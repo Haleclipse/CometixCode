@@ -235,6 +235,7 @@ pub mod tool_pool;
 pub mod tool_result_storage;
 pub mod tool_schema_cache;
 pub mod tool_search;
+pub mod tree_kill;
 pub mod treeify;
 pub mod truncate;
 pub mod ultracode;

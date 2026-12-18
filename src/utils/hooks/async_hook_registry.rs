@@ -74,8 +74,9 @@ struct AsyncHookProcessState {
     /// keeps running, as in CC.
     discarding: bool,
     /// The command was killed. The readers stop at their next chunk and close
-    /// the pipes, so a grandchild still writing to them gets `EPIPE`: CC's
-    /// tree kill takes the grandchild, the kill here takes the shell only.
+    /// the pipes, so a descendant that left the tree before the kill (one a
+    /// double fork reparented) and still writes to them gets `EPIPE`; the
+    /// tree kill takes the rest.
     released: bool,
     cleanup_called: bool,
 }
@@ -329,18 +330,36 @@ impl AsyncHookProcessHandle {
     /// killed and settles with `code` unless it already settled, and the
     /// child is signalled before this returns.
     ///
-    /// Not a tree kill: CC's `treeKill(pid, 'SIGKILL')` takes the descendants
-    /// too. Off Windows only the shell is signalled, so a grandchild it
-    /// started survives (its pipes are released instead, see `released`);
-    /// Windows runs `taskkill /T`, which is what tree-kill runs there.
+    /// A tree kill, as CC's `treeKill(pid, 'SIGKILL')`
+    /// ([`crate::utils::tree_kill`]): the shell and every descendant it has
+    /// at that moment. A hook is not spawned detached (`hooks.ts:975-981`),
+    /// so it leads no process group to signal. The tree is listed before the
+    /// lock is taken, so a lister never runs under it, and signalled under
+    /// the lock only while the shell is still unreaped. The pipes are
+    /// released too (see `released`), so a descendant that left the tree
+    /// before the kill still meets EPIPE at its next write.
     pub(crate) fn kill_with_code(&self, code: i32) {
+        #[cfg(unix)]
+        let tree = self
+            .lock()
+            .pid
+            .map(crate::utils::tree_kill::build_process_tree);
         {
             let mut state = self.lock();
             state.status = AsyncHookProcessStatus::Killed;
             state.exit_code.get_or_insert(code);
             state.released = true;
             if let Some(pid) = state.pid {
-                signal_kill(pid);
+                #[cfg(unix)]
+                {
+                    let tree = tree
+                        .filter(|tree| tree.root() == pid)
+                        .unwrap_or_else(|| crate::utils::tree_kill::build_process_tree(pid));
+                    crate::utils::tree_kill::kill_all(&tree, libc::SIGKILL);
+                }
+                // SIGKILL's number; `taskkill /F` takes no signal.
+                #[cfg(windows)]
+                crate::utils::tree_kill::tree_kill(pid, 9);
             }
         }
         self.changed.notify_waiters();
@@ -461,26 +480,6 @@ impl AsyncHookProcessHandle {
             .lock()
             .expect("async hook process poisoned")
             .cleanup_called
-    }
-}
-
-/// CC `treeKill(pid, 'SIGKILL')` as `utils/shell_command.rs` sends it, minus
-/// the process group: a hook is not spawned detached (`hooks.ts:975-981`), so
-/// it leads no group and only the shell is signalled off Windows.
-fn signal_kill(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        let mut command = std::process::Command::new("taskkill");
-        crate::utils::subprocess_env::apply_process_env_std(&mut command);
-        let _ = command
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
     }
 }
 

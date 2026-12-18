@@ -11,8 +11,9 @@
 //! skill context, the prompt-request protocol and diagnostics remain deferred,
 //! as do the hook events of a synchronous hook (`emitHookStarted` at the
 //! callers, `startHookProgressInterval` at `hooks.ts:1172-1177`; no executor
-//! here emits them, and only tests register a hook event handler) and the tree
-//! kill (`ShellCommand.ts:337-343`; off Windows a kill reaches the shell only).
+//! here emits them, and only tests register a hook event handler). A kill is
+//! CC's tree kill (`ShellCommand.ts:337-343`), see
+//! `AsyncHookProcessHandle::kill_with_code`.
 
 use super::CommandExecResult;
 use crate::utils::hooks::async_hook_registry::{AsyncHookJsonOutput, AsyncHookProcessHandle};
@@ -568,10 +569,10 @@ pub async fn exec_command_hook(
             }
             // On a timeout or an abort, `foreground` kills the child as this
             // returns. Deviation: the output so far is not returned — CC's
-            // kill settles through `close` with it (`:1231-1258`); here the
-            // shell's grandchild may hold the pipes open, so there is no
-            // `close` to wait for. CC's outside-REPL callers report the fixed
-            // text this returns (`:3300-3307`).
+            // kill settles through `close` with it (`:1231-1258`); here a
+            // descendant that left the tree before the kill may hold the pipes
+            // open, so there may be no `close` to wait for. CC's outside-REPL
+            // callers report the fixed text this returns (`:3300-3307`).
             if let futures::future::Either::Right(_) =
                 futures::future::select(changed, stopped.as_mut()).await
             {
@@ -1729,18 +1730,19 @@ mod tests {
         wait_for_exit(pid).await;
     }
 
-    /// CC `ShellCommand.ts:337-343`: CC's tree kill takes a hook's
-    /// grandchild; the kill here takes the shell only, and the readers close
-    /// the pipes instead, so a grandchild still writing to them gets `EPIPE`
-    /// at its next write and exits. Its loop would otherwise run past the
-    /// harness's limit.
+    /// The readers close a killed hook's pipes, so a writer that left the
+    /// tree before the kill — the subshell that started it exited first, and
+    /// the pid file is moved into place only after that — meets `EPIPE` at
+    /// its next write. Its loop would otherwise run past the harness's limit.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_killed_hooks_grandchild_exits_at_its_next_write() {
         let grandchild_file = temp_path("grandchild-pid");
+        let staging_file = temp_path("grandchild-pid-staging");
         let writer = hook(&format!(
-            "( i=0; while [ $i -lt 3000 ]; do echo y || exit 0; sleep 0.1; i=$((i+1)); done ) & echo $! > '{}'; exec sleep 300",
-            grandchild_file.display()
+            "( ( i=0; while [ $i -lt 3000 ]; do echo y || exit 0; sleep 0.1; i=$((i+1)); done ) & echo $! > '{staging}' ); mv '{staging}' '{pid}'; exec sleep 300",
+            staging = staging_file.display(),
+            pid = grandchild_file.display()
         ));
         let controller = crate::tool::AbortController::default();
         let abort = controller.clone();
@@ -1766,6 +1768,50 @@ mod tests {
         .await;
         let _ = std::fs::remove_file(&grandchild_file);
         assert!(result.aborted);
+        wait_for_exit(grandchild).await;
+    }
+
+    /// CC `ShellCommand.ts:337-343` `treeKill(pid, 'SIGKILL')`: an aborted
+    /// hook's shell goes with every descendant it has, one that writes
+    /// nothing included — `cat …; sleep 60` left its `sleep` running when
+    /// only the shell was signalled.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_aborted_hook_takes_its_silent_descendants_with_it_like_official() {
+        let child_file = temp_path("silent-child-pid");
+        let grandchild_file = temp_path("silent-grandchild-pid");
+        let quiet = hook(&format!(
+            "sleep 300 & echo $! > '{}'; (sleep 300 & echo $! > '{}'; wait) & wait",
+            child_file.display(),
+            grandchild_file.display()
+        ));
+        let controller = crate::tool::AbortController::default();
+        let abort = controller.clone();
+        let (result, (child, grandchild)) = futures::future::join(
+            exec_command_hook(
+                &quiet,
+                "Stop",
+                "Stop",
+                "{}",
+                Duration::from_secs(600),
+                vec![],
+                None,
+                None,
+                Some(&controller),
+                false,
+            ),
+            async {
+                let child = read_pid(&child_file).await;
+                let grandchild = read_pid(&grandchild_file).await;
+                abort.abort();
+                (child, grandchild)
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(&child_file);
+        let _ = std::fs::remove_file(&grandchild_file);
+        assert!(result.aborted);
+        wait_for_exit(child).await;
         wait_for_exit(grandchild).await;
     }
 
