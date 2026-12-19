@@ -184,8 +184,27 @@ pub fn RemoteSessionProgress(
         .session
         .as_ref()
         .is_some_and(|session| session.is_remote_review && session.status == TaskStatus::Running);
-    let frame =
-        hooks.use_animation_frame((running && !reduced).then_some(Duration::from_millis(80)));
+    // CC `:98-104` `const [, time] = useAnimationFrame(…)`: the viewport ref
+    // is discarded, so `isVisible` stays true and the clock ticks even when
+    // the line is scrolled off-screen. `use_animation_frame` pauses with the
+    // component's own viewport, so this reads the shared clock directly — the
+    // same time state and grid-aligned interval, without the visibility gate.
+    let clock = hooks
+        .try_use_context::<iocraft::components::Clock>()
+        .map(|clock| clock.clone());
+    let mut time_ms = {
+        let clock = clock.clone();
+        hooks.use_state(move || clock.as_ref().map_or(0, |clock| clock.now_ms()))
+    };
+    hooks.use_animation_interval(
+        move || {
+            if let Some(clock) = &clock {
+                time_ms.set(clock.now_ms());
+            }
+        },
+        (running && !reduced).then_some(Duration::from_millis(80)),
+    );
+    let time_ms = time_ms.get();
     // CC `:106-115`.
     let snap = reduced || !running;
     let (target_found, target_verified, target_refuted) =
@@ -196,9 +215,9 @@ pub fn RemoteSessionProgress(
                 session.bugs_refuted,
             )
         });
-    let found = use_smooth_count(&mut hooks, target_found, frame.time_ms, snap);
-    let verified = use_smooth_count(&mut hooks, target_verified, frame.time_ms, snap);
-    let refuted = use_smooth_count(&mut hooks, target_refuted, frame.time_ms, snap);
+    let found = use_smooth_count(&mut hooks, target_found, time_ms, snap);
+    let verified = use_smooth_count(&mut hooks, target_verified, time_ms, snap);
+    let refuted = use_smooth_count(&mut hooks, target_refuted, time_ms, snap);
 
     let Some(session) = props.session.as_ref() else {
         return element! { Fragment }.into_any();
@@ -206,7 +225,7 @@ pub fn RemoteSessionProgress(
     // CC `:117-119`: the phase steps every three ticks. With reduced motion
     // the clock stays at its mount time, so the offset is that time's, not 0.
     let phase = if running {
-        ((frame.time_ms / 240) as usize) % 7
+        ((time_ms / 240) as usize) % 7
     } else {
         0
     };

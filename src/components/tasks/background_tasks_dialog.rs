@@ -740,7 +740,18 @@ pub fn BackgroundTasksDialog<'a>(
         return match &item.detail {
             BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.write().push(InputAction::Back), on_kill_shell: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))) }.into_any(),
             BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.write().push(InputAction::Back), on_kill_agent: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))) }.into_any(),
-            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(key: format!("session-{}", item.id), session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.write().push(InputAction::Back), on_kill: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone())), on_action: move |action| stop.write().push(BackgroundTasksDialogAction::Remote(action))) }.into_any(),
+            BackgroundTaskDetailData::Remote(data) => {
+                // CC `:495-502`: `onKill` only while the task is running — a
+                // pending session's view offers no stop.
+                let on_kill: HandlerMut<'static, ()> = if data.status == TaskStatus::Running {
+                    HandlerMut::from(move |_: ()| {
+                        stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))
+                    })
+                } else {
+                    HandlerMut::default()
+                };
+                element! { RemoteSessionDetailDialog(key: format!("session-{}", item.id), session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.write().push(InputAction::Back), on_kill: on_kill, on_action: move |action| stop.write().push(BackgroundTasksDialogAction::Remote(action))) }.into_any()
+            }
             BackgroundTaskDetailData::Teammate(data) => {
                 let kill_id = item_id.clone();
                 let foreground_id = item_id.clone();

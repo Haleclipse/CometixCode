@@ -60,11 +60,12 @@ pub struct RemoteSessionDetailData {
     pub recent_messages: Vec<String>,
     pub log_message_count: usize,
 }
+/// The view's runtime requests the caller performs. Stopping is not one: CC
+/// stops through the caller's `onKill` alone (`:172-174`, `:369-371`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteSessionDetailAction {
     OpenUrl(String),
     Teleport(String),
-    Stop(String),
 }
 
 /// CC `v.replace(/\s+/g, ' ').trim()`, with JS's `\s`.
@@ -269,10 +270,12 @@ pub fn RemoteSessionDetailDialog<'a>(
             StopConfirmAction::Back => confirming_stop.set(false),
             StopConfirmAction::Confirm => {
                 confirming_stop.set(false);
+                // CC `onKill?.(); goBackOrClose()`: a session that stopped
+                // running while the confirmation was open has no `onKill`,
+                // and confirming then only closes.
                 if !props.on_kill.is_default() {
                     (props.on_kill)(());
                 }
-                (props.on_action)(RemoteSessionDetailAction::Stop(session.session_id.clone()));
                 if props.on_back.is_default() {
                     (props.on_done)(dismissed());
                 } else {
