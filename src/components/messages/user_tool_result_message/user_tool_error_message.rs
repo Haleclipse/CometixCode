@@ -22,7 +22,7 @@ pub struct UserToolErrorMessageProps {
     /// `tool.renderToolUseErrorMessage` at `:84-90` through
     /// `filterToolProgressMessages` — which drops only `hook_progress`
     /// payloads, a carrier the Rust progress enum does not have, so no filter
-    /// runs here). Only the Agent arm consumes it today.
+    /// runs here). The Agent and Skill arms consume it.
     pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
     pub verbose: bool,
     pub is_transcript_mode: bool,
@@ -54,14 +54,21 @@ pub fn UserToolErrorMessage(
     if content.starts_with(REJECT_MESSAGE_WITH_REASON_PREFIX) {
         return element! { RejectedToolUseMessage }.into_any();
     }
-    if is_classifier_denial(&content) {
-        // CC `UserToolErrorMessage.tsx:74` `<MessageResponse height={1}>`.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    ) && is_classifier_denial(&content)
+    {
+        // CC `UserToolErrorMessage.tsx:74-79` `<MessageResponse height={1}>
+        // <Text dimColor>` — the theme's `inactive`, wrapping inside the
+        // one-row clamp.
         return element! {
             MessageResponse(height: Some(1u32)) {
                 Text(
-                    content: "Denied by auto mode classifier · /feedback if incorrect".to_string(),
-                    dim: true,
-                    wrap: TextWrap::NoWrap,
+                    content: format!(
+                        "Denied by auto mode classifier {} /feedback if incorrect",
+                        crate::constants::figures::BULLET_OPERATOR
+                    ),
+                    color: theme.inactive,
                 )
             }
         }
@@ -83,6 +90,15 @@ pub fn UserToolErrorMessage(
             &props.progress_messages,
             props.verbose,
             props.is_transcript_mode,
+        );
+    }
+    // SkillTool's (`tools/SkillTool/UI.tsx:160-181`) replays its progress
+    // view the same way.
+    if props.tool_name.eq_ignore_ascii_case("Skill") {
+        return crate::tools::skill_tool::ui::render_tool_use_error_message_element(
+            &content,
+            &props.progress_messages,
+            props.verbose,
         );
     }
     // Maps to CC FileReadTool `renderToolUseErrorMessage`: compact mode

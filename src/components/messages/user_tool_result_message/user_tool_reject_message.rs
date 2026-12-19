@@ -19,7 +19,7 @@ pub struct UserToolRejectMessageProps {
     /// `tool.renderToolUseRejectedMessage` at `:51-53` through
     /// `filterToolProgressMessages` — which drops only `hook_progress`
     /// payloads, a carrier the Rust progress enum does not have, so no filter
-    /// runs here). Only the Agent arm consumes it today.
+    /// runs here). The Agent and Skill arms consume it.
     pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
     pub verbose: bool,
     /// Maps to: CC `isTranscriptMode` (`UserToolRejectMessage.tsx:21`).
@@ -73,6 +73,9 @@ fn migrated_input_schema(tool_name: &str) -> Option<&'static crate::utils::zod::
         // progress (`tools/AgentTool/UI.tsx:723-763`), gated by the same
         // safeParse as every other tool (`UserToolRejectMessage.tsx:40-43`).
         "agent" | "task" => Some(crate::tools::agent_tool::input_schema()),
+        // SkillTool's rejected renderer replays progress the same way
+        // (`tools/SkillTool/UI.tsx:137-158`).
+        "skill" => Some(crate::tools::skill_tool::input_schema()),
         _ => None,
     }
 }
@@ -109,6 +112,14 @@ pub fn UserToolRejectMessage(
             &props.progress_messages,
             props.verbose,
             props.is_transcript_mode,
+        );
+    }
+    // SkillTool's (`tools/SkillTool/UI.tsx:137-158`) replays its progress
+    // view the same way.
+    if props.tool_name.eq_ignore_ascii_case("Skill") {
+        return crate::tools::skill_tool::ui::render_tool_use_rejected_message_element(
+            &props.progress_messages,
+            props.verbose,
         );
     }
 

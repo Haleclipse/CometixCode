@@ -196,6 +196,102 @@ pub(crate) fn skill_tool_use_summary(input: &serde_json::Value) -> Option<String
     )
 }
 
+/// CC `INITIALIZING_TEXT` (`SkillTool/UI.tsx:21`).
+const INITIALIZING_TEXT: &str = "Initializing…";
+
+#[derive(Default, iocraft::Props)]
+pub(crate) struct SkillToolUseProgressMessageProps {
+    pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
+    pub verbose: bool,
+}
+
+/// Maps to: CC `SkillTool/UI.tsx:75-135` `renderToolUseProgressMessage`: no
+/// progress yet is one `dimColor` `Initializing…` row clamped to one line
+/// (`:85-91`); otherwise one `MessageResponse` holding each windowed message
+/// in a one-row clipped box (`:108`) and a `dimColor` `+N more tool uses`
+/// line. The rows are the first lines of the string projection
+/// (`assistant_tool_use_message::skill_progress_rows`) standing for CC's
+/// mounted `MessageComponent`s, so they carry none of a mounted row's styling
+/// (UI-092 ⑧ note); a message whose component renders null keeps its empty
+/// one-row box, as CC's does.
+#[iocraft::component]
+pub(crate) fn SkillToolUseProgressMessage(
+    props: &SkillToolUseProgressMessageProps,
+    hooks: iocraft::Hooks,
+) -> impl Into<iocraft::AnyElement<'static>> {
+    use crate::components::message_response::MessageResponse;
+    use iocraft::prelude::*;
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    if props.progress_messages.is_empty() {
+        return element! {
+            MessageResponse(height: Some(1u32)) {
+                Text(content: INITIALIZING_TEXT, color: theme.inactive)
+            }
+        }
+        .into_any();
+    }
+    let (rows, hidden_count) =
+        crate::components::messages::assistant_tool_use_message::skill_progress_rows(
+            &props.progress_messages,
+            props.verbose,
+        );
+    // CC `:127-131` `+{hiddenCount} more tool {plural(hiddenCount, 'use')}`.
+    let hidden_line = (hidden_count > 0).then(|| {
+        let noun = if hidden_count == 1 { "use" } else { "uses" };
+        format!("+{hidden_count} more tool {noun}")
+    });
+    element! {
+        MessageResponse {
+            View(flex_direction: FlexDirection::Column) {
+                #(rows.into_iter().map(|row| element! {
+                    View(height: 1u32, overflow: Overflow::Hidden) {
+                        Text(content: row)
+                    }
+                }))
+                #(hidden_line.map(|line| element! {
+                    Text(content: line, color: theme.inactive)
+                }))
+            }
+        }
+    }
+    .into_any()
+}
+
+/// Maps to: CC `SkillTool/UI.tsx:137-158` `renderToolUseRejectedMessage`:
+/// the progress replay, then `FallbackToolUseRejectedMessage`.
+pub(crate) fn render_tool_use_rejected_message_element(
+    progress_messages: &[crate::types::message::ToolUseProgressMessage],
+    verbose: bool,
+) -> iocraft::AnyElement<'static> {
+    use crate::components::fallback_tool_use_rejected_message::FallbackToolUseRejectedMessage;
+    use iocraft::prelude::*;
+    element! {
+        Fragment {
+            SkillToolUseProgressMessage(progress_messages: progress_messages.to_vec(), verbose: verbose)
+            FallbackToolUseRejectedMessage
+        }
+    }
+    .into_any()
+}
+
+/// Maps to: CC `SkillTool/UI.tsx:160-181` `renderToolUseErrorMessage`: the
+/// progress replay, then `FallbackToolUseErrorMessage` with the row's result.
+pub(crate) fn render_tool_use_error_message_element(
+    result: &str,
+    progress_messages: &[crate::types::message::ToolUseProgressMessage],
+    verbose: bool,
+) -> iocraft::AnyElement<'static> {
+    use crate::components::fallback_tool_use_error_message::FallbackToolUseErrorMessage;
+    use iocraft::prelude::*;
+    element! {
+        Fragment {
+            SkillToolUseProgressMessage(progress_messages: progress_messages.to_vec(), verbose: verbose)
+            FallbackToolUseErrorMessage(result: Some(result.to_string()), verbose: verbose)
+        }
+    }
+    .into_any()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1100,7 +1100,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                         }
                     }
                 }.into_any(),
-                AgentVerboseProgressRow::ToolResult { tool_name, tool_use_id, status, content, tool_use_result } => element! {
+                AgentVerboseProgressRow::ToolResult { tool_name, tool_use_id, tool_input, status, content, tool_use_result } => element! {
                     MessageResponse(height: Some(1u32)) {
                         // The projection's rows are NoWrap; the X clip cuts a
                         // long first line at its box's edge (UI-078). It sits
@@ -1118,6 +1118,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                                 content: content,
                                 tool_use_id: tool_use_id,
                                 tool_use_result: tool_use_result,
+                                tool_input: Some(tool_input),
                                 verbose: verbose,
                                 is_transcript_mode: false,
                             )
@@ -1159,6 +1160,10 @@ enum AgentVerboseProgressRow {
         /// CC `UserToolSuccessMessage`'s `toolUseID`, keying the classifier
         /// approval the row captures.
         tool_use_id: String,
+        /// The paired tool_use's input, which CC's `MessageComponent` resolves
+        /// through the agent lookups (`UI.tsx:303-318`) — the rejected leaf's
+        /// input-schema gate and the file tools' rejected previews read it.
+        tool_input: serde_json::Value,
         status: ToolResultStatus,
         content: String,
         /// CC `message.toolUseResult` — the raw the by-tool-name renderer
@@ -1228,6 +1233,7 @@ fn agent_verbose_progress_rows(
                     Some(AgentVerboseProgressRow::ToolResult {
                         tool_name: tool_use.name.trim().to_string(),
                         tool_use_id: result.tool_use_id.0.clone(),
+                        tool_input: tool_use.input.clone(),
                         status: projection.status,
                         content: result.content.trim().to_string(),
                         tool_use_result: result.tool_use_result.clone(),

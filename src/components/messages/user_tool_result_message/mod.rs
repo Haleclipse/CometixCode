@@ -50,7 +50,8 @@ pub struct UserToolResultMessageProps {
     pub tool_input: Option<serde_json::Value>,
     /// Maps to: CC `progressMessagesForMessage` — resolved from
     /// `lookups.progress_messages_by_tool_use_id` at the mount site; the
-    /// Agent transcript block consumes it.
+    /// Agent transcript block and the Agent/Skill rejected and error replays
+    /// consume it.
     pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
     pub verbose: bool,
     pub is_transcript_mode: bool,
@@ -1120,9 +1121,10 @@ fn render_tool_result_lines_by_tool_name(
     }
     if tool_name.eq_ignore_ascii_case("Skill") {
         // CC's Skill error/rejected renderers replay progress messages and
-        // then the fallback (`SkillTool/UI.tsx:137-181`); the progress replay
-        // lives outside the line pipeline, so the error leaf falls back
-        // directly here.
+        // then the fallback (`SkillTool/UI.tsx:137-181`); the error leaf
+        // mounts that replay (`skill_tool::ui`), so this line form — read by
+        // the nested progress rows and the recovery projection — keeps the
+        // fallback alone.
         if status == ToolResultStatus::Error {
             return Some(fallback_tool_use_error_lines(content, options));
         }

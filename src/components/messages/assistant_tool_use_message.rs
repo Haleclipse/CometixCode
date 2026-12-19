@@ -236,7 +236,7 @@ pub fn AssistantToolUseMessage(
 
     // CC `:199-231` renders ONE progress slot. Two Rust projections of it: a
     // mounted component where the tool's CC renderer is a component tree
-    // (AgentTool), lines otherwise. The element half runs first and, when it
+    // (AgentTool, SkillTool), lines otherwise. The element half runs first and, when it
     // answers, owns the slot outright.
     let auxiliary_element = tool_use_auxiliary_element(
         &props.tool_name,
@@ -1066,14 +1066,10 @@ fn tool_use_auxiliary_messages(
     if matches!(normalized_tool_name.as_str(), "task output" | "taskoutput") {
         return vec!["Waiting for task (esc to give additional instructions)".to_string()];
     }
-    // `agent`/`task` used to share this arm: their renderer's own empty-list
-    // return is the same `Initializing…` text (`AgentTool/UI.tsx:532-538`), and
-    // the string dispatch above bailed on an empty list before reaching it.
-    // Since the Agent renderer became a component it answers that case itself,
-    // so a second copy here would render it twice.
-    if normalized_tool_name == "skill" {
-        return vec!["Initializing…".to_string()];
-    }
+    // `agent`/`task` and `skill` used to have an `Initializing…` arm here:
+    // their renderers' own empty-list return (`AgentTool/UI.tsx:532-538`,
+    // `SkillTool/UI.tsx:85-91`). Both renderers are components now and answer
+    // that case themselves, so a second copy here would render it twice.
 
     Vec::new()
 }
@@ -1087,16 +1083,30 @@ fn tool_use_auxiliary_messages(
 /// `render_tool_result_message` / `render_tool_result_lines`.
 ///
 /// `None` means "no element renderer for this tool", so the caller falls
-/// through to the string half. AgentTool answers ALWAYS, including for an
-/// empty progress list: CC's function never returns null — `Initializing…`
-/// (`AgentTool/UI.tsx:532-538`, `:645-651`), the condensed one-liner
-/// (`:580-599`) and the outer `MessageResponse` (`:664-719`) are all its own
-/// outputs.
+/// through to the string half. AgentTool and SkillTool answer ALWAYS,
+/// including for an empty progress list: neither CC function returns null —
+/// `Initializing…` (`AgentTool/UI.tsx:532-538`, `:645-651`;
+/// `SkillTool/UI.tsx:85-91`), Agent's condensed one-liner (`:580-599`) and
+/// the outer `MessageResponse`s (`AgentTool/UI.tsx:664-719`,
+/// `SkillTool/UI.tsx:103-133`) are all their own outputs.
 fn tool_use_progress_auxiliary_element(
     normalized_tool_name: &str,
     progress_messages: &[ToolUseProgressMessage],
     options: ToolUseProgressOptions,
 ) -> Option<AnyElement<'static>> {
+    // CC `SkillTool/UI.tsx:75-135`: the same component the rejected and error
+    // replays mount (`:137-181`).
+    if normalized_tool_name == "skill" {
+        return Some(
+            element! {
+                crate::tools::skill_tool::ui::SkillToolUseProgressMessage(
+                    progress_messages: progress_messages.to_vec(),
+                    verbose: options.verbose,
+                )
+            }
+            .into_any(),
+        );
+    }
     if !matches!(normalized_tool_name, "agent" | "task") {
         return None;
     }
@@ -1231,19 +1241,9 @@ fn tool_use_progress_auxiliary_messages(
         };
     }
 
-    // AgentTool has no arm here: its renderer is a component, not lines —
-    // see [`tool_use_progress_auxiliary_element`], which runs BEFORE this
-    // dispatch.
-
-    // Maps to `tools/SkillTool/UI.tsx:75-135#renderToolUseProgressMessage`:
-    // display the last few already-known skill progress messages without
-    // starting a skill, tool registry, or progress stream.
-    if normalized_tool_name == "skill" {
-        let messages = skill_progress_auxiliary_messages(progress_messages, verbose);
-        if !messages.is_empty() {
-            return Some(messages);
-        }
-    }
+    // AgentTool and SkillTool have no arm here: their renderers are
+    // components, not lines — see [`tool_use_progress_auxiliary_element`],
+    // which runs BEFORE this dispatch.
 
     None
 }
@@ -1312,17 +1312,17 @@ fn task_output_progress_auxiliary_messages(task_description: &str) -> Vec<String
     messages
 }
 
-/// Maps to: CC `tools/SkillTool/UI.tsx:75-135#renderToolUseProgressMessage` —
-/// the string projection of the SKILL progress view only.
+/// The rows of CC `tools/SkillTool/UI.tsx:93-126` — each windowed progress
+/// message's first line, standing for its mounted `MessageComponent` — and
+/// the hidden count (`:97`) the `+N more` line reports. A message whose
+/// component renders null keeps an empty row (`:108` `<Box height={1}>`).
+/// `skill_tool::ui::SkillToolUseProgressMessage` mounts them.
 ///
-/// The Agent arm re-routed to its tool owner
+/// The Agent progress view re-routed to its tool owner
 /// (`tools/agent_tool/ui.rs#AgentToolUseProgressMessage`, CC
-/// `AgentTool/UI.tsx:516-721`) — the last Agent renderer to leave this
-/// generic owner (#147 item 8's remainder) — and, at K4-G1, stopped being a
-/// string projection at all: it mounts components, so it answers on the
-/// element half of the dispatch. Skill is still lines. The two CC renderers
-/// share a shape but differ in three ways, which is why Skill keeps its own
-/// path:
+/// `AgentTool/UI.tsx:516-721`) and mounts components per row. The two CC
+/// renderers share a shape but differ in three ways, which is why Skill keeps
+/// its own row derivation:
 /// 1. **Row filter** — AgentTool keeps ONLY assistant rows
 ///    (`UI.tsx:129-135`); SkillTool has no filter (SkillTool/UI.tsx:94-96
 ///    slices the raw list), so tool_result rows render here.
@@ -1343,10 +1343,10 @@ fn task_output_progress_auxiliary_messages(task_description: &str) -> Vec<String
 /// hidden total. Cometix resolves the tool here, so skill tool_result rows show
 /// their typed text. Deliberate hold: it is a visible behaviour change on a
 /// path the carrier swap does not otherwise touch.
-fn skill_progress_auxiliary_messages(
+pub(crate) fn skill_progress_rows(
     progress_messages: &[ToolUseProgressMessage],
     verbose: bool,
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     use crate::types::message::{AssistantContent, RenderableMessageKind, UserContent};
 
     // CC `SkillTool/UI.tsx:99-101` builds the lookups over the whole progress
@@ -1382,9 +1382,9 @@ fn skill_progress_auxiliary_messages(
                             //
                             // Rendering nothing is NOT dropping the row: the
                             // message still occupies its slot in the slice
-                            // window and the hidden-message count, so only the
-                            // STRING goes empty and the drop happens after the
-                            // window below.
+                            // window and the hidden-message count, and its
+                            // one-row box stays, empty — only the STRING goes
+                            // empty.
                             //
                             // The name is the user-facing one. This row used to
                             // interpolate the wire name, so a nested `Grep`
@@ -1428,7 +1428,7 @@ fn skill_progress_auxiliary_messages(
                         }
                         // Same layering as the tool_use arm: the message keeps
                         // its slice-window slot even when the mounted component
-                        // renders null (empty text drops after the window).
+                        // renders null (empty text keeps an empty row).
                         AssistantContent::Text(text) => Some(text.trim().to_string()),
                         _ => None,
                     }
@@ -1469,27 +1469,17 @@ fn skill_progress_auxiliary_messages(
         rows.len().saturating_sub(3)
     };
     // A gated row (`String::new()` above) is CC's `MessageComponent` returning
-    // null: no visible line, but it already counted toward the slice window
-    // and the hidden count. So the drop happens HERE, after both, never at
-    // construction.
-    //
-    // CC `SkillTool/UI.tsx:108`: every row is `<Box height={1}
-    // overflow="hidden">`, so only its first line shows. The port keeps the
-    // first logical line; a first line wider than the terminal still wraps
-    // here, where Ink clips it to one row.
-    let mut visible = rows
+    // null inside its `<Box height={1} overflow="hidden">` (`SkillTool/UI.tsx:
+    // 108`): the box keeps an empty row, and the message already counted
+    // toward the slice window and the hidden count. Only its first line
+    // shows; the mounting component's one-row clipped box cuts a first line
+    // wider than the terminal as Ink does.
+    let visible = rows
         .into_iter()
         .skip(hidden_row_count)
-        .filter(|row| !row.is_empty())
         .map(|row| row.lines().next().unwrap_or_default().to_string())
         .collect::<Vec<String>>();
-    if hidden_row_count > 0 {
-        // CC SkillTool/UI.tsx:127-131 — `+N more tool use(s)` with NO hint;
-        // only the agent renderer appends `<CtrlOToExpand/>`.
-        let plural = if hidden_row_count == 1 { "use" } else { "uses" };
-        visible.push(format!("+{hidden_row_count} more tool {plural}"));
-    }
-    visible
+    (visible, hidden_row_count)
 }
 
 fn subagent_tool_result_progress_text(
@@ -1515,7 +1505,7 @@ fn subagent_tool_result_progress_text(
             // The skill progress view mounts its rows inside a
             // `SubAgentProvider` (`SkillTool/UI.tsx:106-126`), where
             // `<CtrlOToExpand />` renders nothing. CC renders these nested
-            // results blank (see `skill_progress_auxiliary_messages`), so no
+            // results blank (see `skill_progress_rows`), so no
             // CC component reads the transcript shortcut here; the configured
             // one is read through `getShortcutDisplay`, keeping a remapped key.
             ToolRenderOptions {
