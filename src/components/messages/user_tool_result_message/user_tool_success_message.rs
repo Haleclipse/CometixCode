@@ -2,7 +2,7 @@
 
 use super::utils::{ToolRenderBackground, ToolRenderOptions, ToolRenderTone};
 use super::{
-    contains_ansi_escape, official_file_result_element, render_tool_result_lines_for_result,
+    contains_ansi_escape, official_tool_result_element, render_tool_result_lines_for_result,
     success_tool_result_is_nonvisual,
 };
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
@@ -126,19 +126,21 @@ pub fn UserToolSuccessMessage(
         };
         return element! { BriefToolResultMessage(rendered) }.into_any();
     }
-    // The file tools render their success element from the raw
+    // The file tools — and the plan-mode and worktree tools, whose CC result
+    // is no `MessageResponse` — render their success element from the raw
     // `toolUseResult`, resolved by tool name — CC's per-tool render runs
     // unconditionally: UserToolSuccessMessage.tsx:86-99 always calls
     // `tool.renderToolResultMessage`, and FileEditTool's implementation
     // (UI.tsx:92) destructures `{ style, verbose }` only; `isTranscriptMode`
     // is passed but ignored.
-    if let Some(element) = official_file_result_element(
+    if let Some(element) = official_tool_result_element(
         &props.tool_name,
         ToolResultStatus::Success,
         props.tool_use_result.as_ref(),
         props.tool_input.as_ref(),
         props.verbose,
         props.style.as_deref(),
+        &theme,
     ) {
         return element;
     }
@@ -154,6 +156,9 @@ pub fn UserToolSuccessMessage(
     // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
     let search_result_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
         || props.tool_name.eq_ignore_ascii_case("Glob");
+    let nested_response = hooks
+        .try_use_context::<crate::components::message_response::MessageResponseContext>()
+        .is_some();
     let lines = render_tool_result_lines_for_result(
         &props.tool_name,
         ToolResultStatus::Success,
@@ -201,17 +206,27 @@ pub fn UserToolSuccessMessage(
                 let dim_ansi = matches!(line.tone, ToolRenderTone::Inactive) || line.dim;
                 element! {
                     View(flex_direction: FlexDirection::Row) {
-                        Text(
-                            content: if search_result_gutter {
-                                if idx == 0 { "  ⎿  ".to_string() } else { "     ".to_string() }
-                            } else if idx == 0 {
-                                "  ⎿ ".to_string()
-                            } else {
-                                "    ".to_string()
-                            },
-                            color: theme.inactive,
-                            wrap: TextWrap::NoWrap,
-                        )
+                        // The projected rows stand for a tool's
+                        // `MessageResponse`; inside another one (an Agent
+                        // transcript row) CC's nested `MessageResponse`
+                        // renders its children bare (`MessageResponse.tsx:
+                        // 12-15`), so neither the `⎿` nor its indent is drawn.
+                        // The verbose Grep/Glob summary paints its `⎿` as text
+                        // without reading the nesting (`GrepTool/UI.tsx:53`),
+                        // so CC shows it there too.
+                        #((!nested_response || (search_result_gutter && props.verbose)).then(|| element! {
+                            Text(
+                                content: if search_result_gutter {
+                                    if idx == 0 { "  ⎿  ".to_string() } else { "     ".to_string() }
+                                } else if idx == 0 {
+                                    "  ⎿ ".to_string()
+                                } else {
+                                    "    ".to_string()
+                                },
+                                color: theme.inactive,
+                                wrap: TextWrap::NoWrap,
+                            )
+                        }))
                         #(if has_ansi {
                             Some(element! {
                                 Ansi(content: line.text, color: line_color, dim_color: dim_ansi, wrap: line_wrap)

@@ -1,6 +1,6 @@
 //! Maps to: CC `components/messages/UserToolResultMessage/UserToolRejectMessage.tsx`.
 
-use super::official_file_result_element;
+use super::official_tool_result_element;
 use super::utils::{ToolRenderLine, ToolRenderTone};
 use crate::components::fallback_tool_use_rejected_message::FallbackToolUseRejectedMessage;
 use crate::components::notebook_edit_tool_use_rejected_message::NotebookEditToolUseRejectedMessage;
@@ -37,10 +37,6 @@ pub(crate) fn render_tool_use_rejected_lines(tool_name: &str) -> Option<Vec<Tool
     if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
         // CC `AskUserQuestionTool.tsx:285-292` — ignores the input.
         return Some(crate::tools::ask_user_question_tool::ui::render_rejected_result_lines());
-    }
-    if tool_name.eq_ignore_ascii_case("EnterPlanMode") {
-        // CC `EnterPlanModeTool/UI.tsx:34-41` — ignores the input.
-        return Some(crate::tools::enter_plan_mode_tool::ui::render_rejected_result_lines());
     }
     if tool_name.eq_ignore_ascii_case("Config") {
         // CC `ConfigTool/UI.tsx:46-48` — the constant warning-colored string,
@@ -122,14 +118,17 @@ pub fn UserToolRejectMessage(
 
     // The file tools compute their rejected diff preview from the paired
     // tool_use input at render time (CC renderToolUseRejectedMessage,
-    // FileEditTool/UI.tsx:110-171 / FileWriteTool/UI.tsx:138-150).
-    if let Some(element) = official_file_result_element(
+    // FileEditTool/UI.tsx:110-171 / FileWriteTool/UI.tsx:138-150);
+    // EnterPlanMode's rejected element (`EnterPlanModeTool/UI.tsx:34-41`)
+    // comes from the same dispatch.
+    if let Some(element) = official_tool_result_element(
         &props.tool_name,
         ToolResultStatus::Rejected,
         None,
         props.tool_input.as_ref(),
         props.verbose,
         props.style.as_deref(),
+        &theme,
     ) {
         return element;
     }

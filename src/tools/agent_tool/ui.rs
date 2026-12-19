@@ -1027,15 +1027,10 @@ pub(crate) struct AgentVerboseTranscriptBlockProps {
 /// `AssistantTextMessage` — abort, API error, rate limit — or a tool use's
 /// helper rows) renders bare instead of drawing a second `⎿`
 /// (`MessageResponse.tsx:12-15`).
-///
-/// The tool-result row does not yet: `UserToolSuccessMessage`'s row
-/// projection draws its own `⎿` as text without reading
-/// `MessageResponseContext`, so an outer `MessageResponse` would double it.
-/// Until it does, the row keeps the leaf's own gutter in a two-axis clipped
-/// box — two-axis because the leaf (a `MessageResponse`, or the projection's
-/// column of NoWrap gutter rows) sits in this row box (a row parent), where
-/// taffy's automatic minimum width keeps it at its min-content width, and
-/// only this box's X clip holds it inside the row (UI-078).
+/// The tool-result row mounts it too: `UserToolSuccessMessage`'s row
+/// projection reads `MessageResponseContext` and drops its painted `⎿` there,
+/// and the result elements that are no `MessageResponse` (the worktree
+/// tools') take this row's gutter, as in CC.
 #[component]
 pub(crate) fn AgentVerboseTranscriptBlock(
     props: &AgentVerboseTranscriptBlockProps,
@@ -1085,18 +1080,25 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                     }
                 }.into_any(),
                 AgentVerboseProgressRow::ToolResult { tool_name, status, content, tool_use_result } => element! {
-                    View(height: 1u32, overflow: Overflow::Hidden) {
-                        UserToolResultMessage(
-                            tool_name: tool_name,
-                            // Progress-carried status folds onto the wire flag;
-                            // sentinel-less progress content cannot hit the
-                            // cancel/reject leaves anyway.
-                            is_error: status != ToolResultStatus::Success,
-                            content: content,
-                            tool_use_result: tool_use_result,
-                            verbose: verbose,
-                            is_transcript_mode: false,
-                        )
+                    MessageResponse(height: Some(1u32)) {
+                        // The projection's rows are NoWrap, and taffy keeps a
+                        // row child at its min-content width (Yoga has no
+                        // automatic minimum size); the X clip both zeroes that
+                        // minimum and cuts a long first line at the row's edge
+                        // (UI-078).
+                        View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32, overflow_x: Overflow::Hidden) {
+                            UserToolResultMessage(
+                                tool_name: tool_name,
+                                // Progress-carried status folds onto the wire
+                                // flag; sentinel-less progress content cannot
+                                // hit the cancel/reject leaves anyway.
+                                is_error: status != ToolResultStatus::Success,
+                                content: content,
+                                tool_use_result: tool_use_result,
+                                verbose: verbose,
+                                is_transcript_mode: false,
+                            )
+                        }
                     }
                 }.into_any(),
             }))

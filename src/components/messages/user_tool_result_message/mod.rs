@@ -145,22 +145,80 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
 /// (`UserToolSuccessMessage.tsx:72,81`). Rejection renders from the paired
 /// tool_use INPUT at render time, computing the preview diff on the spot —
 /// `FileEditTool/UI.tsx:110-171` / `FileWriteTool/UI.tsx:138-150`. `None`
-/// hands the row to the line pipeline (non-file tools, Write `create`
+/// hands the row to the line pipeline (the other tools, Write `create`
 /// success, and input-less rejections falling to the fallback leaf).
-/// By-tool-name dispatch to the file tools' element-pipeline renderers, the
-/// stand-in for CC's `tool.renderToolResultMessage` /
-/// `tool.renderToolUseRejectedMessage` dynamic dispatch. The render bodies
-/// live with their defining owners (`file_edit_tool/ui.rs`,
-/// `file_write_tool/ui.rs`); this shim only resolves the tool and parses the
-/// raw `toolUseResult`.
-fn official_file_result_element(
+/// By-tool-name dispatch to the element-pipeline renderers, the stand-in for
+/// CC's `tool.renderToolResultMessage` / `tool.renderToolUseRejectedMessage`
+/// dynamic dispatch. The render bodies live with their defining owners
+/// (`file_edit_tool/ui.rs`, `file_write_tool/ui.rs`, …); this shim only
+/// resolves the tool and parses the raw `toolUseResult`.
+///
+/// It also renders the tools whose CC renderer returns its own `Box` rather
+/// than a `MessageResponse` — EnterPlanMode, ExitPlanMode's success,
+/// EnterWorktree, ExitWorktree — because the line pipeline prefixes every
+/// row with `⎿`; their line forms now serve only text consumers (the skill
+/// progress text). CC passes those renderers a theme name they ignore; their
+/// ThemedText reads the palette from context, which `theme` stands in for.
+/// SyntheticOutput's renderer returns a bare string into a `Box`, which CC's
+/// Ink rejects (`ink/reconciler.ts:367`); it stays on the line pipeline.
+fn official_tool_result_element(
     tool_name: &str,
     status: ToolResultStatus,
     tool_use_result: Option<&serde_json::Value>,
     tool_input: Option<&serde_json::Value>,
     verbose: bool,
     style: Option<&str>,
+    theme: &crate::utils::theme::Theme,
 ) -> Option<AnyElement<'static>> {
+    // CC's success leaf returns null when the raw output fails the tool's
+    // schema (`UserToolSuccessMessage.tsx:72,81`).
+    let nothing = || element! { View(width: 0u32, height: 0u32) }.into_any();
+    if tool_name.eq_ignore_ascii_case("EnterPlanMode") {
+        return match status {
+            ToolResultStatus::Success => Some(
+                match tool_use_result.and_then(enter_plan_mode_tool::ui::parse_output) {
+                    Some(_) => enter_plan_mode_tool::ui::render_tool_result_message_element(theme),
+                    None => nothing(),
+                },
+            ),
+            ToolResultStatus::Rejected => {
+                Some(enter_plan_mode_tool::ui::render_tool_use_rejected_message_element(theme))
+            }
+            _ => None,
+        };
+    }
+    if status == ToolResultStatus::Success {
+        if tool_name.eq_ignore_ascii_case("ExitPlanMode") {
+            return Some(
+                match tool_use_result.and_then(exit_plan_mode_tool::ui::parse_output) {
+                    Some(output) => {
+                        exit_plan_mode_tool::ui::render_tool_result_message_element(&output, theme)
+                    }
+                    None => nothing(),
+                },
+            );
+        }
+        if tool_name.eq_ignore_ascii_case("EnterWorktree") {
+            return Some(
+                match tool_use_result.and_then(enter_worktree_tool::ui::parse_output) {
+                    Some(output) => {
+                        enter_worktree_tool::ui::render_tool_result_message_element(&output, theme)
+                    }
+                    None => nothing(),
+                },
+            );
+        }
+        if tool_name.eq_ignore_ascii_case("ExitWorktree") {
+            return Some(
+                match tool_use_result.and_then(exit_worktree_tool::ui::parse_output) {
+                    Some(output) => {
+                        exit_worktree_tool::ui::render_tool_result_message_element(&output, theme)
+                    }
+                    None => nothing(),
+                },
+            );
+        }
+    }
     let is_edit = tool_name.eq_ignore_ascii_case("Edit")
         || tool_name.eq_ignore_ascii_case("MultiEdit")
         || tool_name.eq_ignore_ascii_case("FileEdit");
@@ -183,14 +241,11 @@ fn official_file_result_element(
     if !is_edit && !is_write {
         return None;
     }
-    // CC's success leaf returns null when the raw output fails the tool's
-    // schema (`UserToolSuccessMessage.tsx:72,81`).
-    let empty = || Some(element! { View(width: 0u32, height: 0u32) }.into_any());
 
     match status {
         ToolResultStatus::Success if is_edit => {
             let Some(output) = tool_use_result.and_then(file_edit_tool::ui::parse_output) else {
-                return empty();
+                return Some(nothing());
             };
             Some(file_edit_tool::ui::render_tool_result_message(
                 &output, verbose, style,
@@ -198,7 +253,7 @@ fn official_file_result_element(
         }
         ToolResultStatus::Success => {
             let Some(output) = tool_use_result.and_then(file_write_tool::ui::parse_output) else {
-                return empty();
+                return Some(nothing());
             };
             file_write_tool::ui::render_tool_result_message(&output, verbose, style)
         }
@@ -335,7 +390,7 @@ fn render_tool_result_lines_by_tool_name(
     options: &ToolRenderOptions,
 ) -> Option<Vec<ToolRenderLine>> {
     // Edit/Write line-pipeline rows: the success element renders via
-    // `official_file_result_element`; this branch serves the error leaf
+    // `official_tool_result_element`; this branch serves the error leaf
     // (`FileEditTool/UI.tsx:173-210` / `FileWriteTool/UI.tsx:264-280` compact
     // copies) and the transcript-mode / Write-create line rendering, all from
     // the raw `toolUseResult`.

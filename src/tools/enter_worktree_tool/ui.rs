@@ -66,3 +66,25 @@ pub(crate) fn render_tool_result_message(
         ToolRenderLine::new(output.worktree_path, ToolRenderTone::Inactive),
     ]
 }
+
+/// The element [`render_tool_result_message`] projects into lines, for the
+/// message row: CC returns its own `Box` (`:17-24`), not a `MessageResponse`,
+/// so there is no `⎿`; the branch is `<Text bold>` and the path `dimColor`.
+pub(crate) fn render_tool_result_message_element(
+    output: &Output,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::prelude::AnyElement<'static> {
+    use iocraft::prelude::*;
+    let mut branch = StyledSegment::new(output.worktree_branch.as_deref().unwrap_or_default());
+    branch.styles.bold = Some(true);
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            Text(segments: Some(vec![
+                StyledSegment::new("Switched to worktree on branch "),
+                branch,
+            ]))
+            Text(content: output.worktree_path.clone(), color: theme.inactive)
+        }
+    }
+    .into_any()
+}

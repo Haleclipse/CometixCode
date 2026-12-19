@@ -102,9 +102,11 @@ pub(crate) fn render_tool_result_message(
     };
     vec![
         ToolRenderLine::new(
+            // CC `output.worktreeBranch ? … : null` — an empty branch has no tag.
             output
                 .worktree_branch
                 .as_ref()
+                .filter(|branch| !branch.is_empty())
                 .map(|branch| format!("{action_label} (branch {branch})"))
                 .unwrap_or_else(|| action_label.to_string()),
             ToolRenderTone::Normal,
@@ -114,4 +116,41 @@ pub(crate) fn render_tool_result_message(
             ToolRenderTone::Inactive,
         ),
     ]
+}
+
+/// The element [`render_tool_result_message`] projects into lines, for the
+/// message row: CC returns its own `Box` (`:20-32`), not a `MessageResponse`,
+/// so there is no `⎿`. The branch tag needs a truthy `worktreeBranch` and is
+/// `<Text bold>`; the second line is `dimColor`.
+pub(crate) fn render_tool_result_message_element(
+    output: &Output,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::prelude::AnyElement<'static> {
+    use iocraft::prelude::*;
+    let action_label = if output.action == "keep" {
+        "Kept worktree"
+    } else {
+        "Removed worktree"
+    };
+    let mut first = vec![StyledSegment::new(action_label)];
+    if let Some(branch_name) = output
+        .worktree_branch
+        .as_deref()
+        .filter(|branch| !branch.is_empty())
+    {
+        let mut branch = StyledSegment::new(branch_name);
+        branch.styles.bold = Some(true);
+        first.extend([
+            StyledSegment::new(" (branch "),
+            branch,
+            StyledSegment::new(")"),
+        ]);
+    }
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            Text(segments: Some(first))
+            Text(content: format!("Returned to {}", output.original_cwd), color: theme.inactive)
+        }
+    }
+    .into_any()
 }

@@ -106,12 +106,96 @@ pub(crate) fn render_tool_result_message(
     )
 }
 
+/// The element [`render_tool_result_message`] projects into lines, for the
+/// message row (CC `UI.tsx:19-75`): a top margin and the `plan` mode dot
+/// line, which is no `MessageResponse` and so has no `⎿`; then, unless the
+/// plan is empty, a `MessageResponse` holding the `dimColor` path line and
+/// the waiting note or the plan rendered as `<Markdown>`.
+pub(crate) fn render_tool_result_message_element(
+    output: &Output,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::prelude::AnyElement<'static> {
+    use crate::components::markdown::Markdown;
+    use crate::components::message_response::MessageResponse;
+    use crate::utils::string_utils::JsTrim;
+    use iocraft::prelude::*;
+    let plan_color = crate::utils::theme::mode_color(
+        theme,
+        crate::utils::permissions::permission_mode::get_mode_color(
+            crate::types::permissions::PermissionMode::Plan,
+        ),
+    );
+    let header = |label: &str| {
+        element! {
+            View(flex_direction: FlexDirection::Row) {
+                Text(content: BLACK_CIRCLE, color: plan_color)
+                Text(content: format!(" {label}"))
+            }
+        }
+        .into_any()
+    };
+    // CC `:25` `!plan || plan.trim() === ''`, `:26` `filePath ?
+    // getDisplayPath(filePath) : ''`, `{filePath && …}`.
+    let plan = output
+        .plan
+        .clone()
+        .filter(|plan| !plan.as_str().js_trim().is_empty());
+    let display_path = output
+        .file_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .map(crate::utils::file::get_display_path);
+    let Some(plan) = plan else {
+        // CC `:30-39`.
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                #(Some(header("Exited plan mode")))
+            }
+        }
+        .into_any();
+    };
+    if output.awaiting_leader_approval.unwrap_or(false) {
+        // CC `:42-57`.
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                #(Some(header("Plan submitted for team lead approval")))
+                MessageResponse {
+                    View(flex_direction: FlexDirection::Column) {
+                        #(display_path.map(|path| element! {
+                            Text(content: format!("Plan file: {path}"), color: theme.inactive)
+                        }))
+                        Text(content: "Waiting for team lead to review and approve...", color: theme.inactive)
+                    }
+                }
+            }
+        }
+        .into_any();
+    }
+    // CC `:59-74`.
+    element! {
+        View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+            #(Some(header("User approved Claude's plan")))
+            MessageResponse {
+                View(flex_direction: FlexDirection::Column) {
+                    #(display_path.map(|path| element! {
+                        Text(content: format!("Plan saved to: {path} · /plan to edit"), color: theme.inactive)
+                    }))
+                    Markdown(content: plan)
+                }
+            }
+        }
+    }
+    .into_any()
+}
+
 pub fn render_result_lines(
     plan: Option<&str>,
     file_path: Option<&str>,
     awaiting_leader_approval: bool,
 ) -> Vec<ToolRenderLine> {
-    let is_empty_plan = plan.map_or(true, |plan| plan.trim().is_empty());
+    let is_empty_plan = plan.map_or(true, |plan| {
+        crate::utils::string_utils::JsTrim::js_trim(plan).is_empty()
+    });
     if is_empty_plan {
         return vec![ToolRenderLine::new(
             format!("{BLACK_CIRCLE} Exited plan mode"),
@@ -155,7 +239,9 @@ pub fn render_result_lines(
             ToolRenderTone::Inactive,
         ));
     }
-    if let Some(plan) = plan.filter(|plan| !plan.trim().is_empty()) {
+    if let Some(plan) =
+        plan.filter(|plan| !crate::utils::string_utils::JsTrim::js_trim(*plan).is_empty())
+    {
         lines.extend(
             plan.lines()
                 .map(|line| ToolRenderLine::new(line, ToolRenderTone::Normal)),
