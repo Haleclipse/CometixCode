@@ -440,14 +440,34 @@ fn assistant_tool_use_group_info(message: &RenderableMessage) -> Option<(&str, &
 // CC marks erroredToolUseIDs from `content.is_error` alone
 // (utils/messages.ts:1243-1245); rejected/canceled results are NOT errored.
 
-fn hook_attachment_parts(message: &RenderableMessage) -> Option<(&str, &str, &str)> {
+/// Maps to: CC `utils/messages.ts:1027-1041` `isHookAttachmentMessage`, with
+/// the `toolUseID`/`hookEvent`/`hookName` it narrows to: the eight hook
+/// attachment kinds, `hook_permission_decision` and `async_hook_response`
+/// not among them.
+pub(crate) fn hook_attachment_parts(message: &RenderableMessage) -> Option<(&str, &str, &str)> {
     // Batch D2: the flattened `Hook` row kind is gone; the typed CC hook
     // family carries `hookName`/`toolUseID`/`hookEvent` directly.
-    // `async_hook_response` has no `toolUseID` in CC and stays excluded, as it
-    // was under the old `tool_use_id: Some(..)` guard.
     let (name, tool_use_id, event) = match &message.kind {
         RenderableMessageKind::Attachment(
             Attachment::HookBlockingError {
+                hook_name,
+                tool_use_id,
+                hook_event,
+                ..
+            }
+            | Attachment::HookCancelled {
+                hook_name,
+                tool_use_id,
+                hook_event,
+                ..
+            }
+            | Attachment::HookSuccess {
+                hook_name,
+                tool_use_id,
+                hook_event,
+                ..
+            }
+            | Attachment::HookAdditionalContext {
                 hook_name,
                 tool_use_id,
                 hook_event,
@@ -482,11 +502,6 @@ fn hook_attachment_parts(message: &RenderableMessage) -> Option<(&str, &str, &st
             tool_use_id.as_str(),
             hook_event.as_str(),
         ),
-        RenderableMessageKind::Attachment(Attachment::HookPermissionDecision {
-            tool_use_id,
-            hook_event,
-            ..
-        }) => ("Hook", tool_use_id.as_str(), hook_event.as_str()),
         _ => return None,
     };
     (!tool_use_id.is_empty() && !event.is_empty()).then_some((tool_use_id, event, name))
@@ -1128,6 +1143,25 @@ pub(crate) fn build_message_lookups(
     }
 
     lookups
+}
+
+/// Maps to: CC `utils/messages.ts:1449-1459` `hasUnresolvedHooksFromLookup`.
+/// Check for unresolved hooks using pre-computed lookup. O(1).
+pub(crate) fn has_unresolved_hooks_from_lookup(
+    tool_use_id: &str,
+    hook_event: &str,
+    lookups: &MessageLookups,
+) -> bool {
+    let count = |counts: &HashMap<String, HashMap<String, usize>>| {
+        counts
+            .get(tool_use_id)
+            .and_then(|by_hook_event| by_hook_event.get(hook_event))
+            .copied()
+            .unwrap_or(0)
+    };
+    let in_progress_count = count(&lookups.in_progress_hook_counts);
+    let resolved_count = count(&lookups.resolved_hook_counts);
+    in_progress_count > resolved_count
 }
 
 fn record_progress_messages(

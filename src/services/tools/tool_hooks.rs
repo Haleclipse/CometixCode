@@ -19,8 +19,9 @@ use crate::types::permissions::{PermissionDecisionReason, PermissionRequest, Per
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolHookSeamResult {
-    /// The rows the REPL draws: each yielded attachment's render half (see
-    /// `yield_hook_message`) and the internal timing row.
+    /// The rows the REPL keeps: each yielded attachment's render half (see
+    /// `yield_hook_message`; the list skips the null-rendering kinds when it
+    /// draws) and the internal timing row.
     pub messages: Vec<RenderableMessage>,
     /// The history half — every yielded attachment and the timing row under
     /// their rows' uuids, and PermissionDenied's meta retry message — kept
@@ -662,23 +663,23 @@ pub async fn run_permission_request_hooks_with_config(
 /// it, and a message carrying both `command` and `durationMs` gives the
 /// timing row an info. The port carries it twice under its one uuid, as
 /// `tool_execution::push_hook_permission_decision_attachment` does: the
-/// row the REPL draws — none for a kind the list never draws
-/// (`nullRenderingAttachments.ts`) — and the history half.
+/// row the REPL keeps and the history half. A kind the list never draws
+/// (`nullRenderingAttachments.ts`) gets its row as well: CC's list drops it
+/// from what it draws (`Messages.tsx:590-596`) but `buildMessageLookups`
+/// reads every message (`:648`), and a `hook_success` is how a quiet hook
+/// counts as resolved (`utils/messages.ts:1274-1291`).
 fn yield_hook_message(
     output: &mut ToolHookSeamResult,
     hook_infos: &mut Vec<StopHookInfo>,
     message: AttachmentMessage,
 ) {
-    use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
     if let Some(info) = yielded_hook_info(&message.attachment) {
         hook_infos.push(info);
     }
-    if !is_null_rendering_attachment_type(&message.attachment) {
-        output.messages.push(RenderableMessage {
-            uuid: message.uuid.clone(),
-            kind: RenderableMessageKind::Attachment(message.attachment.clone()),
-        });
-    }
+    output.messages.push(RenderableMessage {
+        uuid: message.uuid.clone(),
+        kind: RenderableMessageKind::Attachment(message.attachment.clone()),
+    });
     output.model_messages.push(Message::Attachment(message));
 }
 

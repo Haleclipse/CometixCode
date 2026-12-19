@@ -259,18 +259,26 @@ fn message_row_static_key_from_parts(
     last_thinking_block_id: Option<&str>,
     theme: ThemeName,
 ) -> Option<MessageRowRenderKey> {
-    // A row may skip re-rendering only when it renders statically AND CC's
-    // memo comparator would bail: `if (isStreaming || !isResolved) return
-    // false` (`MessageRow.tsx:340-351`). The two are separate questions in
-    // CC — transcript mode renders every row statically (`Messages.tsx:1101`)
-    // while an unresolved one there still re-renders on every change.
-    // `lookups: None` mounts keep `should_render_statically`'s existing
-    // treat-as-resolved extension.
-    let memo_may_bail = !is_message_streaming(message, streaming_tool_use_ids)
+    // CC memoizes a row at two levels, and either one skips its re-render:
+    // `MessageRow`'s comparator once the row is neither streaming nor waiting
+    // on a tool (`if (isStreaming || !isResolved) return false`,
+    // `MessageRow.tsx:340-351`), and `Message`'s once the row renders
+    // statically (`prev.isStatic && next.isStatic`, `Message.tsx:522`). This
+    // one key stands for both. Transcript mode renders every row statically
+    // (`Messages.tsx:1101`), so an unresolved row there stops taking updates
+    // from its props, as in CC ("messages never re-render",
+    // `HookProgressMessage.tsx:30-31`); a child's own state still updates it,
+    // as `Memo` honors. `lookups: None` mounts keep `should_render_statically`'s
+    // existing treat-as-resolved extension.
+    // collapsed_read_search is never static in prompt mode (matches
+    // shouldRenderStatically) — `MessageRow.tsx:317-323`.
+    let memo_may_bail = !(matches!(message.kind, RenderableMessageKind::CollapsedReadSearch(_))
+        && !is_transcript_mode)
+        && !is_message_streaming(message, streaming_tool_use_ids)
         && lookups
             .is_none_or(|lookups| all_tools_resolved(message, &lookups.resolved_tool_use_ids));
     (memo_may_bail
-        && should_render_statically(
+        || should_render_statically(
             message,
             lookups,
             is_transcript_mode,
@@ -335,11 +343,15 @@ pub(crate) fn message_row_static_memo_key(
 }
 
 /// Maps to: CC `utils/messages.ts:2765-2793` `getToolUseID`, over the kinds a
-/// render row carries. Two CC sources have no field on the Rust carriers yet —
-/// a user message's `sourceToolUseID` and a hook attachment's `toolUseID` —
-/// so those rows answer as CC does when the field is absent (seam).
+/// render row carries. A user message's `sourceToolUseID` has no field on the
+/// Rust carrier yet, so such a row answers as CC does when the field is
+/// absent (seam).
 fn get_tool_use_id(message: &RenderableMessage) -> Option<&str> {
     match &message.kind {
+        RenderableMessageKind::Attachment(_) => {
+            crate::components::messages_list::hook_attachment_parts(message)
+                .map(|(tool_use_id, _, _)| tool_use_id)
+        }
         RenderableMessageKind::Assistant { .. } => assistant_tool_use_id(message),
         RenderableMessageKind::User { message } => match message.first_content_block() {
             Some(crate::types::message::UserContent::ToolResult(tool_result))
@@ -489,45 +501,48 @@ pub(crate) fn should_render_statically(
     }
 
     match &message.kind {
-        RenderableMessageKind::Attachment(_) => true,
         // Progress never reaches the render list (`Messages.tsx:590` filters
         // it before this decision in CC); totality arm only.
         RenderableMessageKind::Progress { .. } => true,
-        RenderableMessageKind::User {
-            message: user_message,
-        } => match user_message.first_content_block() {
-            Some(crate::types::message::UserContent::ToolResult(tool_result))
-                if !tool_result.tool_use_id.0.is_empty() =>
+        // CC `Messages.tsx:1109-1135`: attachment, user and assistant rows
+        // answer to the tool use `getToolUseID` finds for them.
+        RenderableMessageKind::Attachment(_)
+        | RenderableMessageKind::User { .. }
+        | RenderableMessageKind::Assistant { .. } => {
+            if let RenderableMessageKind::Assistant { message: assistant } = &message.kind
+                && let Some(crate::types::message::AssistantContent::ServerToolUse(block)) =
+                    assistant.first_content_block()
             {
-                sibling_tools_resolved(&tool_result.tool_use_id.0, lookups)
+                return lookups.is_none_or(|lookups| {
+                    lookups.resolved_tool_use_ids.contains(block.id.0.as_str())
+                });
             }
-            _ => true,
-        },
-        RenderableMessageKind::Assistant { .. } if is_assistant_tool_use(message) => {
-            match assistant_tool_use_id(message) {
-                Some(tool_use_id) => {
-                    // CC `Messages.tsx:1122-1127`, in CC's order: streaming
-                    // first, then in-progress. Both sets are REPL-owned state
-                    // (`REPL.tsx:1255,1897`), not re-derived from this row — a
-                    // row that carried its own status made the transcript the
-                    // authority and inverted CC's direction.
-                    if streaming_tool_use_ids.contains(tool_use_id)
-                        || in_progress_tool_use_ids.contains(tool_use_id)
-                    {
-                        return false;
-                    }
-                    // CC `Messages.tsx:1128-1132`: `hasUnresolvedHooksFromLookup(toolUseID,
-                    // 'PostToolUse', lookups)` keeps the row transient too —
-                    // joins once `resolved_hook_counts` is built from the whole
-                    // history: it reads rows, which a null-rendering
-                    // `hook_success` never becomes, so every quiet hook would
-                    // count as unresolved forever (UI-102 ④).
-                    sibling_tools_resolved(tool_use_id, lookups)
-                }
-                None => true,
+            let Some(tool_use_id) = get_tool_use_id(message) else {
+                return true;
+            };
+            // CC `Messages.tsx:1122-1127`, in CC's order: streaming first,
+            // then in-progress. Both sets are REPL-owned state
+            // (`REPL.tsx:1255,1897`), not re-derived from this row — a row
+            // that carried its own status made the transcript the authority
+            // and inverted CC's direction.
+            if streaming_tool_use_ids.contains(tool_use_id)
+                || in_progress_tool_use_ids.contains(tool_use_id)
+            {
+                return false;
             }
+            // Check if there are any unresolved PostToolUse hooks for this tool use
+            // If so, keep the message transient so the HookProgressMessage can update
+            if lookups.is_some_and(|lookups| {
+                crate::components::messages_list::has_unresolved_hooks_from_lookup(
+                    tool_use_id,
+                    "PostToolUse",
+                    lookups,
+                )
+            }) {
+                return false;
+            }
+            sibling_tools_resolved(tool_use_id, lookups)
         }
-        RenderableMessageKind::Assistant { .. } => true,
         RenderableMessageKind::System(SystemMessage::ApiError { .. }) => false,
         RenderableMessageKind::System(_) => true,
         // CC `Messages.tsx:1142-1151`: a group is static when every member
@@ -630,6 +645,11 @@ fn is_active_collapsed_group(message: &RenderableMessage, props: &MessageRowProp
     ) || (props.is_loading && !props.has_content_after)
 }
 
+/// Maps to: CC `Messages.tsx:1135` `every(siblingToolUseIDs,
+/// lookups.resolvedToolUseIDs)` over `getSiblingToolUseIDsFromLookup`
+/// (`utils/messages.ts:1421-1430`): a tool use the lookups hold no siblings
+/// for is the empty set, which `every` passes — a non-tool hook's random
+/// `toolUseID` among them.
 fn sibling_tools_resolved(tool_use_id: &str, lookups: Option<&MessageLookups>) -> bool {
     let Some(lookups) = lookups else {
         return true;
@@ -638,12 +658,11 @@ fn sibling_tools_resolved(tool_use_id: &str, lookups: Option<&MessageLookups>) -
     lookups
         .sibling_tool_use_ids
         .get(tool_use_id)
-        .map(|sibling_ids| {
+        .is_none_or(|sibling_ids| {
             sibling_ids
                 .iter()
                 .all(|id| lookups.resolved_tool_use_ids.contains(id))
         })
-        .unwrap_or_else(|| lookups.resolved_tool_use_ids.contains(tool_use_id))
 }
 
 #[cfg(test)]
@@ -701,10 +720,13 @@ mod tests {
     }
 
     #[test]
-    fn transcript_row_memo_bails_only_like_official_are_message_row_props_equal() {
-        // CC MessageRow.tsx:340-351: transcript renders every row statically,
-        // yet an in-flight or unresolved row still re-renders.
-        let key = |lookups: &MessageLookups, streaming: &HashSet<String>| {
+    fn row_memo_skips_when_either_official_memo_layer_would() {
+        // CC memoizes at two levels and either skips: `MessageRow`'s
+        // comparator once nothing is streaming or unresolved
+        // (MessageRow.tsx:340-351), `Message`'s once the row is static
+        // (Message.tsx:522). Transcript mode is static throughout
+        // (Messages.tsx:1101), so even an in-flight row skips there.
+        let key = |lookups: &MessageLookups, streaming: &HashSet<String>, transcript: bool| {
             message_row_static_memo_key(
                 &tool_use("tool1", "toolu_1"),
                 0,
@@ -713,7 +735,7 @@ mod tests {
                 false,
                 Some(lookups),
                 false,
-                true,
+                transcript,
                 true,
                 true,
                 100,
@@ -723,13 +745,21 @@ mod tests {
                 ThemeName::Dark,
             )
         };
-        let unresolved = MessageLookups::default();
+        let mut unresolved = MessageLookups::default();
+        unresolved.sibling_tool_use_ids.insert(
+            "toolu_1".to_string(),
+            BTreeSet::from(["toolu_1".to_string()]),
+        );
         let resolved = resolved_lookup("toolu_1");
         let streaming: HashSet<String> = ["toolu_1".to_string()].into_iter().collect();
 
-        assert!(key(&unresolved, &HashSet::new()).is_none());
-        assert!(key(&resolved, &streaming).is_none());
-        assert!(key(&resolved, &HashSet::new()).is_some());
+        assert!(key(&unresolved, &HashSet::new(), true).is_some());
+        assert!(key(&resolved, &streaming, true).is_some());
+        assert!(key(&resolved, &HashSet::new(), true).is_some());
+        // Prompt mode: neither layer skips an unresolved or streaming row.
+        assert!(key(&unresolved, &HashSet::new(), false).is_none());
+        assert!(key(&resolved, &streaming, false).is_none());
+        assert!(key(&resolved, &HashSet::new(), false).is_some());
     }
 
     #[test]
