@@ -172,12 +172,23 @@ pub fn Passes<'a>(props: &mut PassesProps<'a>, mut hooks: Hooks) -> impl Into<An
                         }
                         #(referral_link.as_ref().map(|link| element! {
                             View(margin_left: 2u32) {
-                                Text(content: link.clone(), wrap: TextWrap::NoWrap)
+                                Text(content: link.clone())
                             }
                         }))
+                        // CC `Passes.tsx:213-227`: one `<Text dimColor>` holding
+                        // the share text and a nested `<Link>`, so "Terms apply."
+                        // continues the same flow (PORTING.md `Explicit structured
+                        // Ink text-flow carrier`); `link_segment` is Link's
+                        // hyperlink-support branch.
                         View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
-                            Text(content: share_text, color: theme.inactive, wrap: TextWrap::Wrap)
-                            Text(content: "Terms apply.".to_string(), color: theme.inactive, href: Some(terms_url.to_string()))
+                            Text(
+                                segments: Some(vec![
+                                    StyledSegment::new(format!("{share_text} ")),
+                                    link_segment(terms_url.to_string(), Some("Terms apply.".to_string()), None, None),
+                                ]),
+                                color: theme.inactive,
+                                wrap: TextWrap::Wrap,
+                            )
                         }
                         View {
                             Text(content: footer, color: theme.inactive, italic: true)
@@ -202,14 +213,19 @@ fn render_ticket(pass: PassStatus, theme: Theme) -> AnyElement<'static> {
         .into_any();
     }
 
+    // CC `Passes.tsx:188-192`: the middle row is one `<Text>` with a nested
+    // claude-coloured asterisk, a single flow.
+    let mut asterisk = StyledSegment::new(TEARDROP_ASTERISK);
+    asterisk.styles.color = Some(theme.claude);
+    let middle = vec![
+        StyledSegment::new(" ) CC "),
+        asterisk,
+        StyledSegment::new(" ┊ ( "),
+    ];
     element! {
         View(flex_direction: FlexDirection::Column, margin_right: 1u32) {
             Text(content: "┌──────────┐".to_string())
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: " ) CC ".to_string())
-                Text(content: TEARDROP_ASTERISK.to_string(), color: theme.claude)
-                Text(content: " ┊ ( ".to_string())
-            }
+            Text(segments: Some(middle))
             Text(content: "└──────────┘".to_string())
         }
     }

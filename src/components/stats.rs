@@ -1087,19 +1087,38 @@ fn stats_styled_line(line: &str, chart: bool, theme: Theme) -> AnyElement<'stati
             }
         };
     }
+    // CC renders the heatmap / chart through `<Ansi>` (`Stats.tsx:363-365`,
+    // `:691`), which emits one `<Text>` for the whole block whose coloured
+    // spans are nested `<Text>`s (`ink/Ansi.tsx:68-118`), wrapped per source
+    // line with Ink's default `wrap`; one `Text` per line here is equivalent,
+    // and the coloured runs are its segments (PORTING.md `Explicit structured
+    // Ink text-flow carrier`).
+    //
+    // Deliberate deviation: `NoWrap` stays on every text inside the tab
+    // column (see `StatsSuccessContent`). taffy gives that column an
+    // automatic minimum width from the fixed-width cells beside it (60 / 76
+    // columns), which Yoga does not have, so on a narrow terminal its layout
+    // is wider than the canvas and a wrapping text would only break at paint
+    // time, drawing its second line over the next row. Clipping is the lesser
+    // difference until the column can shrink as CC's does (UI-070).
+    let segments = runs
+        .into_iter()
+        .map(|(tone, text)| {
+            let mut segment = StyledSegment::new(text);
+            segment.styles.color = match tone {
+                StatsGlyphTone::Default => None,
+                StatsGlyphTone::Inactive => Some(theme.inactive),
+                StatsGlyphTone::Claude => Some(theme.claude),
+                StatsGlyphTone::Suggestion => Some(theme.suggestion),
+                StatsGlyphTone::Success => Some(theme.success),
+                StatsGlyphTone::Warning => Some(theme.warning),
+            };
+            segment
+        })
+        .collect::<Vec<_>>();
     element! {
         View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-            #(runs.into_iter().map(|(tone, text)| {
-                let color = match tone {
-                    StatsGlyphTone::Default => None,
-                    StatsGlyphTone::Inactive => Some(theme.inactive),
-                    StatsGlyphTone::Claude => Some(theme.claude),
-                    StatsGlyphTone::Suggestion => Some(theme.suggestion),
-                    StatsGlyphTone::Success => Some(theme.success),
-                    StatsGlyphTone::Warning => Some(theme.warning),
-                };
-                element! { Text(content: text, color: color, wrap: TextWrap::NoWrap) }
-            }).collect::<Vec<_>>())
+            Text(segments: Some(segments), wrap: TextWrap::NoWrap)
         }
     }
     .into_any()
@@ -1121,6 +1140,14 @@ fn StatsStyledBlock(props: &StatsStyledBlockProps, hooks: Hooks) -> impl Into<An
     }
 }
 
+/// Maps to: CC `Stats.tsx:373-450`. Each overview cell is a `width={28}` box
+/// holding one `<Text wrap="truncate">`: the label, the nested value `<Text>`
+/// and the suffix squash into a single flow that is truncated as a whole, with
+/// one ellipsis (PORTING.md `Explicit structured Ink text-flow carrier`).
+/// Deviation: CC's cell is a `column` box that may shrink (default
+/// `flexShrink`); here it is a fixed one-row box that never shrinks, so on a
+/// terminal too narrow for two cells it is clipped at the canvas edge rather
+/// than narrowed (UI-070).
 fn stats_value_cell(
     label: &'static str,
     value: Option<String>,
@@ -1128,6 +1155,20 @@ fn stats_value_cell(
     value_color: Color,
     bold: bool,
 ) -> AnyElement<'static> {
+    let segments = value.map(|value| {
+        let mut value_segment = StyledSegment::new(value);
+        value_segment.styles.color = Some(value_color);
+        if bold {
+            value_segment.styles.bold = Some(true);
+        }
+        let mut segments = vec![StyledSegment::new(format!("{label}: ")), value_segment];
+        if let Some((text, color)) = suffix {
+            let mut suffix_segment = StyledSegment::new(text);
+            suffix_segment.styles.color = color;
+            segments.push(suffix_segment);
+        }
+        segments
+    });
     element! {
         View(
             flex_direction: FlexDirection::Row,
@@ -1136,19 +1177,8 @@ fn stats_value_cell(
             overflow: Overflow::Hidden,
             flex_shrink: 0.0f32,
         ) {
-            #(value.map(|value| element! {
-                Fragment {
-                    Text(content: format!("{label}: "), wrap: TextWrap::NoWrap)
-                    Text(
-                        content: value,
-                        color: value_color,
-                        weight: if bold { Weight::Bold } else { Weight::Normal },
-                        wrap: TextWrap::NoWrap,
-                    )
-                    #(suffix.map(|(text, color)| element! {
-                        Text(content: text, color: color, wrap: TextWrap::NoWrap)
-                    }))
-                }
+            #(segments.map(|segments| element! {
+                Text(segments: Some(segments), wrap: TextWrap::Truncate)
             }))
         }
     }
@@ -1295,13 +1325,23 @@ fn stats_model_entry(
     } else {
         model_tokens as f64 / total_tokens as f64 * 100.0
     };
+    // CC `Stats.tsx:766-769`: the first row is one `<Text>` with a nested bold
+    // name and a nested subtle share, squashed into a single flow with Ink's
+    // default `wrap` (PORTING.md `Explicit structured Ink text-flow carrier`).
+    // `NoWrap` stays for the tab column's automatic minimum width (see
+    // `stats_styled_line`, UI-070).
+    let mut name = StyledSegment::new(render_model_name(model));
+    name.styles.bold = Some(true);
+    let mut share = StyledSegment::new(format!("({percentage:.1}%)"));
+    share.styles.color = Some(theme.subtle);
     element! {
         View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
-            View(flex_direction: FlexDirection::Row, overflow: Overflow::Hidden) {
-                Text(content: format!("{} ", figures::get().bullet), wrap: TextWrap::NoWrap)
-                Text(content: render_model_name(model), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: format!(" ({percentage:.1}%)"), color: theme.subtle, wrap: TextWrap::NoWrap)
-            }
+            Text(segments: Some(vec![
+                StyledSegment::new(format!("{} ", figures::get().bullet)),
+                name,
+                StyledSegment::new(" "),
+                share,
+            ]), wrap: TextWrap::NoWrap)
             Text(
                 content: format!(
                     "  In: {} · Out: {}",
@@ -1354,9 +1394,15 @@ fn StatsModelsContent(
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             #(chart.map(|chart| element! {
                 View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
+                    // `NoWrap` on the texts in this tab column: see
+                    // `stats_styled_line` (UI-070).
                     Text(content: "Tokens per Day", weight: Weight::Bold, wrap: TextWrap::NoWrap)
                     StatsStyledBlock(text: chart.chart, chart: true)
                     Text(content: chart.x_axis_labels, color: theme.subtle, wrap: TextWrap::NoWrap)
+                    // CC `Stats.tsx:693-700`: one `<Text>` per legend item
+                    // (separator, the coloured bullet's nested `<Ansi>` text,
+                    // the model name) squashed into a single flow (PORTING.md
+                    // `Explicit structured Ink text-flow carrier`).
                     View(flex_direction: FlexDirection::Row) {
                         #(chart.legend.into_iter().enumerate().map(|(index, item)| {
                             let color = match index {
@@ -1364,14 +1410,16 @@ fn StatsModelsContent(
                                 1 => theme.success,
                                 _ => theme.warning,
                             };
+                            let mut segments = Vec::with_capacity(3);
+                            if index > 0 {
+                                segments.push(StyledSegment::new(" · "));
+                            }
+                            let mut bullet = StyledSegment::new(item.colored_bullet);
+                            bullet.styles.color = Some(color);
+                            segments.push(bullet);
+                            segments.push(StyledSegment::new(format!(" {}", item.model)));
                             element! {
-                                Fragment {
-                                    #((index > 0).then(|| element! {
-                                        Text(content: " · ", wrap: TextWrap::NoWrap)
-                                    }))
-                                    Text(content: item.colored_bullet, color: color, wrap: TextWrap::NoWrap)
-                                    Text(content: format!(" {}", item.model), wrap: TextWrap::NoWrap)
-                                }
+                                Text(segments: Some(segments), wrap: TextWrap::NoWrap)
                             }
                         }).collect::<Vec<_>>())
                     }
@@ -1483,7 +1531,6 @@ fn StatsSuccessContent(
                         if copy_status.is_empty() { String::new() } else { format!(" · {copy_status}") },
                     ),
                     color: theme.inactive,
-                    wrap: TextWrap::NoWrap,
                 )
             }
         }
@@ -1513,7 +1560,7 @@ pub fn StatsContent(props: &StatsContentProps, hooks: Hooks) -> impl Into<AnyEle
         .into_any(),
         StatsResult::Empty => element! {
             View(margin_top: 1u32) {
-                Text(content: "No stats available yet. Start using Claude Code!", color: theme.warning, wrap: TextWrap::NoWrap)
+                Text(content: "No stats available yet. Start using Claude Code!", color: theme.warning)
             }
         }
         .into_any(),
@@ -1544,18 +1591,30 @@ pub fn DateRangeSelector(
             column_gap: 1u32,
             margin_bottom: 1u32,
         ) {
+            // CC `Stats.tsx:268-281`: one `<Text>` per range whose nested
+            // `dimColor` separator and label `<Text>`s squash into a single
+            // flow (PORTING.md `Explicit structured Ink text-flow carrier`);
+            // `dimColor` is ThemedText's inactive foreground. `NoWrap` stays
+            // because the selector sits in the tab column (see
+            // `stats_styled_line`, UI-070).
             View(flex_direction: FlexDirection::Row) {
-                #(display.labels.into_iter().enumerate().map(|(index, (_range, label, selected))| element! {
-                    Fragment {
-                        #((index > 0).then(|| element! {
-                            Text(content: " · ", color: theme.inactive, wrap: TextWrap::NoWrap)
-                        }))
-                        Text(
-                            content: label,
-                            color: if selected { theme.claude } else { theme.inactive },
-                            weight: if selected { Weight::Bold } else { Weight::Normal },
-                            wrap: TextWrap::NoWrap,
-                        )
+                #(display.labels.into_iter().enumerate().map(|(index, (_range, label, selected))| {
+                    let mut segments = Vec::with_capacity(2);
+                    if index > 0 {
+                        let mut separator = StyledSegment::new(" · ");
+                        separator.styles.color = Some(theme.inactive);
+                        segments.push(separator);
+                    }
+                    let mut label = StyledSegment::new(label);
+                    if selected {
+                        label.styles.color = Some(theme.claude);
+                        label.styles.bold = Some(true);
+                    } else {
+                        label.styles.color = Some(theme.inactive);
+                    }
+                    segments.push(label);
+                    element! {
+                        Text(segments: Some(segments), wrap: TextWrap::NoWrap)
                     }
                 }).collect::<Vec<_>>())
             }

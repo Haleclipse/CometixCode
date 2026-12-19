@@ -116,7 +116,6 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                         content: exit_hint,
                         dim: true,
                         italic: true,
-                        wrap: TextWrap::NoWrap,
                     )
                 }
             }
@@ -145,7 +144,6 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                         content: input_guide,
                         dim: true,
                         italic: true,
-                        wrap: TextWrap::NoWrap,
                     )
                 }
             }
@@ -179,9 +177,11 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
     let content = element! {
         Fragment {
             View(flex_direction: FlexDirection::Column) {
+                // CC `Dialog.tsx:76-82`: the title and subtitle are plain
+                // `<Text>`s, which wrap.
                 #(if title_children.is_empty() {
                     vec![element! {
-                        Text(content: title, color: color, weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                        Text(content: title, color: color, weight: Weight::Bold)
                     }.into_any()]
                 } else {
                     vec![element! {
@@ -191,7 +191,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                     }.into_any()]
                 })
                 #(subtitle.map(|subtitle| element! {
-                    Text(content: subtitle, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: subtitle, dim: true)
                 }))
             }
             View(margin_top: 1u32, flex_direction: FlexDirection::Column, gap: 1) {

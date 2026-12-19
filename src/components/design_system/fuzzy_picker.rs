@@ -165,7 +165,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
     let list_block = if visible_items.is_empty() {
         element! {
             View(height: list_height, flex_shrink: 0.0f32) {
-                Text(content: empty_text, color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: empty_text, color: theme.inactive)
             }
         }
         .into_any()
@@ -213,7 +213,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
                 View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
                     #(vec![list_block])
                     #(props.match_label.as_ref().map(|label| element! {
-                        Text(content: label.clone(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: label.clone(), dim: true)
                     }))
                 }
                 #(preview)
@@ -225,7 +225,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
             View(flex_direction: FlexDirection::Column) {
                 #(vec![list_block])
                 #(props.match_label.as_ref().map(|label| element! {
-                    Text(content: label.clone(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: label.clone(), dim: true)
                 }))
                 #(preview)
             }
@@ -236,7 +236,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
     element! {
         Pane(color: Some(theme.permission)) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-                Text(content: props.title.clone(), color: theme.permission, weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                Text(content: props.title.clone(), color: theme.permission, weight: Weight::Bold)
                 #(search_box_above)
                 #(vec![list_group])
                 #(search_box_below)

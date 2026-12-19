@@ -331,11 +331,18 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                         #(env_warnings.into_iter().map(|warning| {
                             let color = if warning.result.status == EnvVarValidationStatus::Capped { Some(theme.warning) } else { Some(theme.error) };
                             let message = warning.result.message.unwrap_or_default();
+                            // CC `:356-363`: one `<Text>` (default wrap) holding a
+                            // nested `<Text color>`, so the name and the message
+                            // wrap as one flow (PORTING.md `Explicit structured
+                            // Ink text-flow carrier`).
+                            let mut message_segment = StyledSegment::new(message);
+                            message_segment.styles.color = color;
+                            let segments = vec![
+                                StyledSegment::new(format!("└ {}: ", warning.name)),
+                                message_segment,
+                            ];
                             element! {
-                                View(flex_direction: FlexDirection::Row) {
-                                    Text(content: format!("└ {}: ", warning.name), wrap: TextWrap::NoWrap)
-                                    Text(content: message, color: color, wrap: TextWrap::NoWrap)
-                                }
+                                Text(segments: Some(segments))
                             }
                         }))
                     }
@@ -363,11 +370,17 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                                     #(version_lock_info.locks.into_iter().map(|lock| {
                                         let status = if lock.is_process_running { "(running)" } else { "(stale)" };
                                         let status_color = if lock.is_process_running { None } else { Some(theme.warning) };
+                                        // CC `:381-388`: one `<Text>` flow; the
+                                        // nested `(running)` has no color of its
+                                        // own, `(stale)` is `color="warning"`.
+                                        let mut status_segment = StyledSegment::new(status);
+                                        status_segment.styles.color = status_color;
+                                        let segments = vec![
+                                            StyledSegment::new(format!("└ {}: PID {} ", lock.version, lock.pid)),
+                                            status_segment,
+                                        ];
                                         element! {
-                                            View(flex_direction: FlexDirection::Row) {
-                                                Text(content: format!("└ {}: PID {} ", lock.version, lock.pid), wrap: TextWrap::NoWrap)
-                                                Text(content: status.to_string(), color: status_color, wrap: TextWrap::NoWrap)
-                                            }
+                                            Text(segments: Some(segments))
                                         }
                                     }))
                                 }
@@ -413,13 +426,15 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
 
             #(unreachable_rules_warning.map(|warning| {
                 let symbol = warning_symbol.clone();
+                // CC `:435-441`: `<Text>└{' '}<Text color="warning">…</Text></Text>`,
+                // one flow (likewise the three context-usage rows, `:460-499`).
+                let mut message_segment = StyledSegment::new(format!("{symbol} {}", warning.message));
+                message_segment.styles.color = Some(theme.warning);
+                let segments = vec![StyledSegment::new("└ "), message_segment];
                 element! {
                     View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
                         Text(content: "Unreachable Permission Rules".to_string(), weight: Weight::Bold, color: theme.warning)
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: "└ ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: format!("{symbol} {}", warning.message), color: theme.warning, wrap: TextWrap::Wrap)
-                        }
+                        Text(segments: Some(segments))
                         #(warning.details.into_iter().map(|detail| element! {
                             Text(content: format!("  └ {detail}"), color: theme.inactive, wrap: TextWrap::Wrap)
                         }))
@@ -433,12 +448,12 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                         Text(content: "Context Usage Warnings".to_string(), weight: Weight::Bold)
                         #(claude_md_warning.clone().map(|warning| {
                             let symbol = warning_symbol.clone();
+                            let mut message_segment = StyledSegment::new(format!("{symbol} {}", warning.message));
+                            message_segment.styles.color = Some(theme.warning);
+                            let segments = vec![StyledSegment::new("└ "), message_segment];
                             element! {
                                 View(flex_direction: FlexDirection::Column) {
-                                    View(flex_direction: FlexDirection::Row) {
-                                        Text(content: "└ ".to_string(), wrap: TextWrap::NoWrap)
-                                        Text(content: format!("{symbol} {}", warning.message), color: theme.warning, wrap: TextWrap::Wrap)
-                                    }
+                                    Text(segments: Some(segments))
                                     Text(content: "  └ Files:".to_string())
                                     #(warning.details.into_iter().map(|detail| element! {
                                         Text(content: format!("    └ {detail}"), color: theme.inactive, wrap: TextWrap::Wrap)
@@ -448,12 +463,12 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                         }))
                         #(agent_warning.clone().map(|warning| {
                             let symbol = warning_symbol.clone();
+                            let mut message_segment = StyledSegment::new(format!("{symbol} {}", warning.message));
+                            message_segment.styles.color = Some(theme.warning);
+                            let segments = vec![StyledSegment::new("└ "), message_segment];
                             element! {
                                 View(flex_direction: FlexDirection::Column) {
-                                    View(flex_direction: FlexDirection::Row) {
-                                        Text(content: "└ ".to_string(), wrap: TextWrap::NoWrap)
-                                        Text(content: format!("{symbol} {}", warning.message), color: theme.warning, wrap: TextWrap::Wrap)
-                                    }
+                                    Text(segments: Some(segments))
                                     Text(content: "  └ Top contributors:".to_string())
                                     #(warning.details.into_iter().map(|detail| element! {
                                         Text(content: format!("    └ {detail}"), color: theme.inactive, wrap: TextWrap::Wrap)
@@ -463,12 +478,12 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                         }))
                         #(mcp_warning.clone().map(|warning| {
                             let symbol = warning_symbol.clone();
+                            let mut message_segment = StyledSegment::new(format!("{symbol} {}", warning.message));
+                            message_segment.styles.color = Some(theme.warning);
+                            let segments = vec![StyledSegment::new("└ "), message_segment];
                             element! {
                                 View(flex_direction: FlexDirection::Column) {
-                                    View(flex_direction: FlexDirection::Row) {
-                                        Text(content: "└ ".to_string(), wrap: TextWrap::NoWrap)
-                                        Text(content: format!("{symbol} {}", warning.message), color: theme.warning, wrap: TextWrap::Wrap)
-                                    }
+                                    Text(segments: Some(segments))
                                     Text(content: "  └ MCP servers:".to_string())
                                     #(warning.details.into_iter().map(|detail| element! {
                                         Text(content: format!("    └ {detail}"), color: theme.inactive, wrap: TextWrap::Wrap)

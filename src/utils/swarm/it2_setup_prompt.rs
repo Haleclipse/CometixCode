@@ -310,10 +310,19 @@ fn render_initial_prompt(
     theme: crate::utils::theme::Theme,
 ) -> AnyElement<'static> {
     let options = initial_prompt_options(package_manager, tmux_available);
+    // CC `It2SetupPrompt.tsx:155-158`: one `<Text>` flow with a nested
+    // `<Text bold>it2</Text>`.
+    let mut it2_segment = StyledSegment::new("it2");
+    it2_segment.styles.bold = Some(true);
+    let intro_segments = vec![
+        StyledSegment::new("To use native iTerm2 split panes for teammates, you need the "),
+        it2_segment,
+        StyledSegment::new(" CLI tool."),
+    ];
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: "To use native iTerm2 split panes for teammates, you need the it2 CLI tool.".to_string(), wrap: TextWrap::Wrap)
-            Text(content: "This enables teammates to appear as split panes within your current window.".to_string(), color: theme.inactive, dim: true, wrap: TextWrap::Wrap)
+            Text(segments: Some(intro_segments), wrap: TextWrap::Wrap)
+            Text(content: "This enables teammates to appear as split panes within your current window.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
             View(margin_top: 1u32) {
                 #(Some(render_select(options, focused_index)))
             }
@@ -330,9 +339,9 @@ fn render_installing(package_manager: Option<PythonPackageManager>) -> AnyElemen
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             View(flex_direction: FlexDirection::Row) {
                 Spinner
-                Text(content: format!(" Installing it2 using {pm}…"), wrap: TextWrap::NoWrap)
+                Text(content: format!(" Installing it2 using {pm}…"))
             }
-            Text(content: "This may take a moment.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+            Text(content: "This may take a moment.".to_string(), dim: true)
         }
     }
     .into_any()
@@ -348,7 +357,7 @@ fn render_install_failed(
     let options = install_failed_options(tmux_available);
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: "Installation failed".to_string(), color: theme.error, wrap: TextWrap::NoWrap)
+            Text(content: "Installation failed".to_string(), color: theme.error)
             #(error.map(|message| element! { Text(content: message, dim: true, wrap: TextWrap::Wrap) }))
             Text(content: format!("You can try installing manually: {}", manual_install_command(package_manager)), dim: true, wrap: TextWrap::Wrap)
             View(margin_top: 1u32) {
@@ -363,12 +372,12 @@ fn render_api_instructions(theme: crate::utils::theme::Theme) -> AnyElement<'sta
     let instructions = get_python_api_instructions();
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: "✓ it2 installed successfully".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
+            Text(content: "✓ it2 installed successfully".to_string(), color: theme.success)
             View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                 #(instructions.into_iter().map(|line| element! { Text(content: line.to_string(), wrap: TextWrap::Wrap) }))
             }
             View(margin_top: 1u32) {
-                Text(content: "Press Enter when ready to verify…".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "Press Enter when ready to verify…".to_string(), dim: true)
             }
         }
     }
@@ -379,7 +388,7 @@ fn render_verifying() -> AnyElement<'static> {
     element! {
         View(flex_direction: FlexDirection::Row) {
             Spinner
-            Text(content: " Verifying it2 can communicate with iTerm2…".to_string(), wrap: TextWrap::NoWrap)
+            Text(content: " Verifying it2 can communicate with iTerm2…".to_string())
         }
     }
     .into_any()
@@ -388,8 +397,8 @@ fn render_verifying() -> AnyElement<'static> {
 fn render_success(theme: crate::utils::theme::Theme) -> AnyElement<'static> {
     element! {
         View(flex_direction: FlexDirection::Column) {
-            Text(content: "✓ iTerm2 split pane support is ready".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
-            Text(content: "Teammates will now appear as split panes.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+            Text(content: "✓ iTerm2 split pane support is ready".to_string(), color: theme.success)
+            Text(content: "Teammates will now appear as split panes.".to_string(), dim: true)
         }
     }
     .into_any()
@@ -404,12 +413,12 @@ fn render_failed(
     let options = verify_failed_options(tmux_available);
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: "Verification failed".to_string(), color: theme.error, wrap: TextWrap::NoWrap)
+            Text(content: "Verification failed".to_string(), color: theme.error)
             #(error.map(|message| element! { Text(content: message, dim: true, wrap: TextWrap::Wrap) }))
-            Text(content: "Make sure:".to_string(), wrap: TextWrap::NoWrap)
+            Text(content: "Make sure:".to_string())
             View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
-                Text(content: "· Python API is enabled in iTerm2 preferences".to_string(), wrap: TextWrap::NoWrap)
-                Text(content: "· You may need to restart iTerm2 after enabling".to_string(), wrap: TextWrap::NoWrap)
+                Text(content: "· Python API is enabled in iTerm2 preferences".to_string())
+                Text(content: "· You may need to restart iTerm2 after enabling".to_string())
             }
             View(margin_top: 1u32) {
                 #(Some(render_select(options, focused_index)))
@@ -633,10 +642,10 @@ pub fn It2SetupPrompt<'a>(
     element! {
         Pane(color: Some(theme.permission)) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32, padding_bottom: 1u32) {
-                Text(content: "iTerm2 Split Pane Setup".to_string(), color: theme.permission, weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                Text(content: "iTerm2 Split Pane Setup".to_string(), color: theme.permission, weight: Weight::Bold)
                 #(Some(content))
                 #(if show_footer {
-                    Some(element! { Text(content: footer_text, dim: true, italic: true, wrap: TextWrap::NoWrap) })
+                    Some(element! { Text(content: footer_text, dim: true, italic: true) })
                 } else { None })
             }
         }

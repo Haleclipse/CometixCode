@@ -363,18 +363,34 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
     // model (see `utils/fast_mode.rs`), so switching models leaves it on and
     // that sentence is dropped. "Opus 4.6 only" stays: only that model is sent
     // at fast speed.
+    // Each notice is one `<Text dimColor>` with a nested `<Text bold>`, so it
+    // is a structured flow here (PORTING.md `Explicit structured Ink
+    // text-flow carrier`).
+    let bold_segment = |text: &str| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.bold = Some(true);
+        segment
+    };
     let fast_mode_line = if !crate::utils::fast_mode::is_fast_mode_enabled() {
         None
     } else if props.show_fast_mode_notice {
-        Some(format!(
-            "Fast mode is ON and available with {FAST_MODE_MODEL_DISPLAY} only (/fast)."
-        ))
+        Some(vec![
+            StyledSegment::new("Fast mode is "),
+            bold_segment("ON"),
+            StyledSegment::new(format!(
+                " and available with {FAST_MODE_MODEL_DISPLAY} only (/fast)."
+            )),
+        ])
     } else if crate::utils::fast_mode::is_fast_mode_available()
         && !crate::utils::fast_mode::is_fast_mode_cooldown()
     {
-        Some(format!(
-            "Use /fast to turn on Fast mode ({FAST_MODE_MODEL_DISPLAY} only)."
-        ))
+        Some(vec![
+            StyledSegment::new("Use "),
+            bold_segment("/fast"),
+            StyledSegment::new(format!(
+                " to turn on Fast mode ({FAST_MODE_MODEL_DISPLAY} only)."
+            )),
+        ])
     } else {
         None
     };
@@ -391,9 +407,12 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
             View(flex_direction: FlexDirection::Column) {
                 View(margin_bottom: 1u32, flex_direction: FlexDirection::Column) {
                     Text(content: "Select model".to_string(), color: theme.remember, weight: Weight::Bold)
-                    Text(content: header_text, dim: true)
+                    // CC `<Text dimColor>` is ThemedText's `theme.inactive`
+                    // foreground, not SGR dim (`ThemedText.tsx:108-113`), here
+                    // and on the panel's other `dimColor` rows.
+                    Text(content: header_text, color: theme.inactive)
                     #(session_model.map(|model| element! {
-                        Text(content: format!("Currently using {model} for this session (set by plan mode). Selecting a model will undo this."), dim: true)
+                        Text(content: format!("Currently using {model} for this session (set by plan mode). Selecting a model will undo this."), color: theme.inactive)
                     }))
                 }
                 View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
@@ -410,7 +429,7 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
                     #(if hidden_count > 0 {
                         Some(element! {
                             View(padding_left: 3u32) {
-                                Text(content: format!("and {hidden_count} more…"), dim: true)
+                                Text(content: format!("and {hidden_count} more…"), color: theme.inactive)
                             }
                         })
                     } else {
@@ -418,34 +437,51 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
                     })
                 }
                 View(margin_bottom: 1u32, flex_direction: FlexDirection::Column) {
-                    // CC `:263-268`: the row is one `<Text dimColor>`, so the
-                    // claude-coloured symbol and the subtle hint inherit dim
-                    // (ink `squash-text-nodes.ts`).
+                    // CC `:262-274`: each branch is one `<Text>` whose nested
+                    // `<EffortLevelIndicator>` / hint `<Text>`s squash into a
+                    // single flow (ink `squash-text-nodes.ts`) that wraps as a
+                    // whole (no `wrap` prop), so it is one structured `Text`
+                    // here (PORTING.md `Explicit structured Ink text-flow
+                    // carrier`). The outer `dimColor` is ThemedText's
+                    // `theme.inactive` foreground, not SGR dim
+                    // (`design-system/ThemedText.tsx:108-113`), so only the
+                    // plain runs take it: the nested claude-coloured symbol
+                    // and the subtle hint keep their own colours. In the
+                    // second branch `EffortLevelIndicator` with no effort is
+                    // itself subtle (`:331-341`).
                     #(if supports_effort {
+                        let mut symbol = StyledSegment::new(display_effort.symbol());
+                        symbol.styles.color = Some(theme.claude);
+                        let mut hint = StyledSegment::new("← → to adjust");
+                        hint.styles.color = Some(theme.subtle);
                         element! {
-                            View(flex_direction: FlexDirection::Row) {
-                                Text(content: display_effort.symbol().to_string(), color: theme.claude, dim: true, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {} effort", display_effort.title_label()), dim: true, wrap: TextWrap::NoWrap)
-                                #(if display_effort == focused_default_effort {
-                                    Some(element! { Text(content: " (default) ".to_string(), dim: true, wrap: TextWrap::NoWrap) })
-                                } else {
-                                    Some(element! { Text(content: " ".to_string(), dim: true, wrap: TextWrap::NoWrap) })
-                                })
-                                Text(content: "← → to adjust".to_string(), color: theme.subtle, dim: true, wrap: TextWrap::NoWrap)
-                            }
+                            Text(
+                                segments: Some(vec![
+                                    symbol,
+                                    StyledSegment::new(format!(" {} effort", display_effort.title_label())),
+                                    StyledSegment::new(if display_effort == focused_default_effort { " (default) " } else { " " }),
+                                    hint,
+                                ]),
+                                color: theme.inactive,
+                            )
                         }.into_any()
                     } else {
+                        let mut symbol = StyledSegment::new(EFFORT_LOW);
+                        symbol.styles.color = Some(theme.subtle);
                         element! {
-                            View(flex_direction: FlexDirection::Row) {
-                                Text(content: EFFORT_LOW.to_string(), color: theme.subtle, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" Effort not supported{}", focused_label.map(|label| format!(" for {label}")).unwrap_or_default()), color: theme.subtle, wrap: TextWrap::NoWrap)
-                            }
+                            Text(
+                                segments: Some(vec![
+                                    symbol,
+                                    StyledSegment::new(format!(" Effort not supported{}", focused_label.map(|label| format!(" for {label}")).unwrap_or_default())),
+                                ]),
+                                color: theme.subtle,
+                            )
                         }.into_any()
                     })
                 }
-                #(fast_mode_line.map(|line| element! {
+                #(fast_mode_line.map(|segments| element! {
                     View(margin_bottom: 1u32) {
-                        Text(content: line, dim: true)
+                        Text(segments: Some(segments), color: theme.inactive)
                     }
                 }))
             }
