@@ -120,7 +120,205 @@ pub fn render_tool_use_message(input: &Value, verbose: bool) -> Option<String> {
     )
 }
 
-/// Maps to: CC `tools/MCPTool/UI.tsx:115-215` `renderToolResultMessage`.
+/// Maps to: CC `tools/MCPTool/UI.tsx:115-207` `renderToolResultMessage`, the
+/// element form the transcript row mounts: the Slack compact row, then the
+/// large-response warning and the content, each its own `MessageResponse` —
+/// an array's blocks one per block. [`render_tool_result_message`] is the
+/// line form for the text consumers. The `dimColor` and `warning` rows read
+/// the palette from context, which `theme` stands in for.
+pub(crate) fn render_tool_result_message_element(
+    output: &Value,
+    input: Option<&Value>,
+    verbose: bool,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::AnyElement<'static> {
+    use crate::components::message_response::MessageResponse;
+    use iocraft::prelude::*;
+    // CC `:122-134`.
+    if !verbose && let Some((channel, url)) = try_slack_send_compact(output, input) {
+        return element! {
+            MessageResponse(height: Some(1u32)) {
+                Ansi(content: format!("Sent a message to {}", create_hyperlink(&url, Some(&channel))))
+            }
+        }
+        .into_any();
+    }
+
+    // CC `:136-140`.
+    let estimated_tokens = crate::utils::mcp_validation::get_content_size_estimate(output);
+    let warning_message = (estimated_tokens > MCP_OUTPUT_WARNING_THRESHOLD_TOKENS).then(|| {
+        format!(
+            "{} Large MCP response (~{} tokens), this can fill up context quickly",
+            figures().warning,
+            crate::utils::format::format_number(estimated_tokens as u64)
+        )
+    });
+
+    // CC `:142-194`.
+    let content_element = match output {
+        Value::Array(items) => {
+            let blocks = items
+                .iter()
+                .map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("image") {
+                        return element! {
+                            View(justify_content: JustifyContent::SPACE_BETWEEN, overflow_x: Overflow::Hidden, width: 100pct) {
+                                MessageResponse(height: Some(1u32)) {
+                                    Text(content: "[Image]")
+                                }
+                            }
+                        }
+                        .into_any();
+                    }
+                    // CC `:160-166`: `String(item.text)` once the `!== null`
+                    // and `!== undefined` guards pass, otherwise `''`.
+                    let text = if item.get("type").and_then(Value::as_str) == Some("text") {
+                        item.get("text")
+                            .filter(|text| !text.is_null())
+                            .map(js_string)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    text_output_element(text, verbose)
+                })
+                .collect::<Vec<_>>();
+            element! {
+                View(flex_direction: FlexDirection::Column, width: 100pct) {
+                    #(blocks)
+                }
+            }
+            .into_any()
+        }
+        // CC `:180` `else if (!mcpOutput)`: JS truthiness.
+        value if !js_to_boolean(value) => element! {
+            View(justify_content: JustifyContent::SPACE_BETWEEN, overflow_x: Overflow::Hidden, width: 100pct) {
+                MessageResponse(height: Some(1u32)) {
+                    Text(content: "(No content)", color: theme.inactive)
+                }
+            }
+        }
+        .into_any(),
+        Value::String(content) => text_output_element(content.clone(), verbose),
+        other => text_output_element(js_string(other), verbose),
+    };
+
+    // CC `:196-206`.
+    match warning_message {
+        Some(warning) => element! {
+            View(flex_direction: FlexDirection::Column) {
+                MessageResponse(height: Some(1u32)) {
+                    Text(content: warning, color: theme.warning)
+                }
+                #(Some(content_element))
+            }
+        }
+        .into_any(),
+        None => content_element,
+    }
+}
+
+/// CC `:167-171`, `:189-193`: `MCPTextOutput` under the feature, else a plain
+/// `OutputLine` (no URL linkifying).
+fn text_output_element(content: String, verbose: bool) -> iocraft::AnyElement<'static> {
+    use crate::components::shell::output_line::OutputLine;
+    use iocraft::prelude::*;
+    if is_mcp_rich_output() {
+        element! { MCPTextOutput(content: content, verbose: verbose) }.into_any()
+    } else {
+        element! { OutputLine(content: content, verbose: verbose) }.into_any()
+    }
+}
+
+#[derive(Default, iocraft::Props)]
+pub(crate) struct MCPTextOutputProps {
+    pub content: String,
+    pub verbose: bool,
+}
+
+/// Maps to: CC `tools/MCPTool/UI.tsx:209-256` `MCPTextOutput`: an unwrapped
+/// text payload under its extras line, a flat object as aligned `key: value`
+/// rows (the key `dimColor`, the value through `<Ansi>`), each inside one
+/// `MessageResponse`; anything else through a linkifying `OutputLine`.
+#[iocraft::component]
+pub(crate) fn MCPTextOutput(
+    props: &MCPTextOutputProps,
+    hooks: iocraft::Hooks,
+) -> impl Into<iocraft::AnyElement<'static>> {
+    use crate::components::design_system::color::{ColorType, color};
+    use crate::components::message_response::MessageResponse;
+    use crate::components::shell::output_line::OutputLine;
+    use iocraft::prelude::*;
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    let verbose = props.verbose;
+    // CC `:224-237`.
+    if let Some(unwrapped) = try_unwrap_text_payload(&props.content) {
+        let extras = (!unwrapped.extras.is_empty()).then(|| {
+            unwrapped
+                .extras
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+        return element! {
+            MessageResponse {
+                View(flex_direction: FlexDirection::Column) {
+                    // CC's `<Text dimColor>` parses SGR in the values;
+                    // iocraft's `Text` strips it, so escaped extras mount
+                    // `Ansi`.
+                    #(extras.map(|extras| {
+                        if crate::components::messages::user_tool_result_message::contains_ansi_escape(&extras) {
+                            element! { Ansi(content: extras, color: Some(theme.inactive)) }.into_any()
+                        } else {
+                            element! { Text(content: extras, color: theme.inactive) }.into_any()
+                        }
+                    }))
+                    OutputLine(content: unwrapped.body, verbose: verbose, linkify_urls: true)
+                }
+            }
+        }
+        .into_any();
+    }
+    // CC `:238-254`. `:241` takes the max with `stringWidth(k)` (display
+    // columns) but `:247` pads with `key.padEnd(maxKeyWidth)` (UTF-16 code
+    // units); replicated as CC ships it.
+    if let Some(flat) = try_flatten_json(&props.content) {
+        let max_key_width = flat
+            .iter()
+            .map(|(key, _)| UnicodeWidthStr::width(key.as_str()))
+            .max()
+            .unwrap_or(0);
+        let dim = color(Some(theme.inactive), ColorType::Foreground);
+        let rows = flat
+            .into_iter()
+            .map(|(key, value)| {
+                let padding = max_key_width.saturating_sub(utf16_len(&key));
+                let padded_key = format!("{}{}", key, " ".repeat(padding));
+                let row = format!(
+                    "{}{}",
+                    dim(&format!("{padded_key}: ")),
+                    linkify_urls_in_text(&value)
+                );
+                element! { Ansi(content: row) }
+            })
+            .collect::<Vec<_>>();
+        return element! {
+            MessageResponse {
+                View(flex_direction: FlexDirection::Column) {
+                    #(rows)
+                }
+            }
+        }
+        .into_any();
+    }
+    // CC `:255`.
+    element! { OutputLine(content: props.content.clone(), verbose: verbose, linkify_urls: true) }
+        .into_any()
+}
+
+/// Maps to: CC `tools/MCPTool/UI.tsx:115-207` `renderToolResultMessage`, as
+/// lines for the text consumers.
 /// L1 (`React/Ink -> iocraft`): React nodes are projected to ordered render
 /// lines while preserving output variants, warning order, and compact branches.
 pub fn render_tool_result_message(

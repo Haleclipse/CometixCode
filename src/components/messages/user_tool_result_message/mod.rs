@@ -176,8 +176,8 @@ fn is_task_output_tool(tool_name: &str) -> bool {
 /// return their own `Box` rather than a `MessageResponse` — EnterPlanMode,
 /// ExitPlanMode's success, EnterWorktree, ExitWorktree, AskUserQuestion,
 /// Read's empty notebook, four TaskOutput branches — WebFetch, whose verbose
-/// body sits outside its `MessageResponse`, and Bash/PowerShell, whose parts
-/// are each their own `MessageResponse`. Their line forms now serve only text
+/// body sits outside its `MessageResponse`, and Bash/PowerShell and MCP,
+/// whose parts are each their own `MessageResponse`. Their line forms now serve only text
 /// consumers (the skill progress text). CC passes those renderers a theme
 /// name they ignore; their ThemedText reads the palette from context, which
 /// `theme` stands in for. SyntheticOutput's renderer returns a bare string
@@ -256,6 +256,26 @@ fn official_tool_result_element(
                     None => nothing(),
                 },
             );
+        }
+        // CC `MCPTool/UI.tsx:115-207`: the warning and each content block are
+        // their own `MessageResponse`. A falsy raw renders nothing
+        // (`UserToolSuccessMessage.tsx:72` `!message.toolUseResult`, JS
+        // truthiness — so CC's `(No content)` branch is never reached there);
+        // a string or an array renders (the schema note on the line pipeline's
+        // MCP branch). Any other value fails `z.string()` (`:80-83`) — and
+        // would throw in `getContentSizeEstimate` past it — so it renders
+        // nothing too.
+        if crate::services::mcp::utils::is_mcp_tool_name(tool_name) {
+            return Some(match tool_use_result {
+                Some(raw @ (serde_json::Value::String(_) | serde_json::Value::Array(_)))
+                    if crate::utils::zod::js_to_boolean(raw) =>
+                {
+                    mcp_tool::ui::render_tool_result_message_element(
+                        raw, tool_input, verbose, theme,
+                    )
+                }
+                _ => nothing(),
+            });
         }
         // CC `TaskOutputTool.tsx:422-562`: four branches are no
         // `MessageResponse` (see `task_output_needs_element`).
