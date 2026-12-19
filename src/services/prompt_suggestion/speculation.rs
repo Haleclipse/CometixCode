@@ -775,14 +775,14 @@ pub(crate) fn create_speculation_feedback_message(
     let session_suffix = if session_total_ms != time_saved_ms {
         format!(
             " ({} this session)",
-            crate::utils::format::format_duration(session_total_ms)
+            crate::utils::format::format_duration(session_total_ms, None)
         )
     } else {
         String::new()
     };
     parts.push(format!(
         "+{} saved{session_suffix}",
-        crate::utils::format::format_duration(time_saved_ms)
+        crate::utils::format::format_duration(time_saved_ms, None)
     ));
     Some(Message::System(
         crate::types::message::SystemMessage::informational(

@@ -86,9 +86,15 @@ fn to_list_item(task: &crate::tasks::types::TaskState) -> Option<BackgroundTasks
                     is_monitor: task.kind.as_deref() == Some("monitor"),
                     status,
                     exit_code: task.result.as_ref().map(|result| result.code),
+                    // CC `ShellDetailDialog.tsx:169`:
+                    // `(shell.endTime ?? Date.now()) - shell.startTime`.
                     runtime: crate::utils::format::format_duration(
-                        crate::utils::task::framework::now_ms()
+                        task.end_time_ms
+                            .map_or_else(crate::utils::task::framework::now_ms, |end_time_ms| {
+                                end_time_ms.max(0) as u64
+                            })
                             .saturating_sub(task.start_time_ms.max(0) as u64),
+                        None,
                     ),
                     command: task.command.clone(),
                     output: None,
@@ -118,6 +124,7 @@ fn to_list_item(task: &crate::tasks::types::TaskState) -> Option<BackgroundTasks
             // (totalPausedMs is not tracked on the Rust task state).
             let elapsed = crate::utils::format::format_duration(
                 crate::utils::task::framework::now_ms().saturating_sub(task.start_time_ms),
+                None,
             );
             BackgroundTasksDialogItem {
                 id: task.task_id.clone(),

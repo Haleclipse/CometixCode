@@ -630,7 +630,7 @@ pub fn render_overview_to_ansi(stats: &ClaudeCodeStats) -> Vec<String> {
         &stats
             .longest_session
             .as_ref()
-            .map(|session| format_duration(session.duration))
+            .map(|session| format_duration(session.duration, None))
             .unwrap_or_else(|| "N/A".to_string()),
     ));
     let current_streak = format!(
@@ -1215,7 +1215,7 @@ fn StatsOverviewContent(
         .stats
         .longest_session
         .as_ref()
-        .map(|session| format_duration(session.duration));
+        .map(|session| format_duration(session.duration, None));
     let most_active_day = props
         .stats
         .peak_activity_day

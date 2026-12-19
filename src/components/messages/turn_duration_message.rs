@@ -63,7 +63,7 @@ pub fn TurnDurationMessage(
     let duration = if props.duration.trim().is_empty() {
         props
             .duration_ms
-            .map(format_duration_ms)
+            .map(|duration_ms| crate::utils::format::format_duration(duration_ms, None))
             .unwrap_or_default()
     } else {
         props.duration.clone()
@@ -176,30 +176,5 @@ fn format_compact_number(value: u64) -> String {
         one_decimal(value as f64 / 1_000.0, "K")
     } else {
         value.to_string()
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    if ms < 60_000 {
-        return format!("{}s", ms / 1000);
-    }
-
-    let mut seconds = ((ms % 60_000) as f64 / 1000.0).round() as u64;
-    let mut minutes_total = ms / 60_000;
-    if seconds == 60 {
-        seconds = 0;
-        minutes_total += 1;
-    }
-
-    let days = minutes_total / (24 * 60);
-    let hours = (minutes_total % (24 * 60)) / 60;
-    let minutes = minutes_total % 60;
-
-    if days > 0 {
-        format!("{days}d {hours}h {minutes}m")
-    } else if hours > 0 {
-        format!("{hours}h {minutes}m {seconds}s")
-    } else {
-        format!("{minutes}m {seconds}s")
     }
 }

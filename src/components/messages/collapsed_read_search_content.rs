@@ -493,7 +493,7 @@ pub fn CollapsedReadSearchContent(
             );
         match slowest {
             Some((elapsed, lines)) if elapsed >= 2 => {
-                let time = format_duration(elapsed * 1000);
+                let time = format_duration(elapsed * 1000, None);
                 if lines > 0 {
                     format!(
                         " ({time} · {lines} {})",

@@ -307,31 +307,6 @@ fn spinner_root(
     .into_any()
 }
 
-fn format_duration_ms(ms: u64) -> String {
-    if ms < 60_000 {
-        return format!("{}s", ms / 1000);
-    }
-
-    let mut seconds = ((ms % 60_000) as f64 / 1000.0).round() as u64;
-    let mut minutes_total = ms / 60_000;
-    if seconds == 60 {
-        seconds = 0;
-        minutes_total += 1;
-    }
-
-    let days = minutes_total / (24 * 60);
-    let hours = (minutes_total % (24 * 60)) / 60;
-    let minutes = minutes_total % 60;
-
-    if days > 0 {
-        format!("{days}d {hours}h {minutes}m")
-    } else if hours > 0 {
-        format!("{hours}h {minutes}m {seconds}s")
-    } else {
-        format!("{minutes}m {seconds}s")
-    }
-}
-
 /// The animation row's clock interval; `None` freezes it. Reduced motion
 /// still ticks once a second so wall-elapsed text refreshes (Cometix keeps
 /// the timer live where CC relies on parent re-renders).
@@ -959,7 +934,10 @@ pub fn SpinnerWithVerbInner(
             if all_teammates_idle {
                 format!(
                     "{TEARDROP_ASTERISK} Worked for {}",
-                    format_duration_ms(now_ms.saturating_sub(foregrounded_teammate.start_time_ms))
+                    crate::utils::format::format_duration(
+                        now_ms.saturating_sub(foregrounded_teammate.start_time_ms),
+                        None,
+                    )
                 )
             } else {
                 format!("{TEARDROP_ASTERISK} Idle")
@@ -1030,7 +1008,7 @@ pub fn SpinnerWithVerbInner(
     // or `SHOW_TOKENS_AFTER_MS` (30s). We always offer them immediately; width
     // gating and `token_count > 0` still apply. Do not thread `verbose` here.
     let wants_timer_and_tokens = true;
-    let timer = format_duration_ms(effective_elapsed_ms);
+    let timer = crate::utils::format::format_duration(effective_elapsed_ms, None);
     let timer_width = UnicodeWidthStr::width(timer.as_str());
     let leader_token_count = estimated_token_count_from_chars(displayed_response_length);
     // CC `SpinnerAnimationRow.tsx:186-189`.

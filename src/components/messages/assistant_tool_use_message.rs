@@ -1306,7 +1306,10 @@ fn shell_progress_auxiliary_messages(
         .split('\n')
         .filter(|line| !line.is_empty())
         .collect();
-    let time_display = shell_time_display(Some(elapsed_time_seconds), timeout_ms);
+    let time_display = crate::components::shell::shell_time_display::shell_time_display_text(
+        Some(elapsed_time_seconds),
+        timeout_ms,
+    );
 
     if lines.is_empty() {
         return vec![join_non_empty(
@@ -1650,78 +1653,6 @@ fn mcp_progress_auxiliary_messages(
             crate::utils::zod::javascript_number_to_string(progress)
         )
     })]
-}
-
-fn shell_time_display(
-    elapsed_time_seconds: Option<u64>,
-    timeout_ms: Option<u64>,
-) -> Option<String> {
-    match (elapsed_time_seconds, timeout_ms) {
-        (None, None) => None,
-        (None, Some(timeout_ms)) => Some(format!(
-            "(timeout {})",
-            format_duration_ms(timeout_ms, true)
-        )),
-        (Some(elapsed_seconds), None) => Some(format!(
-            "({})",
-            format_duration_ms(elapsed_seconds.saturating_mul(1000), false)
-        )),
-        (Some(elapsed_seconds), Some(timeout_ms)) => Some(format!(
-            "({} · timeout {})",
-            format_duration_ms(elapsed_seconds.saturating_mul(1000), false),
-            format_duration_ms(timeout_ms, true)
-        )),
-    }
-}
-
-fn format_duration_ms(ms: u64, hide_trailing_zeros: bool) -> String {
-    if ms < 60_000 {
-        return format!("{}s", ms / 1000);
-    }
-
-    let mut days = ms / 86_400_000;
-    let mut hours = (ms % 86_400_000) / 3_600_000;
-    let mut minutes = (ms % 3_600_000) / 60_000;
-    let mut seconds = ((ms % 60_000) + 500) / 1000;
-
-    if seconds == 60 {
-        seconds = 0;
-        minutes += 1;
-    }
-    if minutes == 60 {
-        minutes = 0;
-        hours += 1;
-    }
-    if hours == 24 {
-        hours = 0;
-        days += 1;
-    }
-
-    if days > 0 {
-        if hide_trailing_zeros && hours == 0 && minutes == 0 {
-            return format!("{days}d");
-        }
-        if hide_trailing_zeros && minutes == 0 {
-            return format!("{days}d {hours}h");
-        }
-        return format!("{days}d {hours}h {minutes}m");
-    }
-    if hours > 0 {
-        if hide_trailing_zeros && minutes == 0 && seconds == 0 {
-            return format!("{hours}h");
-        }
-        if hide_trailing_zeros && seconds == 0 {
-            return format!("{hours}h {minutes}m");
-        }
-        return format!("{hours}h {minutes}m {seconds}s");
-    }
-    if minutes > 0 {
-        if hide_trailing_zeros && seconds == 0 {
-            return format!("{minutes}m");
-        }
-        return format!("{minutes}m {seconds}s");
-    }
-    format!("{seconds}s")
 }
 
 fn format_shell_file_size(bytes: u64) -> String {

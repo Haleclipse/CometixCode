@@ -177,6 +177,7 @@ pub fn TeammateSpinnerLine(
             now_ms
                 .saturating_sub(teammate.start_time_ms)
                 .saturating_sub(teammate.total_paused_ms.unwrap_or(0)),
+            None,
         )));
     }
     // CC `:149-156`.

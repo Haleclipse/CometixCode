@@ -48,7 +48,7 @@ pub fn SystemTextMessage(
         } => {
             return element! {
                 TurnDurationMessage(
-                    duration: crate::utils::format::format_duration(*duration_ms),
+                    duration: crate::utils::format::format_duration(*duration_ms, None),
                     duration_ms: Some(*duration_ms),
                     budget_tokens: *budget_tokens,
                     budget_limit: *budget_limit,

@@ -227,8 +227,8 @@ pub fn format_total_cost() -> String {
          Total duration (wall): {}\n\
          Total code changes:    {added} {} added, {removed} {} removed\n\
          {model_usage_display}",
-        crate::utils::format::format_duration(get_total_api_duration()),
-        crate::utils::format::format_duration(get_total_duration()),
+        crate::utils::format::format_duration(get_total_api_duration(), None),
+        crate::utils::format::format_duration(get_total_duration(), None),
         lines(added),
         lines(removed),
     ))

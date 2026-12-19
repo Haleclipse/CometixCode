@@ -1425,7 +1425,7 @@ pub(crate) fn render_tool_result_message(
                 "Done ({} · {} tokens · {})",
                 plural_tool_uses(total_tool_use_count.unwrap_or(0)),
                 format_number(total_tokens.unwrap_or(0)),
-                format_duration(total_duration_ms.unwrap_or(0))
+                format_duration(total_duration_ms.unwrap_or(0), None)
             );
             Some(
                 element! {
@@ -1564,7 +1564,7 @@ pub(crate) fn render_tool_result_lines(
                 "Done ({} · {} tokens · {})",
                 plural_tool_uses(tool_uses),
                 format_number(tokens),
-                format_duration(duration)
+                format_duration(duration, None)
             );
             let mut lines = Vec::new();
             if options.is_transcript_mode {

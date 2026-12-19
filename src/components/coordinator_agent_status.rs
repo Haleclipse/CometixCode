@@ -226,7 +226,7 @@ fn agent_line(
             .unwrap_or(task.start_time_ms)
             .saturating_sub(task.start_time_ms)
     };
-    let elapsed = format_duration(elapsed_ms);
+    let elapsed = format_duration(elapsed_ms, None);
 
     // `:186-195`: the arrow follows the activity state, as Spinner's does.
     let token_count = task.progress.as_ref().map(|progress| progress.token_count);

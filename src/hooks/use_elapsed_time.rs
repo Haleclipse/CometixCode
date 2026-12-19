@@ -17,6 +17,7 @@ fn elapsed_time(
             .unwrap_or(now_ms)
             .saturating_sub(start_time_ms)
             .saturating_sub(paused_ms),
+        None,
     )
 }
 

@@ -661,7 +661,8 @@ fn finish_result(
         Some(format!(
             "Command timed out after {}",
             crate::utils::format::format_duration(
-                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                None,
             )
         ))
     } else {

@@ -89,7 +89,7 @@ pub fn auth_status_indicator(
 /// Maps to: CC `Notifications.tsx` slow apiKeyHelper warning row (inline).
 pub fn api_key_helper_slow_indicator(elapsed_ms: Option<u64>) -> Option<PromptFooterIndicator> {
     let elapsed_ms = elapsed_ms.filter(|ms| *ms >= API_KEY_HELPER_SLOW_THRESHOLD_MS)?;
-    let duration = format_duration(elapsed_ms);
+    let duration = format_duration(elapsed_ms, None);
     Some(PromptFooterIndicator::from_segments(vec![
         NotificationSegment::text("apiKeyHelper is taking a while ")
             .with_color(NotificationColor::Warning),

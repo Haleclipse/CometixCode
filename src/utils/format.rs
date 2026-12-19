@@ -84,8 +84,15 @@ pub fn format_tokens(count: u64) -> String {
     format_number(count).replace(".0", "")
 }
 
+/// Maps to: CC `formatDuration`'s `options` (`utils/format.ts:36`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormatDurationOptions {
+    pub hide_trailing_zeros: bool,
+    pub most_significant_only: bool,
+}
+
 /// Maps to: CC `utils/format.ts:34-99` `formatDuration`.
-pub fn format_duration(ms: u64) -> String {
+pub fn format_duration(ms: u64, options: Option<FormatDurationOptions>) -> String {
     if ms < 60_000 {
         if ms == 0 {
             return "0s".to_string();
@@ -114,13 +121,44 @@ pub fn format_duration(ms: u64) -> String {
         days += 1;
     }
 
+    let options = options.unwrap_or_default();
+    let hide = options.hide_trailing_zeros;
+
+    if options.most_significant_only {
+        if days > 0 {
+            return format!("{days}d");
+        }
+        if hours > 0 {
+            return format!("{hours}h");
+        }
+        if minutes > 0 {
+            return format!("{minutes}m");
+        }
+        return format!("{seconds}s");
+    }
+
     if days > 0 {
+        if hide && hours == 0 && minutes == 0 {
+            return format!("{days}d");
+        }
+        if hide && minutes == 0 {
+            return format!("{days}d {hours}h");
+        }
         return format!("{days}d {hours}h {minutes}m");
     }
     if hours > 0 {
+        if hide && minutes == 0 && seconds == 0 {
+            return format!("{hours}h");
+        }
+        if hide && seconds == 0 {
+            return format!("{hours}h {minutes}m");
+        }
         return format!("{hours}h {minutes}m {seconds}s");
     }
     if minutes > 0 {
+        if hide && seconds == 0 {
+            return format!("{minutes}m");
+        }
         return format!("{minutes}m {seconds}s");
     }
     format!("{seconds}s")
@@ -306,11 +344,11 @@ mod tests {
 
     #[test]
     fn format_duration_matches_official_default_format() {
-        assert_eq!(format_duration(0), "0s");
-        assert_eq!(format_duration(4_200), "4s");
-        assert_eq!(format_duration(119_500), "2m 0s");
-        assert_eq!(format_duration(3_661_000), "1h 1m 1s");
-        assert_eq!(format_duration(90_061_000), "1d 1h 1m");
+        assert_eq!(format_duration(0, None), "0s");
+        assert_eq!(format_duration(4_200, None), "4s");
+        assert_eq!(format_duration(119_500, None), "2m 0s");
+        assert_eq!(format_duration(3_661_000, None), "1h 1m 1s");
+        assert_eq!(format_duration(90_061_000, None), "1d 1h 1m");
     }
 
     #[test]
