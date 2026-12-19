@@ -333,7 +333,9 @@ where
                 .flatten()
             }
             // Case 1.
-            _ => Some(tokio::task::block_in_place(|| block_on_with_own_parker(future))),
+            _ => Some(tokio::task::block_in_place(|| {
+                block_on_with_own_parker(future)
+            })),
         },
         // Case 3.
         Err(_) => tokio::runtime::Runtime::new()

@@ -127,7 +127,8 @@ impl StreamingToolExecutor {
 
     /// Maps to: CC `StreamingToolExecutor.discard()`.
     pub fn discard(&mut self) {
-        self.discarded.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.discarded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn is_discarded(&self) -> bool {
@@ -144,7 +145,8 @@ impl StreamingToolExecutor {
     /// is the sibling error's for that: it is the abort a tool's listener does
     /// not pass up to the turn's controller.
     pub(crate) fn abort_started_tools(&self) {
-        self.sibling_abort_controller.abort_with_reason(SIBLING_ERROR);
+        self.sibling_abort_controller
+            .abort_with_reason(SIBLING_ERROR);
     }
 
     /// Add a tool to the execution queue.
@@ -617,7 +619,8 @@ impl StreamingToolExecutor {
         {
             self.has_errored = true;
             self.errored_tool_description = description;
-            self.sibling_abort_controller.abort_with_reason(SIBLING_ERROR);
+            self.sibling_abort_controller
+                .abort_with_reason(SIBLING_ERROR);
         }
         let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == completion.id) else {
             return;
