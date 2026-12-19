@@ -2,14 +2,25 @@
 //!
 //! Browser opening, teleport, and remote termination are emitted as typed
 //! actions; this UI boundary does not execute network/process mutation.
+//!
+//! CC splits the ultraplan and review views into `UltraplanSessionDetail`
+//! (`:98-317`) and `ReviewSessionDetail` (`:322-455`), each owning its
+//! `confirmingStop` state and `useElapsedTime`. Here they are render functions
+//! and that state lives in `RemoteSessionDetailDialog`. Nothing can observe
+//! the difference: a session's kind is fixed at spawn and the dialog is keyed
+//! per session (`background_tasks_dialog.rs`), so the hoisted state never
+//! outlives the view it belongs to; each menu is still its own
+//! `RemoteSessionDetailSelect` instance, as each CC `<Select>` is.
 
 use super::remote_session_progress::{
     RemoteSessionProgressData, ReviewStage, format_review_stage_counts,
     remote_session_progress_segments,
 };
 use super::task_status_utils::TaskStatus;
-use crate::components::agents::new_agent_creation::wizard_steps::choice::WizardChoice;
-use crate::components::custom_select::SelectOptionData;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
@@ -38,7 +49,10 @@ pub struct RemoteSessionDetailData {
     pub session_id: String,
     pub title: String,
     pub status: TaskStatus,
-    pub elapsed: String,
+    /// CC `session.startTime` / `session.endTime` (Unix ms), from which the
+    /// views compute the elapsed time (`:111-117`, `:336-342`, `:588-590`).
+    pub start_time_ms: u64,
+    pub end_time_ms: Option<u64>,
     pub session_url: String,
     pub kind: RemoteDetailKind,
     pub progress: RemoteSessionProgressData,
@@ -171,6 +185,73 @@ pub fn RemoteSessionDetailDialog<'a>(
     props: &mut RemoteSessionDetailDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // Every hook runs before the absent-session return, so the hook order never
+    // depends on the prop.
+    // The keys of one read, in order: CC runs every one's handler.
+    let mut pending = hooks.use_state(Vec::<InputAction>::new);
+    let mut pending_menu = hooks.use_state(|| None::<MenuAction>);
+    let mut confirming_stop = hooks.use_state(|| false);
+    let mut pending_stop = hooks.use_state(|| None::<StopConfirmAction>);
+    // CC `:513-526` `handleKeyDown`, the plain view's raw `onKeyDown`; the
+    // ultraplan (`:98-317`) and review (`:322-455`) views close through their
+    // menu. CC's `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only
+    // for a space with no modifier, 'left' and 'return' under any modifier,
+    // and a letter's own name under Ctrl (and under Alt as CSI-u terminals
+    // report it; the legacy ESC-prefixed Alt, which CC leaves as the raw
+    // sequence, reads the same here); its `preventDefault` stops nothing else
+    // from hearing the key. CC skips `t` while a teleport is in flight
+    // (`isTeleporting`); the teleport itself is the caller's here, so every
+    // `t` reaches it.
+    let plain_view = props
+        .session
+        .as_ref()
+        .is_some_and(|session| session.kind == RemoteDetailKind::Generic);
+    let has_back = !props.on_back.is_default();
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event.event() else {
+            return;
+        };
+        if !plain_view || key.kind == KeyEventKind::Release {
+            return;
+        }
+        let action = match key.code {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => InputAction::Done,
+            KeyCode::Left if has_back => InputAction::Back,
+            KeyCode::Char('t') => InputAction::Teleport,
+            KeyCode::Enter => InputAction::Done,
+            _ => return,
+        };
+        pending.write().push(action);
+    });
+    let theme = hooks.use_context::<Theme>();
+    // CC `:111-117`, `:336-342` `useElapsedTime(startTime, running, 1000, 0,
+    // endTime)`: the ultraplan and review views tick each second while
+    // running. CC calls it inside those two sub-components; the one call here
+    // ticks only for them, and a session's kind is fixed at spawn
+    // (`RemoteAgentTask.tsx:654-655`), so it is the same subscription. The
+    // generic view computes `formatDuration((endTime ?? Date.now()) -
+    // startTime)` in render (`:588-590`): the same value, read fresh each
+    // render, with no tick — except that a start ahead of the clock prints
+    // CC's negative duration and `0s` here.
+    let running = props
+        .session
+        .as_ref()
+        .is_some_and(|session| matches!(session.status, TaskStatus::Pending | TaskStatus::Running));
+    let elapsed_time = crate::hooks::use_elapsed_time::use_elapsed_time(
+        &mut hooks,
+        props
+            .session
+            .as_ref()
+            .map_or(0, |session| session.start_time_ms),
+        running && !plain_view,
+        1000,
+        0,
+        props
+            .session
+            .as_ref()
+            .and_then(|session| session.end_time_ms),
+    );
+
     let Some(session) = props.session.clone() else {
         return element! { Fragment }.into_any();
     };
@@ -181,11 +262,6 @@ pub fn RemoteSessionDetailDialog<'a>(
         display: Some(crate::types::command::CommandResultDisplay::System),
         ..Default::default()
     };
-    // The keys of one read, in order: CC runs every one's handler.
-    let mut pending = hooks.use_state(Vec::<InputAction>::new);
-    let mut pending_menu = hooks.use_state(|| None::<MenuAction>);
-    let mut confirming_stop = hooks.use_state(|| false);
-    let mut pending_stop = hooks.use_state(|| None::<StopConfirmAction>);
     let stop_action = { *pending_stop.read() };
     if let Some(action) = stop_action {
         pending_stop.set(None);
@@ -243,35 +319,6 @@ pub fn RemoteSessionDetailDialog<'a>(
             )),
         }
     }
-    // CC `:513-526` `handleKeyDown`, the plain view's raw `onKeyDown`; the
-    // ultraplan (`:98-317`) and review (`:322-455`) views close through their
-    // menu. CC's `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only
-    // for a space with no modifier, 'left' and 'return' under any modifier,
-    // and a letter's own name under Ctrl (and under Alt as CSI-u terminals
-    // report it; the legacy ESC-prefixed Alt, which CC leaves as the raw
-    // sequence, reads the same here); its `preventDefault` stops nothing else
-    // from hearing the key. CC skips `t` while a teleport is in flight
-    // (`isTeleporting`); the teleport itself is the caller's here, so every
-    // `t` reaches it.
-    let plain_view = session.kind == RemoteDetailKind::Generic;
-    let has_back = !props.on_back.is_default();
-    hooks.use_propagated_terminal_events(move |event| {
-        let TerminalEvent::Key(key) = event.event() else {
-            return;
-        };
-        if !plain_view || key.kind == KeyEventKind::Release {
-            return;
-        }
-        let action = match key.code {
-            KeyCode::Char(' ') if key.modifiers.is_empty() => InputAction::Done,
-            KeyCode::Left if has_back => InputAction::Back,
-            KeyCode::Char('t') => InputAction::Teleport,
-            KeyCode::Enter => InputAction::Done,
-            _ => return,
-        };
-        pending.write().push(action);
-    });
-    let theme = hooks.use_context::<Theme>();
     if confirming_stop.get() {
         let (title, message, label) = match session.kind {
             // CC `:353-363`.
@@ -295,15 +342,11 @@ pub fn RemoteSessionDetailDialog<'a>(
         };
         let mut select = pending_stop;
         let mut cancel = pending_stop;
-        // The choice list takes Escape before the `Dialog` does; CC's `Select`
-        // has no cancel of its own and leaves it to `Dialog.onCancel`, so the
-        // list gets the same one.
-        let mut choice_cancel = pending_stop;
         return element! { Dialog(title: title.to_string(), color: Some(theme.background), on_cancel: move |_| cancel.set(Some(StopConfirmAction::Back))) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                 // CC `:163`, `:359` `<Text dimColor>`.
                 Text(content: message.to_string(), color: theme.inactive)
-                WizardChoice(options: vec![option(label, "stop"), option("Back", "back")], on_select: move |value: String| select.set(Some(if value == "stop" { StopConfirmAction::Confirm } else { StopConfirmAction::Back })), on_cancel: move |_| choice_cancel.set(Some(StopConfirmAction::Back)))
+                RemoteSessionDetailSelect(options: vec![option(label, "stop"), option("Back", "back")], on_change: move |value: String| select.set(Some(if value == "stop" { StopConfirmAction::Confirm } else { StopConfirmAction::Back })))
             }
         }}.into_any();
     }
@@ -359,7 +402,7 @@ pub fn RemoteSessionDetailDialog<'a>(
             element! { Dialog(title: "Remote session details".to_string(), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(InputAction::Done)) {
                 View(flex_direction: FlexDirection::Column) {
                     MixedText(contents: vec![MixedTextContent::new("Status").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(status_label).color(status_color)])
-                    MixedText(contents: vec![MixedTextContent::new("Runtime").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(session.elapsed.clone())])
+                    MixedText(contents: vec![MixedTextContent::new("Runtime").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(elapsed_time.as_str())])
                     MixedText(contents: vec![MixedTextContent::new("Title").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(truncate_to_width(&session.title, 50))], wrap: TextWrap::TruncateEnd)
                     // CC `:595-598`: one `<Text>` holding the progress runs.
                     Text(segments: Some(progress_line))
@@ -376,6 +419,7 @@ pub fn RemoteSessionDetailDialog<'a>(
         }
         RemoteDetailKind::Review => render_review_detail(
             &session,
+            &elapsed_time,
             !props.on_kill.is_default(),
             pending,
             pending_menu,
@@ -383,6 +427,7 @@ pub fn RemoteSessionDetailDialog<'a>(
         ),
         RemoteDetailKind::Ultraplan { phase } => render_ultraplan_detail(
             &session,
+            &elapsed_time,
             phase.as_deref(),
             !props.on_kill.is_default(),
             pending,
@@ -400,6 +445,65 @@ fn option(label: &str, value: &str) -> SelectOptionData {
     }
 }
 
+#[derive(Default, Props)]
+struct RemoteSessionDetailSelectProps<'a> {
+    options: Vec<SelectOptionData>,
+    on_change: HandlerMut<'a, String>,
+}
+
+/// Maps to CC's four `<Select options onChange>` (`:166`, `:217`, `:363`,
+/// `:456`): the default viewport, indexes and compact layout, and no
+/// `onCancel`, so Escape reaches the Dialog's `onCancel`. L1 (inline Select
+/// state carrier, PORTING.md): each mount site is its own instance, as each
+/// CC `<Select>` owns its state.
+#[component]
+fn RemoteSessionDetailSelect<'a>(
+    props: &mut RemoteSessionDetailSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: props
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+        )
+    }
+}
+
 /// CC's `<Link url={sessionUrl}><Text dimColor>{sessionUrl}</Text></Link>`
 /// (`:214-216`, `:451-453`, `:601-603`): `link_segment` decides the
 /// hyperlink-support branch, as `Link.tsx:20-30` does, and the text takes
@@ -412,6 +516,7 @@ fn session_url_segment(url: &str, inactive: Color) -> StyledSegment {
 
 fn render_review_detail(
     session: &RemoteSessionDetailData,
+    elapsed_time: &str,
     can_kill: bool,
     pending: State<Vec<InputAction>>,
     mut pending_menu: State<Option<MenuAction>>,
@@ -485,15 +590,11 @@ fn render_review_detail(
         ),
         StyledSegment::new("ultrareview"),
         tinted(
-            &format!(" · {} · {status_label}", session.elapsed),
+            &format!(" · {elapsed_time} · {status_label}"),
             theme.inactive,
         ),
     ];
     let mut menu = pending;
-    // The choice list takes Escape before the `Dialog` does; CC's `Select`
-    // has no cancel of its own and leaves it to `Dialog.onCancel`, so the list
-    // gets the same one.
-    let mut choice_cancel = pending;
     let can_kill = can_kill && running;
     let options = if completed {
         vec![
@@ -528,15 +629,16 @@ fn render_review_detail(
                 // CC `:451-453`: `<Link url><Text dimColor>{url}</Text></Link>`.
                 Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
             }
-            WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
+            RemoteSessionDetailSelect(options: options, on_change: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, "dismiss" => MenuAction::Dismiss, _ => MenuAction::Back,
-            })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
+            })))
         }
     }}.into_any()
 }
 
 fn render_ultraplan_detail(
     session: &RemoteSessionDetailData,
+    elapsed_time: &str,
     phase: Option<&str>,
     can_kill: bool,
     pending: State<Vec<InputAction>>,
@@ -583,10 +685,6 @@ fn render_ultraplan_detail(
         })
         .unwrap_or("working");
     let mut menu = pending;
-    // The choice list takes Escape before the `Dialog` does; CC's `Select`
-    // has no cancel of its own and leaves it to `Dialog.onCancel`, so the list
-    // gets the same one.
-    let mut choice_cancel = pending;
     let can_kill = can_kill && running;
     let mut options = vec![option("Review in Claude Code on the web", "open")];
     if can_kill {
@@ -613,7 +711,7 @@ fn render_ultraplan_detail(
             theme.background,
         ),
         StyledSegment::new("ultraplan"),
-        tinted(format!(" · {} · {status}", session.elapsed), theme.inactive),
+        tinted(format!(" · {elapsed_time} · {status}"), theme.inactive),
     ];
     // CC `:205-211`: a `success` tick leads the line once the plan is ready.
     let mut counts = Vec::new();
@@ -640,9 +738,9 @@ fn render_ultraplan_detail(
             // CC `:213` `<Text dimColor>`; `:214-216`:
             // `<Link url><Text dimColor>{url}</Text></Link>`.
             #(last.map(|last| element! { Text(content: last, color: theme.inactive) })) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
-            WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
+            RemoteSessionDetailSelect(options: options, on_change: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, _ => MenuAction::Back,
-            })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
+            })))
         }
     }}.into_any()
 }
