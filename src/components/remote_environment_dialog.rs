@@ -10,7 +10,10 @@
 
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::SelectOptionLabel;
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectLayout, SelectOptionData, UseSelectInputOptions,
+    UseSelectStateProps, use_select_input, use_select_state,
+};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::keyboard_shortcut_hint::{
@@ -116,11 +119,75 @@ fn remote_environment_option_labels(
         .collect()
 }
 
-fn selected_index(environments: &[EnvironmentResource], selected_id: &str) -> usize {
-    environments
-        .iter()
-        .position(|environment| environment.environment_id == selected_id)
-        .unwrap_or(0)
+#[derive(Default, Props)]
+struct RemoteEnvironmentSelectProps<'a> {
+    options: Vec<SelectOptionData>,
+    option_labels: BTreeMap<String, SelectOptionLabel>,
+    default_value: String,
+    on_change: HandlerMut<'a, String>,
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// Maps to CC's `<Select options defaultValue onChange onCancel
+/// layout="compact-vertical">` (`RemoteEnvironmentDialog.tsx:209-222`): the
+/// default viewport of five rows with scroll arrows, the indexes and their
+/// number keys, focus starting on the first option (no `defaultFocusValue`;
+/// `use-select-navigation.ts:439-441`) and the default value marked. L1
+/// (inline Select state carrier, PORTING.md).
+#[component]
+fn RemoteEnvironmentSelect<'a>(
+    props: &mut RemoteEnvironmentSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: props
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: Some(props.default_value.clone()),
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // One event per render: an accept and a cancel arriving together reach
+    // the parent in CC's order (`onChange` before `onCancel`), since the
+    // parent consumes its pending cancel before its pending selection.
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    } else if events.take_cancelled() {
+        (props.on_cancel)(());
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            option_labels: props.option_labels.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+            layout: SelectLayout::CompactVertical,
+        )
+    }
 }
 
 /// Maps to: CC `components/RemoteEnvironmentDialog.tsx`.
@@ -133,72 +200,23 @@ pub fn RemoteEnvironmentDialog<'a>(
     let mut pending_done = hooks.use_state(|| Option::<Option<String>>::None);
     let mut pending_select = hooks.use_state(|| Option::<String>::None);
     let environments = props.info.available_environments.clone();
-    let initial_focus = props
-        .info
-        .selected_environment
-        .as_ref()
-        .map(|environment| selected_index(&environments, &environment.environment_id))
-        .unwrap_or(0);
-    let mut focused_index = hooks.use_state(move || initial_focus);
     let options = remote_environment_options(&environments);
     let ready = props.loading_state == RemoteEnvironmentLoadingState::Ready
         && props.error.as_deref().unwrap_or_default().is_empty();
     let has_selected_environment = props.info.selected_environment.is_some();
     let single_active = ready && has_selected_environment && environments.len() == 1;
-    let multiple_active = ready && has_selected_environment && environments.len() > 1;
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
     crate::keybindings::use_keybinding::use_keybinding(
         &mut hooks,
-        runtime.clone(),
+        runtime,
         "confirm:yes",
         crate::keybindings::types::ContextName::Confirmation,
         move || single_active,
         move || {
             pending_done.set(Some(None));
             true
-        },
-    );
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime.clone(),
-        "select:previous",
-        crate::keybindings::types::ContextName::Select,
-        move || multiple_active,
-        move || {
-            focused_index.set(focused_index.get().saturating_sub(1));
-            true
-        },
-    );
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime.clone(),
-        "select:next",
-        crate::keybindings::types::ContextName::Select,
-        move || multiple_active,
-        {
-            let option_count = options.len().max(1);
-            move || {
-                focused_index.set((focused_index.get() + 1).min(option_count - 1));
-                true
-            }
-        },
-    );
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime,
-        "select:accept",
-        crate::keybindings::types::ContextName::Select,
-        move || multiple_active,
-        {
-            let options = options.clone();
-            move || {
-                if let Some(option) = options.get(focused_index.get()) {
-                    pending_select.set(Some(option.value.clone()));
-                }
-                true
-            }
         },
     );
 
@@ -253,7 +271,6 @@ pub fn RemoteEnvironmentDialog<'a>(
     };
 
     let default_value = selected_environment.environment_id.clone();
-    let option_count = options.len().max(1);
     if environments.len() == 1 {
         return element! {
             Dialog(
@@ -309,14 +326,22 @@ pub fn RemoteEnvironmentDialog<'a>(
                 }.into_any())
             } else {
                 Some(element! {
-                    Select(
+                    RemoteEnvironmentSelect(
                         options: options,
                         option_labels: option_labels,
-                        focused_index: focused_index.get().min(option_count - 1),
-                        selected_value: Some(default_value),
-                        visible_option_count: option_count,
-                        layout: SelectLayout::CompactVertical,
-                        hide_indexes: true,
+                        default_value: default_value,
+                        // CC `onChange={onSelect}`: `handleSelect` takes the
+                        // literal `'cancel'` as `onDone()` (`:65-69`).
+                        on_change: move |value: String| {
+                            if value == "cancel" {
+                                pending_done.set(Some(None));
+                            } else {
+                                pending_select.set(Some(value));
+                            }
+                        },
+                        // CC `:220` `onCancel={() => onSelect('cancel')}` —
+                        // `handleSelect('cancel')` is `onDone()` (`:65-69`).
+                        on_cancel: move |_| pending_done.set(Some(None)),
                     )
                 }.into_any())
             })
