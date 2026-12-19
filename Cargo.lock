@@ -364,7 +364,7 @@ dependencies = [
 [[package]]
 name = "chalk"
 version = "0.1.0"
-source = "git+https://github.com/Haleclipse/CometixTUI#1f38a2bb210f2ca3c8011faa9ceaa72de961dfab"
+source = "git+https://github.com/Haleclipse/CometixTUI#bfd92a71b77808b9c40096d924c437a21cab38cb"
 
 [[package]]
 name = "chrono"
@@ -650,9 +650,9 @@ dependencies = [
 
 [[package]]
 name = "cssparser"
-version = "0.37.0"
+version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c9cdaae01d5ed7882b04d795e7f752f46ff52d2fa3b50a20d28c464510bba98"
+checksum = "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59"
 dependencies = [
  "dtoa-short",
  "itoa",
@@ -1628,7 +1628,7 @@ dependencies = [
 [[package]]
 name = "iocraft"
 version = "0.9.1"
-source = "git+https://github.com/Haleclipse/CometixTUI#1f38a2bb210f2ca3c8011faa9ceaa72de961dfab"
+source = "git+https://github.com/Haleclipse/CometixTUI#bfd92a71b77808b9c40096d924c437a21cab38cb"
 dependencies = [
  "bitflags",
  "chalk",
@@ -1648,7 +1648,7 @@ dependencies = [
 [[package]]
 name = "iocraft-macros"
 version = "0.2.4"
-source = "git+https://github.com/Haleclipse/CometixTUI#1f38a2bb210f2ca3c8011faa9ceaa72de961dfab"
+source = "git+https://github.com/Haleclipse/CometixTUI#bfd92a71b77808b9c40096d924c437a21cab38cb"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2661,6 +2661,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3221,7 +3227,7 @@ dependencies = [
  "memchr",
  "once_cell",
  "regex",
- "rustc-hash",
+ "rustc-hash 1.1.0",
  "scraper",
  "smallvec",
 ]
@@ -3332,11 +3338,12 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31f7bd2d97198df05186f93a3a3c306845f40e8b3c22bf9279cdd7e5cf5fea7d"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
- "cssparser 0.37.0",
+ "cssparser 0.38.0",
+ "rustc-hash 2.1.5",
  "serde",
  "slotmap",
  "smallvec",
