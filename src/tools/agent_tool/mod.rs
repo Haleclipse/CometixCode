@@ -3857,6 +3857,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(5),
+                internal: false,
             },
         );
         crate::bootstrap::state::clear_registered_hooks();

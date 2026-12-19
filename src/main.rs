@@ -2241,6 +2241,15 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // is dropped after the retained tree unmounts.
     let _claude_ai_limits_subscription =
         crate::services::claude_ai_limits::bind_app_store(store.clone());
+    // Maps to: CC `setup.ts:336-369`: outside bare mode, the session-file
+    // access analytics hooks register. The rest of that block is not ported:
+    // the internal-build repo classification (`:337-348`), the
+    // COMMIT_ATTRIBUTION hooks (`:349-360`, off in the official build) and
+    // the team memory watcher (`:364-368`, which starts only once team
+    // memory is enabled — GrowthBook, frozen off).
+    if !is_bare {
+        utils::session_file_access_hooks::register_session_file_access_hooks();
+    }
     // Maps to: CC `setup.ts:383-393`: Logo v2's recent activity is read only
     // outside bare mode and when there are release notes to show; the logo
     // renders what this cached (`getRecentActivitySync`). The release notes

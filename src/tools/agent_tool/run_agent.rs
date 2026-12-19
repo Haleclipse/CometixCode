@@ -4826,6 +4826,7 @@ mod subagent_start_tests {
                     })
                 }),
                 timeout: Some(5),
+                internal: false,
             },
         );
         crate::bootstrap::state::clear_registered_hooks();

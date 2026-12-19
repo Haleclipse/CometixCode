@@ -183,19 +183,25 @@ pub struct HookCallback {
     >,
     /// Timeout in seconds for this hook.
     pub timeout: Option<u64>,
+    /// Maps to: CC `internal?: boolean` (`types/hooks.ts:224-225`): a callback
+    /// the CLI registers for its own bookkeeping (session file access). A
+    /// batch of only these runs without progress, results or a run record
+    /// (`utils/hooks.ts:2034-2064`).
+    pub internal: bool,
 }
 
 impl std::fmt::Debug for HookCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HookCallback")
             .field("timeout", &self.timeout)
+            .field("internal", &self.internal)
             .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for HookCallback {
     fn eq(&self, other: &Self) -> bool {
-        self.timeout == other.timeout
+        self.timeout == other.timeout && self.internal == other.internal
     }
 }
 

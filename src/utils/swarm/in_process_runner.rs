@@ -3671,6 +3671,7 @@ mod phase_rs_c_tests {
                     })
                 }),
                 timeout: Some(5),
+                internal: false,
             },
         );
         crate::bootstrap::state::clear_registered_hooks();

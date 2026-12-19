@@ -179,6 +179,7 @@ pub mod semantic_boolean;
 pub mod semantic_number;
 pub mod session_env_vars;
 pub mod session_environment;
+pub mod session_file_access_hooks;
 pub mod session_ingress_auth;
 pub mod session_restore;
 pub mod session_start;

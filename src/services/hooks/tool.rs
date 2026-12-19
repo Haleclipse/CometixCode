@@ -6,7 +6,7 @@
 //! `executeHooks` slice and is not the canonical counterpart for the whole upstream file.
 
 use crate::services::hooks::exec::exec_command_hook;
-use crate::services::hooks::matching::get_matching_hooks;
+use crate::services::hooks::matching::{get_matching_hooks, is_internal_hook};
 use crate::services::hooks::parsing::rejected_callback_output;
 use crate::services::hooks::{HookBatch, HookContext, HookEvent, HookResult, RegisteredHooks};
 use futures::StreamExt;
@@ -189,15 +189,51 @@ pub(super) async fn execute_hooks(
         return HookBatch::default();
     }
 
+    // CC `hooks.ts:1987`.
+    let hook_name = super::lifecycle::hook_name(event, Some(tool_name));
+    let user_hooks = matched
+        .iter()
+        .filter(|hook| !is_internal_hook(hook))
+        .count();
+    if user_hooks > 0 {
+        // CC: logEvent('tengu_run_hook', ...) with the user hooks' type and
+        // plugin counts (`:2021-2033`) — joins with getHookTypeCounts and
+        // getPluginHookCounts.
+    } else {
+        // Fast-path: all hooks are internal callbacks (sessionFileAccessHooks,
+        // attributionHooks). These return {} and don't use the abort signal, so we
+        // can skip span/progress/abortSignal/processHookJSONOutput/resultLoop.
+        // (`:2034-2064`; no timeout either. Only tool events have internal
+        // registrations, so the lifecycle executor's events never get here.)
+        let batch_start_time = Instant::now();
+        for hook in &matched {
+            if let crate::schemas::hooks::RegisteredHook::Callback(callback) = &hook.hook {
+                (callback.callback)(input_json.clone(), Some(tool_use_id.to_string())).await;
+            }
+        }
+        let total_duration_ms = batch_start_time.elapsed().as_millis() as u64;
+        // CC: getStatsStore()?.observe('hook_duration_ms', totalDurationMs) and
+        // addToTurnHookDuration(totalDurationMs) — join with the stats store
+        // and the turn's hook-duration metric.
+        crate::services::analytics::log_event(
+            "tengu_repl_hook_finished",
+            serde_json::json!({
+                "hookName": hook_name,
+                "numCommands": matched.len(),
+                "numSuccess": matched.len(),
+                "numBlocking": 0,
+                "numNonBlockingError": 0,
+                "numCancelled": 0,
+                "totalDurationMs": total_duration_ms,
+            }),
+        );
+        return HookBatch::default();
+    }
+
     // Maps to: CC `hooks.ts:2094-2116` — "Yield progress messages for each
-    // hook before execution". CC's all-internal-callbacks fast path
-    // (`:2034-2064`), which yields none, has no counterpart: the port registers
-    // no internal callback hooks. So where CC's session file-access hook
-    // (`sessionFileAccessHooks.ts:233-248`, PostToolUse on Read, Grep, Glob,
-    // Edit and Write, registered at `setup.ts:361-363`) matches beside a user
-    // hook, CC announces it too and its count is one higher than the port's.
+    // hook before execution": every matched hook, an internal one beside a
+    // user hook included.
     if let Some(on_progress) = on_progress {
-        let hook_name = super::lifecycle::hook_name(event, Some(tool_name));
         for hook in &matched {
             let (command, status_message) = super::lifecycle::hook_progress_text(&hook.hook);
             on_progress(crate::types::hooks::HookProgress {

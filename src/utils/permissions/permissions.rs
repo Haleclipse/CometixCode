@@ -4634,6 +4634,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(30),
+                internal: false,
             }));
         }
         crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(

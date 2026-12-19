@@ -20,6 +20,11 @@ pub struct MatchedHook {
     pub plugin_id: Option<String>,
 }
 
+/// Maps to: CC `utils/hooks.ts:1440-1442` `isInternalHook`.
+pub fn is_internal_hook(matched: &MatchedHook) -> bool {
+    matches!(&matched.hook, RegisteredHook::Callback(callback) if callback.internal)
+}
+
 /// Maps to: CC `utils/hooks.ts:1346-1382#matchesPattern`.
 ///
 /// User-authorized structural decomposition: the direct-transformed matcher

@@ -68,10 +68,11 @@ pub fn get_session_end_hook_timeout_ms() -> u64 {
 /// no signal, so the host is not told.
 ///
 /// CC only awaits the callback (`:4864-4870`) and it is the SDK callback that
-/// heeds the signal; here the race cuts any callback off. The two agree
-/// because every callback this port registers is the SDK one
-/// (`structured_io.rs` `create_hook_callback`); a ported internal callback
-/// that ignores the signal must not be raced.
+/// heeds the signal; here the race cuts the SDK callback
+/// (`structured_io.rs` `create_hook_callback`) off. The internal callbacks
+/// ignore the signal (`sessionFileAccessHooks.ts:145-148` takes `_signal`),
+/// so they are awaited to the end, an aborted signal or not, as CC's await
+/// runs them.
 ///
 /// Returns the projection the executors read, and the answer as given, which
 /// CC checks for the event it names and prints when it rejects it
@@ -87,6 +88,15 @@ pub async fn exec_callback_hook(
     serde_json::Value,
 ) {
     let empty = || (Default::default(), serde_json::json!({}));
+    if callback.internal {
+        let input: serde_json::Value =
+            serde_json::from_str(json_input).unwrap_or(serde_json::Value::Null);
+        let value = (callback.callback)(input, tool_use_id).await;
+        return (
+            serde_json::from_value(value.clone()).unwrap_or_default(),
+            value,
+        );
+    }
     // CC `sendRequest` throws `Request aborted` before it writes anything
     // (`structuredIO.ts:483-485`), and the callback answers `{}`: a signal
     // that already aborted sends the host nothing.

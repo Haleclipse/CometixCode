@@ -439,6 +439,7 @@ mod tests {
                     Box::pin(async move { answer })
                 }),
                 timeout: Some(5),
+                internal: false,
             });
         std::collections::HashMap::from([(
             event.to_string(),

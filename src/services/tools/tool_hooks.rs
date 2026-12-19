@@ -1110,6 +1110,7 @@ mod tests {
                 })
             }),
             timeout: Some(30),
+            internal: false,
         });
         let wrong_event = RegisteredHook::Callback(HookCallback {
             callback: std::sync::Arc::new(move |_, _| {
@@ -1120,6 +1121,7 @@ mod tests {
                 })
             }),
             timeout: Some(30),
+            internal: false,
         });
         std::collections::HashMap::from([(
             "PostToolUseFailure".to_string(),
@@ -1252,6 +1254,7 @@ mod phase_tp_a_tests {
                 Box::pin(async move { output })
             }),
             timeout: Some(30),
+            internal: false,
         })
     }
 

@@ -870,6 +870,7 @@ mod tests {
                         answer(input["prompt"].as_str().unwrap_or_default().to_string())
                     }),
                     timeout: Some(5),
+                    internal: false,
                 },
             )],
             plugin_root: None,

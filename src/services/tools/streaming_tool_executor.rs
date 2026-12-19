@@ -1438,6 +1438,7 @@ pub(crate) mod streaming_hook_decision_tests {
                     })
                 }),
                 timeout: Some(3),
+                internal: false,
             });
             let loser = RegisteredHook::Callback(HookCallback {
                 callback: Arc::new(move |_, _| {
@@ -1458,6 +1459,7 @@ pub(crate) mod streaming_hook_decision_tests {
                     })
                 }),
                 timeout: None,
+                internal: false,
             });
             let pre_ask = RegisteredHook::Callback(HookCallback {
                 callback: Arc::new(|_, _| {
@@ -1469,6 +1471,7 @@ pub(crate) mod streaming_hook_decision_tests {
                     })
                 }),
                 timeout: Some(3),
+                internal: false,
             });
             crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([
                 (
@@ -1519,6 +1522,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 })
             }),
             timeout: Some(3),
+            internal: false,
         });
         crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
             "PermissionRequest".into(),
@@ -1609,6 +1613,7 @@ pub(crate) mod streaming_hook_decision_tests {
                         })
                     }),
                     timeout: Some(3),
+                    internal: false,
                 })],
                 ..Default::default()
             }],
@@ -1776,6 +1781,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 })
             }),
             timeout: None,
+            internal: false,
         });
         crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
             "PreToolUse".into(),
@@ -1907,6 +1913,7 @@ mod phase_rs_c_tests {
                             Box::pin(async move { output })
                         }),
                         timeout: Some(30),
+                        internal: false,
                     })],
                     ..Default::default()
                 }],

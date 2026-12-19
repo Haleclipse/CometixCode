@@ -1648,6 +1648,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(60),
+                internal: false,
             });
         let config: RegisteredHooks = [(
             HookEvent::SessionEnd.as_str().to_string(),
@@ -1691,6 +1692,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(timeout),
+                internal: false,
             })
         };
         let config: RegisteredHooks = [(
@@ -1786,6 +1788,7 @@ mod tests {
                             },
                         ),
                         timeout: Some(5),
+                        internal: false,
                     },
                 )
             })
@@ -2106,6 +2109,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(5),
+                internal: false,
             });
         let speaking_log = log.clone();
         hooks[1] =
@@ -2123,6 +2127,7 @@ mod tests {
                     })
                 }),
                 timeout: Some(5),
+                internal: false,
             });
         let config: RegisteredHooks = std::collections::HashMap::from([(
             HookEvent::Stop.as_str().to_string(),
@@ -2268,6 +2273,7 @@ mod tests {
                 })
             }),
             timeout,
+            internal: false,
         })
     }
 

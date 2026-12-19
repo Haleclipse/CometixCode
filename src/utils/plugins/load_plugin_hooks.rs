@@ -369,6 +369,7 @@ mod tests {
                 hooks: vec![RegisteredHook::Callback(HookCallback {
                     callback: Arc::new(|_, _| Box::pin(async { json!({}) })),
                     timeout: None,
+                    internal: false,
                 })],
                 ..Default::default()
             }],

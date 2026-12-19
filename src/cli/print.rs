@@ -381,6 +381,11 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(
         &crate::utils::cwd::get_cwd().to_string_lossy(),
     );
+    // CC `setup.ts:336-369`, as in `main::run`: outside bare mode, the
+    // session-file access analytics hooks register.
+    if !crate::utils::env_utils::is_bare_mode() {
+        crate::utils::session_file_access_hooks::register_session_file_access_hooks();
+    }
     // Maps to CC `main.tsx:3001-3002`, `:3052-3071`, after the tool permission
     // context: the main-thread agent type and the launch model override, in
     // place before any control request can read or move it. The result is
@@ -13128,6 +13133,7 @@ mod tests {
                             })
                         }),
                         timeout: Some(5),
+                        internal: false,
                     },
                 )],
                 plugin_root: None,
@@ -13218,6 +13224,7 @@ mod tests {
                             })
                         }),
                         timeout: Some(5),
+                        internal: false,
                     },
                 )],
                 plugin_root: None,

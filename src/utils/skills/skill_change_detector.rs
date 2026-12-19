@@ -336,6 +336,7 @@ mod tests {
                             Box::pin(async move { reply })
                         }),
                         timeout: Some(30),
+                        internal: false,
                     },
                 )],
                 plugin_root: None,

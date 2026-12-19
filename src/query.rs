@@ -10497,6 +10497,7 @@ mod tests {
                             })
                         }),
                         timeout: Some(5),
+                        internal: false,
                     },
                 )],
                 plugin_root: None,

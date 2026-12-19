@@ -429,6 +429,7 @@ pub(super) fn create_hook_callback(
     let bridge = bridge.clone();
     crate::schemas::hooks::HookCallback {
         timeout,
+        internal: false,
         callback: std::sync::Arc::new(move |input, tool_use_id| {
             let bridge = bridge.clone();
             let callback_id = callback_id.clone();
@@ -2119,6 +2120,7 @@ mod tests {
                             Box::pin(async move { output })
                         }),
                         timeout: Some(5),
+                        internal: false,
                     },
                 )],
                 plugin_root: None,

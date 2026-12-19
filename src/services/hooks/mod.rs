@@ -2338,6 +2338,7 @@ mod foundation_tests {
                 Box::pin(async move { value })
             }),
             timeout: Some(3),
+            internal: false,
         })
     }
 
@@ -2384,6 +2385,7 @@ mod foundation_tests {
                 })
             }),
             timeout: Some(3),
+            internal: false,
         });
         let signaling = RegisteredHook::Callback(HookCallback {
             callback: Arc::new(move |_, _| {
@@ -2395,6 +2397,7 @@ mod foundation_tests {
                 })
             }),
             timeout: Some(3),
+            internal: false,
         });
         // CC hooks.ts:2143/2739 plus generators.ts all: completion order, not input order.
         let results = pre_tool::execute_pre_tool_hooks(

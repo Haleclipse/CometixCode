@@ -3346,6 +3346,58 @@ fn pre_tool_use_stopped_continuation(
     Message::Attachment(stopped)
 }
 
+/// Maps to: CC `runToolUse` abort gate ahead of `canUseTool`
+/// (toolExecution.ts:415-453) — an already-aborted turn yields the official
+/// cancelled tool_result instead of running hooks or the tool. A refusal is
+/// the decision `canUseTool` resolved with, after that gate: the abort a
+/// dialog reject raises (`cancelAndAbort`) leaves its REJECT copy as the
+/// result (`toolExecution.ts:995-1068`).
+///
+/// The port checks again where a call resumes after its permission answer,
+/// on both the configured and the hook-less path, as the answer can arrive
+/// after the turn was aborted.
+fn aborted_before_call_result(
+    request: &PermissionRequest,
+    choice: PermissionPromptChoice,
+    context: &ToolUseContext,
+    assistant_message: Option<&AssistantMessage>,
+) -> Option<ToolExecutionResult> {
+    if !context.abort_controller.is_aborted() || choice == PermissionPromptChoice::Deny {
+        return None;
+    }
+    let message = permission_terminal_result(
+        request,
+        crate::types::message::ToolResultStatus::Canceled,
+        context.agent_id.is_some(),
+    );
+    let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
+    // CC `toolExecution.ts:449` (pre-canUseTool abort cancel result).
+    stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
+    Some(ToolExecutionResult {
+        message: Some(message),
+        hook_messages: Vec::new(),
+        pre_tool_messages: Vec::new(),
+        pre_tool_model_messages: Vec::new(),
+        post_tool_messages: Vec::new(),
+        post_tool_model_messages: Vec::new(),
+        new_messages: Vec::new(),
+        continuation_messages: Vec::new(),
+        new_context: context.clone(),
+        // CC's pre-canUseTool abort gate (`toolExecution.ts:415-453`)
+        // yields CANCEL_MESSAGE and returns WITHOUT any permission
+        // decision. This field is Rust structural glue with no production
+        // reader; the real cancellation signal is the Canceled-status
+        // message above.
+        permission_decision: crate::utils::permissions::permissions::decision_for_choice(
+            request,
+            PermissionPromptChoice::Deny,
+        ),
+        tool_result,
+        // Aborted before `tool.call(...)`; nothing produced a modifier.
+        context_modifier: None,
+    })
+}
+
 /// Maps to: CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool` permission-response
 /// continuation; Rust resumes this segment after the deferred permission actor responds.
 pub async fn check_permissions_and_call_tool_with_response_async(
@@ -3356,44 +3408,10 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     context: &ToolUseContext,
     assistant_message: Option<&AssistantMessage>,
 ) -> ToolExecutionResult {
-    // Maps to: CC `runToolUse` abort gate ahead of `canUseTool`
-    // (toolExecution.ts:415-453) — an already-aborted turn yields the
-    // official cancelled tool_result instead of running hooks or the tool.
-    // A refusal is the decision `canUseTool` resolved with, after that gate:
-    // the abort a dialog reject raises (`cancelAndAbort`) leaves its REJECT
-    // copy as the result (`toolExecution.ts:995-1068`).
-    if context.abort_controller.is_aborted() && response.choice != PermissionPromptChoice::Deny {
-        let message = permission_terminal_result(
-            request,
-            crate::types::message::ToolResultStatus::Canceled,
-            context.agent_id.is_some(),
-        );
-        let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
-        // CC `toolExecution.ts:449` (pre-canUseTool abort cancel result).
-        stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-        return ToolExecutionResult {
-            message: Some(message),
-            hook_messages: Vec::new(),
-            pre_tool_messages: Vec::new(),
-            pre_tool_model_messages: Vec::new(),
-            post_tool_messages: Vec::new(),
-            post_tool_model_messages: Vec::new(),
-            new_messages: Vec::new(),
-            continuation_messages: Vec::new(),
-            new_context: context.clone(),
-            // CC's pre-canUseTool abort gate (`toolExecution.ts:415-453`)
-            // yields CANCEL_MESSAGE and returns WITHOUT any permission
-            // decision. This field is Rust structural glue with no production
-            // reader; the real cancellation signal is the Canceled-status
-            // message above.
-            permission_decision: crate::utils::permissions::permissions::decision_for_choice(
-                request,
-                PermissionPromptChoice::Deny,
-            ),
-            tool_result,
-            // Aborted before `tool.call(...)`; nothing produced a modifier.
-            context_modifier: None,
-        };
+    if let Some(result) =
+        aborted_before_call_result(request, response.choice, context, assistant_message)
+    {
+        return result;
     }
 
     if let Some(result) = mutation_disabled_result(request, context, response.choice) {
@@ -3660,6 +3678,11 @@ async fn check_permissions_and_call_tool_with_config_inner(
             Some(prepared) => lead_with_prepared_pre_tool_messages(result, prepared),
             None => result,
         };
+    if let Some(result) =
+        aborted_before_call_result(request, response.choice, context, assistant_message)
+    {
+        return preflight_refusal(result, prepared);
+    }
     if let Some(result) = mutation_disabled_result(request, context, response.choice) {
         return preflight_refusal(result, prepared);
     }
@@ -11226,6 +11249,7 @@ mod permission_request_hook_decision_tests {
                 })
             }),
             timeout: None,
+            internal: false,
         });
         let winning = RegisteredHook::Callback(HookCallback {
             callback: Arc::new(move |_, _| {
@@ -11239,6 +11263,7 @@ mod permission_request_hook_decision_tests {
                 })
             }),
             timeout: Some(3),
+            internal: false,
         });
         std::collections::HashMap::from([(
             "PermissionRequest".into(),
@@ -11426,6 +11451,7 @@ mod pre_tool_hook_decision_tests {
                 })
             }),
             timeout: Some(3),
+            internal: false,
         });
         let mut hooks = vec![first];
         if let Some(second) = second {
@@ -11449,6 +11475,7 @@ mod pre_tool_hook_decision_tests {
                         })
                     }),
                     timeout: None,
+                    internal: false,
                 }),
             );
         }
@@ -11580,6 +11607,7 @@ mod permission_request_mutation_tests {
                         })
                     }),
                     timeout: Some(3),
+                    internal: false,
                 })],
                 ..Default::default()
             }],
@@ -11982,6 +12010,7 @@ mod hook_stop_and_throw_tests {
                     })
                 }),
                 timeout: Some(30),
+                internal: false,
             }));
         }
         std::collections::HashMap::from([(
@@ -12694,6 +12723,7 @@ mod phase_tp_a_tests {
                 Box::pin(async move { output })
             }),
             timeout: Some(30),
+            internal: false,
         })
     }
 
@@ -12706,6 +12736,7 @@ mod phase_tp_a_tests {
                 Box::pin(async move { output })
             }),
             timeout: Some(30),
+            internal: false,
         })
     }
 
@@ -12731,6 +12762,7 @@ mod phase_tp_a_tests {
                     })
                 }),
                 timeout: Some(30),
+                internal: false,
             }));
         }
         hooks
