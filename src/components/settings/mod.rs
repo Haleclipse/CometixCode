@@ -305,25 +305,10 @@ pub fn Settings<'a>(
                     SettingsTab::Usage => element! { usage::Usage }.into_any(),
                 })
             }
-
-            #(if !are_tabs_hidden && tab != SettingsTab::Config {
-                Some(element! {
-                    // Footer hint — mirrors the Tabs header-focus model. Config owns
-                    // its official search/list footer inside Config.tsx.
-                    View(margin_top: 1u32) {
-                        Text(
-                            content: if is_header_focused {
-                                "Tab/←/→ switch tabs · ↓ return · Esc close"
-                            } else {
-                                "Esc close"
-                            },
-                            color: theme.subtle,
-                        )
-                    }
-                })
-            } else {
-                None
-            })
+            // No footer here: CC `Settings.tsx:116-135` and `Tabs.tsx` render
+            // none ("content footers own hints", `Tabs.tsx:198-199`); each tab
+            // draws its own (`Status.tsx:158-165`, `Usage.tsx:147-252`,
+            // Config's list/search footer).
         }
     }
 }
@@ -599,13 +584,15 @@ mod tests {
     fn config_reached_by_tab_switch_cedes_list_escape_to_settings_like_official() {
         // Config mounts after Settings here, so Ink runs Settings' Esc
         // listener first (mount order): "Status dialog dismissed", and
-        // Config's revert never runs. Each key waits for the footer of the
-        // focus state it targets.
+        // Config's revert never runs. The first key waits for Status' own
+        // footer (the header starts focused, `initialHeaderFocused`); each
+        // later key waits for the Config footer of the focus state it
+        // targets.
         assert_eq!(
             drive_settings(
                 SettingsTab::Status,
                 vec![
-                    ("Tab/←/→ switch tabs", KeyCode::Right),
+                    ("Esc to cancel", KeyCode::Right),
                     ("←/→ tab to switch", KeyCode::Down),
                     ("Type to filter", KeyCode::Esc),
                     ("Space to change", KeyCode::Esc),

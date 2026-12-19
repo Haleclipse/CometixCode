@@ -1,6 +1,7 @@
 //! Maps to: CC components/Settings/Status.tsx
 //! Status tab — shows session info, model, version, account diagnostics.
 
+use crate::components::design_system::keyboard_shortcut_hint::keyboard_shortcut_hint_segments;
 use crate::constants::figures::figures;
 use crate::constants::product;
 use crate::hooks::use_main_loop_model::use_main_loop_model;
@@ -71,48 +72,65 @@ pub fn Status(props: &StatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     let sandbox_properties = sandbox_status_properties(settings);
     let setting_sources = crate::utils::status::build_setting_sources_properties();
     let setting_sources_text = (!setting_sources.is_empty()).then(|| setting_sources.join(", "));
+    // CC `:158-165`: `<Text dimColor><ConfigurableShortcutHint action="confirm:no"
+    // context="Settings" fallback="Esc" description="cancel" /></Text>`, one
+    // flow in ThemedText's inactive foreground (`ThemedText.tsx:108-113`).
+    let cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Settings,
+        "Esc",
+    );
+    let footer = keyboard_shortcut_hint_segments(&cancel_shortcut, "cancel", false, false);
 
+    // CC `:137-166`: an unpadded column; the properties and diagnostics sit
+    // in an inner column, the footer directly below it.
     element! {
-        View(flex_direction: FlexDirection::Column, padding_left: 1u32) {
-            StatusProperty(label: "Version", value: product::VERSION.to_string())
-            StatusProperty(label: "Session name", value: session_name)
-            StatusProperty(label: "Session ID", value: session_id)
-            StatusProperty(label: "cwd", value: cwd.clone())
-            #(account_properties.into_iter().map(|property| element! {
-                StatusProperty(label: property.label, value: property.value)
-            }).collect::<Vec<_>>())
-            #(api_provider_properties.into_iter().map(|property| element! {
-                StatusProperty(label: property.label, value: property.value)
-            }).collect::<Vec<_>>())
-            StatusProperty(label: "Model", value: model_display_name.clone())
-            #(ide_properties.into_iter().map(|property| element! {
-                StatusProperty(label: property.label, value: property.value)
-            }).collect::<Vec<_>>())
-            #(mcp_properties.into_iter().map(|property| element! {
-                StatusProperty(label: property.label, value: property.value)
-            }).collect::<Vec<_>>())
-            #(sandbox_properties.into_iter().map(|property| element! {
-                StatusProperty(label: property.label, value: property.value)
-            }).collect::<Vec<_>>())
-            #(setting_sources_text.map(|sources| element! {
-                StatusProperty(label: "Setting sources", value: sources)
-            }))
-            #(if diagnostics.is_empty() {
-                None
-            } else {
-                Some(element! {
-                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                        Text(content: "System Diagnostics", weight: Weight::Bold)
-                        #(diagnostics.into_iter().map(|diagnostic| element! {
-                            View(flex_direction: FlexDirection::Row, padding_left: 1u32) {
-                                Text(content: figures().warning, color: theme.error, wrap: TextWrap::NoWrap)
-                                Text(content: " ")
-                                Text(content: diagnostic)
-                            }
-                        }).collect::<Vec<_>>())
-                    }
+        View(flex_direction: FlexDirection::Column) {
+            View(flex_direction: FlexDirection::Column) {
+                StatusProperty(label: "Version", value: product::VERSION.to_string())
+                StatusProperty(label: "Session name", value: session_name)
+                StatusProperty(label: "Session ID", value: session_id)
+                StatusProperty(label: "cwd", value: cwd.clone())
+                #(account_properties.into_iter().map(|property| element! {
+                    StatusProperty(label: property.label, value: property.value)
+                }).collect::<Vec<_>>())
+                #(api_provider_properties.into_iter().map(|property| element! {
+                    StatusProperty(label: property.label, value: property.value)
+                }).collect::<Vec<_>>())
+                StatusProperty(label: "Model", value: model_display_name.clone())
+                #(ide_properties.into_iter().map(|property| element! {
+                    StatusProperty(label: property.label, value: property.value)
+                }).collect::<Vec<_>>())
+                #(mcp_properties.into_iter().map(|property| element! {
+                    StatusProperty(label: property.label, value: property.value)
+                }).collect::<Vec<_>>())
+                #(sandbox_properties.into_iter().map(|property| element! {
+                    StatusProperty(label: property.label, value: property.value)
+                }).collect::<Vec<_>>())
+                #(setting_sources_text.map(|sources| element! {
+                    StatusProperty(label: "Setting sources", value: sources)
+                }))
+                #(if diagnostics.is_empty() {
+                    None
+                } else {
+                    // CC `:177-190`: `paddingBottom={1}` keeps a blank row
+                    // between the diagnostics and the footer.
+                    Some(element! {
+                        View(flex_direction: FlexDirection::Column, margin_top: 1u32, padding_bottom: 1u32) {
+                            Text(content: "System Diagnostics", weight: Weight::Bold)
+                            #(diagnostics.into_iter().map(|diagnostic| element! {
+                                View(flex_direction: FlexDirection::Row, padding_left: 1u32, padding_right: 1u32) {
+                                    Text(content: figures().warning, color: theme.error, wrap: TextWrap::NoWrap)
+                                    Text(content: " ")
+                                    Text(content: diagnostic)
+                                }
+                            }).collect::<Vec<_>>())
+                        }
+                    })
                 })
-            })
+            }
+            Text(segments: Some(footer), color: theme.inactive)
         }
     }
 }
