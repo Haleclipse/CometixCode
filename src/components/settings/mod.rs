@@ -255,6 +255,12 @@ pub fn Settings<'a>(
         .collect::<Vec<_>>();
     let are_tabs_hidden = tabs_hidden.get();
     let is_header_focused = header_focused.get() && !are_tabs_hidden;
+    // CC `Settings.tsx:50`, `:130`. Inside a modal CC also derives
+    // `contentHeight` from the modal's rows (`:52-53`), which also feeds
+    // Config's `maxVisible`; the modal slot is fullscreen-only, so only the
+    // gate is kept here and `content_height` / `max_vis` stay inline.
+    let fixed_content_height =
+        !are_tabs_hidden && !crate::context::modal_context::use_is_inside_modal(&hooks);
 
     element! {
         Pane(color: theme.permission) {
@@ -275,8 +281,21 @@ pub fn Settings<'a>(
                 None
             })
 
-            // Tab content
-            View(flex_direction: FlexDirection::Column) {
+            // Tab content. CC `Tabs.tsx:280-287` with `Settings.tsx:130`
+            // (`contentHeight={tabsHidden || insideModal ? undefined :
+            // contentHeight}`): while the tab row shows, outside a modal, the
+            // content box is `height={contentHeight}` with
+            // `overflowY="hidden"`, so switching tabs keeps the pane's height
+            // and a shorter tab is padded with blank rows. A taller one
+            // differs: Yoga has no automatic minimum size, so CC squeezes its
+            // rows into the box (they overlap, the footer stays inside);
+            // taffy keeps their heights and the box clips them from the
+            // bottom, footer first (UI-075).
+            View(
+                flex_direction: FlexDirection::Column,
+                height: if fixed_content_height { Size::Length(content_height) } else { Size::Auto },
+                overflow_y: if fixed_content_height { Overflow::Hidden } else { Overflow::Visible },
+            ) {
                 #(match tab {
                     SettingsTab::Status => element! {
                         status::Status(
