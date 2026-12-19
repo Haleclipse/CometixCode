@@ -122,16 +122,17 @@ pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
 }
 
 /// Whether [`TaskOutputResultDisplay`] must render this result: the branches
-/// whose CC result is no `MessageResponse` (`TaskOutputTool.tsx:466-496`, the
-/// verbose local_agent success; `:529-548`, remote_agent; `:550-561`, the
-/// default). The rest are a `MessageResponse` — or `BashToolResultMessage` for
-/// local_bash — which the line pipeline's `⎿` stands for.
+/// whose CC result is no single `MessageResponse` (`TaskOutputTool.tsx:
+/// 450-459`, local_bash through `BashToolResultMessage`, one per part;
+/// `:466-496`, the verbose local_agent success; `:529-548`, remote_agent;
+/// `:550-561`, the default). The rest are a `MessageResponse`, which the line
+/// pipeline's `⎿` stands for.
 pub(crate) fn task_output_needs_element(output: &Output, verbose: bool) -> bool {
     let Some(task) = output.task.as_ref() else {
         return false;
     };
     match task.task_type.as_str() {
-        "local_bash" => false,
+        "local_bash" => true,
         "local_agent" => output.retrieval_status == "success" && verbose,
         _ => true,
     }
@@ -182,6 +183,23 @@ pub(crate) fn TaskOutputResultDisplay(
     // `:553-555`).
     let heading = format!("\u{a0}\u{a0}{} [{}]", task.description, task.status);
     match task.task_type.as_str() {
+        // CC `:450-459`: a synthetic `bashOut` — `task.output` as stdout,
+        // `task.error` as the return-code interpretation — with no
+        // `timeoutMs`.
+        "local_bash" => element! {
+            crate::tools::bash_tool::bash_tool_result_message::BashToolResultMessage(
+                content: crate::tools::bash_tool::bash_tool_result_message::BashToolResultContent {
+                    stdout: task.output.clone(),
+                    stderr: String::new(),
+                    is_image: false,
+                    return_code_interpretation: task.error.clone(),
+                    no_output_expected: false,
+                    background_task_id: None,
+                },
+                verbose: verbose,
+            )
+        }
+        .into_any(),
         "local_agent" => {
             // CC `:463` `task.result ? countCharInString(task.result, '\n') + 1
             // : 0`.
@@ -255,8 +273,8 @@ pub(crate) fn TaskOutputResultDisplay(
 }
 
 /// Maps to: CC `TaskOutputTool.tsx:422-562` `TaskOutputResultDisplay`, as
-/// lines. The transcript row draws its `MessageResponse` branches (and
-/// local_bash) from these; the branches [`task_output_needs_element`] selects
+/// lines. The transcript row draws its `MessageResponse` branches from these;
+/// the branches [`task_output_needs_element`] selects
 /// render as [`TaskOutputResultDisplay`] there and remain here for the text
 /// consumers.
 pub(crate) fn render_tool_result_message(

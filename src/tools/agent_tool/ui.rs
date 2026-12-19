@@ -1102,11 +1102,12 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                 }.into_any(),
                 AgentVerboseProgressRow::ToolResult { tool_name, status, content, tool_use_result } => element! {
                     MessageResponse(height: Some(1u32)) {
-                        // The projection's rows are NoWrap, and taffy keeps a
-                        // row child at its min-content width (Yoga has no
-                        // automatic minimum size); the X clip both zeroes that
-                        // minimum and cuts a long first line at the row's edge
-                        // (UI-078).
+                        // The projection's rows are NoWrap; the X clip cuts a
+                        // long first line at its box's edge (UI-078). It sits
+                        // in `MessageResponse`'s content box now, whose
+                        // automatic minimum (taffy has one, Yoga none) is the
+                        // result's `columns - 5` width, so the clip zeroes no
+                        // minimum of the row any more.
                         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32, overflow_x: Overflow::Hidden) {
                             UserToolResultMessage(
                                 tool_name: tool_name,

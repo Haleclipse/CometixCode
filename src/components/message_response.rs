@@ -66,7 +66,11 @@ pub fn MessageResponse(
                 overflow_y: if props.height.is_some() { Overflow::Hidden } else { Overflow::Visible },
             ) {
                 Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                #(Some(body))
+                // CC `:22-24` `<Box flexShrink={1} flexGrow={1}>`: the children
+                // share the width left of the gutter as one row box.
+                View(flex_shrink: 1.0f32, flex_grow: 1.0f32) {
+                    #(Some(body))
+                }
             }
         }
     }

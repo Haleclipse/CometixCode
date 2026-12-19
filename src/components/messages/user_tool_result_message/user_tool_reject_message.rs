@@ -123,6 +123,7 @@ pub fn UserToolRejectMessage(
         ToolResultStatus::Rejected,
         None,
         props.tool_input.as_ref(),
+        &props.progress_messages,
         props.verbose,
         props.style.as_deref(),
         &theme,

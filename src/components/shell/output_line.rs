@@ -112,12 +112,13 @@ pub fn OutputLine(props: &OutputLineProps, mut hooks: Hooks) -> impl Into<AnyEle
     } else {
         None
     };
-    // Already line-folded content — use NoWrap so soft re-wrap cannot push
-    // past the fold. The dimmed fold line is part of the same content (CC
-    // `:89-95`).
+    // CC `:89-95`: one `<Ansi>` inside the coloured `<Text>`, the dimmed fold
+    // line part of the same content. Ink's `<Text>` wraps: the folded form is
+    // already cut to `columns - 10` and fits, the full form wraps its long
+    // lines in the width left of the gutter.
     element! {
         MessageResponse {
-            Ansi(content: content, color: color, wrap: TextWrap::NoWrap)
+            Ansi(content: content, color: color)
         }
     }
 }

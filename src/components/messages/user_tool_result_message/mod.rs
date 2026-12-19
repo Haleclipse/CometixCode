@@ -172,20 +172,24 @@ fn is_task_output_tool(tool_name: &str) -> bool {
 /// resolves the tool and parses the raw `toolUseResult`.
 ///
 /// It also renders the results whose CC shape the line pipeline (which
-/// prefixes every row with `⎿`) cannot draw: the renderers that return their
-/// own `Box` rather than a `MessageResponse` — EnterPlanMode, ExitPlanMode's
-/// success, EnterWorktree, ExitWorktree, AskUserQuestion, Read's empty
-/// notebook, three TaskOutput branches — and WebFetch, whose verbose body
-/// sits outside its `MessageResponse`. Their line forms now serve only text consumers (the
-/// skill progress text). CC passes those renderers a theme name they ignore; their
-/// ThemedText reads the palette from context, which `theme` stands in for.
-/// SyntheticOutput's renderer returns a bare string into a `Box`, which CC's
-/// Ink rejects (`ink/reconciler.ts:367`); it stays on the line pipeline.
+/// prefixes only its first row with `⎿`) cannot draw: the renderers that
+/// return their own `Box` rather than a `MessageResponse` — EnterPlanMode,
+/// ExitPlanMode's success, EnterWorktree, ExitWorktree, AskUserQuestion,
+/// Read's empty notebook, four TaskOutput branches — WebFetch, whose verbose
+/// body sits outside its `MessageResponse`, and Bash/PowerShell, whose parts
+/// are each their own `MessageResponse`. Their line forms now serve only text
+/// consumers (the skill progress text). CC passes those renderers a theme
+/// name they ignore; their ThemedText reads the palette from context, which
+/// `theme` stands in for. SyntheticOutput's renderer returns a bare string
+/// into a `Box`, which CC's Ink rejects (`ink/reconciler.ts:367`); it stays
+/// on the line pipeline.
+#[allow(clippy::too_many_arguments)]
 fn official_tool_result_element(
     tool_name: &str,
     status: ToolResultStatus,
     tool_use_result: Option<&serde_json::Value>,
     tool_input: Option<&serde_json::Value>,
+    progress_messages: &[crate::types::message::ToolUseProgressMessage],
     verbose: bool,
     style: Option<&str>,
     theme: &crate::utils::theme::Theme,
@@ -224,7 +228,36 @@ fn official_tool_result_element(
         };
     }
     if status == ToolResultStatus::Success {
-        // CC `TaskOutputTool.tsx:422-562`: three branches are no
+        // CC `BashTool/UI.tsx:174-198` (`BashToolResultMessage`) and
+        // `PowerShellTool/UI.tsx:103-166`: stdout, stderr, the empty state and
+        // the timeout are each a `MessageResponse`. `timeoutMs` comes from the
+        // last progress message (`:189-190`, `:118-119`).
+        if tool_name.eq_ignore_ascii_case("Bash") {
+            return Some(
+                match tool_use_result.and_then(bash_tool::ui::parse_output) {
+                    Some(output) => bash_tool::ui::render_tool_result_message_element(
+                        &output,
+                        shell_timeout_ms_from_progress(progress_messages),
+                        verbose,
+                    ),
+                    None => nothing(),
+                },
+            );
+        }
+        if tool_name.eq_ignore_ascii_case("PowerShell") {
+            return Some(
+                match tool_use_result.and_then(powershell_tool::ui::parse_output) {
+                    Some(output) => powershell_tool::ui::render_tool_result_message_element(
+                        &output,
+                        shell_timeout_ms_from_progress(progress_messages),
+                        verbose,
+                        theme,
+                    ),
+                    None => nothing(),
+                },
+            );
+        }
+        // CC `TaskOutputTool.tsx:422-562`: four branches are no
         // `MessageResponse` (see `task_output_needs_element`).
         if is_task_output_tool(tool_name)
             && let Some(output) = tool_use_result.and_then(task_output_tool::ui::parse_output)

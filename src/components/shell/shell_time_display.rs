@@ -35,12 +35,16 @@ fn format_duration_hide_trailing_zeros(ms: u64) -> String {
         .replace(" 0h", "")
 }
 
+/// CC `<Text dimColor>` (`ShellTimeDisplay.tsx:21`, `:25`, `:27`): the
+/// theme's `inactive` foreground, not SGR dim.
 #[component]
-pub fn ShellTimeDisplay(props: &ShellTimeDisplayProps) -> impl Into<AnyElement<'static>> {
+pub fn ShellTimeDisplay(
+    props: &ShellTimeDisplayProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     match shell_time_display_text(props.elapsed_time_seconds, props.timeout_ms) {
-        Some(text) => {
-            element! { Text(content: text, dim: true, wrap: TextWrap::NoWrap) }.into_any()
-        }
+        Some(text) => element! { Text(content: text, color: theme.inactive) }.into_any(),
         None => element! { View(width: 0u32, height: 0u32) }.into_any(),
     }
 }

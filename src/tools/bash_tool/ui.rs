@@ -184,7 +184,8 @@ pub(crate) fn push_output_lines(
 }
 
 pub(crate) fn try_json_format_content(content: &str) -> String {
-    if content.len() > MAX_JSON_FORMAT_LENGTH {
+    // CC `OutputLine.tsx:38` `content.length`: UTF-16 code units.
+    if content.encode_utf16().count() > MAX_JSON_FORMAT_LENGTH {
         return content.to_string();
     }
     content
@@ -535,33 +536,56 @@ fn ansi_escape_end(input: &str, start: usize) -> Option<usize> {
 
 // ─── Raw `toolUseResult` wire channel ────────────────────────────────────
 
+/// Maps to: CC `BashTool/UI.tsx:174-198` `renderToolResultMessage`, the
+/// element form the transcript row mounts:
+/// `<BashToolResultMessage content verbose timeoutMs />` (`:191-197`). The
+/// caller resolves `timeoutMs` from the last progress message (`:189-190`).
+/// [`render_tool_result_message`] is the line form for the text consumers.
+pub(crate) fn render_tool_result_message_element(
+    output: &super::BashOutput,
+    timeout_ms: Option<u64>,
+    verbose: bool,
+) -> iocraft::AnyElement<'static> {
+    use super::bash_tool_result_message::BashToolResultMessage;
+    use iocraft::prelude::*;
+    element! {
+        BashToolResultMessage(content: result_content(output), verbose: verbose, timeout_ms: timeout_ms)
+    }
+    .into_any()
+}
+
+/// CC passes the whole `Out` as `content`; the component reads the
+/// `Omit<BashOut, 'interrupted'>` fields (`BashToolResultMessage.tsx:65-72`).
+fn result_content(
+    output: &super::BashOutput,
+) -> super::bash_tool_result_message::BashToolResultContent {
+    super::bash_tool_result_message::BashToolResultContent {
+        stdout: output.stdout.clone(),
+        stderr: output.stderr.clone(),
+        is_image: output.is_image == Some(true),
+        return_code_interpretation: output.return_code_interpretation.clone(),
+        no_output_expected: output.no_output_expected == Some(true),
+        background_task_id: output.background_task_id.clone(),
+    }
+}
+
 /// Maps to: CC `BashTool/UI.tsx:174-198` `renderToolResultMessage` →
-/// `BashToolResultMessage.tsx:64-129`. The caller resolves `timeoutMs` from
-/// the last progress message (`UI.tsx:189-190`); rejection/cancel/error rows
-/// never reach here (CC routes them to their own leaves;
-/// `renderToolUseErrorMessage` is `FallbackToolUseErrorMessage`, `UI.tsx:200`).
+/// `BashToolResultMessage.tsx:64-129`, as lines for the text consumers. The
+/// caller resolves `timeoutMs` from the last progress message (`UI.tsx:
+/// 189-190`); rejection/cancel/error rows never reach here (CC routes them to
+/// their own leaves; `renderToolUseErrorMessage` is
+/// `FallbackToolUseErrorMessage`, `UI.tsx:200`).
 ///
-/// The state shaping (sandbox-violation strip, cwd-reset extraction, the
-/// empty-output branch) lives in `bash_tool_result_message`, matching the
-/// official file boundary. CC strips `<sandbox_violations>` from stderr only;
-/// the Rust executor runs bash in single-fd file mode and annotates the
-/// merged stdout instead (`mod.rs` `bash_output`), so the parts helper cleans
-/// both channels — a deviation that follows the executor seam, not the UI.
+/// The state shaping (sandbox-violation strip from stderr, cwd-reset
+/// extraction, the empty-output branch) lives in `bash_tool_result_message`,
+/// matching the official file boundary.
 pub(crate) fn render_tool_result_message(
     output: &super::BashOutput,
     timeout_ms: Option<u64>,
     options: ToolRenderOptions,
 ) -> Vec<ToolRenderLine> {
-    let parts = super::bash_tool_result_message::bash_tool_result_message_parts(
-        &super::bash_tool_result_message::BashToolResultContent {
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            is_image: output.is_image == Some(true),
-            return_code_interpretation: output.return_code_interpretation.clone(),
-            no_output_expected: output.no_output_expected == Some(true),
-            background_task_id: output.background_task_id.clone(),
-        },
-    );
+    let parts =
+        super::bash_tool_result_message::bash_tool_result_message_parts(&result_content(output));
     // Image results return before the timeout row (BashToolResultMessage.tsx:88-94).
     if parts.is_image {
         return vec![ToolRenderLine::new(

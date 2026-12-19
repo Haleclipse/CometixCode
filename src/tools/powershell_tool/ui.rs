@@ -159,7 +159,81 @@ pub(crate) fn output_to_value(output: &super::PowerShellOutput) -> serde_json::V
     serde_json::Value::Object(map)
 }
 
-/// Maps to: CC `PowerShellTool/UI.tsx:103-166` `renderToolResultMessage`.
+/// Maps to: CC `PowerShellTool/UI.tsx:103-166` `renderToolResultMessage`, the
+/// element form the transcript row mounts: stdout and stderr through
+/// `OutputLine`, the empty-state line clamped to one row and the timeout, each
+/// its own `MessageResponse`. [`render_tool_result_message`] is the line form
+/// for the text consumers. CC passes a theme name it ignores; the `dimColor`
+/// rows read the palette from context, which `theme` stands in for.
+pub(crate) fn render_tool_result_message_element(
+    output: &super::PowerShellOutput,
+    timeout_ms: Option<u64>,
+    verbose: bool,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::AnyElement<'static> {
+    use crate::components::message_response::MessageResponse;
+    use crate::components::shell::ShellTimeDisplay;
+    use crate::components::shell::output_line::OutputLine;
+    use crate::utils::string_utils::JsTrim;
+    use iocraft::prelude::*;
+    // CC `:129-135`.
+    if output.is_image == Some(true) {
+        return element! {
+            MessageResponse(height: Some(1u32)) {
+                Text(content: "[Image data detected and sent to Claude]", color: theme.inactive)
+            }
+        }
+        .into_any();
+    }
+    let empty_state = (output.stdout.is_empty() && output.stderr.js_trim().is_empty())
+        .then(|| empty_state_text(output));
+    // CC `:137-165`; `{timeoutMs ? (…) : null}`.
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            #((!output.stdout.is_empty()).then(|| element! {
+                OutputLine(content: output.stdout.clone(), verbose: verbose)
+            }))
+            #((!output.stderr.js_trim().is_empty()).then(|| element! {
+                OutputLine(content: output.stderr.clone(), verbose: verbose, is_error: true)
+            }))
+            #(empty_state.map(|text| element! {
+                MessageResponse(height: Some(1u32)) {
+                    Text(content: text, color: theme.inactive)
+                }
+            }))
+            #(timeout_ms.filter(|timeout_ms| *timeout_ms > 0).map(|timeout_ms| element! {
+                MessageResponse {
+                    ShellTimeDisplay(timeout_ms: Some(timeout_ms))
+                }
+            }))
+        }
+    }
+    .into_any()
+}
+
+/// CC `:146-155`: `backgroundTaskId` → `interrupted` → `returnCodeInterpretation
+/// || '(No output)'`, all JS-truthy.
+fn empty_state_text(output: &super::PowerShellOutput) -> String {
+    if output
+        .background_task_id
+        .as_deref()
+        .is_some_and(|task_id| !task_id.is_empty())
+    {
+        "Running in the background (↓ to manage)".to_string()
+    } else if output.interrupted {
+        "Interrupted".to_string()
+    } else {
+        output
+            .return_code_interpretation
+            .as_deref()
+            .filter(|interpretation| !interpretation.is_empty())
+            .unwrap_or("(No output)")
+            .to_string()
+    }
+}
+
+/// Maps to: CC `PowerShellTool/UI.tsx:103-166` `renderToolResultMessage`, as
+/// lines for the text consumers.
 /// Unlike Bash there is no sandbox-violation / cwd-reset stripping, and the
 /// empty-state ladder is `backgroundTaskId` → `interrupted` ("Interrupted") →
 /// `returnCodeInterpretation || '(No output)'` (JS truthiness: empty strings
@@ -183,23 +257,10 @@ pub(crate) fn render_tool_result_message(
     bash_tool::ui::push_output_lines(&mut lines, &output.stdout, ToolRenderTone::Normal, &options);
     bash_tool::ui::push_output_lines(&mut lines, &output.stderr, ToolRenderTone::Error, &options);
     if output.stdout.is_empty() && output.stderr.trim().is_empty() {
-        let text = if output
-            .background_task_id
-            .as_deref()
-            .is_some_and(|task_id| !task_id.is_empty())
-        {
-            "Running in the background (↓ to manage)".to_string()
-        } else if output.interrupted {
-            "Interrupted".to_string()
-        } else {
-            output
-                .return_code_interpretation
-                .as_deref()
-                .filter(|interpretation| !interpretation.is_empty())
-                .unwrap_or("(No output)")
-                .to_string()
-        };
-        lines.push(ToolRenderLine::new(text, ToolRenderTone::Inactive));
+        lines.push(ToolRenderLine::new(
+            empty_state_text(output),
+            ToolRenderTone::Inactive,
+        ));
     }
     // `{timeoutMs ? (...) : null}` (UI.tsx:159-163).
     if let Some(timeout) = timeout_ms.filter(|timeout| *timeout > 0) {

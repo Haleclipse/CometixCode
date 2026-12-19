@@ -6,7 +6,6 @@ use super::{
     success_tool_result_is_nonvisual,
 };
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
-use crate::components::shell::use_expand_shell_output;
 use crate::components::structured_diff::color_diff::SyntaxHighlightTheme;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_shortcut_display::use_shortcut_display;
@@ -67,8 +66,6 @@ pub fn UserToolSuccessMessage(
         } else {
             false
         };
-    // Maps to CC OutputLine `shouldShowFull = verbose || expandShellOutput`.
-    let expand_shell_output = use_expand_shell_output(&mut hooks);
     // The per-tool result elements CC renders here call these hooks in their
     // own components (`<CtrlOToExpand />`, TaskOutput's and the fallback
     // error's `useShortcutDisplay`); the line renderers are plain functions,
@@ -88,116 +85,117 @@ pub fn UserToolSuccessMessage(
     }
 
     let text = props.content.trim().to_string();
-    // CC `UserToolSuccessMessage.tsx:86-99` `tool.renderToolResultMessage?.()`;
-    // the Agent body lives with its owner (`tools/AgentTool/UI.tsx:325-470`).
-    if let Some(agent_transcript) = crate::tools::agent_tool::ui::render_tool_result_message(
-        &props.tool_name,
-        props.tool_use_result.as_ref(),
-        &props.progress_messages,
-        ToolResultStatus::Success,
-        props.verbose,
-        props.is_transcript_mode,
-    ) {
-        return agent_transcript;
-    }
-    // Brief renders from the raw `toolUseResult` on the row, resolved by
-    // tool name exactly as CC's per-tool renderToolResultMessage is
-    // (SendUserMessage is the tool name; Brief is its legacy alias).
-    if props.tool_name.eq_ignore_ascii_case("SendUserMessage")
-        || props.tool_name.eq_ignore_ascii_case("Brief")
-    {
-        let Some(output) = props
-            .tool_use_result
-            .as_ref()
-            .and_then(crate::tools::brief_tool::ui::parse_output)
-        else {
-            // No raw, or output the schema rejects — CC's success leaf
-            // returns null (`UserToolSuccessMessage.tsx:72,81`).
-            return element! { View(width: 0u32, height: 0u32) }.into_any();
-        };
-        let Some(rendered) = crate::tools::brief_tool::ui::render_tool_result_message(
-            &output,
-            crate::tools::brief_tool::ui::BriefRenderOptions {
-                is_transcript_mode: props.is_transcript_mode,
-                is_brief_only,
-            },
-        ) else {
-            return element! { View(width: 0u32, height: 0u32) }.into_any();
-        };
-        return element! { BriefToolResultMessage(rendered) }.into_any();
-    }
-    // The file tools — and the results whose CC shape is no single
-    // `MessageResponse` (plan-mode, worktree, AskUserQuestion, WebFetch,
-    // Read's empty notebook) — render their success element from the raw
-    // `toolUseResult`, resolved by tool name — CC's per-tool render runs
-    // unconditionally: UserToolSuccessMessage.tsx:86-99 always calls
-    // `tool.renderToolResultMessage`, and FileEditTool's implementation
-    // (UI.tsx:92) destructures `{ style, verbose }` only; `isTranscriptMode`
-    // is passed but ignored.
-    if let Some(element) = official_tool_result_element(
-        &props.tool_name,
-        ToolResultStatus::Success,
-        props.tool_use_result.as_ref(),
-        props.tool_input.as_ref(),
-        props.verbose,
-        props.style.as_deref(),
-        &theme,
-    ) {
-        return element;
-    }
-    // Official `expandShellOutput` only affects Bash/PowerShell OutputLine.
-    // Those tools carry no display variant, so the gate keys on the tool
-    // name, as CC's per-tool render does.
-    let shell_verbose = props.verbose
-        || (expand_shell_output
-            && (props.tool_name.eq_ignore_ascii_case("Bash")
-                || props.tool_name.eq_ignore_ascii_case("PowerShell")));
-    // Grep and Glob no longer carry display variants, so the
-    // SearchResultSummary wrap behavior keys on the tool name, as CC's
-    // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
-    // LSP's verbose summary paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter and
-    // `marginLeft={5}` body (`LSPTool/UI.tsx:71-87`); its non-verbose one is a
-    // `MessageResponse`, whose CC gutter is the same five columns (UI-002).
-    let search_result_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
-        || props.tool_name.eq_ignore_ascii_case("Glob")
-        || props.tool_name.eq_ignore_ascii_case("LSP");
-    // The verbose summaries that paint their gutter as text and so keep it
-    // when nested: Grep/Glob (`GrepTool/UI.tsx:53`) and LSP's counted path
-    // only — its count-less fallback is a `MessageResponse` (`LSPTool/UI.tsx:
-    // 194-202`), which renders bare when nested.
-    let painted_search_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
-        || props.tool_name.eq_ignore_ascii_case("Glob")
-        || (props.tool_name.eq_ignore_ascii_case("LSP")
-            && props
+    // CC `:105-109`: a tool whose `userFacingName(undefined)` is '' renders
+    // like plain assistant text and skips the width constraint, so
+    // MarkdownTable's margin holds.
+    let renders_as_assistant_text =
+        crate::services::tools::tool_execution::find_tool_call(&props.tool_name)
+            .is_some_and(|tool| tool.user_facing_name(None).is_empty());
+    // CC `UserToolSuccessMessage.tsx:86-99` `tool.renderToolResultMessage?.()`.
+    let rendered_message: AnyElement<'static> = 'rendered: {
+        // The Agent body lives with its owner (`tools/AgentTool/UI.tsx:325-470`).
+        if let Some(agent_transcript) = crate::tools::agent_tool::ui::render_tool_result_message(
+            &props.tool_name,
+            props.tool_use_result.as_ref(),
+            &props.progress_messages,
+            ToolResultStatus::Success,
+            props.verbose,
+            props.is_transcript_mode,
+        ) {
+            break 'rendered agent_transcript;
+        }
+        // Brief renders from the raw `toolUseResult` on the row, resolved by
+        // tool name exactly as CC's per-tool renderToolResultMessage is
+        // (SendUserMessage is the tool name; Brief is its legacy alias).
+        if props.tool_name.eq_ignore_ascii_case("SendUserMessage")
+            || props.tool_name.eq_ignore_ascii_case("Brief")
+        {
+            let Some(output) = props
                 .tool_use_result
                 .as_ref()
-                .and_then(crate::tools::lsp_tool::ui::parse_output)
-                .is_some_and(|output| {
-                    output.result_count.is_some() && output.file_count.is_some()
-                }));
-    let nested_response = hooks
-        .try_use_context::<crate::components::message_response::MessageResponseContext>()
-        .is_some();
-    let lines = render_tool_result_lines_for_result(
-        &props.tool_name,
-        ToolResultStatus::Success,
-        &text,
-        props.tool_use_result.as_ref(),
-        props.tool_input.as_ref(),
-        &props.progress_messages,
-        ToolRenderOptions {
-            verbose: shell_verbose,
-            is_transcript_mode: props.is_transcript_mode,
-            terminal_width: terminal_width as usize,
-            syntax_highlighting: true,
-            syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
-            transcript_shortcut,
-            ctrl_o_to_expand,
-            in_virtual_list,
-        },
-    );
+                .and_then(crate::tools::brief_tool::ui::parse_output)
+            else {
+                // No raw, or output the schema rejects — CC's success leaf
+                // returns null (`UserToolSuccessMessage.tsx:72,81`).
+                return element! { View(width: 0u32, height: 0u32) }.into_any();
+            };
+            let Some(rendered) = crate::tools::brief_tool::ui::render_tool_result_message(
+                &output,
+                crate::tools::brief_tool::ui::BriefRenderOptions {
+                    is_transcript_mode: props.is_transcript_mode,
+                    is_brief_only,
+                },
+            ) else {
+                return element! { View(width: 0u32, height: 0u32) }.into_any();
+            };
+            break 'rendered element! { BriefToolResultMessage(rendered) }.into_any();
+        }
+        // The file tools — and the results whose CC shape is no single
+        // `MessageResponse` (plan-mode, worktree, AskUserQuestion, WebFetch,
+        // Read's empty notebook) — render their success element from the raw
+        // `toolUseResult`, resolved by tool name — CC's per-tool render runs
+        // unconditionally: UserToolSuccessMessage.tsx:86-99 always calls
+        // `tool.renderToolResultMessage`, and FileEditTool's implementation
+        // (UI.tsx:92) destructures `{ style, verbose }` only; `isTranscriptMode`
+        // is passed but ignored.
+        if let Some(element) = official_tool_result_element(
+            &props.tool_name,
+            ToolResultStatus::Success,
+            props.tool_use_result.as_ref(),
+            props.tool_input.as_ref(),
+            &props.progress_messages,
+            props.verbose,
+            props.style.as_deref(),
+            &theme,
+        ) {
+            break 'rendered element;
+        }
+        // Grep and Glob no longer carry display variants, so the
+        // SearchResultSummary wrap behavior keys on the tool name, as CC's
+        // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
+        // LSP's verbose summary paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter and
+        // `marginLeft={5}` body (`LSPTool/UI.tsx:71-87`); its non-verbose one is a
+        // `MessageResponse`, whose CC gutter is the same five columns (UI-002).
+        let search_result_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
+            || props.tool_name.eq_ignore_ascii_case("Glob")
+            || props.tool_name.eq_ignore_ascii_case("LSP");
+        // The verbose summaries that paint their gutter as text and so keep it
+        // when nested: Grep/Glob (`GrepTool/UI.tsx:53`) and LSP's counted path
+        // only — its count-less fallback is a `MessageResponse` (`LSPTool/UI.tsx:
+        // 194-202`), which renders bare when nested.
+        let painted_search_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
+            || props.tool_name.eq_ignore_ascii_case("Glob")
+            || (props.tool_name.eq_ignore_ascii_case("LSP")
+                && props
+                    .tool_use_result
+                    .as_ref()
+                    .and_then(crate::tools::lsp_tool::ui::parse_output)
+                    .is_some_and(|output| {
+                        output.result_count.is_some() && output.file_count.is_some()
+                    }));
+        let nested_response = hooks
+            .try_use_context::<crate::components::message_response::MessageResponseContext>()
+            .is_some();
+        let lines = render_tool_result_lines_for_result(
+            &props.tool_name,
+            ToolResultStatus::Success,
+            &text,
+            props.tool_use_result.as_ref(),
+            props.tool_input.as_ref(),
+            &props.progress_messages,
+            ToolRenderOptions {
+                verbose: props.verbose,
+                is_transcript_mode: props.is_transcript_mode,
+                terminal_width: terminal_width as usize,
+                syntax_highlighting: true,
+                syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+                transcript_shortcut,
+                ctrl_o_to_expand,
+                in_virtual_list,
+            },
+        );
 
-    element! {
+        element! {
         View(
             flex_direction: FlexDirection::Column,
         ) {
@@ -275,6 +273,26 @@ pub fn UserToolSuccessMessage(
                     }
                 }
             }))
+        }
+    }
+    .into_any()
+    };
+
+    // CC `:111-140`: the result inside a `columns - 5` wide column (`width`
+    // is `Message.tsx:313`/`:345` `columns - 5`, threaded through
+    // `UserToolResultMessage.tsx:97`; this row's `useTerminalSize` reads the
+    // same `columns`). The classifier rows (`:121-138`) and the PostToolUse
+    // `HookProgressMessage` (`:141-147`) are not mounted yet (UI-092 ⑦).
+    let width = if renders_as_assistant_text {
+        Size::Auto
+    } else {
+        Size::Length(u32::from(terminal_width).saturating_sub(5))
+    };
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            View(flex_direction: FlexDirection::Column, width: width) {
+                #(Some(rendered_message))
+            }
         }
     }
     .into_any()

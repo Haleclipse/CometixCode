@@ -99,8 +99,14 @@ pub fn shell_progress_display(
     }
 }
 
+/// CC's rows are `<Text dimColor>` (`ShellProgressMessage.tsx:42`, `:71`,
+/// `:74`, `:80`): the theme's `inactive` foreground, as `ShellTimeDisplay`.
 #[component]
-pub fn ShellProgressMessage(props: &ShellProgressMessageProps) -> impl Into<AnyElement<'static>> {
+pub fn ShellProgressMessage(
+    props: &ShellProgressMessageProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let display = shell_progress_display(
         &props.output,
         &props.full_output,
@@ -116,7 +122,7 @@ pub fn ShellProgressMessage(props: &ShellProgressMessageProps) -> impl Into<AnyE
             MessageResponse {
                 OffscreenFreeze {
                     View(flex_direction: FlexDirection::Row) {
-                        Text(content: "Running… ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: "Running… ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         ShellTimeDisplay(elapsed_time_seconds: props.elapsed_time_seconds, timeout_ms: props.timeout_ms)
                     }
                 }
@@ -132,16 +138,18 @@ pub fn ShellProgressMessage(props: &ShellProgressMessageProps) -> impl Into<AnyE
         MessageResponse {
             OffscreenFreeze {
                 View(flex_direction: FlexDirection::Column) {
+                    // CC `:67` `height={verbose ? undefined : Math.min(5,
+                    // lines.length)}`: verbose output keeps its wrapped rows.
                     View(
                         flex_direction: FlexDirection::Column,
-                        height: if props.verbose { display_lines.lines().count().max(1) as u32 } else { display_lines.lines().count().min(5).max(1) as u32 },
+                        height: if props.verbose { Size::Auto } else { Size::Length(display_lines.lines().count().min(5).max(1) as u32) },
                         overflow: Overflow::Hidden,
                     ) {
-                        Text(content: display_lines, dim: true, wrap: TextWrap::Wrap)
+                        Text(content: display_lines, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
                         #(status_items.into_iter().map(|item| element! {
-                            Text(content: item, dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: item, color: theme.inactive, wrap: TextWrap::NoWrap)
                         }).collect::<Vec<_>>())
                     }
                 }
