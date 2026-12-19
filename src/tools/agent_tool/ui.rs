@@ -1022,18 +1022,24 @@ pub(crate) struct AgentVerboseTranscriptBlockProps {
 /// Every row is wrapped in `<MessageResponse height={1}>` (`:304`), and
 /// `MessageResponse` clamps with `overflowY="hidden"`
 /// (`components/MessageResponse.tsx:18`), so a multi-line row shows exactly
-/// its first line. The text and tool-use rows are that row Box unrolled, so
-/// they clip only Y as CC does. The tool-result row stays two-axis: its leaf
-/// `MessageResponse` sits in this row box (a row parent), where taffy's
-/// automatic minimum width keeps it at its min-content width, and only this
-/// box's X clip holds it inside the row. Mounting a real `MessageResponse`
-/// per row, as CC does, removes both seams (UI-078).
+/// its first line. The text and tool-use rows mount that `MessageResponse`,
+/// so a nested one inside them (any `MessageResponse` arm of
+/// `AssistantTextMessage` — abort, API error, rate limit — or a tool use's
+/// helper rows) renders bare instead of drawing a second `⎿`
+/// (`MessageResponse.tsx:12-15`).
+///
+/// The tool-result row does not yet: `UserToolSuccessMessage`'s row
+/// projection draws its own `⎿` as text without reading
+/// `MessageResponseContext`, so an outer `MessageResponse` would double it.
+/// Until it does, the row keeps the leaf's own gutter in a two-axis clipped
+/// box — two-axis because the leaf (a `MessageResponse`, or the projection's
+/// column of NoWrap gutter rows) sits in this row box (a row parent), where
+/// taffy's automatic minimum width keeps it at its min-content width, and
+/// only this box's X clip holds it inside the row (UI-078).
 #[component]
 pub(crate) fn AgentVerboseTranscriptBlock(
     props: &AgentVerboseTranscriptBlockProps,
-    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
     let rows = agent_verbose_progress_rows(&props.progress_messages);
     let verbose = props.verbose;
 
@@ -1041,17 +1047,12 @@ pub(crate) fn AgentVerboseTranscriptBlock(
         View(flex_direction: FlexDirection::Column) {
             #(rows.into_iter().map(|row| match row {
                 AgentVerboseProgressRow::Text(text) => element! {
-                    View(
-                        flex_direction: FlexDirection::Row,
-                        height: 1u32,
-                        overflow_y: Overflow::Hidden,
-                    ) {
-                        Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    MessageResponse(height: Some(1u32)) {
                         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
                             // CC `Message.tsx:433-442` mounts
                             // `AssistantTextMessage`, whose default arm is the
                             // `<Markdown>` this used to call directly
-                            // (`AssistantTextMessage.tsx:203-207`). Mounting it
+                            // (`AssistantTextMessage.tsx:198-220`). Mounting it
                             // also picks up the error/rate-limit arms above
                             // that default, which a bare Markdown skipped.
                             AssistantTextMessage(
@@ -1064,12 +1065,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                     }
                 }.into_any(),
                 AgentVerboseProgressRow::ToolUse { tool_name, input, status } => element! {
-                    View(
-                        flex_direction: FlexDirection::Row,
-                        height: 1u32,
-                        overflow_y: Overflow::Hidden,
-                    ) {
-                        Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    MessageResponse(height: Some(1u32)) {
                         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
                             AssistantToolUseMessage(
                                 tool_name: tool_name,
@@ -1299,7 +1295,8 @@ pub(crate) fn render_tool_result_message(
             Some(
                 element! {
                     View(flex_direction: FlexDirection::Column) {
-                        MessageResponse {
+                        // CC `UI.tsx:346` `<MessageResponse height={1}>`.
+                        MessageResponse(height: Some(1u32)) {
                             Text(content: head, wrap: TextWrap::NoWrap)
                             #(dim_tail.map(|tail| element! {
                                 Text(content: tail, dim: true, wrap: TextWrap::NoWrap)
@@ -1350,7 +1347,8 @@ pub(crate) fn render_tool_result_message(
             Some(
                 element! {
                     View(flex_direction: FlexDirection::Column) {
-                        MessageResponse {
+                        // CC `UI.tsx:361` `<MessageResponse height={1}>`.
+                        MessageResponse(height: Some(1u32)) {
                             Text(content: "Backgrounded agent".to_string(), wrap: TextWrap::NoWrap)
                             #(hint)
                         }
@@ -1414,7 +1412,9 @@ pub(crate) fn render_tool_result_message(
                                 blocks: blocks,
                             )
                         }))
-                        MessageResponse(content: completion)
+                        // CC `UI.tsx:446` `<MessageResponse height={1}>`: the
+                        // completion line shows only its first row.
+                        MessageResponse(content: completion, height: Some(1u32))
                         // CC `:462-467`: `{!isTranscriptMode && <Text dimColor>
                         // {'  '}<CtrlOToExpand /></Text>}` — the component
                         // self-suppresses inside SubAgentProvider.

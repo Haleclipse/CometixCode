@@ -55,8 +55,9 @@ pub fn UserToolErrorMessage(
         return element! { RejectedToolUseMessage }.into_any();
     }
     if is_classifier_denial(&content) {
+        // CC `UserToolErrorMessage.tsx:74` `<MessageResponse height={1}>`.
         return element! {
-            MessageResponse {
+            MessageResponse(height: Some(1u32)) {
                 Text(
                     content: "Denied by auto mode classifier · /feedback if incorrect".to_string(),
                     dim: true,
