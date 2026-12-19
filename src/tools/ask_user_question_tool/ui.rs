@@ -112,12 +112,68 @@ pub(crate) fn render_tool_result_message(
     lines
 }
 
-/// Maps to: CC `AskUserQuestionTool.tsx:285-292` `renderToolUseRejectedMessage`.
-pub fn render_rejected_result_lines() -> Vec<ToolRenderLine> {
-    vec![ToolRenderLine::new(
-        format!("{BLACK_CIRCLE} User declined to answer questions"),
-        ToolRenderTone::Normal,
-    )]
+/// Maps to: CC `AskUserQuestionTool.tsx:175-197` `AskUserQuestionResultMessage`
+/// — the element [`render_tool_result_message`] projects into lines, for the
+/// message row: a top margin,
+/// the `default` mode dot followed by `&nbsp;` and the header — no
+/// `MessageResponse`, so no `⎿` — then the answers in `color="inactive"`
+/// inside a `MessageResponse`.
+pub(crate) fn render_tool_result_message_element(
+    output: &Output,
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::prelude::AnyElement<'static> {
+    use crate::components::message_response::MessageResponse;
+    use iocraft::prelude::*;
+    let default_color = crate::utils::theme::mode_color(
+        theme,
+        crate::utils::permissions::permission_mode::get_mode_color(
+            crate::types::permissions::PermissionMode::Default,
+        ),
+    );
+    let answers = output
+        .answers
+        .iter()
+        .map(|(question, answer)| {
+            element! {
+                Text(content: format!("· {question} → {answer}"), color: theme.inactive)
+            }
+        })
+        .collect::<Vec<_>>();
+    element! {
+        View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+            View(flex_direction: FlexDirection::Row) {
+                Text(content: format!("{BLACK_CIRCLE}\u{a0}"), color: default_color)
+                Text(content: "User answered Claude's questions:")
+            }
+            MessageResponse {
+                View(flex_direction: FlexDirection::Column) {
+                    #(answers)
+                }
+            }
+        }
+    }
+    .into_any()
+}
+
+/// Maps to: CC `AskUserQuestionTool.tsx:285-292` `renderToolUseRejectedMessage`:
+/// a top margin and the `default` mode dot with `&nbsp;`.
+pub(crate) fn render_tool_use_rejected_message_element(
+    theme: &crate::utils::theme::Theme,
+) -> iocraft::prelude::AnyElement<'static> {
+    use iocraft::prelude::*;
+    let default_color = crate::utils::theme::mode_color(
+        theme,
+        crate::utils::permissions::permission_mode::get_mode_color(
+            crate::types::permissions::PermissionMode::Default,
+        ),
+    );
+    element! {
+        View(flex_direction: FlexDirection::Row, margin_top: 1u32) {
+            Text(content: format!("{BLACK_CIRCLE}\u{a0}"), color: default_color)
+            Text(content: "User declined to answer questions")
+        }
+    }
+    .into_any()
 }
 
 #[cfg(test)]

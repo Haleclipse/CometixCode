@@ -138,25 +138,8 @@ impl ToolRenderOptions {
 // ─── Shared tool-result parsing/formatting helpers ───────────────────────
 // Deliberate deviation: CC inlines these small helpers inside each tool's
 // UI.tsx; the Rust ports share one copy at the UserToolResultMessage
-// boundary. `format_file_size` here is the spaced "1.5 KB" variant used by
-// tool-result rows (distinct from `utils::format::format_file_size`).
-
-pub(crate) fn format_file_size(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
-    let mut size = bytes as f64;
-    let mut unit = 0usize;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{} {}", bytes, UNITS[unit])
-    } else if size >= 10.0 {
-        format!("{size:.0} {}", UNITS[unit])
-    } else {
-        format!("{size:.1} {}", UNITS[unit])
-    }
-}
+// boundary. File sizes come from `utils::format::format_file_size`, CC's
+// `utils/format.ts#formatFileSize`.
 
 pub(crate) fn pretty_json_for_display(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| json_stringify_for_display(value))

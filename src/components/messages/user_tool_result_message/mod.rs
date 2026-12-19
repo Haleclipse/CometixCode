@@ -153,11 +153,13 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
 /// (`file_edit_tool/ui.rs`, `file_write_tool/ui.rs`, …); this shim only
 /// resolves the tool and parses the raw `toolUseResult`.
 ///
-/// It also renders the tools whose CC renderer returns its own `Box` rather
-/// than a `MessageResponse` — EnterPlanMode, ExitPlanMode's success,
-/// EnterWorktree, ExitWorktree — because the line pipeline prefixes every
-/// row with `⎿`; their line forms now serve only text consumers (the skill
-/// progress text). CC passes those renderers a theme name they ignore; their
+/// It also renders the results whose CC shape the line pipeline (which
+/// prefixes every row with `⎿`) cannot draw: the renderers that return their
+/// own `Box` rather than a `MessageResponse` — EnterPlanMode, ExitPlanMode's
+/// success, EnterWorktree, ExitWorktree, AskUserQuestion, Read's empty
+/// notebook — and WebFetch, whose verbose body sits outside its
+/// `MessageResponse`. Their line forms now serve only text consumers (the
+/// skill progress text). CC passes those renderers a theme name they ignore; their
 /// ThemedText reads the palette from context, which `theme` stands in for.
 /// SyntheticOutput's renderer returns a bare string into a `Box`, which CC's
 /// Ink rejects (`ink/reconciler.ts:367`); it stays on the line pipeline.
@@ -187,7 +189,57 @@ fn official_tool_result_element(
             _ => None,
         };
     }
+    if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+        return match status {
+            ToolResultStatus::Success => Some(
+                match tool_use_result.and_then(ask_user_question_tool::ui::parse_output) {
+                    Some(output) => ask_user_question_tool::ui::render_tool_result_message_element(
+                        &output, theme,
+                    ),
+                    None => nothing(),
+                },
+            ),
+            ToolResultStatus::Rejected => {
+                Some(ask_user_question_tool::ui::render_tool_use_rejected_message_element(theme))
+            }
+            _ => None,
+        };
+    }
     if status == ToolResultStatus::Success {
+        // CC `WebFetchTool/UI.tsx:31-59`: the summary is a `MessageResponse`
+        // with the size bold, and the verbose body sits outside it.
+        if tool_name.eq_ignore_ascii_case("WebFetch") {
+            return Some(
+                match tool_use_result.and_then(web_fetch_tool::ui::parse_output) {
+                    Some(output) => {
+                        web_fetch_tool::ui::render_tool_result_message_element(&output, verbose)
+                    }
+                    None => nothing(),
+                },
+            );
+        }
+        // CC `FileReadTool/UI.tsx:100-102`: an empty notebook is a bare error
+        // `<Text>`, not a `MessageResponse`; every other Read branch has one
+        // and stays on the line pipeline.
+        // Only a notebook result is parsed here, so the other reads are not
+        // copied on every render; the Notebook branch reads no numbers, so the
+        // runtime-number coercion is not needed.
+        if tool_name.eq_ignore_ascii_case("Read")
+            && let Some(raw) = tool_use_result.filter(|raw| {
+                raw.get("type").and_then(serde_json::Value::as_str) == Some("notebook")
+            })
+            && matches!(
+                file_read_tool::parse_output(raw),
+                Some(crate::tools::file_read_tool::Output::Notebook { cells, .. }) if cells.is_empty()
+            )
+        {
+            return Some(
+                element! {
+                    Text(content: "No cells found in notebook", color: theme.error)
+                }
+                .into_any(),
+            );
+        }
         if tool_name.eq_ignore_ascii_case("ExitPlanMode") {
             return Some(
                 match tool_use_result.and_then(exit_plan_mode_tool::ui::parse_output) {

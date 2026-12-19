@@ -141,7 +141,10 @@ pub(crate) fn render_tool_result_message(
     if verbose {
         let mut lines =
             vec![ToolRenderLine::new(summary, ToolRenderTone::Normal).with_segments(segments)];
-        lines.push(ToolRenderLine::new(output.result, ToolRenderTone::Normal));
+        // CC `:84-86` `<Text>{content}</Text>`: an empty one has no height.
+        if !output.result.is_empty() {
+            lines.push(ToolRenderLine::new(output.result, ToolRenderTone::Normal));
+        }
         return lines;
     }
 

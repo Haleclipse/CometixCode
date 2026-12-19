@@ -126,8 +126,9 @@ pub fn UserToolSuccessMessage(
         };
         return element! { BriefToolResultMessage(rendered) }.into_any();
     }
-    // The file tools — and the plan-mode and worktree tools, whose CC result
-    // is no `MessageResponse` — render their success element from the raw
+    // The file tools — and the results whose CC shape is no single
+    // `MessageResponse` (plan-mode, worktree, AskUserQuestion, WebFetch,
+    // Read's empty notebook) — render their success element from the raw
     // `toolUseResult`, resolved by tool name — CC's per-tool render runs
     // unconditionally: UserToolSuccessMessage.tsx:86-99 always calls
     // `tool.renderToolResultMessage`, and FileEditTool's implementation
@@ -154,8 +155,26 @@ pub fn UserToolSuccessMessage(
     // Grep and Glob no longer carry display variants, so the
     // SearchResultSummary wrap behavior keys on the tool name, as CC's
     // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
+    // LSP's verbose summary paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter and
+    // `marginLeft={5}` body (`LSPTool/UI.tsx:71-87`); its non-verbose one is a
+    // `MessageResponse`, whose CC gutter is the same five columns (UI-002).
     let search_result_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
-        || props.tool_name.eq_ignore_ascii_case("Glob");
+        || props.tool_name.eq_ignore_ascii_case("Glob")
+        || props.tool_name.eq_ignore_ascii_case("LSP");
+    // The verbose summaries that paint their gutter as text and so keep it
+    // when nested: Grep/Glob (`GrepTool/UI.tsx:53`) and LSP's counted path
+    // only — its count-less fallback is a `MessageResponse` (`LSPTool/UI.tsx:
+    // 194-202`), which renders bare when nested.
+    let painted_search_gutter = props.tool_name.eq_ignore_ascii_case("Grep")
+        || props.tool_name.eq_ignore_ascii_case("Glob")
+        || (props.tool_name.eq_ignore_ascii_case("LSP")
+            && props
+                .tool_use_result
+                .as_ref()
+                .and_then(crate::tools::lsp_tool::ui::parse_output)
+                .is_some_and(|output| {
+                    output.result_count.is_some() && output.file_count.is_some()
+                }));
     let nested_response = hooks
         .try_use_context::<crate::components::message_response::MessageResponseContext>()
         .is_some();
@@ -211,10 +230,9 @@ pub fn UserToolSuccessMessage(
                         // transcript row) CC's nested `MessageResponse`
                         // renders its children bare (`MessageResponse.tsx:
                         // 12-15`), so neither the `⎿` nor its indent is drawn.
-                        // The verbose Grep/Glob summary paints its `⎿` as text
-                        // without reading the nesting (`GrepTool/UI.tsx:53`),
-                        // so CC shows it there too.
-                        #((!nested_response || (search_result_gutter && props.verbose)).then(|| element! {
+                        // A verbose summary that paints its `⎿` as text does
+                        // not read the nesting, so CC shows it there too.
+                        #((!nested_response || (painted_search_gutter && props.verbose)).then(|| element! {
                             Text(
                                 content: if search_result_gutter {
                                     if idx == 0 { "  ⎿  ".to_string() } else { "     ".to_string() }

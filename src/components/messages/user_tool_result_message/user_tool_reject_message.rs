@@ -34,10 +34,6 @@ pub struct UserToolRejectMessageProps {
 /// `tool.renderToolUseRejectedMessage(parsedInput.data, …)`; `None` falls to
 /// `FallbackToolUseRejectedMessage`. None of them reads the input.
 pub(crate) fn render_tool_use_rejected_lines(tool_name: &str) -> Option<Vec<ToolRenderLine>> {
-    if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
-        // CC `AskUserQuestionTool.tsx:285-292` — ignores the input.
-        return Some(crate::tools::ask_user_question_tool::ui::render_rejected_result_lines());
-    }
     if tool_name.eq_ignore_ascii_case("Config") {
         // CC `ConfigTool/UI.tsx:46-48` — the constant warning-colored string,
         // input ignored.
@@ -119,8 +115,9 @@ pub fn UserToolRejectMessage(
     // The file tools compute their rejected diff preview from the paired
     // tool_use input at render time (CC renderToolUseRejectedMessage,
     // FileEditTool/UI.tsx:110-171 / FileWriteTool/UI.tsx:138-150);
-    // EnterPlanMode's rejected element (`EnterPlanModeTool/UI.tsx:34-41`)
-    // comes from the same dispatch.
+    // EnterPlanMode's and AskUserQuestion's rejected elements
+    // (`EnterPlanModeTool/UI.tsx:34-41`, `AskUserQuestionTool.tsx:285-292`)
+    // come from the same dispatch.
     if let Some(element) = official_tool_result_element(
         &props.tool_name,
         ToolResultStatus::Rejected,
