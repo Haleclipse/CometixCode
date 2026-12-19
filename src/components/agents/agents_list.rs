@@ -3,9 +3,6 @@
 use super::utils::get_agent_source_display_name;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::divider::Divider;
-use crate::keybindings::keybinding_context::KeybindingRuntime;
-use crate::keybindings::types::ContextName;
-use crate::keybindings::use_keybinding::use_keybinding;
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -193,15 +190,13 @@ pub fn AgentsList<'a>(
     let selectable = selectable_agents(source, &sorted);
     let has_create = !props.on_create_new.is_default();
     let mut selected_key = hooks.use_state(|| None::<(String, AgentDisplaySource)>);
-    let mut create_selected = hooks.use_state(move || has_create);
+    // CC `:36-38`: `isCreateNewSelected` starts true with or without a create
+    // row, so the initial-selection effect (`:124-137`), which runs only while
+    // it is false, never fires — without a create row no agent is selected
+    // until a key moves.
+    let mut create_selected = hooks.use_state(|| true);
     let mut pending_action = hooks.use_state(|| None::<ListAction>);
 
-    if !has_create && selected_key.read().is_none() {
-        if let Some(first) = selectable.first() {
-            selected_key.set(Some((first.agent.agent_type.clone(), first.display_source)));
-            create_selected.set(false);
-        }
-    }
     let action = {
         let value = pending_action.read();
         *value
@@ -256,28 +251,29 @@ pub fn AgentsList<'a>(
         }
     }
 
-    let runtime = hooks
-        .try_use_context::<KeybindingRuntime>()
-        .map(|runtime| runtime.clone());
-    for (name, context, action) in [
-        ("select:previous", ContextName::Select, ListAction::Previous),
-        ("select:next", ContextName::Select, ListAction::Next),
-        ("select:accept", ContextName::Select, ListAction::Accept),
-        ("confirm:no", ContextName::Confirmation, ListAction::Back),
-    ] {
+    // CC `:139-195` `handleKeyDown`, the list's raw `onKeyDown` (`:248-250`,
+    // `:291-293`): only `return`, `up` and `down` — CC's `e.key` names them
+    // under any modifier — and no keybinding actions. Escape is `Dialog`'s
+    // `onCancel` (`:242`, `:281`). iocraft reads a bare LF (Ctrl+J) as Enter
+    // too, which CC names `enter`, not `return`.
+    hooks.use_propagated_terminal_events({
         let mut pending_action = pending_action;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            || true,
-            move || {
-                pending_action.set(Some(action));
-                true
-            },
-        );
-    }
+        move |event| {
+            let TerminalEvent::Key(key) = event.event() else {
+                return;
+            };
+            if key.kind == KeyEventKind::Release {
+                return;
+            }
+            let action = match key.code {
+                KeyCode::Enter => ListAction::Accept,
+                KeyCode::Up => ListAction::Previous,
+                KeyCode::Down => ListAction::Next,
+                _ => return,
+            };
+            pending_action.set(Some(action));
+        }
+    });
 
     let render_agent = |resolved: &ResolvedAgent| -> AnyElement<'static> {
         let built_in = resolved.display_source == AgentDisplaySource::BuiltIn;

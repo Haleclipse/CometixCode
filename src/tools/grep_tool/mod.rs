@@ -419,28 +419,57 @@ fn sort_file_matches(
 pub(crate) fn javascript_locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
     static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
         std::sync::LazyLock::new(|| {
-            let raw_locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-            let normalized = raw_locale
-                .split(['.', '@'])
-                .next()
-                .unwrap_or("en-US")
-                .replace('_', "-");
-            // Node/ICU resolves C/POSIX locales to en-US for Intl.Collator.
-            let normalized = if matches!(normalized.as_str(), "C" | "POSIX") {
-                "en-US"
-            } else {
-                normalized.as_str()
-            };
-            let locale = normalized
-                .parse::<icu_locale::Locale>()
-                .unwrap_or_else(|_| "en-US".parse().expect("en-US is a valid ICU locale"));
             icu_collator::CollatorBorrowed::try_new(
-                locale.into(),
+                JAVASCRIPT_DEFAULT_LOCALE.clone().into(),
                 icu_collator::options::CollatorOptions::default(),
             )
             .expect("compiled ICU collation data must contain the process locale")
         });
     COLLATOR.compare(left, right)
+}
+
+/// JS `a.localeCompare(b, undefined, { sensitivity: 'base' })`: the same
+/// default locale, at ICU primary strength with case level off — ECMA-402's
+/// `base` — so case and accents tie (`"a"` = `"A"` = `"á"`).
+pub(crate) fn javascript_locale_compare_sensitivity_base(
+    left: &str,
+    right: &str,
+) -> std::cmp::Ordering {
+    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            let mut options = icu_collator::options::CollatorOptions::default();
+            options.strength = Some(icu_collator::options::Strength::Primary);
+            icu_collator::CollatorBorrowed::try_new(
+                JAVASCRIPT_DEFAULT_LOCALE.clone().into(),
+                options,
+            )
+            .expect("compiled ICU collation data must contain the process locale")
+        });
+    COLLATOR.compare(left, right)
+}
+
+/// The locale `localeCompare(…, undefined)` resolves, once per process as
+/// the JS runtime's default locale is: the process locale, with Node/ICU's
+/// C/POSIX → en-US.
+static JAVASCRIPT_DEFAULT_LOCALE: std::sync::LazyLock<icu_locale::Locale> =
+    std::sync::LazyLock::new(javascript_default_locale);
+
+fn javascript_default_locale() -> icu_locale::Locale {
+    let raw_locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+    let normalized = raw_locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("en-US")
+        .replace('_', "-");
+    // Node/ICU resolves C/POSIX locales to en-US for Intl.Collator.
+    let normalized = if matches!(normalized.as_str(), "C" | "POSIX") {
+        "en-US"
+    } else {
+        normalized.as_str()
+    };
+    normalized
+        .parse::<icu_locale::Locale>()
+        .unwrap_or_else(|_| "en-US".parse().expect("en-US is a valid ICU locale"))
 }
 
 /// Execute a permitted Grep tool use, producing the CC-shaped output.

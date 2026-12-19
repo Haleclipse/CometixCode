@@ -118,9 +118,14 @@ fn source_display_name_lowercase(source: AgentDefinitionSource) -> String {
     }
 }
 
-/// Maps to: CC `agentDisplay.ts#compareAgentsByName`.
+/// Maps to: CC `agentDisplay.ts:97-104` `compareAgentsByName`:
+/// `localeCompare(…, undefined, { sensitivity: 'base' })` — ICU collation at
+/// primary strength, so `_` and `-`, digits and accented letters order as CC
+/// does, and names differing only in case or accents tie (the stable sort
+/// keeps their order).
 pub fn compare_agents_by_name(a: &AgentDefinition, b: &AgentDefinition) -> std::cmp::Ordering {
-    a.agent_type
-        .to_ascii_lowercase()
-        .cmp(&b.agent_type.to_ascii_lowercase())
+    crate::tools::grep_tool::javascript_locale_compare_sensitivity_base(
+        &a.agent_type,
+        &b.agent_type,
+    )
 }

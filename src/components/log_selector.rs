@@ -915,7 +915,23 @@ fn is_search_ctrl_c_swallow_key(code: &KeyCode, modifiers: &KeyModifiers) -> boo
 }
 
 fn should_show_agentic_search_option(query: &str, notice_active: bool) -> bool {
-    !query.trim().is_empty() && !notice_active
+    !query.trim().is_empty() && is_agentic_search_enabled() && !notice_active
+}
+
+/// CC `:194` `isDeepSearchEnabled = "external" === 'ant'`: transcript-text
+/// matching exists only for the internal audience.
+fn is_deep_search_enabled() -> bool {
+    crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Ui,
+    )
+}
+
+/// CC `:201` `isAgenticSearchEnabled = "external" === 'ant'`: the
+/// "Search deeply using Claude" row exists only for the internal audience.
+fn is_agentic_search_enabled() -> bool {
+    crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Ui,
+    )
 }
 
 fn is_agentic_search_focus_key(code: &KeyCode) -> bool {
@@ -1174,8 +1190,12 @@ pub fn LogSelector<'a>(
             )
         })
         .collect();
-    let deep_search_matches =
-        deep_search_matches_for_logs(&structurally_filtered_logs, &query_lower);
+    // CC `:421` `if (!isDeepSearchEnabled || …) return []`.
+    let deep_search_matches = if is_deep_search_enabled() {
+        deep_search_matches_for_logs(&structurally_filtered_logs, &query_lower)
+    } else {
+        Vec::new()
+    };
     let displayed_logs: Vec<LogOption> = merge_title_and_deep_search_logs(
         &structurally_filtered_logs,
         &query_lower,
@@ -1670,6 +1690,12 @@ pub fn LogSelector<'a>(
         (props.on_select)(log);
     }
 
+    // CC `:1020-1023`: with no logs the selector draws nothing — the frame
+    // `/resume` renders between an empty load and its `onDone` included.
+    if props.logs.is_empty() {
+        return element! { View(width: 0u32, height: 0u32) }.into_any();
+    }
+
     if view_mode.get() == ViewMode::Preview {
         let preview = { preview_log.read().clone() };
         if let Some(log) = preview {
@@ -1810,9 +1836,9 @@ pub fn LogSelector<'a>(
                 let option_color = agentic_option_focused.then_some(theme.suggestion);
                 Some(element! {
                     View(flex_shrink: 0.0f32, flex_direction: FlexDirection::Column) {
-                        View(flex_direction: FlexDirection::Row) {
+                        // CC `:1132` `<Box flexDirection="row" gap={1}>`.
+                        View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
                             Text(content: pointer, color: option_color, wrap: TextWrap::NoWrap)
-                            Text(content: " ", wrap: TextWrap::NoWrap)
                             Text(content: AGENTIC_SEARCH_OPTION_LABEL, color: option_color, weight: if agentic_option_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                         }
                         View(height: 1u32) {}
@@ -1832,21 +1858,10 @@ pub fn LogSelector<'a>(
                 None
             })
 
-            #(if !is_rename && options.is_empty() {
-                let text = if props.logs.is_empty() {
-                    "No conversations found to resume"
-                } else {
-                    "No matching sessions found."
-                };
-                Some(element! {
-                    View(padding_left: 1u32, flex_shrink: 0.0f32) {
-                        Text(content: text, color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
-                    }
-                }.into_any())
-            } else {
-                None
-            })
-
+            // No empty-list line: CC shows `No matching sessions found.` only
+            // once an agentic search has come back empty or failed
+            // (`:1103-1121`), and an empty log list draws nothing (above;
+            // `ResumeConversation.tsx:405-407` guards it too).
             #(if is_rename {
                 let input_line = if rename_value.is_empty() {
                     rename_placeholder.clone()
