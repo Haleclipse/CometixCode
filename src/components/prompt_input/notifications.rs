@@ -135,6 +135,16 @@ pub fn direct_footer_row_count(
     count
 }
 
+/// CC `Notifications.tsx:89-92` `isShowingCompactMessage`, with this
+/// component's model fallback.
+pub(super) fn is_showing_compact_message(token_usage: u64, main_loop_model: Option<&str>) -> bool {
+    crate::services::compact::auto_compact::calculate_token_warning_state(
+        token_usage as i64,
+        main_loop_model.unwrap_or(DEFAULT_MODEL),
+    )
+    .is_above_warning_threshold
+}
+
 fn api_key_helper_slow_now(store: &AppStore) -> bool {
     if !configured_api_key_helper_present(store) {
         return false;

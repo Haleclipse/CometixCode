@@ -57,9 +57,6 @@ use crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog;
 use crate::components::teams::teams_dialog::TeamsDialog;
 use crate::components::thinking_toggle::ThinkingToggle;
 use crate::components::vim_text_input::{VimMode, VimTextInput};
-use crate::hooks::notifs::external_editor_hint::{
-    ApiKeyVerificationStatus, external_editor_hint_notification_from_state,
-};
 use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::hooks::use_arrow_key_history::use_arrow_key_history;
 use crate::hooks::use_double_press::use_double_press;
@@ -553,17 +550,6 @@ fn cycle_viewed_teammate_permission_mode(
     true
 }
 
-fn external_editor_api_key_status(status: VerificationStatus) -> ApiKeyVerificationStatus {
-    match status {
-        VerificationStatus::Valid => ApiKeyVerificationStatus::Valid,
-        VerificationStatus::Invalid => ApiKeyVerificationStatus::Invalid,
-        VerificationStatus::Missing => ApiKeyVerificationStatus::Missing,
-        VerificationStatus::Loading | VerificationStatus::Error => {
-            ApiKeyVerificationStatus::Unknown
-        }
-    }
-}
-
 /// Maps to: CC `PromptInput.tsx:1515-1519` `showPromptSuggestion`, over the
 /// hook's `suggestion`.
 fn show_prompt_suggestion(
@@ -963,7 +949,6 @@ pub fn PromptInput<'a>(
         state.repl_bridge_connected
             && (state.repl_bridge_explicit || state.repl_bridge_reconnecting)
     });
-    let external_editor_hint_signature = hooks.use_state(|| Option::<String>::None);
     let editor_runtime = hooks
         .try_use_context::<ExternalEditorRuntime>()
         .map(|runtime| *runtime);
@@ -3129,11 +3114,10 @@ pub fn PromptInput<'a>(
     // (`PromptInput.tsx:2774`) and its render-body suggestion writes
     // (`:1515-1544`) also come before its dialog returns (`:2778-2966`), so
     // those run with a dialog open too. Some of the hooks here belong to
-    // children CC does not render while a dialog shows (the Footer and
-    // `Notifications.tsx:80-166`): their subscriptions and memos are side
-    // effect free, and the one effect among them is held off while
-    // `input_child_unmounted`, like an unmounted child, then runs once more
-    // when the dialog closes, like a remount.
+    // children CC does not render while a dialog shows (the Footer): their
+    // subscriptions and memos are side effect free. The external-editor
+    // hint's effect (`Notifications.tsx:139-163`) lives in the Footer itself,
+    // so it runs only while that is mounted.
     let theme = hooks.use_context::<Theme>();
     let exit_hint = text_input.exit_hint().map(|s| s.to_string());
     let input_is_empty = input.read().is_empty();
@@ -3416,60 +3400,6 @@ pub fn PromptInput<'a>(
     let history_failed_match = history_search.failed_match.get();
     let input_row_height = rendered_lines.len().max(1);
     let terminal_focus = hooks.use_terminal_focus();
-    // CC `Notifications.tsx:131` `getExternalEditor()` and the hint's
-    // `ConfigurableShortcutHint action="chat:externalEditor" context="Chat"
-    // fallback="ctrl+g"` (`:145-150`).
-    let editor_for_external_hint = crate::utils::prompt_editor::get_external_editor();
-    let external_editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
-        &mut hooks,
-        "chat:externalEditor",
-        crate::keybindings::types::ContextName::Chat,
-        "ctrl+g",
-    );
-    let external_editor_hint = external_editor_hint_notification_from_state(
-        input_row_height > 1,
-        false,
-        external_editor_api_key_status(props.api_key_status),
-        editor_for_external_hint.as_deref(),
-        &external_editor_shortcut,
-    );
-    // CC's effect deps are `[shouldShow, editor]` (`:158-163`): a new
-    // shortcut alone re-adds nothing (CC's hint shows it live).
-    let external_editor_hint_editor = external_editor_hint
-        .as_ref()
-        .and(editor_for_external_hint.clone())
-        .unwrap_or_default();
-    let external_editor_hint_dep = external_editor_hint_editor.clone();
-    let should_reset_external_editor_hint = input_row_height <= 1;
-    let mut notifications_context_for_hint = notifications_context;
-    let mut external_editor_hint_signature_for_effect = external_editor_hint_signature;
-    hooks.use_effect(
-        move || {
-            if input_child_unmounted {
-                return;
-            }
-            if let Some(notification) = external_editor_hint {
-                if external_editor_hint_signature_for_effect.read().as_deref()
-                    != Some(external_editor_hint_editor.as_str())
-                {
-                    let context = &mut notifications_context_for_hint;
-                    context.add_notification(notification);
-                    external_editor_hint_signature_for_effect
-                        .set(Some(external_editor_hint_editor.clone()));
-                }
-            } else if should_reset_external_editor_hint
-                && external_editor_hint_signature_for_effect.read().is_some()
-            {
-                external_editor_hint_signature_for_effect.set(None);
-            }
-        },
-        (
-            should_reset_external_editor_hint,
-            external_editor_hint_dep,
-            input_child_unmounted,
-        ),
-    );
-
     // CC `:2778-2808`: the background tasks and teams dialogs come before the
     // search dialogs.
     if props.show_bashes_dialog {
@@ -4084,6 +4014,8 @@ pub fn PromptInput<'a>(
                             // Maps to: CC PromptInput.tsx:3069 `ideSelection={ideSelection}`.
                             ide_selection: props.ide_selection.clone(),
                             messages: props.messages.clone(),
+                            // CC `:2605` `input.includes('\n')`, `:3072`.
+                            is_input_wrapped: input.read().contains('\n'),
                             exit_hint: exit_hint,
                             suppress_hint: !input_is_empty,
                             is_searching: history_search_active,

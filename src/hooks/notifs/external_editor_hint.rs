@@ -1,55 +1,17 @@
-//! Maps to the external-editor hint effect in
-//! `components/PromptInput/Notifications.tsx`.
-//!
-//! Official Claude Code shows an immediate footer notification when the prompt
-//! input wraps and an external editor is configured. This module keeps that
-//! producer as a pure function over already-known UI/runtime inputs; it does not
-//! detect editors, read settings, log analytics, or mutate notification state.
-
-#![allow(dead_code)]
+//! Maps to the external-editor hint in
+//! `components/PromptInput/Notifications.tsx:130-163`: the notification it
+//! adds. Its effect (when to add or remove it) lives with the prompt footer,
+//! `components/prompt_input/prompt_input_footer.rs`.
 
 use crate::context::notifications::{Notification, NotificationPriority, NotificationSegment};
 
 pub const EXTERNAL_EDITOR_HINT_KEY: &str = "external-editor-hint";
 pub const EXTERNAL_EDITOR_HINT_TIMEOUT_MS: u64 = 5_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApiKeyVerificationStatus {
-    Valid,
-    Invalid,
-    Missing,
-    Unknown,
-}
-
-impl ApiKeyVerificationStatus {
-    fn allows_external_editor_hint(self) -> bool {
-        !matches!(self, Self::Invalid | Self::Missing)
-    }
-}
-
-/// Maps to: CC `Notifications.tsx:130-157`. `editor` is `getExternalEditor()`
-/// and `shortcut` the hint's `chat:externalEditor` shortcut in the Chat
-/// context (`useShortcutDisplay`, fallback `ctrl+g`).
-pub fn external_editor_hint_notification_from_state(
-    is_input_wrapped: bool,
-    is_showing_compact_message: bool,
-    api_key_status: ApiKeyVerificationStatus,
-    editor: Option<&str>,
-    shortcut: &str,
-) -> Option<Notification> {
-    if !is_input_wrapped
-        || is_showing_compact_message
-        || !api_key_status.allows_external_editor_hint()
-    {
-        return None;
-    }
-
-    let editor = editor.filter(|value| !value.is_empty())?;
-    Some(external_editor_hint_notification(editor, shortcut))
-}
-
 /// `<Text dimColor><ConfigurableShortcutHint … description={`edit in
-/// ${toIDEDisplayName(editor)}`} /></Text>` (`:142-153`).
+/// ${toIDEDisplayName(editor)}`} /></Text>` (`:142-153`). `editor` is
+/// `getExternalEditor()` and `shortcut` the `chat:externalEditor` shortcut in
+/// the Chat context (`useShortcutDisplay`, fallback `ctrl+g`).
 pub fn external_editor_hint_notification(editor: &str, shortcut: &str) -> Notification {
     let text = format!(
         "{shortcut} to edit in {}",
