@@ -3156,8 +3156,20 @@ mod tests {
             assert_eq!(prepared.forced_choice, None);
             assert!(!prepared.force_ask);
             assert_eq!(prepared.request.input, request.input);
+            // `{}` is a `hook_success` with no content (`hooks.ts:4874-4893`,
+            // `:710-735`): kept in the history, nothing for the model
+            // (`messages.ts:4099-4105`).
+            let wires = attachment_wires(&prepared.hook_model_messages);
+            assert_eq!(wires.len(), 1, "{wires:?}");
+            assert_eq!(wires[0]["type"], "hook_success");
+            assert_eq!(wires[0]["content"], "");
             assert!(
-                attachment_wires(&prepared.hook_model_messages).is_empty(),
+                prepared.hook_model_messages.iter().all(|message| match message {
+                    crate::types::message::Message::Attachment(attachment) =>
+                        crate::utils::messages::normalize_attachment_for_api(attachment, None)
+                            .is_empty(),
+                    _ => false,
+                }),
                 "`{{}}` yields nothing for the model: {:?}",
                 prepared.hook_model_messages
             );
@@ -3220,15 +3232,21 @@ mod tests {
             let sent = escape.await.unwrap();
 
             assert!(prepared.stop_execution);
+            let wires = attachment_wires(&prepared.hook_model_messages);
+            assert_eq!(wires.len(), 2, "{wires:?}");
             assert_eq!(
-                attachment_wires(&prepared.hook_model_messages),
-                vec![serde_json::json!({
+                wires[0]["type"], "hook_success",
+                "the callback itself settled `{{}}` (`hooks.ts:4874-4893`)"
+            );
+            assert_eq!(
+                wires[1],
+                serde_json::json!({
                     "type": "hook_cancelled",
                     "hookName": "PreToolUse:Bash",
                     "toolUseID": "tool-1",
                     "hookEvent": "PreToolUse",
-                })],
-                "the callback itself settled `{{}}`; the one `hook_cancelled` is the run's"
+                }),
+                "the one `hook_cancelled` is the run's (`toolHooks.ts:581-601`)"
             );
             assert!(!is_pending(&bridge, sent["request_id"].as_str().unwrap()));
         });

@@ -12,17 +12,20 @@
 
 use crate::services::hooks::{HookContext, RegisteredHooks};
 use crate::types::message::{
-    AttachmentMessage, Message, RenderableMessage, RenderableMessageKind, StopHookInfo,
+    Attachment, AttachmentMessage, Message, RenderableMessage, RenderableMessageKind, StopHookInfo,
     SystemMessage,
 };
 use crate::types::permissions::{PermissionDecisionReason, PermissionRequest, PermissionUpdate};
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolHookSeamResult {
+    /// The rows the REPL draws: each yielded attachment's render half (see
+    /// `yield_hook_message`) and the internal timing row.
     pub messages: Vec<RenderableMessage>,
-    /// Model-visible hook messages — attachments, and PermissionDenied's meta
-    /// retry message — kept separate from UI summaries so execution can
-    /// preserve their source ordering.
+    /// The history half — every yielded attachment under its row's uuid, and
+    /// PermissionDenied's meta retry message — kept apart from the rows so
+    /// execution can preserve their source ordering; the normalizer decides
+    /// which reach the model.
     pub model_messages: Vec<Message>,
     pub prevent_continuation: bool,
     /// PostToolUse's last `updatedMCPToolOutput` before any stop: CC
@@ -101,25 +104,28 @@ pub async fn run_pre_tool_use_hooks(
     let mut output = ToolHookSeamResult::default();
     let mut processed_input_update = None;
     let mut permission_updated_input = None;
+    let mut hook_infos = Vec::new();
     for result in &results {
-        // CC `toolHooks.ts:477-479` yields the hook's own message first; for
-        // a hook its timeout or the run's signal killed, that is
-        // `executeHooks`' `hook_cancelled` (`hooks.ts:2473-2496`). It stops
-        // nothing by itself: a hook's timeout aborts only its own signal
-        // (`:2196`).
-        if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_cancelled",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PreToolUse",
-                        "command": result.command,
-                        "durationMs": result.duration_ms,
-                    }),
-                )));
+        // CC `toolHooks.ts:477-479` yields each message `executeHooks` yields
+        // of the hook (`hooks.ts:2765-2778`): its own — for a hook its
+        // timeout or the run's signal killed, the `hook_cancelled` of
+        // `:2473-2496`, which stops nothing by itself (a hook's timeout
+        // aborts only its own signal, `:2196`); for a JSON block, the
+        // `hook_blocking_error` (`:710-735`) — then its system message.
+        if let Some(message) = result.message.clone() {
+            yield_hook_message(&mut output, &mut hook_infos, message);
+        }
+        if let Some(content) = result.system_message.clone() {
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookSystemMessage {
+                    content,
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PreToolUse".to_string(),
+                }),
+            );
         }
         if let Some(blocking_error) = result.blocking_error.as_ref() {
             // CC toolHooks.ts:481-498, hooks.ts:1882-1887. A later
@@ -192,17 +198,16 @@ pub async fn run_pre_tool_use_hooks(
             .permission_updates
             .extend(result.permission_updates.iter().cloned());
         if let Some(additional_context) = result.additional_context.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_additional_context",
-                        "content": [additional_context],
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PreToolUse",
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookAdditionalContext {
+                    content: vec![additional_context.clone()],
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PreToolUse".to_string(),
+                }),
+            );
         }
     }
     // CC `toolHooks.ts:581-601`: after a value, a run whose signal aborted
@@ -213,16 +218,17 @@ pub async fn run_pre_tool_use_hooks(
     // reached.
     let aborted = abort_controller.is_some_and(crate::tool::AbortController::is_aborted);
     if aborted && !results.is_empty() {
-        output
-            .model_messages
-            .push(Message::Attachment(AttachmentMessage::new(
-                serde_json::json!({
-                    "type": "hook_cancelled",
-                    "hookName": hook_name,
-                    "toolUseID": request.tool_use_id,
-                    "hookEvent": "PreToolUse",
-                }),
-            )));
+        yield_hook_message(
+            &mut output,
+            &mut hook_infos,
+            AttachmentMessage::new(Attachment::HookCancelled {
+                hook_name: hook_name.clone(),
+                tool_use_id: request.tool_use_id.clone(),
+                hook_event: "PreToolUse".to_string(),
+                command: None,
+                duration_ms: None,
+            }),
+        );
         output.stop_execution = true;
     } else if let Some(thrown) = results.thrown.as_ref() {
         // CC `toolHooks.ts:645-649`: the batch threw out of the `for await`,
@@ -239,17 +245,14 @@ pub async fn run_pre_tool_use_hooks(
         }
         _ => processed_input_update,
     };
-    let (mut rows, hook_infos) =
-        tool_hook_rows("PreToolUse", &hook_name, &request.tool_use_id, &results);
     // `toolExecution.ts:848-860`: a `stop` returns before the timing row.
     if !output.stop_execution {
-        rows.extend(tool_hook_timing_summary(
+        output.messages.extend(tool_hook_timing_summary(
             "PreToolUse",
             hook_infos,
             hook_start.elapsed().as_millis() as u64,
         ));
     }
-    output.messages = rows;
     output
 }
 
@@ -281,71 +284,94 @@ pub async fn run_post_tool_use_hooks(
     .await;
     let hook_name = format!("PostToolUse:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
+    let mut hook_infos = Vec::new();
     // CC `executeHooks` yields a hook's `preventContinuation` before
     // anything else of it (`hooks.ts:2747-2756`), and `runPostToolUseHooks`
     // returns on it (`toolHooks.ts:118-130`): that hook's blocking error,
-    // messages and context, and every hook settled after it, are dropped.
-    let mut stopped_at = None;
-    for (index, result) in results.iter().enumerate() {
-        let cancelled = result.outcome == crate::services::hooks::HookOutcome::Cancelled;
-        if cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_cancelled",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUse",
-                    }),
-                )));
-            // CC `:67-86` `continue`.
+    // messages and context, and every hook settled after it, are dropped —
+    // so none of them gives the timing row an info either.
+    let mut stopped = false;
+    for result in &results {
+        if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
+            // CC `:67-86`: its own `hook_cancelled` instead of the hook's,
+            // then `continue`.
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookCancelled {
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUse".to_string(),
+                    command: None,
+                    duration_ms: None,
+                }),
+            );
             continue;
         }
         if result.prevent_continuation {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_stopped_continuation",
-                        "message": result.stop_reason.clone().unwrap_or_else(||
-                            "Execution stopped by PostToolUse hook".to_string()),
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUse",
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookStoppedContinuation {
+                    message: result
+                        .stop_reason
+                        .clone()
+                        .unwrap_or_else(|| "Execution stopped by PostToolUse hook".to_string()),
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUse".to_string(),
+                }),
+            );
             output.prevent_continuation = true;
-            stopped_at = Some(index);
+            stopped = true;
             break;
         }
+        // CC `:88-115`, in `executeHooks`' order (`hooks.ts:2758-2778`): the
+        // blocking error as its own `hook_blocking_error` — the whole
+        // HookBlockingError object — and the hook's message unless it is
+        // that same attachment (#31301), then its system message.
         if let Some(blocking_error) = result.blocking_error.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_blocking_error",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUse",
-                        // CC toolHooks.ts:105-115: `blockingError` carries the
-                        // whole HookBlockingError object, not a bare string.
-                        "blockingError": blocking_error,
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookBlockingError {
+                    blocking_error: blocking_error.clone(),
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUse".to_string(),
+                }),
+            );
+        }
+        if let Some(message) = result
+            .message
+            .clone()
+            .filter(|message| !matches!(message.attachment, Attachment::HookBlockingError { .. }))
+        {
+            yield_hook_message(&mut output, &mut hook_infos, message);
+        }
+        if let Some(content) = result.system_message.clone() {
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookSystemMessage {
+                    content,
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUse".to_string(),
+                }),
+            );
         }
         if let Some(additional_context) = result.additional_context.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_additional_context",
-                        "content": [additional_context],
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUse",
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookAdditionalContext {
+                    content: vec![additional_context.clone()],
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUse".to_string(),
+                }),
+            );
         }
         // CC `hooks.ts:2810-2818`, last of a hook's yields, when truthy;
         // `runPostToolUseHooks` passes it on for an MCP tool
@@ -361,24 +387,14 @@ pub async fn run_post_tool_use_hooks(
     // CC `toolHooks.ts:188-190`: the outer catch logs it and the generator
     // ends; what was yielded stands, and nothing reaches the tool call. A
     // generator that returned on a stop never reads the batch's throw.
-    if stopped_at.is_none()
-        && let Some(thrown) = results.thrown.as_ref()
-    {
+    if !stopped && let Some(thrown) = results.thrown.as_ref() {
         log_thrown_hook_error(thrown);
     }
-    // The rows of the hooks settled before a stop: CC never yields the
-    // stopping hook's `hook_success`, system message or blocking error, so it
-    // counts in no timing row (`toolExecution.ts:1500-1525` reads the yielded
-    // attachments); the stop itself is the attachment above.
-    let rendered = &results[..stopped_at.unwrap_or(results.len())];
-    let (mut rows, hook_infos) =
-        tool_hook_rows("PostToolUse", &hook_name, &request.tool_use_id, rendered);
-    rows.extend(tool_hook_timing_summary(
+    output.messages.extend(tool_hook_timing_summary(
         "PostToolUse",
         hook_infos,
         hook_start.elapsed().as_millis() as u64,
     ));
-    output.messages = rows;
     output
 }
 
@@ -413,50 +429,72 @@ pub async fn run_post_tool_use_failure_hooks(
     .await;
     let hook_name = format!("PostToolUseFailure:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
+    // `toolExecution.ts:1695-1735` makes no timing row for these.
+    let mut hook_infos = Vec::new();
     for result in &results {
-        let cancelled = result.outcome == crate::services::hooks::HookOutcome::Cancelled;
-        if cancelled {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_cancelled",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUseFailure",
-                    }),
-                )));
+        if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
+            // CC `:222-243`: its own `hook_cancelled`, then `continue`.
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookCancelled {
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUseFailure".to_string(),
+                    command: None,
+                    duration_ms: None,
+                }),
+            );
             continue;
         }
+        // CC `:245-267`, as PostToolUse's: the blocking error as its own
+        // `hook_blocking_error`, the hook's message unless it is that same
+        // attachment (#31301), then its system message.
         if let Some(blocking_error) = result.blocking_error.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_blocking_error",
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUseFailure",
-                        // CC toolHooks.ts:257-267: whole HookBlockingError object.
-                        "blockingError": blocking_error,
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookBlockingError {
+                    blocking_error: blocking_error.clone(),
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUseFailure".to_string(),
+                }),
+            );
+        }
+        if let Some(message) = result
+            .message
+            .clone()
+            .filter(|message| !matches!(message.attachment, Attachment::HookBlockingError { .. }))
+        {
+            yield_hook_message(&mut output, &mut hook_infos, message);
+        }
+        if let Some(content) = result.system_message.clone() {
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookSystemMessage {
+                    content,
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUseFailure".to_string(),
+                }),
+            );
         }
         // CC `runPostToolUseFailureHooks` (`toolHooks.ts:193-321`) has no
         // `preventContinuation` branch: a failure hook's `continue: false`
         // stops nothing, and the rest of its output is read.
         if let Some(additional_context) = result.additional_context.as_ref() {
-            output
-                .model_messages
-                .push(Message::Attachment(AttachmentMessage::new(
-                    serde_json::json!({
-                        "type": "hook_additional_context",
-                        "content": [additional_context],
-                        "hookName": hook_name,
-                        "toolUseID": request.tool_use_id,
-                        "hookEvent": "PostToolUseFailure",
-                    }),
-                )));
+            yield_hook_message(
+                &mut output,
+                &mut hook_infos,
+                AttachmentMessage::new(Attachment::HookAdditionalContext {
+                    content: vec![additional_context.clone()],
+                    hook_name: hook_name.clone(),
+                    tool_use_id: request.tool_use_id.clone(),
+                    hook_event: "PostToolUseFailure".to_string(),
+                }),
+            );
         }
     }
     // CC `toolHooks.ts:316-318`: the outer catch logs it and the generator
@@ -464,13 +502,6 @@ pub async fn run_post_tool_use_failure_hooks(
     if let Some(thrown) = results.thrown.as_ref() {
         log_thrown_hook_error(thrown);
     }
-    // `toolExecution.ts:1695-1735` makes no timing row for these.
-    (output.messages, _) = tool_hook_rows(
-        "PostToolUseFailure",
-        &hook_name,
-        &request.tool_use_id,
-        &results,
-    );
     output
 }
 
@@ -586,81 +617,38 @@ pub async fn run_permission_request_hooks_with_config(
     output
 }
 
-/// The rows a tool-hook consumer yields for its hooks' results, and the
-/// `{command, durationMs}` of every yielded attachment that carries both.
+/// One message a tool-hook generator yields.
 ///
-/// Maps to: the message yields of CC `runPreToolUseHooks`
-/// (`toolHooks.ts:477-479`), `runPostToolUseHooks` (`:67-115`) and
-/// `runPostToolUseFailureHooks` (`:222-267`) over what `executeHooks` yields
-/// of each hook, in its order (`hooks.ts:2758-2778`: blocking error, message,
-/// system message), and the hook infos `toolExecution.ts:811-830` and
-/// `:1500-1530` collect from them. PreToolUse turns a blocking error into
-/// the call's denial with no row of its own (`:481-498`), but yields the
-/// `hook_blocking_error` message a JSON block carries (`hooks.ts:710-735`).
-/// PostToolUse and PostToolUseFailure yield their own `hook_blocking_error`
-/// for it and skip that message (#31301), and replace a cancelled hook's
-/// yields with their own `hook_cancelled` (the history half the callers
-/// push). Each row keeps its message's uuid, or gets a fresh one: the REPL
-/// keys rows by uuid. A message the list never draws (`hook_success`,
-/// `hook_cancelled`; `nullRenderingAttachments.ts`) gives its info but no
-/// row: rows are the render half only.
-fn tool_hook_rows(
-    event: &str,
-    hook_name: &str,
-    tool_use_id: &str,
-    results: &[crate::services::hooks::HookResult],
-) -> (Vec<RenderableMessage>, Vec<StopHookInfo>) {
+/// Maps to: CC `toolExecution.ts:811-830` and `:1500-1530` (PostToolUse
+/// and PostToolUseFailure messages likewise): the message goes onto
+/// `resultingMessages` once, where the list draws it and the history keeps
+/// it, and a message carrying both `command` and `durationMs` gives the
+/// timing row an info. The port carries it twice under its one uuid, as
+/// `tool_execution::push_hook_permission_decision_attachment` does: the
+/// row the REPL draws — none for a kind the list never draws
+/// (`nullRenderingAttachments.ts`) — and the history half.
+fn yield_hook_message(
+    output: &mut ToolHookSeamResult,
+    hook_infos: &mut Vec<StopHookInfo>,
+    message: AttachmentMessage,
+) {
     use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
-    use crate::types::message::Attachment;
-    let pre_tool_use = event == "PreToolUse";
-    let fresh = |attachment: Attachment| RenderableMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        kind: RenderableMessageKind::Attachment(attachment),
-    };
-    let mut rows = Vec::new();
-    let mut hook_infos = Vec::new();
-    for result in results {
-        if !pre_tool_use && result.outcome == crate::services::hooks::HookOutcome::Cancelled {
-            continue;
-        }
-        if let Some(blocking_error) = result.blocking_error.as_ref().filter(|_| !pre_tool_use) {
-            rows.push(fresh(Attachment::HookBlockingError {
-                blocking_error: blocking_error.clone(),
-                hook_name: hook_name.to_string(),
-                tool_use_id: tool_use_id.to_string(),
-                hook_event: event.to_string(),
-            }));
-        }
-        if let Some(message) = result.message.as_ref().filter(|message| {
-            pre_tool_use || !matches!(message.attachment, Attachment::HookBlockingError { .. })
-        }) {
-            if let Some(info) = yielded_hook_info(&message.attachment) {
-                hook_infos.push(info);
-            }
-            if !is_null_rendering_attachment_type(&message.attachment) {
-                rows.push(RenderableMessage {
-                    uuid: message.uuid.clone(),
-                    kind: RenderableMessageKind::Attachment(message.attachment.clone()),
-                });
-            }
-        }
-        if let Some(content) = result.system_message.clone() {
-            rows.push(fresh(Attachment::HookSystemMessage {
-                content,
-                hook_name: hook_name.to_string(),
-                tool_use_id: tool_use_id.to_string(),
-                hook_event: event.to_string(),
-            }));
-        }
+    if let Some(info) = yielded_hook_info(&message.attachment) {
+        hook_infos.push(info);
     }
-    (rows, hook_infos)
+    if !is_null_rendering_attachment_type(&message.attachment) {
+        output.messages.push(RenderableMessage {
+            uuid: message.uuid.clone(),
+            kind: RenderableMessageKind::Attachment(message.attachment.clone()),
+        });
+    }
+    output.model_messages.push(Message::Attachment(message));
 }
 
 /// CC's `'command' in att && att.command !== undefined && 'durationMs' in att
 /// && att.durationMs !== undefined` (`toolExecution.ts:818-828`,
 /// `:1503-1527`): the info a yielded hook attachment gives the timing row.
-fn yielded_hook_info(attachment: &crate::types::message::Attachment) -> Option<StopHookInfo> {
-    use crate::types::message::Attachment;
+fn yielded_hook_info(attachment: &Attachment) -> Option<StopHookInfo> {
     let (command, duration_ms) = match attachment {
         Attachment::HookSuccess {
             command,
@@ -1117,10 +1105,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(wires.len(), 1, "{wires:?}");
-        assert_eq!(wires[0]["type"], "hook_additional_context");
-        assert_eq!(wires[0]["content"], serde_json::json!(["earlier context"]));
-        assert_eq!(wires[0]["hookEvent"], "PostToolUseFailure");
+        // The settled callback's `hook_success` (`hooks.ts:4874-4893`), then
+        // its context.
+        assert_eq!(wires.len(), 2, "{wires:?}");
+        assert_eq!(wires[0]["type"], "hook_success");
+        assert_eq!(wires[1]["type"], "hook_additional_context");
+        assert_eq!(wires[1]["content"], serde_json::json!(["earlier context"]));
+        assert_eq!(wires[1]["hookEvent"], "PostToolUseFailure");
         assert!(
             output.thrown.is_none(),
             "only PermissionDenied hands its throw to the tool call"
@@ -1235,11 +1226,23 @@ mod phase_tp_a_tests {
         )
         .await;
 
+        // `printf ok`'s `hook_success`, then the stop.
         let wires = wires(&output.model_messages);
-        assert_eq!(wires.len(), 1, "{wires:#?}");
-        assert_eq!(wires[0]["type"], "hook_stopped_continuation");
-        assert_eq!(wires[0]["message"], "post stop");
+        assert_eq!(wires.len(), 2, "{wires:#?}");
+        assert_eq!(wires[0]["type"], "hook_success");
+        assert_eq!(wires[0]["content"], "ok");
+        assert_eq!(wires[1]["type"], "hook_stopped_continuation");
+        assert_eq!(wires[1]["message"], "post stop");
         assert!(output.prevent_continuation);
+        // The stop is drawn too, under the same uuid as its history half.
+        let Message::Attachment(stop) = &output.model_messages[1] else {
+            panic!("the stop is an attachment");
+        };
+        assert!(output.messages.iter().any(|row| row.uuid == stop.uuid
+            && matches!(
+                row.kind,
+                RenderableMessageKind::Attachment(Attachment::HookStoppedContinuation { .. })
+            )));
         let rendered = format!("{:?}", output.messages);
         assert!(!rendered.contains("stop ctx") && !rendered.contains("after ctx"));
         let commands: Vec<Vec<Option<String>>> = output

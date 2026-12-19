@@ -164,14 +164,17 @@ pub struct ToolExecutionResult {
     /// `runPreToolUseHooks(...)` output before `tool.call(...)`, plus the
     /// `hook_permission_decision` row CC pushes at `toolExecution.ts:985`.
     pub pre_tool_messages: Vec<RenderableMessage>,
-    /// The model/history half of the same slice: PreToolUse additional-context
-    /// attachments and the `hook_permission_decision` attachment.
+    /// The history half of the same slice: every attachment the PreToolUse
+    /// hooks yielded and the `hook_permission_decision` one, under their
+    /// rows' uuids; the normalizer decides which reach the model.
     pub pre_tool_model_messages: Vec<Message>,
     /// Messages yielded after the tool_result.
-    /// Maps to CC `runPostToolUseHooks(...)` and trailing hook results.
+    /// Maps to CC `runPostToolUseHooks(...)` and trailing hook results, and
+    /// the row of a PreToolUse `hook_stopped_continuation` (`:1571-1582`),
+    /// whose history half `continuation_messages` carries.
     pub post_tool_messages: Vec<RenderableMessage>,
-    /// Model-visible post-tool hook attachments, except an MCP tool's
-    /// PostToolUse ones, which `continuation_messages` carries.
+    /// The history half of the post-tool hook attachments, except an MCP
+    /// tool's PostToolUse ones, which `continuation_messages` carries.
     pub post_tool_model_messages: Vec<Message>,
     /// Maps to CC `ToolResult.newMessages`, yielded after the primary
     /// tool_result and successful PostToolUse hook results.
@@ -2128,8 +2131,9 @@ fn thrown_error_is_interrupt(thrown: &crate::tool::ThrownError, context: &ToolUs
 /// held (the `hook_permission_decision` row, structured output, PreToolUse
 /// attachments where this entry ran those hooks), the tool's new messages,
 /// the approval's feedback and pasted content, the PreToolUse stop and the
-/// context modifier are all gone. The PreToolUse display rows stay: CC
-/// showed that progress live (`:812-813`).
+/// context modifier are all gone, the PreToolUse rows with them; only hook
+/// progress, which CC shows live (`onToolProgress`, `:812-813`), is no
+/// `resultingMessages` entry.
 ///
 /// `error` is the text the port's tool gave as its error row: `formatError`
 /// of a plain error with that message trims it and caps it at 10 000
@@ -3269,6 +3273,33 @@ fn push_hook_permission_decision_attachment(
     model_messages.push(Message::Attachment(attachment));
 }
 
+/// CC `toolExecution.ts:1571-1582`: a PreToolUse `continue: false` adds one
+/// `hook_stopped_continuation` to `resultingMessages`, drawn as its warning
+/// line (`AttachmentMessage.tsx:408-420`) and kept in the history. The row
+/// goes with the call's post-tool rows (the list places it under the tool
+/// use by its event); the history half is returned for the continuation.
+fn pre_tool_use_stopped_continuation(
+    request: &PermissionRequest,
+    stop_reason: Option<String>,
+    post_tool_messages: &mut Vec<RenderableMessage>,
+    hook_messages: &mut Vec<RenderableMessage>,
+) -> Message {
+    let stopped =
+        AttachmentMessage::new(crate::types::message::Attachment::HookStoppedContinuation {
+            message: stop_reason.unwrap_or_else(|| "Execution stopped by hook".to_string()),
+            hook_name: format!("PreToolUse:{}", request.tool_name),
+            tool_use_id: request.tool_use_id.clone(),
+            hook_event: "PreToolUse".to_string(),
+        });
+    let row = RenderableMessage {
+        uuid: stopped.uuid.clone(),
+        kind: RenderableMessageKind::Attachment(stopped.attachment.clone()),
+    };
+    hook_messages.push(row.clone());
+    post_tool_messages.push(row);
+    Message::Attachment(stopped)
+}
+
 /// Maps to: CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool` permission-response
 /// continuation; Rust resumes this segment after the deferred permission actor responds.
 pub async fn check_permissions_and_call_tool_with_response_async(
@@ -3480,7 +3511,7 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     // below calls the canonical async run_* hook owners.
     let post_hook_result = ToolHookSeamResult::default();
     let post_tool_model_messages = post_hook_result.model_messages.clone();
-    let post_tool_messages = post_hook_result.messages;
+    let mut post_tool_messages = post_hook_result.messages;
     hook_messages.extend(post_tool_messages.clone());
 
     let mut tool_result = append_accept_feedback_to_tool_result(
@@ -3497,16 +3528,12 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
     // CC `:1572-1582`: any call that returned, its row an error or not.
     let continuation_messages = if should_prevent_continuation && returned {
-        vec![Message::Attachment(AttachmentMessage::new(
-            serde_json::json!({
-                "type": "hook_stopped_continuation",
-                "message": continuation_stop_reason
-                    .unwrap_or_else(|| "Execution stopped by hook".to_string()),
-                "hookName": format!("PreToolUse:{}", effective_request.tool_name),
-                "toolUseID": effective_request.tool_use_id,
-                "hookEvent": "PreToolUse",
-            }),
-        ))]
+        vec![pre_tool_use_stopped_continuation(
+            &effective_request,
+            continuation_stop_reason,
+            &mut post_tool_messages,
+            &mut hook_messages,
+        )]
     } else {
         Vec::new()
     };
@@ -3929,7 +3956,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
     } else {
         (post_hook_result.model_messages, Vec::new())
     };
-    let post_tool_messages = post_hook_result.messages;
+    let mut post_tool_messages = post_hook_result.messages;
     hook_messages.extend(post_tool_messages.clone());
 
     let mut tool_result = append_accept_feedback_to_tool_result(
@@ -3946,16 +3973,12 @@ async fn check_permissions_and_call_tool_with_config_inner(
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
     // CC `:1572-1582`: any call that returned, its row an error or not.
     let mut continuation_messages = if should_prevent_continuation && returned {
-        vec![Message::Attachment(AttachmentMessage::new(
-            serde_json::json!({
-                "type": "hook_stopped_continuation",
-                "message": continuation_stop_reason
-                    .unwrap_or_else(|| "Execution stopped by hook".to_string()),
-                "hookName": format!("PreToolUse:{}", effective_request.tool_name),
-                "toolUseID": effective_request.tool_use_id,
-                "hookEvent": "PreToolUse",
-            }),
-        ))]
+        vec![pre_tool_use_stopped_continuation(
+            &effective_request,
+            continuation_stop_reason,
+            &mut post_tool_messages,
+            &mut hook_messages,
+        )]
     } else {
         Vec::new()
     };
@@ -6711,8 +6734,14 @@ mod tests {
             captured["tool_response"]["file"]["content"],
             "alpha\nbeta\n"
         );
-        assert_eq!(result.post_tool_model_messages.len(), 1);
-        let Message::Attachment(additional) = &result.post_tool_model_messages[0] else {
+        // The JSON answer's `hook_success` (`hooks.ts:2614`), then its context.
+        assert_eq!(result.post_tool_model_messages.len(), 2);
+        assert!(matches!(
+            &result.post_tool_model_messages[0],
+            Message::Attachment(success)
+                if success.attachment_type() == "hook_success"
+        ));
+        let Message::Attachment(additional) = &result.post_tool_model_messages[1] else {
             panic!("expected hook additional-context attachment")
         };
         assert_eq!(
@@ -12978,9 +13007,15 @@ rl.on('line', line => {
                 .call(&fixture.context, "echo", json!({"query": "docs"}), &hooks)
                 .await;
             assert_eq!(row(&result).content, "echo:docs");
+            // The stop (`:1571-1582`), then the held-back PostToolUse yields
+            // (`:1584-1586`): the callback's `hook_success`, then its context.
             assert_eq!(
                 attachment_types(&result.continuation_messages),
-                ["hook_stopped_continuation", "hook_additional_context"]
+                [
+                    "hook_stopped_continuation",
+                    "hook_success",
+                    "hook_additional_context"
+                ]
             );
             assert!(
                 !attachment_types(&result.post_tool_model_messages)
@@ -13075,18 +13110,17 @@ rl.on('line', line => {
                 assert_eq!(failures[0]["error"], ERROR);
                 assert_eq!(failures[0]["is_interrupt"], false);
             }
+            // The PostToolUseFailure callback's `hook_success`, then its
+            // context (`toolHooks.ts:245-279`).
             assert_eq!(
                 attachment_types(&result.post_tool_model_messages),
-                ["hook_additional_context"]
+                ["hook_success", "hook_additional_context"]
             );
             assert!(result.continuation_messages.is_empty());
             assert!(result.context_modifier.is_none());
             let everything = everything(&result);
             assert!(!everything.contains("post ctx"), "{everything}");
-            assert!(
-                !everything.contains("hook_stopped_continuation"),
-                "{everything}"
-            );
+            assert!(!everything.contains("pre stop"), "{everything}");
             fixture.close().await;
         });
     }
