@@ -142,14 +142,17 @@ fn grouped_tool_use_data(
                         .as_str()
                         .map(ToOwned::to_owned)
                 }),
-                progress_messages: lookups
-                    .and_then(|lookups| {
-                        lookups
-                            .progress_messages_by_tool_use_id
-                            .get(tool_use.id.0.as_str())
-                    })
-                    .cloned()
-                    .unwrap_or_default(),
+                // CC `:58-60` `filterToolProgressMessages(...)`.
+                progress_messages: crate::tool::filter_tool_progress_messages(
+                    lookups
+                        .and_then(|lookups| {
+                            lookups
+                                .progress_messages_by_tool_use_id
+                                .get(tool_use.id.0.as_str())
+                        })
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                ),
                 is_resolved: matches!(status, ToolUseStatus::Succeeded | ToolUseStatus::Failed),
                 is_error: status == ToolUseStatus::Failed,
                 is_in_progress: status == ToolUseStatus::Running,

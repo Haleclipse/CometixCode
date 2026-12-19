@@ -89,6 +89,9 @@ pub fn UserToolRejectMessage(
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = *hooks.use_context::<Theme>();
+    // CC `:51-53`: the tool's rejected renderer gets
+    // `filterToolProgressMessages`.
+    let progress_messages = crate::tool::filter_tool_progress_messages(&props.progress_messages);
 
     // CC `UserToolRejectMessage.tsx:40-43`: `tool.inputSchema.safeParse(input)`
     // gates every per-tool rejected renderer. The schemas carry no `.default`
@@ -109,7 +112,7 @@ pub fn UserToolRejectMessage(
     if props.tool_name.eq_ignore_ascii_case("Agent") || props.tool_name.eq_ignore_ascii_case("Task")
     {
         return crate::tools::agent_tool::ui::render_tool_use_rejected_message_element(
-            &props.progress_messages,
+            &progress_messages,
             props.verbose,
             props.is_transcript_mode,
         );
@@ -118,7 +121,7 @@ pub fn UserToolRejectMessage(
     // view the same way.
     if props.tool_name.eq_ignore_ascii_case("Skill") {
         return crate::tools::skill_tool::ui::render_tool_use_rejected_message_element(
-            &props.progress_messages,
+            &progress_messages,
             props.verbose,
         );
     }
@@ -134,7 +137,7 @@ pub fn UserToolRejectMessage(
         ToolResultStatus::Rejected,
         None,
         props.tool_input.as_ref(),
-        &props.progress_messages,
+        &progress_messages,
         props.verbose,
         props.style.as_deref(),
         &theme,

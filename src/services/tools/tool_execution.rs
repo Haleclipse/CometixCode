@@ -1173,6 +1173,11 @@ pub(crate) fn tool_progress_message(
                 task_type,
             },
         ),
+        ToolProgress::HookProgress {
+            parent_tool_use_id,
+            tool_use_id,
+            data,
+        } => (tool_use_id, parent_tool_use_id.0, Data::HookProgress(data)),
         ToolProgress::Completed { .. } => return None,
     };
     Some(crate::utils::messages::create_progress_message(
@@ -2252,6 +2257,7 @@ async fn tool_call_threw_result(
                 &tool_hook_context(&new_context),
                 base_env,
                 Some(&new_context.abort_controller),
+                &new_context.tool_progress_sink,
             )
             .await
         }
@@ -2417,6 +2423,7 @@ pub async fn prepare_permission_request_before_prompt_with_config(
         &tool_hook_context(context),
         base_env,
         abort_controller,
+        &context.tool_progress_sink,
     )
     .await;
     let hook_model_messages = hook_result.model_messages.clone();
@@ -3694,6 +3701,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
                 &tool_hook_context(context),
                 base_env.clone(),
                 Some(&context.abort_controller),
+                &context.tool_progress_sink,
             )
             .await,
             false,
@@ -3892,6 +3900,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             &tool_hook_context(&new_context),
             base_env.clone(),
             Some(&new_context.abort_controller),
+            &new_context.tool_progress_sink,
         )
         .await
     } else if permission_denied_hook_is_applicable(

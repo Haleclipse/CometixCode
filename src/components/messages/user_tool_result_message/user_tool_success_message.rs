@@ -4,6 +4,7 @@ use super::render_tool_result_message;
 use super::utils::ToolRenderOptions;
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::message_response::{MessageResponse, MessageResponseContext};
+use crate::components::messages::hook_progress_message::HookProgressMessage;
 use crate::components::structured_diff::color_diff::SyntaxHighlightTheme;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_shortcut_display::use_shortcut_display;
@@ -32,6 +33,9 @@ pub struct UserToolSuccessMessageProps {
     pub tool_input: Option<serde_json::Value>,
     /// Maps to: CC `progressMessagesForMessage` (`UserToolSuccessMessage.tsx:89`).
     pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
+    /// Maps to: CC `lookups`, read only by the PostToolUse
+    /// `HookProgressMessage` (`:138-146`).
+    pub lookups: Option<std::sync::Arc<crate::components::messages_list::MessageLookups>>,
     pub verbose: bool,
     pub is_transcript_mode: bool,
     /// Maps to: CC `style?: 'condensed'` — forwarded to the per-tool
@@ -112,7 +116,7 @@ pub fn UserToolSuccessMessage(
         &props.content,
         props.tool_use_result.as_ref(),
         props.tool_input.as_ref(),
-        &props.progress_messages,
+        &crate::tool::filter_tool_progress_messages(&props.progress_messages),
         props.style.as_deref(),
         is_brief_only,
         nested_response,
@@ -179,9 +183,8 @@ pub fn UserToolSuccessMessage(
                 }
             }
         });
-    // The PostToolUse `HookProgressMessage` (`:138-146`) is not mounted: its
-    // `inProgressHookCounts` come from `hook_progress` progress messages,
-    // which the Rust message list does not carry (UI-092 ⑦).
+    // CC `:138-146`: the PostToolUse `HookProgressMessage`, beside the result
+    // column.
     element! {
         View(flex_direction: FlexDirection::Column) {
             View(flex_direction: FlexDirection::Column, width: width) {
@@ -189,6 +192,13 @@ pub fn UserToolSuccessMessage(
                 #(classifier_rule_row)
                 #(yolo_reason_row)
             }
+            HookProgressMessage(
+                hook_event: "PostToolUse",
+                lookups: props.lookups.clone(),
+                tool_use_id: props.tool_use_id.clone(),
+                verbose: props.verbose,
+                is_transcript_mode: props.is_transcript_mode,
+            )
         }
     }
     .into_any()

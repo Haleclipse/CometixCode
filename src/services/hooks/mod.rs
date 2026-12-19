@@ -1111,6 +1111,7 @@ mod tests {
                     &context,
                     vec![],
                     None,
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1576,6 +1577,7 @@ mod tests {
             &HookContext::default(),
             capture.base_env(),
             None,
+            None,
         )
         .await;
         assert_key_set(
@@ -1596,6 +1598,7 @@ mod tests {
             &serde_json::json!({"type": "text"}),
             &HookContext::default(),
             capture.base_env(),
+            None,
             None,
         )
         .await;
@@ -1627,6 +1630,7 @@ mod tests {
             None,
             &HookContext::default(),
             capture.base_env(),
+            None,
             None,
         )
         .await;
@@ -2401,6 +2405,7 @@ mod foundation_tests {
             &HookContext::default(),
             vec![],
             None,
+            None,
         )
         .await;
         assert_eq!(
@@ -2416,7 +2421,7 @@ mod foundation_tests {
         let results = pre_tool::execute_pre_tool_hooks(&config(HookEvent::PreToolUse, vec![
             immediate(json!({"continue": false})),
             immediate(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}})),
-        ]), "Read", "toolu_siblings", &json!({}), &HookContext::default(), vec![], None).await;
+        ]), "Read", "toolu_siblings", &json!({}), &HookContext::default(), vec![], None, None).await;
         assert!(results.iter().any(|result| result.prevent_continuation));
         assert!(
             results
@@ -2447,6 +2452,7 @@ mod foundation_tests {
             &HookContext::default(),
             vec![],
             None,
+            None,
         )
         .await;
         // CC hooks.ts:2855-2880 emits the accumulated decision, THEN an independent
@@ -2469,6 +2475,7 @@ mod foundation_tests {
             &HookContext::default(),
             vec![],
             None,
+            &crate::tool::ToolProgressSink::default(),
         )
         .await;
         assert_eq!(seam.permission_behavior, Some(PermissionBehavior::Ask));

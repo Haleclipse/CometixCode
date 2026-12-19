@@ -1991,8 +1991,9 @@ pub enum ToolUseStatus {
 /// - `skill_progress`         — `tools/SkillTool/SkillTool.ts:250-258`
 ///   (same shape as `agent_progress`)
 /// - `hook_progress`          — `types/hooks.ts:234-241`, produced at
-///   `utils/hooks.ts:2096-2115`; the Rust carrier is the actor event
-///   `StopHookProgressEvent` (query.rs), not this union — a documented seam
+///   `utils/hooks.ts:2096-2115`; the tool events' (PreToolUse, PostToolUse,
+///   PostToolUseFailure) ride this union, Stop/SubagentStop's ride the actor
+///   event `StopHookProgressEvent` (query.rs) — a documented seam
 /// - `sleep_progress`         — named only behind PROACTIVE/KAIROS in
 ///   `utils/sessionStorage.ts:190-192`; no producer in the tree (ant-only/DCE)
 ///
@@ -2091,6 +2092,12 @@ pub enum ToolUseProgressMessage {
         prompt: String,
         agent_id: String,
     },
+    /// CC `hook_progress` (`types/hooks.ts:234-241`), one per matched hook of
+    /// a tool event, announced before any runs (`utils/hooks.ts:2095-2115`).
+    /// Read only through the lookups' `inProgressHookCounts`
+    /// (`utils/messages.ts:1225-1233`); tool renderers never see it
+    /// (`Tool.ts:312-319` `filterToolProgressMessages`).
+    HookProgress(crate::types::hooks::HookProgress),
 }
 
 impl ToolUseProgressMessage {
@@ -2121,6 +2128,7 @@ impl ToolUseProgressMessage {
             Self::McpProgress { .. } => "mcp_progress",
             Self::AgentProgress { .. } => "agent_progress",
             Self::SkillProgress { .. } => "skill_progress",
+            Self::HookProgress(_) => "hook_progress",
         }
     }
 }

@@ -124,6 +124,8 @@ pub async fn execute_permission_request_hooks_with_context(
         &hook_input,
         &base_env,
         abort_controller,
+        // Its consumers read only `permissionRequestResult`.
+        None,
     )
     .await
 }

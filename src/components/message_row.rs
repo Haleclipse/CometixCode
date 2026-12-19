@@ -516,6 +516,12 @@ pub(crate) fn should_render_statically(
                     {
                         return false;
                     }
+                    // CC `Messages.tsx:1128-1132`: `hasUnresolvedHooksFromLookup(toolUseID,
+                    // 'PostToolUse', lookups)` keeps the row transient too —
+                    // joins once `resolved_hook_counts` is built from the whole
+                    // history: it reads rows, which a null-rendering
+                    // `hook_success` never becomes, so every quiet hook would
+                    // count as unresolved forever (UI-102 ④).
                     sibling_tools_resolved(tool_use_id, lookups)
                 }
                 None => true,

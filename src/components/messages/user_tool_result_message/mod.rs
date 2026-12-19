@@ -53,6 +53,9 @@ pub struct UserToolResultMessageProps {
     /// Agent transcript block and the Agent/Skill rejected and error replays
     /// consume it.
     pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
+    /// Maps to: CC `lookups` (`UserToolResultMessage.tsx:23`), forwarded to
+    /// the success leaf (`:90`) for its PostToolUse `HookProgressMessage`.
+    pub lookups: Option<std::sync::Arc<crate::components::messages_list::MessageLookups>>,
     pub verbose: bool,
     pub is_transcript_mode: bool,
     /// Maps to: CC `style?: 'condensed'` (MessageComponent → leaf →
@@ -130,6 +133,7 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
                 tool_use_result: props.tool_use_result.clone(),
                 tool_input: props.tool_input.clone(),
                 progress_messages: props.progress_messages.clone(),
+                lookups: props.lookups.clone(),
                 verbose: props.verbose,
                 is_transcript_mode: props.is_transcript_mode,
                 style: props.style.clone(),

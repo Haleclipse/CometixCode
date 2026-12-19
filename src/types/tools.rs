@@ -92,6 +92,19 @@ pub enum ToolProgress {
         task_description: String,
         task_type: String,
     },
+    /// Maps to CC the `ProgressMessage<HookProgress>` a tool event's hook batch
+    /// yields per matched hook (`utils/hooks.ts:2095-2115`), which
+    /// `checkPermissionsAndCallTool` hands to `onToolProgress`
+    /// (`toolExecution.ts:812-813`) and `runToolUse` re-wraps with the call as
+    /// parent (`:549-555`).
+    HookProgress {
+        /// The tool call the hooks ran for — `parentToolUseID: toolUseID`.
+        parent_tool_use_id: ToolUseId,
+        /// CC's `toolUseID` on the hook's message: the same call's id
+        /// (`hooks.ts:2112`).
+        tool_use_id: String,
+        data: crate::types::hooks::HookProgress,
+    },
     Completed {
         tool_use_id: ToolUseId,
         tool_name: String,

@@ -1,7 +1,8 @@
 //! Prompt-hook protocol types, the hook output schemas, and the
 //! PermissionRequest hook decision union.
 //! Maps to: CC `types/hooks.ts` (protocol types :24-48, output schemas
-//! :50-177, `PermissionRequestResult` :248-259). This file OWNS everything CC
+//! :50-177, `HookProgress` :234-241, `PermissionRequestResult` :248-259).
+//! This file OWNS everything CC
 //! declares in `types/hooks.ts`; `services/hooks/*` holds `utils/hooks.ts`
 //! material only (#162 ruling). The `HookJsonOutput` serde struct in
 //! `services/hooks/parsing.rs` stays as the post-parse projection of
@@ -9,8 +10,7 @@
 //!
 //! Not yet housed here (booked, each with a file-qualified Maps-to at its
 //! current home): `HookCallback`/`HookCallbackMatcher`
-//! (`types/hooks.ts:211-232`) live in `schemas/hooks.rs`; `HookProgress`
-//! (`types/hooks.ts:234-241`) lives in `types/message.rs`. `HookEvent` is NOT
+//! (`types/hooks.ts:211-232`) live in `schemas/hooks.rs`. `HookEvent` is NOT
 //! `types/hooks.ts` material — CC only imports it there (:4-9) from
 //! `entrypoints/agentSdkTypes.ts`.
 
@@ -242,6 +242,26 @@ pub fn hook_json_output_schema() -> &'static crate::utils::zod::Schema {
             sync_hook_response_schema().clone(),
         ])
     })
+}
+
+/// Maps to: CC `types/hooks.ts:234-241` `HookProgress` — the `data` of the
+/// progress message `executeHooks` yields for each matched hook before any
+/// runs (`utils/hooks.ts:2095-2115`). Its `type: 'hook_progress'` tag is the
+/// carrier's: [`crate::types::message::ToolUseProgressMessage::HookProgress`]
+/// answers it from `wire_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookProgress {
+    /// CC `hookEvent`.
+    pub hook_event: String,
+    /// CC `hookName`: `${hookEvent}:${matchQuery}`, or the bare event
+    /// (`utils/hooks.ts:1987`).
+    pub hook_name: String,
+    /// CC `command`: `getHookDisplayText(hook)`.
+    pub command: String,
+    /// CC `promptText`, a prompt hook's prompt.
+    pub prompt_text: Option<String>,
+    /// CC `statusMessage`, the hook's own when it has one.
+    pub status_message: Option<String>,
 }
 
 /// Maps to: CC `types/hooks.ts:248-259` `PermissionRequestResult` — the

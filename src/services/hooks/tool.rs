@@ -43,6 +43,7 @@ pub async fn execute_post_tool_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
 ) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUse")
@@ -60,6 +61,7 @@ pub async fn execute_post_tool_hooks(
         &hook_input,
         &base_env,
         abort_controller,
+        on_progress,
     )
     .await
 }
@@ -87,6 +89,7 @@ pub async fn execute_post_tool_use_failure_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
 ) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUseFailure")
@@ -105,6 +108,7 @@ pub async fn execute_post_tool_use_failure_hooks(
         &hook_input,
         &base_env,
         abort_controller,
+        on_progress,
     )
     .await
 }
@@ -136,6 +140,8 @@ pub async fn execute_permission_denied_hooks(
         &hook_input,
         &base_env,
         abort_controller,
+        // `toolExecution.ts:1081-1083` reads only `retry`.
+        None,
     )
     .await
 }
@@ -144,6 +150,12 @@ pub async fn execute_permission_denied_hooks(
 /// current command/callback tool-event slice.
 /// Deviation (L2): `Hook monolith service decomposition` keeps shared execution
 /// here while source-named event modules retain their payload construction.
+///
+/// `on_progress` takes the `hook_progress` messages CC yields ahead of the
+/// results (`:2094-2116`): this executor returns a settled batch, so the
+/// caller that wants them supplies where they go, as the lifecycle executor's
+/// `HookProgressSink` does. Events whose CC consumer drops them
+/// (PermissionDenied, PermissionRequest) pass `None`.
 pub(super) async fn execute_hooks(
     config: &RegisteredHooks,
     event: HookEvent,
@@ -153,6 +165,7 @@ pub(super) async fn execute_hooks(
     input_json: &serde_json::Value,
     base_env: &[(String, String)],
     abort_controller: Option<&crate::tool::AbortController>,
+    on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
 ) -> HookBatch<HookResult> {
     // Maps to: CC `utils/hooks.ts:1978-1999` — the gate block `executeHooks`
     // opens with, BEFORE it resolves the session id, assembles `getHooksConfig`,
@@ -174,6 +187,29 @@ pub(super) async fn execute_hooks(
     // checked after matching — PostToolUseFailure after an interrupt, say.
     if abort_controller.is_some_and(crate::tool::AbortController::is_aborted) {
         return HookBatch::default();
+    }
+
+    // Maps to: CC `hooks.ts:2094-2116` — "Yield progress messages for each
+    // hook before execution". CC's all-internal-callbacks fast path
+    // (`:2034-2064`), which yields none, has no counterpart: the port registers
+    // no internal callback hooks. So where CC's session file-access hook
+    // (`sessionFileAccessHooks.ts:233-248`, PostToolUse on Read, Grep, Glob,
+    // Edit and Write, registered at `setup.ts:361-363`) matches beside a user
+    // hook, CC announces it too and its count is one higher than the port's.
+    if let Some(on_progress) = on_progress {
+        let hook_name = super::lifecycle::hook_name(event, Some(tool_name));
+        for hook in &matched {
+            let (command, status_message) = super::lifecycle::hook_progress_text(&hook.hook);
+            on_progress(crate::types::hooks::HookProgress {
+                hook_event: event.as_str().to_string(),
+                hook_name: hook_name.clone(),
+                command,
+                // A prompt hook's (`:2105`); this executor runs command,
+                // callback and function hooks.
+                prompt_text: None,
+                status_message,
+            });
+        }
     }
 
     let input_str = input_json.to_string();
@@ -390,6 +426,7 @@ mod tests {
             &HookContext::default(),
             capture.base_env(),
             None,
+            None,
         )
         .await;
         let payload = capture.read();
@@ -414,6 +451,7 @@ mod tests {
             &serde_json::json!({"type": "text"}),
             &HookContext::default(),
             vec![],
+            None,
             None,
         )
         .await;

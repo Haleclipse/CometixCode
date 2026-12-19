@@ -37,6 +37,9 @@ pub struct MessageLookups {
     pub progress_messages_by_tool_use_id: HashMap<String, Vec<ToolUseProgressMessage>>,
     pub tool_use_by_tool_use_id: HashMap<String, RenderableMessage>,
     pub tool_result_by_tool_use_id: HashMap<String, RenderableMessage>,
+    /// CC `inProgressHookCounts` (`utils/messages.ts:1204`, `:1225-1233`):
+    /// `hook_progress` messages per parent tool use and hook event.
+    pub in_progress_hook_counts: HashMap<String, HashMap<String, usize>>,
     pub resolved_hook_counts: HashMap<String, HashMap<String, usize>>,
     pub normalized_message_count: usize,
     pub resolved_tool_use_ids: BTreeSet<String>,
@@ -1057,6 +1060,16 @@ pub(crate) fn build_message_lookups(
         } = &message.kind
         {
             record_progress_messages(&mut lookups, parent_tool_use_id, std::slice::from_ref(data));
+
+            // Count in-progress hooks
+            if let ToolUseProgressMessage::HookProgress(hook_progress) = data {
+                *lookups
+                    .in_progress_hook_counts
+                    .entry(parent_tool_use_id.clone())
+                    .or_default()
+                    .entry(hook_progress.hook_event.clone())
+                    .or_default() += 1;
+            }
         }
 
         // Maps to: CC `utils/messages.ts:1250-1271` — server-side results live

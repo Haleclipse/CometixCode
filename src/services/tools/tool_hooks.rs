@@ -87,9 +87,13 @@ pub async fn run_pre_tool_use_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    on_tool_progress: &crate::tool::ToolProgressSink,
 ) -> ToolHookSeamResult {
     // `toolExecution.ts:799` `preToolHookStart`.
     let hook_start = std::time::Instant::now();
+    let forward_progress = |data: crate::types::hooks::HookProgress| {
+        forward_hook_progress(on_tool_progress, &request.tool_use_id, data);
+    };
     let results = crate::services::hooks::pre_tool::execute_pre_tool_hooks(
         config,
         &request.tool_name,
@@ -98,6 +102,7 @@ pub async fn run_pre_tool_use_hooks(
         hook_context,
         base_env,
         abort_controller,
+        Some(&forward_progress),
     )
     .await;
     let hook_name = format!("PreToolUse:{}", request.tool_name);
@@ -266,12 +271,20 @@ pub async fn run_post_tool_use_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    on_tool_progress: &crate::tool::ToolProgressSink,
 ) -> ToolHookSeamResult {
     let response = raw_tool_response
         .cloned()
         .unwrap_or_else(|| tool_response_for_hook(message, &request.tool_name));
     // `toolExecution.ts:1482` `postToolHookStart`.
     let hook_start = std::time::Instant::now();
+    let announced = std::sync::Mutex::new(Vec::new());
+    let collect_progress = |data: crate::types::hooks::HookProgress| {
+        announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(data);
+    };
     let results = crate::services::hooks::tool::execute_post_tool_hooks(
         config,
         &request.tool_name,
@@ -281,8 +294,15 @@ pub async fn run_post_tool_use_hooks(
         hook_context,
         base_env,
         abort_controller,
+        Some(&collect_progress),
     )
     .await;
+    for data in announced
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        forward_hook_progress(on_tool_progress, &request.tool_use_id, data);
+    }
     let hook_name = format!("PostToolUse:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
     let mut hook_infos = Vec::new();
@@ -415,8 +435,16 @@ pub async fn run_post_tool_use_failure_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    on_tool_progress: &crate::tool::ToolProgressSink,
 ) -> ToolHookSeamResult {
     let error = tool_result_content(message).unwrap_or_else(|| "Tool execution failed".to_string());
+    let announced = std::sync::Mutex::new(Vec::new());
+    let collect_progress = |data: crate::types::hooks::HookProgress| {
+        announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(data);
+    };
     let results = crate::services::hooks::tool::execute_post_tool_use_failure_hooks(
         config,
         &request.tool_name,
@@ -427,8 +455,15 @@ pub async fn run_post_tool_use_failure_hooks(
         hook_context,
         base_env,
         abort_controller,
+        Some(&collect_progress),
     )
     .await;
+    for data in announced
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        forward_hook_progress(on_tool_progress, &request.tool_use_id, data);
+    }
     let hook_name = format!("PostToolUseFailure:{}", request.tool_name);
     let mut output = ToolHookSeamResult::default();
     // `toolExecution.ts:1695-1735` makes no timing row for these.
@@ -645,6 +680,32 @@ fn yield_hook_message(
         });
     }
     output.model_messages.push(Message::Attachment(message));
+}
+
+/// A tool event's `hook_progress`, re-wrapped with the call as parent and
+/// handed to the call's progress transport.
+///
+/// Maps to: CC `toolExecution.ts:812-813` — PreToolUse's progress goes to
+/// `onToolProgress` as the batch announces it, which `runToolUse` wraps with
+/// `parentToolUseID: toolUseID` (`:549-555`). PostToolUse's and
+/// PostToolUseFailure's go onto `resultingMessages` instead (`:1515`,
+/// `:1700-1712`) and are released when the call returns, the streaming
+/// executor yielding progress ahead of the result
+/// (`StreamingToolExecutor.ts:367-369`). Their run functions therefore collect
+/// them and send them through this transport once the batch has settled,
+/// before the result: the port's carrier for that release.
+fn forward_hook_progress(
+    on_tool_progress: &crate::tool::ToolProgressSink,
+    tool_use_id: &str,
+    data: crate::types::hooks::HookProgress,
+) {
+    if let Some(sink) = on_tool_progress.0.as_ref() {
+        sink(crate::types::tools::ToolProgress::HookProgress {
+            parent_tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
+            tool_use_id: tool_use_id.to_string(),
+            data,
+        });
+    }
 }
 
 /// CC's `'command' in att && att.command !== undefined && 'durationMs' in att
@@ -881,6 +942,7 @@ mod tests {
                         &context,
                         Vec::new(),
                         None,
+                        &crate::tool::ToolProgressSink::default(),
                     ),
                 )
                 .await,
@@ -897,6 +959,7 @@ mod tests {
                         &context,
                         Vec::new(),
                         None,
+                        &crate::tool::ToolProgressSink::default(),
                     ),
                 )
                 .await,
@@ -913,6 +976,7 @@ mod tests {
                         &context,
                         Vec::new(),
                         None,
+                        &crate::tool::ToolProgressSink::default(),
                     ),
                 )
                 .await,
@@ -1005,6 +1069,7 @@ mod tests {
                 &HookContext::default(),
                 Vec::new(),
                 None,
+                &crate::tool::ToolProgressSink::default(),
             )
             .await;
             let raw = std::fs::read_to_string(&path).expect("the hook received its stdin");
@@ -1101,6 +1166,7 @@ mod tests {
             &HookContext::default(),
             Vec::new(),
             None,
+            &crate::tool::ToolProgressSink::default(),
         )
         .await;
 
@@ -1230,6 +1296,7 @@ mod phase_tp_a_tests {
             &HookContext::default(),
             Vec::new(),
             None,
+            &crate::tool::ToolProgressSink::default(),
         )
         .await;
 
@@ -1309,6 +1376,7 @@ mod phase_tp_a_tests {
             &HookContext::default(),
             Vec::new(),
             None,
+            &crate::tool::ToolProgressSink::default(),
         )
         .await;
 

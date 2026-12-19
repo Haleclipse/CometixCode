@@ -38,6 +38,8 @@ pub fn UserToolErrorMessage(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let content = props.content.trim().to_string();
+    // CC `:85-87`: the tool's error renderer gets `filterToolProgressMessages`.
+    let progress_messages = crate::tool::filter_tool_progress_messages(&props.progress_messages);
 
     if content.contains(INTERRUPT_MESSAGE_FOR_TOOL_USE) {
         return element! {
@@ -87,7 +89,7 @@ pub fn UserToolErrorMessage(
     {
         return crate::tools::agent_tool::ui::render_tool_use_error_message_element(
             &content,
-            &props.progress_messages,
+            &progress_messages,
             props.verbose,
             props.is_transcript_mode,
         );
@@ -97,7 +99,7 @@ pub fn UserToolErrorMessage(
     if props.tool_name.eq_ignore_ascii_case("Skill") {
         return crate::tools::skill_tool::ui::render_tool_use_error_message_element(
             &content,
-            &props.progress_messages,
+            &progress_messages,
             props.verbose,
         );
     }

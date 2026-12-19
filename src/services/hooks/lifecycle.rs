@@ -1318,7 +1318,9 @@ pub(super) fn in_repl_callback_hook_result(
 /// Maps to: CC `hooks.ts:2103-2108`: `command` is `getHookDisplayText(hook)`
 /// ([`hook_display_text`]), the same text the hook's messages carry, which is
 /// what `stopHooks.ts:240-251` matches a duration to its hook by.
-fn hook_progress_text(hook: &crate::schemas::hooks::RegisteredHook) -> (String, Option<String>) {
+pub(super) fn hook_progress_text(
+    hook: &crate::schemas::hooks::RegisteredHook,
+) -> (String, Option<String>) {
     let status_message = match hook {
         crate::schemas::hooks::RegisteredHook::Command(command) => command.status.clone(),
         // `'statusMessage' in hook && hook.statusMessage != null` (`:2106-2109`):

@@ -3,6 +3,7 @@
 use crate::components::design_system::progress_bar::progress_bar_text;
 use crate::components::file_path_link::file_path_link_segment;
 use crate::components::message_response::MessageResponse;
+use crate::components::messages::hook_progress_message::HookProgressMessage;
 use crate::components::messages::user_tool_result_message::utils::ToolRenderOptions;
 use crate::components::tool_use_loader::ToolUseLoader;
 use crate::constants::figures::BLACK_CIRCLE;
@@ -78,6 +79,9 @@ pub struct AssistantToolUseMessageProps {
     /// rows. Mock/main-screen paths can provide already-known progress snapshots
     /// without starting real tools or progress streams.
     pub progress_messages: Vec<ToolUseProgressMessage>,
+    /// Maps to CC `lookups` (`AssistantToolUseMessage.tsx:37`), read here only
+    /// by the PreToolUse `HookProgressMessage`.
+    pub lookups: Option<std::sync::Arc<crate::components::messages_list::MessageLookups>>,
     /// Mirrors official `tool.isTransparentWrapper()`: wrapper tools hide their
     /// own chrome and surface only the running progress UI.
     pub is_transparent_wrapper: bool,
@@ -149,12 +153,17 @@ pub fn AssistantToolUseMessage(
                 config,
             ))
         });
+    // CC `:278-281`: the tool's own progress renderers get the call's
+    // progress without its hooks' `hook_progress`.
+    let tool_progress_messages =
+        crate::tool::filter_tool_progress_messages(&props.progress_messages);
     if props.is_transparent_wrapper {
         return assistant_transparent_wrapper_row(
             &props.tool_name,
             status,
-            &props.progress_messages,
+            &tool_progress_messages,
             progress_options,
+            pre_tool_use_hook_progress(props),
         );
     }
 
@@ -243,7 +252,7 @@ pub fn AssistantToolUseMessage(
         status,
         is_classifier_checking,
         is_waiting_for_permission,
-        &props.progress_messages,
+        &tool_progress_messages,
         progress_options,
     );
     let auxiliary_content = if auxiliary_element.is_some() {
@@ -255,7 +264,7 @@ pub fn AssistantToolUseMessage(
             is_classifier_checking,
             classifier_approvals.checking_is_auto(),
             is_waiting_for_permission,
-            &props.progress_messages,
+            &tool_progress_messages,
             progress_options,
         );
         if auxiliary_messages.is_empty() {
@@ -264,6 +273,12 @@ pub fn AssistantToolUseMessage(
             Some(auxiliary_messages.join("\n"))
         }
     };
+    // CC `:203-229`: the progress fragment, and the hook line leading it, are
+    // what a running row shows when neither classifier nor permission row
+    // pre-empts it.
+    let hook_progress =
+        (status == ToolUseStatus::Running && !is_classifier_checking && !is_waiting_for_permission)
+            .then(|| pre_tool_use_hook_progress(props));
 
     element! {
         View(
@@ -316,6 +331,7 @@ pub fn AssistantToolUseMessage(
                         theme.inactive,
                     ))
                 }
+                #(hook_progress)
                 #(auxiliary_element)
                 #(auxiliary_content.map(|message| {
                     element! { MessageResponse(content: message, color: None) }
@@ -664,6 +680,7 @@ fn assistant_transparent_wrapper_row(
     status: ToolUseStatus,
     progress_messages: &[ToolUseProgressMessage],
     options: ToolUseProgressOptions,
+    pre_tool_use_hook_progress: AnyElement<'static>,
 ) -> AnyElement<'static> {
     if status != ToolUseStatus::Running {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
@@ -671,33 +688,48 @@ fn assistant_transparent_wrapper_row(
 
     let normalized_tool_name = tool_name.trim().to_ascii_lowercase();
     // CC `:124-139` calls the SAME `renderToolUseProgressMessage` helper the
-    // main branch does, so both halves of the dispatch are reachable here too.
-    if let Some(element) = tool_use_progress_auxiliary_element(
+    // main branch does, so both halves of the dispatch are reachable here too,
+    // after the PreToolUse `HookProgressMessage` it leads with (`:292-300`).
+    let tool_messages = match tool_use_progress_auxiliary_element(
         normalized_tool_name.as_str(),
         progress_messages,
         options,
     ) {
-        return element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct) {
-                #(Some(element))
-            }
+        Some(element) => Some(element),
+        None => {
+            let messages = tool_use_progress_auxiliary_messages(
+                normalized_tool_name.as_str(),
+                progress_messages,
+                options,
+            )
+            .unwrap_or_default();
+            (!messages.is_empty()).then(|| {
+                element! { MessageResponse(content: messages.join("\n"), color: None) }.into_any()
+            })
         }
-        .into_any();
-    }
-    let messages = tool_use_progress_auxiliary_messages(
-        normalized_tool_name.as_str(),
-        progress_messages,
-        options,
-    )
-    .unwrap_or_default();
-    if messages.is_empty() {
-        return element! { View(width: 0u32, height: 0u32) }.into_any();
-    }
+    };
 
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
-            MessageResponse(content: messages.join("\n"), color: None)
+            #(Some(pre_tool_use_hook_progress))
+            #(tool_messages)
         }
+    }
+    .into_any()
+}
+
+/// CC `AssistantToolUseMessage.tsx:292-300`: the PreToolUse
+/// `HookProgressMessage` at the head of `renderToolUseProgressMessage`'s
+/// fragment.
+fn pre_tool_use_hook_progress(props: &AssistantToolUseMessageProps) -> AnyElement<'static> {
+    element! {
+        HookProgressMessage(
+            hook_event: "PreToolUse",
+            lookups: props.lookups.clone(),
+            tool_use_id: props.tool_use_id.clone().unwrap_or_default(),
+            verbose: props.verbose,
+            is_transcript_mode: props.is_transcript_mode,
+        )
     }
     .into_any()
 }

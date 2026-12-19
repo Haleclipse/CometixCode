@@ -628,6 +628,19 @@ pub struct ToolProgressSink(
     pub Option<std::sync::Arc<dyn Fn(crate::types::tools::ToolProgress) + Send + Sync>>,
 );
 
+/// Maps to: CC `Tool.ts:312-319` `filterToolProgressMessages`: a call's
+/// progress without its hooks' `hook_progress`, the list every tool renderer
+/// is handed.
+pub fn filter_tool_progress_messages(
+    progress_messages_for_message: &[crate::types::message::ToolUseProgressMessage],
+) -> Vec<crate::types::message::ToolUseProgressMessage> {
+    progress_messages_for_message
+        .iter()
+        .filter(|msg| msg.wire_type() != "hook_progress")
+        .cloned()
+        .collect()
+}
+
 /// Maps to: CC `Tool.ts:204` `ToolUseContext.addNotification?`.
 /// Owned optional callback carrier; presence is independent of AppStore.
 #[derive(Clone, Default)]

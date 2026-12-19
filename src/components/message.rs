@@ -54,7 +54,7 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
             props.add_margin,
             props.verbose,
             props.is_transcript_mode,
-            props.lookups.as_deref(),
+            props.lookups.as_ref(),
         ),
         RenderableMessageKind::Assistant { message } => render_assistant(
             &props.message.uuid,
@@ -65,7 +65,7 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
             props.is_transcript_mode,
             props.expand_thinking,
             &props.in_progress_tool_use_ids,
-            props.lookups.as_deref(),
+            props.lookups.as_ref(),
             props.last_thinking_block_id.as_deref(),
         ),
         RenderableMessageKind::System(message) => render_system(
@@ -138,7 +138,7 @@ fn render_user(
     add_margin: bool,
     verbose: bool,
     is_transcript_mode: bool,
-    lookups: Option<&MessageLookups>,
+    lookups: Option<&Arc<MessageLookups>>,
 ) -> AnyElement<'static> {
     use crate::types::message::UserContent;
     // CC Message.tsx:141-148: isCompactSummary renders the CompactSummary
@@ -270,6 +270,7 @@ fn render_user(
                         tool_use_result: tool_result.tool_use_result.clone(),
                         tool_input: tool_input,
                         progress_messages: progress_messages,
+                        lookups: lookups.cloned(),
                         verbose: verbose,
                         is_transcript_mode: is_transcript_mode,
                     )
@@ -306,7 +307,7 @@ fn render_assistant(
     is_transcript_mode: bool,
     expand_thinking: bool,
     in_progress_tool_use_ids: &HashSet<String>,
-    lookups: Option<&MessageLookups>,
+    lookups: Option<&Arc<MessageLookups>>,
     last_thinking_block_id: Option<&str>,
 ) -> AnyElement<'static> {
     // CC Message.tsx:115-138: the per-block map inside a full-width column.
@@ -382,7 +383,7 @@ fn render_assistant_block(
     is_transcript_mode: bool,
     expand_thinking: bool,
     in_progress_tool_use_ids: &HashSet<String>,
-    lookups: Option<&MessageLookups>,
+    lookups: Option<&Arc<MessageLookups>>,
     last_thinking_block_id: Option<&str>,
 ) -> AnyElement<'static> {
     use crate::types::message::AssistantContent;
@@ -473,7 +474,7 @@ fn render_assistant_block(
                     status: Some(derive_tool_use_status(
                         Some(tool_use_id.as_str()),
                         in_progress_tool_use_ids,
-                        lookups,
+                        lookups.map(Arc::as_ref),
                     )),
                     add_margin: add_margin,
                     can_animate: can_animate,
@@ -485,6 +486,8 @@ fn render_assistant_block(
                         })
                         .cloned()
                         .unwrap_or_default(),
+                    // CC `Message.tsx:429` `lookups={lookups}`.
+                    lookups: lookups.cloned(),
                     is_transparent_wrapper: is_transparent_wrapper,
                     verbose: verbose,
                     is_transcript_mode: is_transcript_mode,
