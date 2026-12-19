@@ -74,7 +74,16 @@ pub fn AssistantThinkingMessage(
                     italic: true,
                     wrap: TextWrap::NoWrap,
                 )
-                CtrlOToExpand
+                // CC `:44-45` `<Text dimColor italic>{…} <CtrlOToExpand />
+                // </Text>`: the hint inherits the italic.
+                ContextProvider(value: Context::owned(
+                    crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+                        italic: true,
+                        ..Default::default()
+                    },
+                )) {
+                    CtrlOToExpand
+                }
             }
         }
         .into_any();

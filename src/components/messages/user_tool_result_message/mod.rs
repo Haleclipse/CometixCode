@@ -186,6 +186,7 @@ pub(crate) fn render_tool_result_message(
         ToolResultStatus::Success,
         verbose,
         is_transcript_mode,
+        theme,
     ) {
         return Some(agent_transcript);
     }

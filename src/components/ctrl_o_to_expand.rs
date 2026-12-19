@@ -1,6 +1,8 @@
 //! Maps to: CC `components/CtrlOToExpand.tsx`.
 
-use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::{
+    KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
+};
 use iocraft::components::InVirtualListContext;
 use iocraft::prelude::*;
 
@@ -58,17 +60,31 @@ pub fn CtrlOToExpand(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         crate::keybindings::types::ContextName::Global,
         "ctrl+o",
     );
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
+    let inherited = hooks
+        .try_use_context::<KeyboardShortcutHintStyleContext>()
+        .map(|context| *context)
+        .unwrap_or_default();
     if in_sub_agent || in_virtual_list {
         return element! { View {} }.into_any();
     }
 
+    // CC `:35-37` `<Text dimColor><KeyboardShortcutHint …/></Text>`: the
+    // hint's uncolored text takes the theme's `inactive`, not SGR dim. A
+    // parent's italic still reaches it; a parent's `dimColor` is only a color,
+    // which this one replaces, so an inherited SGR `dim` stand-in is dropped.
     element! {
-        KeyboardShortcutHint(
-            shortcut: expand_shortcut,
-            action: "expand".to_string(),
-            parens: true,
-            dim: true,
-        )
+        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
+            color: Some(inactive),
+            dim: false,
+            ..inherited
+        })) {
+            KeyboardShortcutHint(
+                shortcut: expand_shortcut,
+                action: "expand".to_string(),
+                parens: true,
+            )
+        }
     }
     .into_any()
 }

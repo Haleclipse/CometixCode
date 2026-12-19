@@ -281,11 +281,12 @@ pub fn AssistantToolUseMessage(
                     #(if !should_show_dot {
                         None
                     } else if status == ToolUseStatus::Queued {
-                        // CC queued branch: `<Text dimColor={isQueued}>{BLACK_CIRCLE}</Text>`
-                        // (default fg + dim — not theme.inactive).
+                        // CC `:169` queued branch: `<Text dimColor={isQueued}>
+                        // {BLACK_CIRCLE}</Text>` — `Text` is `ink.ts`'s
+                        // ThemedText, whose `dimColor` is `theme.inactive`.
                         Some(element! {
                             View(min_width: 2u32, flex_shrink: 0.0f32) {
-                                Text(content: BLACK_CIRCLE, dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: BLACK_CIRCLE, color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                         }.into_any())
                     } else {
@@ -312,6 +313,7 @@ pub fn AssistantToolUseMessage(
                         &display_parts.description,
                         display_parts.tag,
                         props.verbose,
+                        theme.inactive,
                     ))
                 }
                 #(auxiliary_element)
@@ -333,6 +335,7 @@ pub(crate) fn tool_use_message_elements(
     description: &str,
     tag: Option<String>,
     verbose: bool,
+    inactive: Color,
 ) -> Vec<AnyElement<'static>> {
     let mut elements = Vec::new();
     if let Some(segments) = tool_use_message_segments(tool_name, input, description, verbose) {
@@ -345,16 +348,24 @@ pub(crate) fn tool_use_message_elements(
             .into_any(),
         );
     }
-    elements.extend(tool_use_tag_element(tag));
+    elements.extend(tool_use_tag_element(tag, inactive));
     elements
 }
 
-/// `renderToolUseTag`'s node, beside the row's text.
-pub(crate) fn tool_use_tag_element(tag: Option<String>) -> Option<AnyElement<'static>> {
+/// `renderToolUseTag`'s node, beside the row's text. The three ported tags
+/// are each one `<Text dimColor>` — Agent's model (`AgentTool/UI.tsx:501`),
+/// Read's and TaskOutput's task id (`FileReadTool/UI.tsx:82`,
+/// `TaskOutputTool.tsx:381`) — so it takes the theme's `inactive`, not SGR
+/// dim. Claude in Chrome's linked `color="subtle"` tag
+/// (`utils/claudeInChrome/toolRendering.tsx:184-191`) is not ported.
+pub(crate) fn tool_use_tag_element(
+    tag: Option<String>,
+    inactive: Color,
+) -> Option<AnyElement<'static>> {
     tag.map(|tag| {
         element! {
             View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 0.0f32) {
-                Text(content: format!(" {tag}"), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: format!(" {tag}"), color: inactive, wrap: TextWrap::NoWrap)
             }
         }
         .into_any()

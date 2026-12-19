@@ -323,7 +323,7 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
                     is_error: is_error,
                 )
                 Text(segments: Some(header))
-                #(tool_use_tag_element(tag))
+                #(tool_use_tag_element(tag, theme.inactive))
             }
             #(result)
         }

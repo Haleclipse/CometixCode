@@ -13,7 +13,9 @@
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::ctrl_o_to_expand::{CtrlOToExpand, SubAgentProvider};
 use crate::components::design_system::byline::Byline;
-use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::{
+    KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
+};
 use crate::components::fallback_tool_use_error_message::FallbackToolUseErrorMessage;
 use crate::components::fallback_tool_use_rejected_message::FallbackToolUseRejectedMessage;
 use crate::components::markdown::Markdown;
@@ -1279,6 +1281,7 @@ pub(crate) fn render_tool_result_message(
     status: ToolResultStatus,
     verbose: bool,
     is_transcript_mode: bool,
+    theme: &Theme,
 ) -> Option<AnyElement<'static>> {
     // Agent (legacy alias Task) renders from the raw `toolUseResult` on the
     // row, resolved by tool name; progress arrives through the component
@@ -1333,8 +1336,9 @@ pub(crate) fn render_tool_result_message(
                         // CC `UI.tsx:346` `<MessageResponse height={1}>`.
                         MessageResponse(height: Some(1u32)) {
                             Text(content: head, wrap: TextWrap::NoWrap)
+                            // CC `:349` `<Text dimColor>`.
                             #(dim_tail.map(|tail| element! {
-                                Text(content: tail, dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: tail, color: theme.inactive, wrap: TextWrap::NoWrap)
                             }))
                         }
                     }
@@ -1349,27 +1353,33 @@ pub(crate) fn render_tool_result_message(
             // rendered only outside transcript mode; the expand leg needs a
             // truthy prompt.
             let has_prompt = prompt.as_deref().is_some_and(|prompt| !prompt.is_empty());
+            // The `<Text dimColor>` (`:365`) gives its uncolored hint
+            // children the theme's `inactive`.
+            let hint_style = KeyboardShortcutHintStyleContext {
+                color: Some(theme.inactive),
+                ..Default::default()
+            };
             let hint = (!is_transcript_mode).then(|| {
                 element! {
                     View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-                        Text(content: " (".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                        Byline {
-                            KeyboardShortcutHint(
-                                shortcut: "↓".to_string(),
-                                action: "manage".to_string(),
-                                dim: true,
-                            )
-                            #(has_prompt.then(|| element! {
-                                ConfigurableShortcutHint(
-                                    action: "app:toggleTranscript".to_string(),
-                                    context: "Global".to_string(),
-                                    fallback: "ctrl+o".to_string(),
-                                    description: "expand".to_string(),
-                                    dim: true,
+                        Text(content: " (".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        ContextProvider(value: Context::owned(hint_style)) {
+                            Byline {
+                                KeyboardShortcutHint(
+                                    shortcut: "↓".to_string(),
+                                    action: "manage".to_string(),
                                 )
-                            }))
+                                #(has_prompt.then(|| element! {
+                                    ConfigurableShortcutHint(
+                                        action: "app:toggleTranscript".to_string(),
+                                        context: "Global".to_string(),
+                                        fallback: "ctrl+o".to_string(),
+                                        description: "expand".to_string(),
+                                    )
+                                }))
+                            }
                         }
-                        Text(content: ")".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: ")".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }
             });
@@ -1460,7 +1470,7 @@ pub(crate) fn render_tool_result_message(
                         // self-suppresses inside SubAgentProvider.
                         #((!is_transcript_mode).then(|| element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "  ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "  ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 CtrlOToExpand
                             }
                         }))
@@ -1869,10 +1879,13 @@ pub(crate) struct AgentToolUseProgressMessageProps {
 #[component]
 pub(crate) fn AgentToolUseProgressMessage(
     props: &AgentToolUseProgressMessageProps,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // The `<Text dimColor>` rows' ThemedText palette.
+    let inactive = hooks.use_context::<Theme>().inactive;
     // CC `:532-538` — no progress at all.
     if props.progress_messages.is_empty() {
-        return initializing_row();
+        return initializing_row(inactive);
     }
 
     // CC `:540-549` — the condensed one-liner guard. Every leg is JS-truthy:
@@ -1887,13 +1900,13 @@ pub(crate) fn AgentToolUseProgressMessage(
             .is_some_and(|rows| rows > 0 && rows < estimated_lines);
     if condensed {
         // CC `:583-597`: one `<Text dimColor>` run whose tool-use COUNT is
-        // `<Text bold>` — dim and bold together, because Ink's nested Text
-        // inherits the parent's dimColor.
+        // `<Text bold>` — `inactive` and bold together, because the nested
+        // uncolored Text inherits the parent's resolved color.
         let stats = get_progress_stats(&props.progress_messages);
         let mut contents = vec![
-            MixedTextContent::new("In progress… · ").dim(),
+            MixedTextContent::new("In progress… · ").color(inactive),
             MixedTextContent::new(stats.tool_use_count.to_string())
-                .dim()
+                .color(inactive)
                 .weight(Weight::Bold),
             MixedTextContent::new(format!(
                 " tool {}",
@@ -1903,7 +1916,7 @@ pub(crate) fn AgentToolUseProgressMessage(
                     "uses"
                 }
             ))
-            .dim(),
+            .color(inactive),
         ];
         // CC `:588` `{tokens && ` · …`}` — null omits the segment, but React
         // renders a literal number `0` as a child, so `tokens === 0` in CC
@@ -1912,25 +1925,32 @@ pub(crate) fn AgentToolUseProgressMessage(
         // 0 as well. Practically unreachable — progress rows are real API
         // assistant replies whose usage legs sum above zero.
         if let Some(tokens) = stats.tokens.filter(|tokens| *tokens > 0) {
-            contents
-                .push(MixedTextContent::new(format!(" · {} tokens", format_number(tokens))).dim());
+            contents.push(
+                MixedTextContent::new(format!(" · {} tokens", format_number(tokens)))
+                    .color(inactive),
+            );
         }
-        contents.push(MixedTextContent::new(" · ").dim());
+        contents.push(MixedTextContent::new(" · ").color(inactive));
         return element! {
             MessageResponse(height: Some(1u32)) {
                 View(flex_direction: FlexDirection::Row) {
                     MixedText(contents: contents, wrap: TextWrap::NoWrap)
                     // CC `:589-595`. This hint is `ConfigurableShortcutHint`,
                     // NOT `CtrlOToExpand`, so no SubAgent suppression applies
-                    // upstream either.
-                    ConfigurableShortcutHint(
-                        action: "app:toggleTranscript".to_string(),
-                        context: "Global".to_string(),
-                        fallback: "ctrl+o".to_string(),
-                        description: "expand".to_string(),
-                        parens: true,
-                        dim: true,
-                    )
+                    // upstream either. Inside the `<Text dimColor>` its
+                    // uncolored text is `inactive`.
+                    ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
+                        color: Some(inactive),
+                        ..Default::default()
+                    })) {
+                        ConfigurableShortcutHint(
+                            action: "app:toggleTranscript".to_string(),
+                            context: "Global".to_string(),
+                            fallback: "ctrl+o".to_string(),
+                            description: "expand".to_string(),
+                            parens: true,
+                        )
+                    }
                 }
             }
         }
@@ -1940,7 +1960,7 @@ pub(crate) fn AgentToolUseProgressMessage(
     let rows = agent_progress_rows(&props.progress_messages, props.is_transcript_mode);
     // CC `:645-651` — an all-filtered window without a transcript prompt.
     if rows.falls_back_to_initializing(props.is_transcript_mode) {
-        return initializing_row();
+        return initializing_row(inactive);
     }
 
     let prompt_block = (props.is_transcript_mode)
@@ -2008,7 +2028,8 @@ pub(crate) fn AgentToolUseProgressMessage(
                 }
                 #(hidden_line.map(|line| element! {
                     View(flex_direction: FlexDirection::Row) {
-                        Text(content: line, dim: true, wrap: TextWrap::NoWrap)
+                        // CC `:713` `<Text dimColor>`.
+                        Text(content: line, color: inactive, wrap: TextWrap::NoWrap)
                         CtrlOToExpand
                     }
                 }))
@@ -2019,11 +2040,12 @@ pub(crate) fn AgentToolUseProgressMessage(
 }
 
 /// CC's two `Initializing…` returns (`UI.tsx:532-538`, `:645-651`) — the same
-/// `<MessageResponse height={1}><Text dimColor>` in both.
-fn initializing_row() -> AnyElement<'static> {
+/// `<MessageResponse height={1}><Text dimColor>` in both: the theme's
+/// `inactive`, wrapping inside the one-row clamp.
+fn initializing_row(inactive: Color) -> AnyElement<'static> {
     element! {
         MessageResponse(height: Some(1u32)) {
-            Text(content: INITIALIZING_TEXT.to_string(), dim: true, wrap: TextWrap::NoWrap)
+            Text(content: INITIALIZING_TEXT.to_string(), color: inactive)
         }
     }
     .into_any()

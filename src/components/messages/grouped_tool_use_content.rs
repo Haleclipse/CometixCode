@@ -368,13 +368,21 @@ fn render_grouped_agent_tool_use(
                 Text(content: count.to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                 Text(content: suffix, wrap: TextWrap::NoWrap)
                 #(if all_complete && all_async {
+                    // CC `AgentTool/UI.tsx:946-948` `<Text dimColor>
+                    // <KeyboardShortcutHint … parens /></Text>`.
                     Some(element! {
-                        crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint(
-                            shortcut: "↓".to_string(),
-                            action: "manage".to_string(),
-                            parens: true,
-                            dim: true,
-                        )
+                        ContextProvider(value: Context::owned(
+                            crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+                                color: Some(theme.inactive),
+                                ..Default::default()
+                            },
+                        )) {
+                            crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint(
+                                shortcut: "↓".to_string(),
+                                action: "manage".to_string(),
+                                parens: true,
+                            )
+                        }
                     })
                 } else {
                     None
