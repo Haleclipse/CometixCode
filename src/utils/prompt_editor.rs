@@ -31,17 +31,13 @@ impl ExternalEditorRuntime {
         if !file_path.is_file() {
             return EditorResult::default();
         }
-        let Some((program, mut args)) = external_editor_command() else {
+        let (Some(editor), Some((program, mut args))) =
+            (get_external_editor(), external_editor_command())
+        else {
             return EditorResult::default();
         };
-        // CC `promptEditor.ts:85` names the whole `editor` string, as the
-        // plan dialog's footer does (`external_editor_display_name`).
-        let editor_name = crate::utils::ide::to_ide_display_name(Some(
-            &std::iter::once(program.as_str())
-                .chain(args.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join(" "),
-        ));
+        // CC `promptEditor.ts:85` names the `getExternalEditor()` string.
+        let editor_name = crate::utils::ide::to_ide_display_name(Some(&editor));
         let program_exists = command_exists(&program);
         args.push(file_path.to_string_lossy().into_owned());
 
@@ -203,38 +199,44 @@ fn command_exists(command: &str) -> bool {
 }
 
 /// Resolves `$VISUAL`, `$EDITOR`, then the official `code`, `vi`, `nano`
-/// fallback order. The returned argv is executed directly, never by a shell.
+/// fallback order.
 ///
-/// Maps to: CC `utils/editor.ts:164` `getExternalEditor = memoize(...)` —
+/// Maps to: CC `utils/editor.ts:164-183` `getExternalEditor = memoize(...)` —
 /// resolved once per process. The fallback probe stats every `PATH`
 /// directory, and `PromptInput` asks on every render (to decide whether the
-/// external-editor keybinding is live); unmemoized, that probe was about a
-/// fifth of each keystroke's update. Tests that vary `$VISUAL`/`$EDITOR`
-/// rely on nextest's per-test process, exactly as CC's tests do on a fresh
-/// module instance.
-pub fn external_editor_command() -> Option<(String, Vec<String>)> {
-    static RESOLVED: std::sync::OnceLock<Option<(String, Vec<String>)>> =
-        std::sync::OnceLock::new();
-    RESOLVED
-        .get_or_init(resolve_external_editor_command)
-        .clone()
+/// external-editor keybinding is live, and for its hint); unmemoized, that
+/// probe was about a fifth of each keystroke's update. Tests that vary
+/// `$VISUAL`/`$EDITOR` rely on nextest's per-test process, exactly as CC's
+/// tests do on a fresh module instance. The `win32` branch (`:175-178`,
+/// `start /wait notepad`) is not taken: the argv below runs without a shell,
+/// where `start` is no program.
+pub fn get_external_editor() -> Option<String> {
+    static RESOLVED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(resolve_external_editor).clone()
 }
 
-fn resolve_external_editor_command() -> Option<(String, Vec<String>)> {
+fn resolve_external_editor() -> Option<String> {
+    use crate::utils::string_utils::JsTrim;
     let configured = crate::utils::process_env::var("VISUAL")
-        .map(|value| value.trim().to_string())
+        .map(|value| value.js_trim().to_string())
         .truthy()
         .or_else(|| {
             crate::utils::process_env::var("EDITOR")
-                .map(|value| value.trim().to_string())
+                .map(|value| value.js_trim().to_string())
                 .truthy()
         });
-    let editor = configured.or_else(|| {
+    // `isCommandAvailable` (`editor.ts:13-15`) is `!!whichSync(command)`.
+    configured.or_else(|| {
         ["code", "vi", "nano"]
             .into_iter()
-            .find(|candidate| command_exists(candidate))
+            .find(|candidate| crate::utils::which::which_sync(candidate).is_some())
             .map(str::to_string)
-    })?;
+    })
+}
+
+/// The external editor as the argv this port runs directly, never by a shell.
+pub fn external_editor_command() -> Option<(String, Vec<String>)> {
+    let editor = get_external_editor()?;
 
     // This mirrors CC's simple whitespace split. Direct argv execution avoids
     // command substitution and other shell expansion from file paths.

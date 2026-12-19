@@ -3416,25 +3416,30 @@ pub fn PromptInput<'a>(
     let history_failed_match = history_search.failed_match.get();
     let input_row_height = rendered_lines.len().max(1);
     let terminal_focus = hooks.use_terminal_focus();
-    // CC `Notifications.tsx:131` `getExternalEditor()` (`utils/editor.ts:166-171`):
-    // $VISUAL wins over $EDITOR, each only when non-blank after trim. Residual:
-    // the platform fallbacks (`:175-182`: notepad, code/vi/nano) are not
-    // consulted for this hint yet.
-    let editor_for_external_hint = crate::utils::process_env::var("VISUAL")
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            crate::utils::process_env::var("EDITOR").filter(|value| !value.trim().is_empty())
-        });
+    // CC `Notifications.tsx:131` `getExternalEditor()` and the hint's
+    // `ConfigurableShortcutHint action="chat:externalEditor" context="Chat"
+    // fallback="ctrl+g"` (`:145-150`).
+    let editor_for_external_hint = crate::utils::prompt_editor::get_external_editor();
+    let external_editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:externalEditor",
+        crate::keybindings::types::ContextName::Chat,
+        "ctrl+g",
+    );
     let external_editor_hint = external_editor_hint_notification_from_state(
         input_row_height > 1,
         false,
         external_editor_api_key_status(props.api_key_status),
         editor_for_external_hint.as_deref(),
+        &external_editor_shortcut,
     );
-    let external_editor_hint_text = external_editor_hint
+    // CC's effect deps are `[shouldShow, editor]` (`:158-163`): a new
+    // shortcut alone re-adds nothing (CC's hint shows it live).
+    let external_editor_hint_editor = external_editor_hint
         .as_ref()
-        .map(|notification| notification.text.clone())
+        .and(editor_for_external_hint.clone())
         .unwrap_or_default();
+    let external_editor_hint_dep = external_editor_hint_editor.clone();
     let should_reset_external_editor_hint = input_row_height <= 1;
     let mut notifications_context_for_hint = notifications_context;
     let mut external_editor_hint_signature_for_effect = external_editor_hint_signature;
@@ -3445,14 +3450,12 @@ pub fn PromptInput<'a>(
             }
             if let Some(notification) = external_editor_hint {
                 if external_editor_hint_signature_for_effect.read().as_deref()
-                    != Some(notification.text.as_str())
+                    != Some(external_editor_hint_editor.as_str())
                 {
-                    {
-                        let context = &mut notifications_context_for_hint;
-                        let signature = notification.text.clone();
-                        context.add_notification(notification);
-                        external_editor_hint_signature_for_effect.set(Some(signature));
-                    }
+                    let context = &mut notifications_context_for_hint;
+                    context.add_notification(notification);
+                    external_editor_hint_signature_for_effect
+                        .set(Some(external_editor_hint_editor.clone()));
                 }
             } else if should_reset_external_editor_hint
                 && external_editor_hint_signature_for_effect.read().is_some()
@@ -3462,7 +3465,7 @@ pub fn PromptInput<'a>(
         },
         (
             should_reset_external_editor_hint,
-            external_editor_hint_text,
+            external_editor_hint_dep,
             input_child_unmounted,
         ),
     );

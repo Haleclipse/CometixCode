@@ -110,8 +110,9 @@ pub fn inspect_plan(request: &PlanInspectionRequest) -> PlanInspectionResult {
         return PlanInspectionResult::Open(plan_path);
     }
 
-    let editor_name = crate::utils::prompt_editor::external_editor_command()
-        .map(|(program, _)| crate::utils::ide::to_ide_display_name(Some(&program)));
+    // CC `plan.tsx:92-93`.
+    let editor_name = crate::utils::prompt_editor::get_external_editor()
+        .map(|editor| crate::utils::ide::to_ide_display_name(Some(&editor)));
     PlanInspectionResult::Output(render_plan_display(
         plan_content,
         plan_path.display().to_string(),

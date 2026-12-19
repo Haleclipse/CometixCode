@@ -740,11 +740,7 @@ fn handle_empty_plan_response(
 
 /// CC `getExternalEditor()` shown through `toIDEDisplayName` (`:682-683`).
 fn external_editor_display_name() -> Option<String> {
-    let (program, args) = crate::utils::prompt_editor::external_editor_command()?;
-    let editor = std::iter::once(program)
-        .chain(args)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let editor = crate::utils::prompt_editor::get_external_editor()?;
     Some(crate::utils::ide::to_ide_display_name(Some(&editor)))
 }
 
@@ -1512,7 +1508,7 @@ mod tests {
 
     /// A fake `$VISUAL`: a shell script running `body` with the file to edit
     /// as `$1`. `$VISUAL` must be set before the editor is first resolved
-    /// (`external_editor_command` is resolved once per process, and nextest
+    /// (`get_external_editor` is resolved once per process, and nextest
     /// runs each test in its own).
     #[cfg(unix)]
     fn fake_editor(body: &str) -> (PathBuf, crate::utils::test_env::EnvVarGuard) {

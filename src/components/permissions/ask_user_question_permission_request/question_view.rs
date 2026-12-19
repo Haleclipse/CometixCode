@@ -123,13 +123,8 @@ pub fn question_select_options(
 
 /// CC `getExternalEditor()` shown through `toIDEDisplayName`.
 pub(crate) fn external_editor_name() -> Option<String> {
-    crate::utils::prompt_editor::external_editor_command().map(|(program, args)| {
-        let command = std::iter::once(program)
-            .chain(args)
-            .collect::<Vec<_>>()
-            .join(" ");
-        crate::utils::ide::to_ide_display_name(Some(&command))
-    })
+    crate::utils::prompt_editor::get_external_editor()
+        .map(|editor| crate::utils::ide::to_ide_display_name(Some(&editor)))
 }
 
 /// Maps to: CC `QuestionView` (:66-398).
