@@ -611,7 +611,7 @@ pub fn PowerShellPermissionRequest(
                 }
                 PermissionDecisionDebugInfo(
                     // CC `:264` `permissionResult={toolUseConfirm.permissionResult}`.
-                    runtime_permission_result: request.permission_result.clone(),
+                    permission_result: request.permission_result.clone(),
                     tool_name: Some("PowerShell".to_string()),
                 )
                 #(props.debug_option_enabled.then(|| element! {

@@ -101,18 +101,20 @@ pub fn TeleportProgress(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let frame = TELEPORT_SPINNER_FRAMES[props.frame_index % TELEPORT_SPINNER_FRAMES.len()];
-    let session_id = props.session_id.clone();
+    // CC `:46` `sessionId && …`: an empty id shows nothing.
+    let session_id = props.session_id.clone().filter(|id| !id.is_empty());
 
+    // CC's Texts here all take Ink's default `wrap`.
     element! {
         View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32) {
             View(margin_bottom: 1u32) {
-                Text(content: format!("{frame} Teleporting session…"), weight: Weight::Bold, color: theme.claude, wrap: TextWrap::NoWrap)
+                Text(content: format!("{frame} Teleporting session…"), weight: Weight::Bold, color: theme.claude)
             }
             #(session_id.map(|session_id| element! {
                 View(margin_bottom: 1u32) {
                     // CC `:47` `<Text dimColor>`: ThemedText's inactive
                     // foreground, not SGR dim.
-                    Text(content: session_id, color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: session_id, color: theme.inactive)
                 }
             }))
             View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
@@ -130,10 +132,12 @@ pub fn TeleportProgress(
                     let label_color = pending.then_some(theme.inactive);
                     element! {
                         View(flex_direction: FlexDirection::Row) {
+                            // CC `:73-77`: the fallback circle `( )` is wider
+                            // than this column and wraps inside it, as in CC.
                             View(width: 2u32) {
-                                Text(content: icon, color: color, wrap: TextWrap::NoWrap)
+                                Text(content: icon, color: color)
                             }
-                            Text(content: step.label.to_string(), color: label_color, weight: if bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
+                            Text(content: step.label.to_string(), color: label_color, weight: if bold { Weight::Bold } else { Weight::Normal })
                         }
                     }
                 }).collect::<Vec<_>>())

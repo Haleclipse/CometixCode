@@ -743,7 +743,7 @@ pub fn BashPermissionRequestInner(
                 }
                 PermissionDecisionDebugInfo(
                     // CC `:536` `permissionResult={toolUseConfirm.permissionResult}`.
-                    runtime_permission_result: request.permission_result.clone(),
+                    permission_result: request.permission_result.clone(),
                     tool_name: Some("Bash".to_string()),
                 )
                 #(props.debug_option_enabled.then(|| element! {

@@ -9,16 +9,20 @@
 //! calls and settings writes are deferred to the remote runtime/settings slice.
 
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
+use crate::components::custom_select::select::SelectOptionLabel;
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
-use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::{
+    KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
+};
 use crate::components::design_system::loading_state::LoadingState;
 use crate::constants::figures;
 use crate::utils::settings::{SettingSource, get_setting_source_name};
 use crate::utils::teleport::environment_selection::EnvironmentSelectionInfo;
 use crate::utils::teleport::environments::EnvironmentResource;
 use iocraft::prelude::*;
+use std::collections::BTreeMap;
 
 pub const REMOTE_ENVIRONMENT_DIALOG_TITLE: &str = "Select Remote Environment";
 pub const REMOTE_ENVIRONMENT_SETUP_HINT: &str = "Configure environments at: https://claude.ai/code";
@@ -50,21 +54,32 @@ pub fn remote_environment_source_suffix(source: Option<SettingSource>) -> String
     }
 }
 
-/// Maps to: CC `RemoteEnvironmentDialog.tsx` `EnvironmentLabel`.
-pub fn remote_environment_label(environment: &EnvironmentResource) -> String {
-    format!(
-        "{} Using {} ({})",
-        figures::get().tick,
-        environment.name,
-        environment.environment_id
-    )
+/// Maps to: CC `RemoteEnvironmentDialog.tsx:141-151#EnvironmentLabel` — one
+/// `<Text>` with the name `bold` and the id `dimColor` (ThemedText's inactive
+/// foreground).
+pub fn remote_environment_label(
+    environment: &EnvironmentResource,
+    inactive: Color,
+) -> Vec<StyledSegment> {
+    let mut name = StyledSegment::new(environment.name.clone());
+    name.styles.bold = Some(true);
+    let mut id = StyledSegment::new(format!("({})", environment.environment_id));
+    id.styles.color = Some(inactive);
+    vec![
+        StyledSegment::new(format!("{} Using ", figures::get().tick)),
+        name,
+        StyledSegment::new(" "),
+        id,
+    ]
 }
 
-/// Maps to: CC `RemoteEnvironmentDialog.tsx` selection success message.
+/// Maps to: CC `RemoteEnvironmentDialog.tsx:86-88` selection success message,
+/// the name in `chalk.bold`.
 pub fn remote_environment_success_message(environment: &EnvironmentResource) -> String {
     format!(
         "Set default remote environment to {} ({})",
-        environment.name, environment.environment_id
+        chalk::bold(&environment.name),
+        environment.environment_id
     )
 }
 
@@ -77,6 +92,26 @@ pub fn remote_environment_options(environments: &[EnvironmentResource]) -> Vec<S
             label: format!("{} ({})", environment.name, environment.environment_id),
             value: environment.environment_id.clone(),
             ..SelectOptionData::default()
+        })
+        .collect()
+}
+
+/// Maps to: CC `RemoteEnvironmentDialog.tsx:211-215`, each option's label
+/// `<Text>{env.name} <Text dimColor>({env.environment_id})</Text></Text>`;
+/// the id takes ThemedText's inactive foreground over the row colour.
+fn remote_environment_option_labels(
+    environments: &[EnvironmentResource],
+    inactive: Color,
+) -> BTreeMap<String, SelectOptionLabel> {
+    environments
+        .iter()
+        .map(|environment| {
+            let mut id = StyledSegment::new(format!("({})", environment.environment_id));
+            id.styles.color = Some(inactive);
+            (
+                environment.environment_id.clone(),
+                vec![StyledSegment::new(format!("{} ", environment.name)), id],
+            )
         })
         .collect()
 }
@@ -226,7 +261,7 @@ pub fn RemoteEnvironmentDialog<'a>(
                 subtitle: Some(REMOTE_ENVIRONMENT_SETUP_HINT.to_string()),
                 on_cancel: move |_| pending_done.set(Some(None)),
             ) {
-                Text(content: remote_environment_label(&selected_environment), wrap: TextWrap::NoWrap)
+                Text(segments: Some(remote_environment_label(&selected_environment, theme.inactive)))
             }
         }
         .into_any();
@@ -246,6 +281,7 @@ pub fn RemoteEnvironmentDialog<'a>(
         (props.on_done)(Some(message));
     }
 
+    let option_labels = remote_environment_option_labels(&environments, theme.inactive);
     let source_suffix = remote_environment_source_suffix(props.info.selected_environment_source);
     let subtitle = format!(
         "Currently using: {}{source_suffix}",
@@ -259,7 +295,8 @@ pub fn RemoteEnvironmentDialog<'a>(
             hide_input_guide: true,
             on_cancel: move |_| pending_done.set(Some(None)),
         ) {
-            Text(content: REMOTE_ENVIRONMENT_SETUP_HINT.to_string(), dim: true, wrap: TextWrap::NoWrap)
+            // CC `:205` `<Text dimColor>`: ThemedText's inactive foreground.
+            Text(content: REMOTE_ENVIRONMENT_SETUP_HINT.to_string(), color: theme.inactive)
             #(if props.loading_state == RemoteEnvironmentLoadingState::Updating {
                 Some(element! {
                     LoadingState(message: "Updating…".to_string())
@@ -268,6 +305,7 @@ pub fn RemoteEnvironmentDialog<'a>(
                 Some(element! {
                     Select(
                         options: options,
+                        option_labels: option_labels,
                         focused_index: focused_index.get().min(option_count - 1),
                         selected_value: Some(default_value),
                         visible_option_count: option_count,
@@ -276,15 +314,22 @@ pub fn RemoteEnvironmentDialog<'a>(
                     )
                 }.into_any())
             })
+            // CC `:224-234` `<Text dimColor><Byline>…</Byline></Text>`.
             View(flex_direction: FlexDirection::Row) {
-                Byline {
-                    KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())
-                    ConfigurableShortcutHint(
-                        action: "confirm:no".to_string(),
-                        context: "Confirmation".to_string(),
-                        fallback: "Esc".to_string(),
-                        description: "cancel".to_string(),
-                    )
+                ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
+                    dim: true,
+                    italic: false,
+                    color: None,
+                })) {
+                    Byline {
+                        KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())
+                        ConfigurableShortcutHint(
+                            action: "confirm:no".to_string(),
+                            context: "Confirmation".to_string(),
+                            fallback: "Esc".to_string(),
+                            description: "cancel".to_string(),
+                        )
+                    }
                 }
             }
         }

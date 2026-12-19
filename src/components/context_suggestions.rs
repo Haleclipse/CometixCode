@@ -4,11 +4,14 @@ use crate::components::design_system::status_icon::{StatusIcon, StatusIconStatus
 use crate::constants::figures;
 use crate::utils::context_suggestions::{ContextSuggestion, SuggestionSeverity};
 use crate::utils::format::format_tokens;
+use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
 /// Maps to: CC `components/ContextSuggestions.tsx` suggestion header copy.
 pub fn context_suggestion_savings_text(tokens: Option<u64>) -> Option<String> {
-    tokens.map(|tokens| {
+    // CC `:23` `suggestion.savingsTokens ? … : null` — JS truthiness, so a
+    // zero saving shows nothing.
+    tokens.filter(|tokens| *tokens != 0).map(|tokens| {
         format!(
             " {} save ~{}",
             figures::get().arrow_right,
@@ -24,7 +27,11 @@ pub struct ContextSuggestionsProps {
 
 /// Maps to: CC `components/ContextSuggestions.tsx#ContextSuggestions`.
 #[component]
-pub fn ContextSuggestions(props: &ContextSuggestionsProps) -> impl Into<AnyElement<'static>> {
+pub fn ContextSuggestions(
+    props: &ContextSuggestionsProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<Theme>();
     if props.suggestions.is_empty() {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
@@ -33,7 +40,7 @@ pub fn ContextSuggestions(props: &ContextSuggestionsProps) -> impl Into<AnyEleme
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-            Text(content: "Suggestions".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+            Text(content: "Suggestions".to_string(), weight: Weight::Bold)
             #(suggestions.into_iter().enumerate().map(|(index, suggestion)| {
                 let savings = context_suggestion_savings_text(suggestion.savings_tokens);
                 element! {
@@ -57,14 +64,16 @@ pub fn ContextSuggestions(props: &ContextSuggestionsProps) -> impl Into<AnyEleme
                                 )
                             }
                             Text(content: suggestion.title, weight: Weight::Bold, wrap: TextWrap::Wrap)
+                            // CC `:24` and `:32` `<Text dimColor>`:
+                            // ThemedText's inactive foreground.
                             #(savings.map(|text| element! {
                                 View(flex_shrink: 0.0f32) {
-                                    Text(content: text, dim: true, wrap: TextWrap::NoWrap)
+                                    Text(content: text, color: theme.inactive, wrap: TextWrap::NoWrap)
                                 }
                             }))
                         }
                         View(margin_left: 2u32) {
-                            Text(content: suggestion.detail, dim: true, wrap: TextWrap::Wrap)
+                            Text(content: suggestion.detail, color: theme.inactive, wrap: TextWrap::Wrap)
                         }
                     }
                 }

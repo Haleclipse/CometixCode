@@ -20,7 +20,7 @@ pub use spinner_glyph::SpinnerGlyph;
 pub use teammate_spinner_tree::TeammateSpinnerTree;
 
 use crate::components::message_response::MessageResponse;
-use crate::constants::figures::{DOWN_ARROW, TEARDROP_ASTERISK, UP_ARROW};
+use crate::constants::figures::TEARDROP_ASTERISK;
 use crate::utils::format::format_number;
 use crate::utils::settings::SettingsJson;
 use crate::utils::theme::{Theme, ThemeColorKey};
@@ -262,13 +262,16 @@ fn thinking_status_text(state: ThinkingStatusState) -> Option<String> {
     }
 }
 
+/// CC `SpinnerAnimationRow.tsx:355-373#SpinnerModeGlyph` takes the npm
+/// `figures.arrowUp` / `figures.arrowDown`, not `constants/figures.ts`.
 fn spinner_mode_glyph(mode: SpinnerMode) -> &'static str {
+    let figures = crate::constants::figures::get();
     match mode {
-        SpinnerMode::Requesting => UP_ARROW,
+        SpinnerMode::Requesting => figures.arrow_up,
         SpinnerMode::Responding
         | SpinnerMode::ToolInput
         | SpinnerMode::ToolUse
-        | SpinnerMode::Thinking => DOWN_ARROW,
+        | SpinnerMode::Thinking => figures.arrow_down,
     }
 }
 

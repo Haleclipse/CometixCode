@@ -90,12 +90,13 @@ pub fn strings_for_decision_reason(
     let tool_type = tool_type.as_str();
 
     // CC `:33-48` gates the classifier arm on
-    // `feature('BASH_CLASSIFIER') || feature('TRANSCRIPT_CLASSIFIER')`. Only the
-    // transcript half has a FeatureFlag row in this port; the bash classifier is
-    // an external stub whose own gate is a hardcoded `false`
-    // (`utils/permissions/bash_classifier.rs:47-49`), so the disjunction reduces
-    // to the transcript gate.
-    if crate::utils::permissions::permission_setup::is_transcript_classifier_feature_enabled() {
+    // `feature('BASH_CLASSIFIER') || feature('TRANSCRIPT_CLASSIFIER')`, the
+    // build features — not the bash classifier's runtime
+    // `isClassifierPermissionsEnabled()` stub.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::BashClassifier,
+    ) || crate::utils::permissions::permission_setup::is_transcript_classifier_feature_enabled()
+    {
         if let PermissionDecisionReason::Classifier { classifier, reason } = reason {
             if classifier == "auto-mode" {
                 return Some(PermissionRuleExplanationStrings {
