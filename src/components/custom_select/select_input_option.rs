@@ -48,7 +48,7 @@ pub struct SelectInputOptionProps {
     pub layout_expanded: bool,
     /// Maps to: CC `children` (select-input-option.tsx:262) — rendered right
     /// after the index Text, before the label/input content. SelectMulti uses
-    /// this to inject its `[✓] ` checkbox prefix.
+    /// this to inject its `[✔] ` (`figures.tick`) checkbox prefix.
     pub children: Vec<AnyElement<'static>>,
     /// Maps to: CC `pastedContents`; only image entries render in this row.
     pub pasted_contents: BTreeMap<usize, PastedContent>,

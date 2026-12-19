@@ -137,7 +137,8 @@ pub fn ColorPicker<'a>(
             element! {
                 View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
                     Text(
-                        content: if is_selected { "❯".to_string() } else { " ".to_string() },
+                        // CC `ColorPicker.tsx:65` `figures.pointer`.
+                        content: if is_selected { crate::constants::figures::get().pointer } else { " " },
                         color: if is_selected { Some(theme.suggestion) } else { None },
                         wrap: TextWrap::NoWrap,
                     )

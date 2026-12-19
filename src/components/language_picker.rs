@@ -12,7 +12,6 @@
 //! `ModelPicker` uses.
 
 use crate::components::text_input::TextInput;
-use crate::constants::figures::MAIN_SYMBOLS;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -91,7 +90,9 @@ pub(crate) fn LanguagePicker<'a>(
         View(flex_direction: FlexDirection::Column, gap: 1u32) {
             Text(content: "Enter your preferred response and voice language:".to_string())
             View(flex_direction: FlexDirection::Row, gap: 1u32) {
-                Text(content: MAIN_SYMBOLS.pointer.to_string(), wrap: TextWrap::NoWrap)
+                // CC `LanguagePicker.tsx:36` `{figures.pointer}`, which falls
+                // back to `>` without Unicode.
+                Text(content: crate::constants::figures::get().pointer, wrap: TextWrap::NoWrap)
                 TextInput(
                     value: Some(language),
                     cursor_offset: Some(cursor_offset),

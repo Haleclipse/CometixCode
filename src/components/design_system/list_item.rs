@@ -5,11 +5,6 @@
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
-const POINTER: &str = "❯";
-const TICK: &str = "✔";
-const ARROW_DOWN: &str = "↓";
-const ARROW_UP: &str = "↑";
-
 #[derive(Default, Props)]
 pub struct ListItemProps {
     pub is_focused: bool,
@@ -34,14 +29,17 @@ pub fn ListItem(props: &mut ListItemProps, mut hooks: Hooks) -> impl Into<AnyEle
     let styled = props.styled.unwrap_or(true);
     let declare_cursor = props.declare_cursor.unwrap_or(false);
     hooks.use_declared_cursor(0, 0, props.is_focused && !props.disabled && declare_cursor);
+    // CC `ListItem.tsx:122-130`, `:179`: `figures.pointer` / `arrowDown` /
+    // `arrowUp` / `tick`, which fall back without Unicode (`>`, `√`).
+    let figures = crate::constants::figures::get();
     let indicator = if props.disabled {
         " "
     } else if props.is_focused {
-        POINTER
+        figures.pointer
     } else if props.show_scroll_down {
-        ARROW_DOWN
+        figures.arrow_down
     } else if props.show_scroll_up {
-        ARROW_UP
+        figures.arrow_up
     } else {
         " "
     };
@@ -78,7 +76,7 @@ pub fn ListItem(props: &mut ListItemProps, mut hooks: Hooks) -> impl Into<AnyEle
                     props.children.drain(..).collect::<Vec<_>>()
                 })
                 #(if props.is_selected && !props.disabled {
-                    Some(element! { Text(content: TICK, color: theme.success, wrap: TextWrap::Wrap) })
+                    Some(element! { Text(content: figures.tick, color: theme.success, wrap: TextWrap::Wrap) })
                 } else { None })
             }
             #(description.filter(|s| !s.is_empty()).map(|desc| element! {

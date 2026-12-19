@@ -429,6 +429,7 @@ pub fn ToolSelector<'a>(
 
     let selected_set = valid_selected.iter().cloned().collect::<HashSet<_>>();
     let all_selected = !all_names.is_empty() && selected_set.len() == all_names.len();
+    let pointer = format!("{} ", crate::constants::figures::get().pointer);
     let rows = items.iter().enumerate().skip(1).map(|(index, item)| {
         let focused = index == focus_index.get();
         let divider = item.is_toggle.then(|| element! { Divider(width: Some(40u32)) });
@@ -437,7 +438,8 @@ pub fn ToolSelector<'a>(
             #(item.is_header.then(|| element! { View(margin_top: 1u32) {} }))
             Text(
                 key: item.id.clone(),
-                content: if item.is_header { item.label.clone() } else if item.is_toggle { format!("{}[ {} ]", if focused { "❯ " } else { "  " }, item.label) } else { format!("{}{}", if focused { "❯ " } else { "  " }, item.label) },
+                // CC `ToolSelector.tsx:458-462` `` `${figures.pointer} ` ``.
+                content: if item.is_header { item.label.clone() } else if item.is_toggle { format!("{}[ {} ]", if focused { pointer.as_str() } else { "  " }, item.label) } else { format!("{}{}", if focused { pointer.as_str() } else { "  " }, item.label) },
                 color: if !item.is_header && focused { Some(theme.suggestion) } else { None },
                 dim: item.is_header,
                 weight: if item.is_toggle && focused { Weight::Bold } else { Weight::Normal },
@@ -449,7 +451,8 @@ pub fn ToolSelector<'a>(
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             Text(
-                content: format!("{}[ Continue ]", if focus_index.get() == 0 { "❯ " } else { "  " }),
+                // CC `ToolSelector.tsx:427`.
+                content: format!("{}[ Continue ]", if focus_index.get() == 0 { pointer.as_str() } else { "  " }),
                 color: if focus_index.get() == 0 { Some(theme.suggestion) } else { None },
                 weight: if focus_index.get() == 0 { Weight::Bold } else { Weight::Normal },
             )

@@ -48,7 +48,12 @@ pub fn PromptInputModeIndicator(
                 })
             } else {
                 Some(element! {
-                    Text(content: "❯ ".to_string(), color: color, dim: props.is_loading, wrap: TextWrap::NoWrap)
+                    // CC `PromptInputModeIndicator.tsx:60` `{figures.pointer}&nbsp;`:
+                    // the `&nbsp;` is there because JSX drops a plain space
+                    // before the line break, so CC writes U+00A0 (`!&nbsp;`
+                    // likewise, `:94`). A plain space is drawn here; the cell
+                    // is the same, but copied text differs (UI-084).
+                    Text(content: format!("{} ", crate::constants::figures::get().pointer), color: color, dim: props.is_loading, wrap: TextWrap::NoWrap)
                 })
             })
         }

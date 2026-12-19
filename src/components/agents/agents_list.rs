@@ -305,7 +305,8 @@ pub fn AgentsList<'a>(
             )
         });
         element! { View(flex_direction: FlexDirection::Row) {
-            Text(content: if built_in { "".to_string() } else if selected { "❯ ".to_string() } else { "  ".to_string() }, color: color, dim: dim)
+            // CC `AgentsList.tsx:83` `` `${figures.pointer} ` ``.
+            Text(content: if built_in { "".to_string() } else if selected { format!("{} ", crate::constants::figures::get().pointer) } else { "  ".to_string() }, color: color, dim: dim)
             Text(content: resolved.agent.agent_type.clone(), color: color, dim: dim)
             Text(content: format!(" · {model}"), color: color, dim: true)
             #(memory.map(|memory| element! { Text(content: format!(" · {memory} memory"), color: color, dim: true) }))
@@ -314,7 +315,8 @@ pub fn AgentsList<'a>(
     };
 
     let create_row = has_create.then(|| element! { View(flex_direction: FlexDirection::Row, margin_bottom: 1u32) {
-        Text(content: if create_selected.get() { "❯ Create new agent".to_string() } else { "  Create new agent".to_string() }, color: create_selected.get().then_some(theme.suggestion))
+        // CC `AgentsList.tsx:57` `` `${figures.pointer} ` ``.
+        Text(content: if create_selected.get() { format!("{} Create new agent", crate::constants::figures::get().pointer) } else { "  Create new agent".to_string() }, color: create_selected.get().then_some(theme.suggestion))
     }});
     let non_builtin_count = sorted
         .iter()

@@ -6,7 +6,7 @@
 //! cancels, optional numeric toggles, hidden indexes, default values, and
 //! scroll indicators. Rendering goes through the shared `SelectOption`
 //! (SelectMulti.tsx:165-187) and `SelectInputOption` (SelectMulti.tsx:124-163)
-//! components, with the `[✓]` checkbox injected as children. The retained
+//! components, with the `[✔]` (`figures.tick`) checkbox injected as children. The retained
 //! owner also implements the official submit-button focus, wrapping/page
 //! navigation, selection/focus callbacks, input-option text state, and the
 //! shared attachment-selection controller required by SelectInputOption.
@@ -22,8 +22,6 @@ use crate::components::prompt_input::input_paste::PastedContent;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
-
-const TICK: &str = "✓";
 
 #[derive(Default, Props)]
 pub struct SelectMultiProps<'a> {
@@ -539,8 +537,8 @@ pub fn SelectMulti<'a>(
                                     on_image_paste: on_image_paste.clone(),
                                     clipboard_image_override: clipboard_image_override.clone(),
                                 ) {
-                                    // CC :157-159 — `[✓] ` with trailing space, success when selected.
-                                    Text(content: format!("[{}] ", if is_selected { TICK } else { " " }), color: checkbox_color, wrap: TextWrap::NoWrap)
+                                    // CC :157-159 — `[{figures.tick}] ` with trailing space, success when selected.
+                                    Text(content: format!("[{}] ", if is_selected { crate::constants::figures::get().tick } else { " " }), color: checkbox_color, wrap: TextWrap::NoWrap)
                                 }
                             }
                         }.into_any();
@@ -580,7 +578,7 @@ pub fn SelectMulti<'a>(
                                     } else { None })
                                     // CC :179-181 — checkbox carries the success color.
                                     View(flex_shrink: 0.0f32) {
-                                        Text(content: format!("[{}]", if is_selected { TICK } else { " " }), color: checkbox_color, wrap: TextWrap::Wrap)
+                                        Text(content: format!("[{}]", if is_selected { crate::constants::figures::get().tick } else { " " }), color: checkbox_color, wrap: TextWrap::Wrap)
                                     }
                                     // CC :182-184 — label colors on focus only (not selection).
                                     Text(content: option.label.clone(), color: is_option_focused.then_some(theme.suggestion), wrap: TextWrap::Wrap)
@@ -593,7 +591,8 @@ pub fn SelectMulti<'a>(
             #(if has_submit_button {
                 props.submit_button_text.clone().map(|label| element! {
                     View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
-                        Text(content: if submit_focused { "❯".to_string() } else { " ".to_string() }, color: submit_focused.then_some(theme.suggestion), wrap: TextWrap::NoWrap)
+                        // CC `SelectMulti.tsx:193` `figures.pointer`.
+                        Text(content: if submit_focused { crate::constants::figures::get().pointer } else { " " }, color: submit_focused.then_some(theme.suggestion), wrap: TextWrap::NoWrap)
                         View(margin_left: 3u32) {
                             Text(content: label, color: submit_focused.then_some(theme.suggestion), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                         }

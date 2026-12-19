@@ -1799,7 +1799,8 @@ pub fn LogSelector<'a>(
             }
 
             #(if show_agentic_option {
-                let pointer = if agentic_option_focused { "❯" } else { " " };
+                // CC `LogSelector.tsx:1136` `figures.pointer`.
+                let pointer = if agentic_option_focused { crate::constants::figures::get().pointer } else { " " };
                 let option_color = if agentic_option_focused { theme.suggestion } else { theme.text };
                 Some(element! {
                     View(flex_shrink: 0.0f32, flex_direction: FlexDirection::Column) {

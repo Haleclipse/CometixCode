@@ -337,19 +337,22 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                     element! {
                         View(key: option.value.clone(), flex_direction: FlexDirection::Row) {
                           View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
+                            // CC `select.tsx:687-694`: `figures.pointer` /
+                            // `arrowDown` / `arrowUp`.
                             #(if is_focused {
-                                Some(element! { Text(content: "❯".to_string(), color: theme.suggestion, wrap: TextWrap::Wrap) }.into_any())
+                                Some(element! { Text(content: crate::constants::figures::get().pointer, color: theme.suggestion, wrap: TextWrap::Wrap) }.into_any())
                             } else if are_more_options_below && is_last_visible_option {
-                                Some(element! { Text(content: "↓".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }.into_any())
+                                Some(element! { Text(content: crate::constants::figures::get().arrow_down, color: theme.inactive, wrap: TextWrap::Wrap) }.into_any())
                             } else if are_more_options_above && is_first_visible_option {
-                                Some(element! { Text(content: "↑".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }.into_any())
+                                Some(element! { Text(content: crate::constants::figures::get().arrow_up, color: theme.inactive, wrap: TextWrap::Wrap) }.into_any())
                             } else {
                                 Some(element! { Text(content: " ".to_string(), wrap: TextWrap::Wrap) }.into_any())
                             })
                             Text(content: " ".to_string(), wrap: TextWrap::Wrap)
                             Text(segments: Some(label_segments), color: option_color, wrap: TextWrap::Wrap)
                             #(if is_selected {
-                                Some(element! { Text(content: " ✔".to_string(), color: theme.success, wrap: TextWrap::Wrap) })
+                                // CC `select.tsx:717` `{' '}{figures.tick}`.
+                                Some(element! { Text(content: format!(" {}", crate::constants::figures::get().tick), color: theme.success, wrap: TextWrap::Wrap) })
                             } else { None })
                             #(if padding > 0 {
                                 Some(element! { Text(content: " ".repeat(padding), wrap: TextWrap::Wrap) })

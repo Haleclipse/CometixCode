@@ -22,7 +22,11 @@ fn highlighted_contents(
     enabled: bool,
     pointer: Color,
 ) -> Vec<MixedTextContent> {
-    let mut contents = vec![MixedTextContent::new("❯ ").color(pointer)];
+    // CC `HighlightedThinkingText.tsx:51`, `:87`: `{figures.pointer} `.
+    let mut contents = vec![
+        MixedTextContent::new(format!("{} ", crate::constants::figures::get().pointer))
+            .color(pointer),
+    ];
     let triggers = if enabled {
         find_thinking_trigger_positions(text)
     } else {

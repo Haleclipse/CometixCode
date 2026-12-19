@@ -1015,7 +1015,9 @@ fn ErrorsTabContent(
                                         .retain(|m| m.name != name);
                                 });
                                 action_message.set(Some(format!(
-                                    "✔ Removed \"{name}\" from {} settings",
+                                    // CC `PluginSettings.tsx:506` `${figures.tick} Removed …`.
+                                    "{} Removed \"{name}\" from {} settings",
+                                    crate::constants::figures::get().tick,
                                     sources
                                         .iter()
                                         .map(|(_, s)| s.as_str())
@@ -1026,7 +1028,7 @@ fn ErrorsTabContent(
                             }
                             ErrorRowAction::RemoveInstalledMarketplace { name } => {
                                 let changed = mark_plugins_changed.clone();
-                                crate::utils::process_runtime::runtime_handle_for_detached_work().expect("plugin runtime").spawn(async move{match crate::utils::plugins::marketplace_manager::remove_marketplace_source(&name).await{Ok(())=>{crate::utils::plugins::cache_utils::clear_all_caches();failures.update(|next|next.retain(|f|f.name!=name));action_message.set(Some(format!("✔ Removed marketplace \"{name}\"")));changed(());},Err(e)=>action_message.set(Some(format!("Failed to remove \"{name}\": {e}"))),}});
+                                crate::utils::process_runtime::runtime_handle_for_detached_work().expect("plugin runtime").spawn(async move{match crate::utils::plugins::marketplace_manager::remove_marketplace_source(&name).await{Ok(())=>{crate::utils::plugins::cache_utils::clear_all_caches();failures.update(|next|next.retain(|f|f.name!=name));action_message.set(Some(format!("{} Removed marketplace \"{name}\"",crate::constants::figures::get().tick)));changed(());},Err(e)=>action_message.set(Some(format!("Failed to remove \"{name}\": {e}"))),}});
                             }
                             ErrorRowAction::ManagedOnly { .. } | ErrorRowAction::None => {}
                         }
@@ -1054,7 +1056,8 @@ fn ErrorsTabContent(
     }
     element!{View(flex_direction:FlexDirection::Column){
         #(rows.into_iter().enumerate().map(|(idx,row)|element!{View(key:idx,margin_left:1u32,margin_bottom:1u32,flex_direction:FlexDirection::Column){
-            View{Text(content:if idx==clamped{"❯ "}else{"✘ "},color:if idx==clamped{theme.suggestion}else{theme.error})Text(content:row.label,weight:if idx==clamped{Weight::Bold}else{Weight::Normal})#(row.scope.map(|scope|element!{Text(content:format!(" ({scope})"),dim:true)}))}
+            // CC `PluginSettings.tsx:589` `{isSelected ? figures.pointer : figures.cross}{' '}`.
+            View{Text(content:format!("{} ",if idx==clamped{crate::constants::figures::get().pointer}else{crate::constants::figures::get().cross}),color:if idx==clamped{theme.suggestion}else{theme.error})Text(content:row.label,weight:if idx==clamped{Weight::Bold}else{Weight::Normal})#(row.scope.map(|scope|element!{Text(content:format!(" ({scope})"),dim:true)}))}
             View(margin_left:3u32){Text(content:row.message,color:theme.error)}#(row.guidance.filter(|s|!s.is_empty()).map(|guidance|element!{View(margin_left:3u32){Text(content:guidance,dim:true,italic:true)}}))
         }}))
         #(action_message.read().clone().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32,margin_left:1u32){Text(content:message,color:theme.claude)}}))
