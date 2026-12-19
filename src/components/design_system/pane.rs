@@ -1,4 +1,5 @@
-//! Maps to: CC components/design-system/Pane.tsx
+//! Maps to: CC components/design-system/Pane.tsx:33-57 (modal branch
+//! `:38-48`, main-screen `:49-56`).
 //! Main-screen Pane shape:
 //!   <Box flexDirection="column" paddingTop={1}>
 //!     <Divider color={color} />
@@ -37,12 +38,20 @@ pub fn Pane(props: &mut PaneProps, hooks: Hooks) -> impl Into<AnyElement<'static
         .into_any();
     }
 
+    // CC `Pane.tsx:50` sets neither `alignSelf` nor `flexShrink` here (the
+    // modal branch alone has `flexShrink={0}`). The column it sits in
+    // stretches the Pane to the terminal's width, so its content wraps there.
+    // Aligned to the start, it took its content's one-line width instead —
+    // wider than the terminal — and a wrapping row inside (Config's
+    // thinking-mode warning) laid out one line high, then drew over the rows
+    // below it (UI-065). Unshrinkable, it kept that width under a row parent
+    // (iocraft's root wrapper is a row, Ink's a column), where a setup dialog
+    // mounts it directly; shrinkable, its terminal-wide `Divider` stops it at
+    // the terminal's width.
     element! {
         View(
             flex_direction: FlexDirection::Column,
             padding_top: 1u32,
-            flex_shrink: 0.0f32,
-            align_self: AlignSelf::FLEX_START,
         ) {
             Divider(color: color)
             View(
