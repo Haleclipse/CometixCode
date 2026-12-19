@@ -438,9 +438,10 @@ impl StreamingToolExecutor {
         // siblings take `user_interrupted`. The worker holds the listener;
         // it is removed when the tool's run ends. A sibling abort already
         // under way counts as the reason too: in CC it reaches the tool's
-        // controller synchronously, so a later `abort()` there is a no-op,
-        // while here another thread may abort the tool's controller between
-        // the sibling controller's flag and its listeners.
+        // controller synchronously, so a later `abort()` there is a no-op.
+        // Here such an abort returns at once once the sibling flag is set
+        // (`AbortController::abort_with_reason`), but one that passed its own
+        // check just before the flag was set still runs this listener.
         let pass_up = {
             let query_abort = query_abort.clone();
             let sibling = self.sibling_abort_controller.clone();

@@ -311,7 +311,8 @@ pub struct QueryChainTracking {
 #[derive(Clone, Debug)]
 pub struct AbortController {
     aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// DOM AbortSignal `reason`; the first abort wins. Bash/ShellCommand uses
+    /// DOM AbortSignal `reason`; the first abort wins, an ancestor's included
+    /// (see [`AbortController::abort_with_reason`]). Bash/ShellCommand uses
     /// the official `"interrupt"` distinction to avoid killing block-style
     /// foreground commands when a new queued message arrives.
     reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -498,7 +499,26 @@ impl AbortController {
 
     /// Maps to DOM `AbortController.abort(reason)` used by CC with
     /// `reason === 'interrupt'` for submit-while-running.
+    ///
+    /// Does nothing once this controller or an ancestor has aborted. In the
+    /// DOM aborting an aborted signal is a no-op, and CC's child signals
+    /// (`utils/abortController.ts:68-99` `createChildAbortController`) are
+    /// aborted with the parent's reason — when created under an aborted
+    /// parent (`:74-78`), else during the parent's abort, by the listener the
+    /// child registered on it (`:30-36`, `:87`) — so a later abort of the
+    /// child keeps that reason. A child here reads its ancestors instead of
+    /// being aborted eagerly; writing its own slot after an ancestor aborted
+    /// would put another reason in front of the ancestor's — a declined
+    /// dialog's `"abort"` over the query's `'interrupt'`, which turns off a
+    /// Bash error's sibling cascade. Every listener on the chain is run by the
+    /// ancestor's abort (on another thread it may still be running them when
+    /// this returns). The check and the write below are not one atomic step:
+    /// an ancestor aborting on another thread between them still leaves this
+    /// controller's reason in front, as before.
     pub fn abort_with_reason(&self, reason: impl Into<String>) {
+        if self.is_aborted() {
+            return;
+        }
         if let Ok(mut slot) = self.reason.lock() {
             if slot.is_none() {
                 *slot = Some(reason.into());
