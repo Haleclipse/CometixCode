@@ -780,3 +780,201 @@ mod tests {
         assert_eq!(block_on_from_sync(async { 7u8 }), Some(7));
     }
 }
+
+/// FWR-9 regression tests for [`block_on_from_sync`]'s multi-thread arm.
+///
+/// Maps to: no CC file. Rust-only glue (PORTING.md § 测试规范, purposes 1
+/// and 2): JS has no sync wait on async at all, and this bridge is the
+/// port's own carrier for one. The old arm, `block_in_place(||
+/// handle.block_on(fut))`, parked on tokio's thread-local `CachedParkThread`,
+/// the parker an outer `Runtime::block_on` on the same thread parks on — the
+/// interactive render loop under `main.rs`'s `rt.block_on`. A wake sent to
+/// the outer future while the bridge waited set that parker's single token,
+/// the bridge took it as its own, and the outer `block_on` then slept until
+/// something else woke it (FWR-7). Fixed in 27270614 by
+/// `block_on_with_own_parker`.
+#[cfg(test)]
+mod phase_1219_a_tests {
+    use super::*;
+    use std::future::{Future, poll_fn};
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::task::{Poll, Waker};
+    use std::time::Duration;
+
+    /// Turns a hang into a failure with a message. A working bridge reports
+    /// within one round of wakes; this is never the criterion.
+    const HANG_BACKSTOP: Duration = Duration::from_secs(20);
+
+    fn multi_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime")
+    }
+
+    /// A future for the bridge that another thread completes after waking
+    /// `wakers` in order.
+    ///
+    /// Its first poll registers on a tokio oneshot, lets the waking thread
+    /// go, and returns `Pending` only once that thread has woken `wakers` and
+    /// sent on the oneshot (whose wake reaches this future's own waker).
+    /// Every wake is therefore pending before the bridge first sleeps. That
+    /// rules out the one interleaving in which the old bridge passes by
+    /// luck: the oneshot's wake landing after the bridge's last sleep would
+    /// leave a token on the shared parker for the outer `block_on`.
+    fn woken_from_another_thread(wakers: Vec<Waker>) -> impl Future<Output = ()> + Send + 'static {
+        let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel::<()>();
+        let (registered_tx, registered_rx) = mpsc::channel::<()>();
+        let waking = std::thread::spawn(move || {
+            registered_rx
+                .recv()
+                .expect("the bridged future registers its wait before anyone is woken");
+            for waker in wakers {
+                waker.wake();
+            }
+            completion_tx
+                .send(())
+                .expect("the bridged future is still waiting on the oneshot");
+        });
+        let mut waking = Some(waking);
+        poll_fn(move |cx| match waking.take() {
+            Some(waking) => {
+                assert!(
+                    Pin::new(&mut completion_rx).poll(cx).is_pending(),
+                    "nothing completes the wait before the waking thread is let go"
+                );
+                registered_tx
+                    .send(())
+                    .expect("the waking thread waits for the registration");
+                waking
+                    .join()
+                    .expect("the waking thread wakes and completes without panicking");
+                Poll::Pending
+            }
+            None => Pin::new(&mut completion_rx)
+                .poll(cx)
+                .map(|received| received.expect("the waking thread sent on the oneshot")),
+        })
+    }
+
+    /// `None` once `repolled` reports that the future was polled again,
+    /// else the failure to report.
+    fn repoll_failure(repolled: &mpsc::Receiver<()>, waiting: &str) -> Option<String> {
+        eprintln!("waiting for {waiting} to be polled again after the bridge returned");
+        match repolled.recv_timeout(HANG_BACKSTOP) {
+            Ok(()) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => Some(format!(
+                "{waiting} was never polled again: the wake sent to it while the bridge \
+                 waited was lost (FWR-7, fixed by FWR-9 in 27270614)"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(format!(
+                "{waiting} panicked before it was polled again (its panic is printed above)"
+            )),
+        }
+    }
+
+    /// Runs `bridge` inside the first poll of a future under
+    /// `Runtime::block_on` on a thread of its own — the render loop's shape —
+    /// and fails unless that future is polled again after `bridge` returns.
+    /// `bridge` gets the future's waker, and nothing else wakes the future,
+    /// so a second poll means that wake reached it.
+    fn assert_outer_block_on_polled_again(bridge: impl FnOnce(Waker) + Send + 'static) {
+        let (repolled_tx, repolled_rx) = mpsc::channel::<()>();
+        let runner = std::thread::spawn(move || {
+            let runtime = multi_thread_runtime();
+            let mut bridge = Some(bridge);
+            runtime.block_on(poll_fn(move |cx| match bridge.take() {
+                Some(bridge) => {
+                    bridge(cx.waker().clone());
+                    Poll::Pending
+                }
+                None => {
+                    let _ = repolled_tx.send(());
+                    Poll::Ready(())
+                }
+            }));
+        });
+        if let Some(failure) = repoll_failure(&repolled_rx, "the outer block_on's future") {
+            // The runner may stay parked for good; it ends with the test
+            // process.
+            panic!("{failure}");
+        }
+        runner
+            .join()
+            .expect("the outer block_on returns once its future is ready");
+    }
+
+    /// The render loop's case: another thread wakes the outer `block_on`
+    /// while a bridge under it waits on its own future. Under the old bridge
+    /// the bridge took that wake and the outer future was never polled
+    /// again.
+    #[test]
+    fn block_on_from_sync_leaves_the_outer_block_on_the_wake_sent_to_it_meanwhile() {
+        assert_outer_block_on_polled_again(|outer| {
+            assert_eq!(
+                block_on_from_sync(woken_from_another_thread(vec![outer])),
+                Some(())
+            );
+        });
+    }
+
+    /// A bridge inside a bridge: the waking thread wakes the outer
+    /// `block_on`, then the middle bridge's future, then completes the
+    /// innermost one. Each waiting level must keep its own wake — the
+    /// innermost must take neither the middle's nor the outer's — which a
+    /// per-call flag gives and the thread's single park token would not.
+    /// Under the old bridge all three wakes set tokio's one parker token, the
+    /// innermost took it, and the middle bridge slept for good.
+    #[test]
+    fn nested_block_on_from_sync_leaves_each_waiting_level_its_own_wake() {
+        assert_outer_block_on_polled_again(|outer| {
+            let mut outer = Some(outer);
+            let middle = poll_fn(move |cx| match outer.take() {
+                Some(outer) => {
+                    let wakers = vec![outer, cx.waker().clone()];
+                    assert_eq!(
+                        block_on_from_sync(woken_from_another_thread(wakers)),
+                        Some(())
+                    );
+                    Poll::Pending
+                }
+                None => Poll::Ready(()),
+            });
+            assert_eq!(block_on_from_sync(middle), Some(()));
+        });
+    }
+
+    /// The bridge on a runtime worker, in a spawned task: `block_in_place`
+    /// hands the worker's core off and the bridge sleeps on the worker
+    /// thread, while another thread wakes the task. The task must be polled
+    /// again. Not a before/after case — a task's wake goes to the scheduler,
+    /// not to a thread parker, so the old bridge passed too; it pins the
+    /// worker shape of the new bridge, which the shape test in `tests`
+    /// (`block_on_from_sync_survives_every_runtime_shape`) only reaches from
+    /// `Runtime::block_on`'s own thread.
+    #[test]
+    fn block_on_from_sync_in_a_worker_task_leaves_the_task_its_wake() {
+        let runtime = multi_thread_runtime();
+        let (repolled_tx, repolled_rx) = mpsc::channel::<()>();
+        let mut bridged = false;
+        let _task = runtime.spawn(poll_fn(move |cx| {
+            if bridged {
+                let _ = repolled_tx.send(());
+                return Poll::Ready(());
+            }
+            bridged = true;
+            assert_eq!(
+                block_on_from_sync(woken_from_another_thread(vec![cx.waker().clone()])),
+                Some(())
+            );
+            Poll::Pending
+        }));
+        if let Some(failure) = repoll_failure(&repolled_rx, "the spawned task") {
+            // Dropping the runtime would wait for a worker stuck in the bridge.
+            runtime.shutdown_background();
+            panic!("{failure}");
+        }
+    }
+}

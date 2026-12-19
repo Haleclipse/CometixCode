@@ -3387,3 +3387,135 @@ mod tests {
         );
     }
 }
+
+/// TPR-17 tests for [`AbortController::abort_with_reason`] returning at once
+/// when this controller or an ancestor has already aborted (1f643f4d).
+///
+/// Maps to: CC `utils/abortController.ts:68-99` `createChildAbortController`
+/// — a child is aborted with its parent's reason, at creation under an
+/// aborted parent (`:74-78`) or during the parent's abort (`:30-36`, `:87`),
+/// and the DOM's `abort()` on an aborted signal is a no-op. The port reads
+/// ancestors lazily instead of aborting children eagerly, and aborts from
+/// several threads (PORTING.md § 测试规范, purposes 1 and 2): before the fix
+/// a later `abort()` of the child put `"abort"` in front of the ancestor's
+/// `"interrupt"`.
+#[cfg(test)]
+mod phase_1219_a_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    /// The reasons `controller`'s abort listener hears. A copy of the helper
+    /// of the same name in `tests`, which is private to that module.
+    fn recording_listener(
+        controller: &AbortController,
+    ) -> (AbortListener, Arc<Mutex<Vec<String>>>) {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&heard);
+        let listener = controller
+            .add_abort_listener(move |reason| sink.lock().unwrap().push(reason.to_string()));
+        (listener, heard)
+    }
+
+    /// The query's `'interrupt'` reaches a tool's controller from above, and
+    /// a declined dialog's `cancelAndAbort` then aborts that controller. CC's
+    /// child already carries `'interrupt'` and the second abort is a no-op,
+    /// so a Bash error's sibling cascade still reads `'interrupt'`.
+    #[test]
+    fn abort_after_an_ancestor_aborted_keeps_the_ancestors_reason() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let (_listener, heard) = recording_listener(&grandchild);
+
+        root.abort_with_reason("interrupt");
+        child.abort();
+
+        assert_eq!(
+            (
+                child.reason(),
+                grandchild.reason(),
+                heard.lock().unwrap().clone()
+            ),
+            (
+                Some("interrupt".to_string()),
+                Some("interrupt".to_string()),
+                vec!["interrupt".to_string()],
+            )
+        );
+    }
+
+    /// The early return looks up the chain, not down it: a child that
+    /// aborted first keeps its own reason, and the ancestor's later abort
+    /// still lands on the ancestor.
+    #[test]
+    fn ancestor_abort_after_a_child_aborted_leaves_each_its_own_reason() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let (_listener, heard) = recording_listener(&grandchild);
+
+        child.abort();
+        root.abort_with_reason("interrupt");
+
+        assert_eq!(
+            (
+                root.reason(),
+                child.reason(),
+                grandchild.reason(),
+                heard.lock().unwrap().clone()
+            ),
+            (
+                Some("interrupt".to_string()),
+                Some("abort".to_string()),
+                Some("abort".to_string()),
+                vec!["abort".to_string()],
+            )
+        );
+    }
+
+    /// A parent and its child aborted at once from two threads, as a turn's
+    /// interrupt can race a tool's own abort. The check and the write in
+    /// `abort_with_reason` are not one atomic step, so either reason may end
+    /// up on the child (documented there); in every round the grandchild's
+    /// listener runs exactly once and the grandchild reads the child's
+    /// reason. Checked by count after both aborts have returned, not by time.
+    #[test]
+    fn racing_parent_and_child_aborts_run_a_grandchild_listener_once() {
+        for round in 0..1000 {
+            let parent = AbortController::default();
+            let child = AbortController::child_of(parent.clone());
+            let grandchild = AbortController::child_of(child.clone());
+            let fired = Arc::new(AtomicUsize::new(0));
+            let _listener = {
+                let fired = Arc::clone(&fired);
+                grandchild.add_abort_listener(move |_| {
+                    fired.fetch_add(1, Ordering::SeqCst);
+                })
+            };
+            let start = Arc::new(Barrier::new(2));
+            let racers =
+                [(parent.clone(), "p"), (child.clone(), "c")].map(|(controller, reason)| {
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        controller.abort_with_reason(reason);
+                    })
+                });
+            for racer in racers {
+                racer.join().expect("an abort does not panic");
+            }
+
+            let child_reason = child.reason();
+            assert!(
+                matches!(child_reason.as_deref(), Some("p" | "c")),
+                "round {round}: the child's reason is one of the two aborts', got {child_reason:?}"
+            );
+            assert_eq!(
+                (fired.load(Ordering::SeqCst), grandchild.reason()),
+                (1, child_reason),
+                "round {round}: one listener run, and the grandchild reads the child's reason"
+            );
+        }
+    }
+}

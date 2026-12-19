@@ -2138,4 +2138,44 @@ mod phase_rs_a_tests {
         });
         assert_eq!(result, Ok(Ok(())));
     }
+
+    /// PMR-9: validation runs on the recursion stack as well. A phase probe
+    /// called the validator directly on a 2 MiB thread in the debug build:
+    /// data 128 levels deep passed, 200 levels overflowed and aborted the
+    /// process — inside the depth limit. Through `SchemaValidator::validate`
+    /// the same 200 levels validate.
+    #[test]
+    fn data_200_levels_deep_validates_from_a_2_mib_caller() {
+        let result = on_small_stack(|| {
+            let mut schema = json!({"type": "array", "items": {"$ref": "#"}});
+            let validator = crate::utils::ajv::Ajv::new()
+                .compile(&mut schema)
+                .expect("a self-referencing schema compiles");
+            let data = (0..200).fold(json!([]), |value, _| json!([value]));
+            validator.validate(&data)
+        });
+        assert_eq!(result, Ok(Ok(())));
+    }
+
+    /// PMR-9: meta-validation (`Ajv::validate_schema`) runs on the recursion
+    /// stack too. The same probe meta-validated a schema of 64 nested
+    /// `properties` directly on a 2 MiB thread and passed; 128 overflowed
+    /// and aborted. Through the public entry the caller's stack is not the
+    /// one recursing: it ends valid, or at the depth limit with V8's
+    /// `RangeError` text, and the thread comes back.
+    #[test]
+    fn a_schema_128_properties_deep_meta_validates_from_a_2_mib_caller() {
+        let outcome = on_small_stack(|| {
+            let schema: Value = (0..128).fold(
+                json!({"type": "string"}),
+                |inner, _| json!({"properties": {"a": inner}}),
+            );
+            crate::utils::ajv::Ajv::new().validate_schema(&schema)
+        });
+        assert!(
+            matches!(&outcome, Ok(true))
+                || matches!(&outcome, Err(message) if message == STACK_OVERFLOW),
+            "{outcome:?}"
+        );
+    }
 }

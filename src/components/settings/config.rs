@@ -2872,8 +2872,14 @@ mod tests {
                 && notification_text.contains("iTerm2 (OSC 9)"),
             "Notification channel should cycle as an enum row; canvas=\n{notification_text}"
         );
+        // Space cycles the row in place: the list stays up with its own
+        // footer (`Config.tsx:2265-2293`), and no submenu's footer
+        // (`Enter to select` / `Enter to confirm`, `:1816-1821`, `:2003-2012`)
+        // takes its place.
         assert!(
-            !notification_text.contains("Enter select · Esc cancel"),
+            notification_text.contains("Space to change")
+                && !notification_text.contains("Enter to select")
+                && !notification_text.contains("Enter to confirm"),
             "official notifChannel is an enum row, not a submenu picker; canvas=\n{notification_text}"
         );
 

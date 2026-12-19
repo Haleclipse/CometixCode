@@ -2240,3 +2240,505 @@ mod phase_rs_c_tests {
         assert!(!completion.results.iter().any(is_retry_message));
     }
 }
+
+#[cfg(test)]
+mod phase_1219_b_tests {
+    //! Phase validation TPR-13 and TPR-15, at the executor and worker level.
+    //!
+    //! TPR-13: the executor's context keeps the query's controller across a
+    //! non-concurrent tool's snapshot, and a tool's controller passes its
+    //! abort up to the query's except for a sibling error, a discarded
+    //! executor, or the port's stop of the started tools (CC
+    //! `StreamingToolExecutor.ts:301-318`). TPR-15: a tool waiting on
+    //! `canUseTool` stops waiting only for a query abort that takes its update
+    //! (`getAbortReason`, `:210-231`).
+    use super::*;
+    use crate::services::hooks::RegisteredHooks;
+    use crate::types::message::{AssistantContent, UserContent};
+    use crate::types::permissions::{PermissionDecision, PermissionDecisionReason};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use futures::FutureExt;
+    use serde_json::json;
+
+    /// What the test `canUseTool`s refuse with.
+    const DENIED: &str = "denied by the test";
+    /// The answer a waiting `canUseTool` gets after the interrupt.
+    const ANSWERED: &str = "answered after the interrupt";
+
+    struct RegisteredHooksGuard(Option<RegisteredHooks>);
+
+    impl Drop for RegisteredHooksGuard {
+        fn drop(&mut self) {
+            crate::bootstrap::state::replace_registered_hooks(self.0.take().unwrap_or_default());
+        }
+    }
+
+    /// A trusted session with no hooks, in a project holding `input.txt`.
+    struct Host {
+        project: TempProjectDir,
+        _registered: RegisteredHooksGuard,
+        _simple: EnvVarGuard,
+        _managed: crate::services::hooks::test_support::ManagedSettingsGuard,
+        _trust: crate::services::hooks::test_support::SessionTrustGuard,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let host = Self {
+                _trust: crate::services::hooks::test_support::SessionTrustGuard::accepted(),
+                _managed: crate::services::hooks::test_support::ManagedSettingsGuard::install(None),
+                _simple: EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+                _registered: RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks()),
+                project: TempProjectDir::with_files(&[("input.txt", "streamed input\n")]),
+            };
+            crate::bootstrap::state::replace_registered_hooks(Default::default());
+            crate::services::hooks::test_support::capture_no_settings_hooks();
+            crate::utils::hooks::session_hooks::clear_all_session_hooks();
+            host
+        }
+
+        /// A Read of the project's `input.txt`: schema-valid, so
+        /// concurrency-safe, and it reaches `canUseTool`.
+        fn read_block(&self, id: &str) -> ToolUseBlock {
+            ToolUseBlock {
+                id: crate::types::ids::ToolUseId(id.into()),
+                name: "Read".into(),
+                input: json!({"file_path": self.project.path().join("input.txt")}),
+            }
+        }
+    }
+
+    fn assistant_for(block: &ToolUseBlock) -> AssistantMessage {
+        AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        }
+    }
+
+    fn deny(message: &str) -> PermissionDecision {
+        PermissionDecision::Deny {
+            message: message.to_string(),
+            decision_reason: PermissionDecisionReason::Other {
+                reason: message.to_string(),
+            },
+            tool_use_id: None,
+        }
+    }
+
+    fn tool_results(updates: &[MessageUpdate]) -> Vec<crate::types::message::ToolResult> {
+        updates
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .filter_map(|content| match content {
+                UserContent::ToolResult(block) => Some(block.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// TPR-13, the snapshot fix in `get_completed_results`. CC runs each tool
+    /// on a copy of the executor's context that carries the tool's own
+    /// controller (`StreamingToolExecutor.ts:320-325`), while
+    /// `this.toolUseContext` keeps the query's: it is what every update
+    /// yields (`:412-436`), what a non-concurrent tool's modifiers fold into
+    /// (`:391-395`), and what the next tool's listener aborts (`:301-318`).
+    /// The port adopts a non-concurrent worker's whole snapshot instead, so
+    /// it must put the query's controller back; otherwise the next tool's
+    /// declined dialog (`PermissionContext.ts:154-172` `cancelAndAbort`,
+    /// which aborts the tool's own controller) aborts the earlier tool's
+    /// spent controller and the turn never reads as aborted.
+    #[test]
+    fn a_non_concurrent_snapshot_keeps_the_query_controller_for_the_next_tool_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let mut context = ToolUseContext::default();
+        // The dialog's "no" the way `cancelAndAbort` gives it: the tool's own
+        // controller aborts, then the refusal.
+        context.can_use_tool = crate::tool::CanUseToolCallback::new(|_, _, context, _, _, _| {
+            context.abort_controller.abort();
+            deny(DENIED)
+        });
+        let query = context.abort_controller.clone();
+        let mut executor = StreamingToolExecutor::new(
+            vec![crate::tools::file_read_tool::file_read_tool_schema()],
+            context,
+        );
+
+        // Input the schema rejects is not concurrency-safe (`:104-112`), so
+        // its snapshot is adopted; it ends at validation, before `canUseTool`.
+        let invalid = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_snapshot_invalid".into()),
+            name: "Read".into(),
+            input: json!({}),
+        };
+        let assistant = assistant_for(&invalid);
+        executor.add_tool(invalid, assistant);
+        assert!(
+            !executor.tools[0].is_concurrency_safe,
+            "the snapshot path needs a non-concurrent tool"
+        );
+        let first = executor.get_remaining_results();
+        assert_eq!(tool_results(&first).len(), 1, "{first:?}");
+        assert!(
+            executor
+                .get_updated_context()
+                .abort_controller
+                .same_identity(&query),
+            "the executor's context keeps the query's controller"
+        );
+        assert!(
+            first
+                .iter()
+                .all(|update| update.new_context.abort_controller.same_identity(&query)),
+            "every yielded context carries the query's controller"
+        );
+
+        let declined = host.read_block("toolu_snapshot_declined");
+        let assistant = assistant_for(&declined);
+        executor.add_tool(declined, assistant);
+        let _ = executor.get_remaining_results();
+        assert!(
+            query.is_aborted(),
+            "the later tool's declined dialog aborts the query's controller"
+        );
+        assert_eq!(query.reason().as_deref(), Some("abort"));
+    }
+
+    /// An executor whose Read waits inside `canUseTool` until the test lets
+    /// it go, so the Read's abort listener (`:301-318`) is registered while
+    /// the test acts on its controllers. Every other tool is denied at once.
+    struct HeldRead {
+        executor: StreamingToolExecutor,
+        /// The query's controller (`toolUseContext.abortController`).
+        query: AbortController,
+        /// The controller the Read's `canUseTool` was handed: the tool's own.
+        tool: AbortController,
+        /// Dropping it lets the held `canUseTool` refuse.
+        release: async_channel::Sender<()>,
+    }
+
+    impl HeldRead {
+        fn start(host: &Host) -> Self {
+            let (entered_tx, entered) = async_channel::unbounded::<AbortController>();
+            let (release, released) = async_channel::unbounded::<()>();
+            let mut context = ToolUseContext::default();
+            context.can_use_tool =
+                crate::tool::CanUseToolCallback::new_async(move |tool, _, context, _, _, _| {
+                    let held = (tool.name == "Read").then(|| {
+                        (
+                            entered_tx.clone(),
+                            released.clone(),
+                            context.abort_controller.clone(),
+                        )
+                    });
+                    Box::pin(async move {
+                        if let Some((entered_tx, released, controller)) = held {
+                            let _ = entered_tx.send(controller).await;
+                            // `Err` once the test drops the sender.
+                            let _ = released.recv().await;
+                        }
+                        deny(DENIED)
+                    })
+                });
+            let query = context.abort_controller.clone();
+            let mut executor = StreamingToolExecutor::new(
+                vec![
+                    crate::tools::file_read_tool::file_read_tool_schema(),
+                    crate::tools::bash_tool::bash_tool_schema(),
+                ],
+                context,
+            );
+            let read = host.read_block("toolu_held_read");
+            let assistant = assistant_for(&read);
+            executor.add_tool(read, assistant);
+            eprintln!("streaming executor: waiting for the Read to ask canUseTool");
+            let tool = entered
+                .recv_blocking()
+                .expect("the executor's context holds the sender");
+            Self {
+                executor,
+                query,
+                tool,
+                release,
+            }
+        }
+    }
+
+    /// TPR-13 bubble-up, CC `StreamingToolExecutor.ts:301-318`: the tool's
+    /// own controller aborting for any reason but a sibling error — a
+    /// declined dialog's `cancelAndAbort` (`PermissionContext.ts:154-172`) —
+    /// aborts the query's controller with that reason. The positive control
+    /// for the three tests below, on the same held Read.
+    #[test]
+    fn a_tools_own_abort_passes_up_to_the_query_with_its_reason_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let mut held = HeldRead::start(&host);
+
+        held.tool.abort();
+        assert!(held.query.is_aborted(), "the tool's abort passes up");
+        assert_eq!(held.query.reason().as_deref(), Some("abort"));
+
+        drop(held.release);
+        let _ = held.executor.get_remaining_results();
+    }
+
+    /// TPR-13, CC `:301-318` with `:353-363`: a Bash call's error result —
+    /// here its denial, which CC reads as an error like any other — aborts
+    /// the sibling controller with `'sibling_error'`, which reaches the held
+    /// Read's controller; its listener keeps that reason from the query's,
+    /// so the turn goes on.
+    #[test]
+    fn a_bash_sibling_error_stays_out_of_the_query_controller_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let mut held = HeldRead::start(&host);
+        let bash = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_denied_bash".into()),
+            name: crate::tools::bash_tool::tool_name::BASH_TOOL_NAME.into(),
+            input: json!({"command": "ls"}),
+        };
+        let assistant = assistant_for(&bash);
+        held.executor.add_tool(bash, assistant);
+        assert_eq!(
+            held.executor.tools[1].status,
+            ToolStatus::Executing,
+            "a read-only Bash call starts beside the held Read"
+        );
+
+        eprintln!("streaming executor: waiting for the denied Bash call to cancel its siblings");
+        while !held.executor.has_errored {
+            held.executor.recv_one_completed_worker();
+        }
+        assert!(
+            held.tool.is_aborted(),
+            "the sibling error reaches the held Read"
+        );
+        assert!(
+            !held.query.is_aborted(),
+            "a sibling error does not abort the query"
+        );
+
+        drop(held.release);
+        let _ = held.executor.get_remaining_results();
+    }
+
+    /// TPR-13, CC `:310` `!this.discarded`: once the streaming fallback has
+    /// discarded the executor (`:69-71`), a tool's abort stays with the tool.
+    #[test]
+    fn a_tool_abort_after_discard_stays_out_of_the_query_controller_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let mut held = HeldRead::start(&host);
+
+        held.executor.discard();
+        held.tool.abort();
+        assert!(
+            !held.query.is_aborted(),
+            "a discarded executor's tool aborts only itself"
+        );
+
+        drop(held.release);
+        // A discarded executor yields nothing (`:454-456`): wait for the
+        // worker's completion itself.
+        eprintln!("streaming executor: waiting for the released Read's worker to end");
+        while held.executor.has_executing_tools() {
+            held.executor.recv_one_completed_worker();
+        }
+    }
+
+    /// TPR-13, port-only `abort_started_tools`: a model error after streamed
+    /// tool_uses stops the started tools, where CC's catch
+    /// (`query.ts:955-996`) aborts nothing. It aborts the sibling controller
+    /// with the sibling error's reason, the one abort the listener
+    /// (`:301-318`) keeps from the query, so the turn does not read as
+    /// aborted.
+    #[test]
+    fn stopping_the_started_tools_leaves_the_query_controller_alone() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let mut held = HeldRead::start(&host);
+
+        held.executor.abort_started_tools();
+        assert!(held.tool.is_aborted(), "the started Read is stopped");
+        assert!(
+            !held.query.is_aborted(),
+            "stopping the started tools does not abort the query"
+        );
+
+        drop(held.release);
+        let _ = held.executor.get_remaining_results();
+    }
+
+    /// A Read whose `canUseTool` tells the test it was asked, then waits for
+    /// the test's answer, as a dialog does. Its context's controller sits
+    /// under the query's the way `execute_tool` builds it (tool, sibling,
+    /// query).
+    struct AskedRead {
+        query: AbortController,
+        context: ToolUseContext,
+        block: ToolUseBlock,
+        assistant: AssistantMessage,
+        asked: async_channel::Receiver<()>,
+        answer: async_channel::Sender<PermissionDecision>,
+    }
+
+    fn asked_read(host: &Host, id: &str) -> AskedRead {
+        let (asked_tx, asked) = async_channel::unbounded::<()>();
+        let (answer, answers) = async_channel::unbounded::<PermissionDecision>();
+        let query = AbortController::default();
+        let mut context = ToolUseContext::default();
+        context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
+        context.abort_controller =
+            AbortController::child_of(AbortController::child_of(query.clone()));
+        context.can_use_tool =
+            crate::tool::CanUseToolCallback::new_async(move |_, _, _, _, _, _| {
+                let asked_tx = asked_tx.clone();
+                let answers = answers.clone();
+                Box::pin(async move {
+                    let _ = asked_tx.send(()).await;
+                    answers
+                        .recv()
+                        .await
+                        .expect("the test holds the answer's sender")
+                })
+            });
+        let block = host.read_block(id);
+        let assistant = assistant_for(&block);
+        AskedRead {
+            query,
+            context,
+            block,
+            assistant,
+            asked,
+            answer,
+        }
+    }
+
+    /// Drives `worker` until its `canUseTool` has been asked.
+    async fn until_asked<F: std::future::Future<Output = ToolCompletion>>(
+        worker: std::pin::Pin<&mut F>,
+        asked: &async_channel::Receiver<()>,
+    ) {
+        eprintln!("streaming worker: waiting for the Read to ask canUseTool");
+        tokio::select! {
+            _ = asked.recv() => {}
+            completion = worker => panic!("the worker ended before it asked: {completion:?}"),
+        }
+    }
+
+    /// TPR-15, CC `getAbortReason` (`StreamingToolExecutor.ts:210-231`): the
+    /// query's `'interrupt'` takes nothing from a tool whose interrupt
+    /// behavior is `'block'` — Read's, the default (`:233-241`) — so the
+    /// tool's ask goes on and the answer it gets is its result.
+    /// `run_tool_use_in_worker` sees the abort, then awaits the same
+    /// permission future again.
+    #[tokio::test]
+    async fn an_interrupt_leaves_a_blocking_tools_ask_waiting_for_its_answer_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        let AskedRead {
+            query,
+            context,
+            block,
+            assistant,
+            asked,
+            answer,
+        } = asked_read(&host, "toolu_interrupted_ask");
+        let mut worker = std::pin::pin!(execute_tool_worker(
+            block,
+            assistant,
+            context,
+            query.clone()
+        ));
+        until_asked(worker.as_mut(), &asked).await;
+
+        query.abort_with_reason("interrupt");
+        // This poll finds the abort signal ready and goes back to the
+        // permission future, which has no answer yet.
+        assert!(
+            worker.as_mut().now_or_never().is_none(),
+            "an interrupt does not end a blocking tool's ask"
+        );
+
+        answer
+            .send(deny(ANSWERED))
+            .await
+            .expect("the ask holds the answer's receiver");
+        let completion = worker.await;
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(
+            results[0].content.contains(ANSWERED),
+            "the answer is the result: {results:?}"
+        );
+        assert_ne!(
+            results[0].tool_use_result,
+            Some(json!("User rejected tool use")),
+            "{results:?}"
+        );
+    }
+
+    /// TPR-15's contrast, CC `:210-231` and `:335-345`: the user's abort
+    /// (`'abort'`, not `'interrupt'`) takes the tool's update as
+    /// `user_interrupted`, so the worker stops waiting without an answer and
+    /// the tool gets `createSyntheticErrorMessage('user_interrupted')`
+    /// (`:158-173`).
+    #[tokio::test]
+    async fn an_abort_ends_a_tools_ask_with_the_rejection_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = Host::new();
+        // `_answer` stays bound: no answer is ever sent, and the ask must not
+        // see its sender go.
+        let AskedRead {
+            query,
+            context,
+            block,
+            assistant,
+            asked,
+            answer: _answer,
+        } = asked_read(&host, "toolu_aborted_ask");
+        let mut worker = std::pin::pin!(execute_tool_worker(
+            block,
+            assistant,
+            context,
+            query.clone()
+        ));
+        until_asked(worker.as_mut(), &asked).await;
+
+        query.abort();
+        eprintln!("streaming worker: waiting for the abort to end the unanswered ask");
+        let completion = worker.await;
+        let results = tool_results(&completion.results);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(
+            results[0].content,
+            crate::utils::messages::with_memory_correction_hint(
+                crate::utils::messages::REJECT_MESSAGE
+            )
+        );
+        assert_eq!(
+            results[0].tool_use_result,
+            Some(json!("User rejected tool use"))
+        );
+    }
+}
