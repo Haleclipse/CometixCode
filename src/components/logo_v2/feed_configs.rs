@@ -73,7 +73,7 @@ pub fn create_project_onboarding_feed(steps: &[ProjectOnboardingStep]) -> FeedCo
         .into_iter()
         .map(|step| {
             let checkmark = if step.is_complete {
-                format!("{} ", crate::constants::figures::MAIN_SYMBOLS.tick)
+                format!("{} ", crate::constants::figures::get().tick)
             } else {
                 String::new()
             };

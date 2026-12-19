@@ -34,7 +34,7 @@ use crate::components::custom_select::{
     Select, SelectInputOptionMeta, SelectLayout, UseSelectInputOptions, UseSelectStateProps,
     use_select_input, use_select_state,
 };
-use crate::constants::figures::MAIN_SYMBOLS;
+use crate::constants::figures;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::tools::bash_tool::ui::render_tool_use_message;
@@ -253,7 +253,7 @@ pub fn bash_classifier_subtitle(status: &BashClassifierStatus) -> Option<String>
     match status {
         BashClassifierStatus::None => None,
         BashClassifierStatus::AutoApproved { matched_rule } => {
-            let mut subtitle = format!("{} Auto-approved", MAIN_SYMBOLS.tick);
+            let mut subtitle = format!("{} Auto-approved", figures::get().tick);
             if let Some(rule) = matched_rule.as_deref().filter(|rule| !rule.is_empty()) {
                 subtitle.push_str(&format!(" · matched \"{rule}\""));
             }

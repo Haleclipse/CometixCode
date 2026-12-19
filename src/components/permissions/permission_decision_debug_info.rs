@@ -336,18 +336,25 @@ pub fn PermissionDecisionDebugInfo(
                     }
                     View(flex_direction: FlexDirection::Column) {
                         #(reason_lines.into_iter().map(|line| {
-                            let prefix = match line.success {
-                                Some(true) => "✓ ",
-                                Some(false) => "✗ ",
-                                None => "",
-                            };
+                            // CC `PermissionDecisionDebugInfo.tsx:74-82`: only
+                            // the icon is coloured — `color('success')(figures.tick)`
+                            // or `color('error')(figures.cross)` — and the
+                            // subcommand after it keeps the text colour.
+                            let figures = crate::constants::figures::get();
+                            let mut segments = Vec::with_capacity(2);
+                            if let Some(success) = line.success {
+                                let mut icon = StyledSegment::new(format!(
+                                    "{} ",
+                                    if success { figures.tick } else { figures.cross }
+                                ));
+                                icon.styles.color =
+                                    Some(if success { theme.success } else { theme.error });
+                                segments.push(icon);
+                            }
+                            segments.push(StyledSegment::new(line.text));
                             element! {
                                 View(margin_left: line.indent as u32) {
-                                    Text(
-                                        content: format!("{prefix}{}", line.text),
-                                        color: match line.success { Some(true) => Some(theme.success), Some(false) => Some(theme.error), None => None },
-                                        wrap: TextWrap::Wrap,
-                                    )
+                                    Text(segments: Some(segments), wrap: TextWrap::Wrap)
                                 }
                             }
                         }))
@@ -377,7 +384,8 @@ pub fn PermissionDecisionDebugInfo(
                                         Text(content: " Rules ".to_string(), color: theme.inactive)
                                     }
                                     View(flex_direction: FlexDirection::Column) {
-                                        #(rules.into_iter().map(|rule| element! { Text(content: format!("• {rule}"), wrap: TextWrap::Wrap) }))
+                                        // CC `:222` `{figures.bullet} {rule}`: `●`.
+                                        #(rules.into_iter().map(|rule| element! { Text(content: format!("{} {rule}", crate::constants::figures::get().bullet), wrap: TextWrap::Wrap) }))
                                     }
                                 }
                             }))
@@ -387,7 +395,8 @@ pub fn PermissionDecisionDebugInfo(
                                         Text(content: " Directories ".to_string(), color: theme.inactive)
                                     }
                                     View(flex_direction: FlexDirection::Column) {
-                                        #(directories.into_iter().map(|directory| element! { Text(content: format!("• {directory}"), wrap: TextWrap::Wrap) }))
+                                        // CC `:238` `{figures.bullet} {dir}`.
+                                        #(directories.into_iter().map(|directory| element! { Text(content: format!("{} {directory}", crate::constants::figures::get().bullet), wrap: TextWrap::Wrap) }))
                                     }
                                 }
                             }))
@@ -404,7 +413,8 @@ pub fn PermissionDecisionDebugInfo(
                 })
                 #((!unreachable.is_empty()).then(|| element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                        Text(content: format!("⚠ Unreachable Rules ({})", unreachable.len()), color: theme.warning)
+                        // CC `:328-330` `{figures.warning} Unreachable Rules`.
+                        Text(content: format!("{} Unreachable Rules ({})", crate::constants::figures::get().warning, unreachable.len()), color: theme.warning)
                         #(unreachable.into_iter().map(|item| element! {
                             View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
                                 Text(content: permission_rule_value_to_string(&item.rule.rule_value), color: theme.warning)
@@ -469,7 +479,7 @@ pub fn PermissionDecisionDebugInfo(
                     }
                     View(flex_direction: FlexDirection::Column) {
                         #(rows.rules.iter().map(|rule| element! {
-                            Text(content: format!("• {rule}"), wrap: TextWrap::Wrap)
+                            Text(content: format!("{} {rule}", crate::constants::figures::get().bullet), wrap: TextWrap::Wrap)
                         }))
                     }
                 }
@@ -481,7 +491,7 @@ pub fn PermissionDecisionDebugInfo(
                     }
                     View(flex_direction: FlexDirection::Column) {
                         #(rows.directories.iter().map(|directory| element! {
-                            Text(content: format!("• {directory}"), wrap: TextWrap::Wrap)
+                            Text(content: format!("{} {directory}", crate::constants::figures::get().bullet), wrap: TextWrap::Wrap)
                         }))
                     }
                 }

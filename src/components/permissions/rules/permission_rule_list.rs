@@ -737,8 +737,10 @@ pub fn PermissionRuleList<'a>(
                         ));
                     }
                     for warning in outcome.unreachable.into_iter().flatten() {
+                        // CC `PermissionRuleList.tsx:500` `${figures.warning} Warning: …`.
                         next.push(chalk.clone().yellow().apply(&format!(
-                    "⚠ Warning: {} is {}",
+                    "{} Warning: {} is {}",
+                    crate::constants::figures::get().warning,
                     permission_rule_value_to_string(&warning.rule.rule_value),
                     if warning.shadow_type
                         == crate::utils::permissions::shadowed_rule_detection::ShadowType::Deny

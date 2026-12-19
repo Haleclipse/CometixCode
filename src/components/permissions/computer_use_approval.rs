@@ -15,7 +15,7 @@ use crate::components::custom_select::{
     use_select_input, use_select_state,
 };
 use crate::components::design_system::dialog::Dialog;
-use crate::constants::figures::MAIN_SYMBOLS;
+use crate::constants::figures;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,8 +380,8 @@ fn ComputerUseTccPanel(
         ) {
             View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32, gap: 1u32) {
                 View(flex_direction: FlexDirection::Column) {
-                    Text(content: format!("Accessibility: {} {}", if tcc_state.accessibility { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.accessibility { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
-                    Text(content: format!("Screen Recording: {} {}", if tcc_state.screen_recording { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.screen_recording { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
+                    Text(content: format!("Accessibility: {} {}", if tcc_state.accessibility { figures::get().tick } else { figures::get().cross }, if tcc_state.accessibility { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
+                    Text(content: format!("Screen Recording: {} {}", if tcc_state.screen_recording { figures::get().tick } else { figures::get().cross }, if tcc_state.screen_recording { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
                 }
                 Text(
                     content: "Grant the missing permissions in System Settings, then select \"Try again\". macOS may require you to restart Claude Code after granting Screen Recording.".to_string(),
@@ -576,14 +576,14 @@ fn ComputerUseAppListPanel(
                         match &app.resolved {
                             None => element! {
                                 Text(
-                                    content: format!("  {} {} (not installed)", MAIN_SYMBOLS.circle, app.requested_name),
+                                    content: format!("  {} {} (not installed)", figures::get().circle, app.requested_name),
                                     color: theme.inactive,
                                     wrap: TextWrap::Wrap,
                                 )
                             }.into_any(),
                             Some(resolved) if app.already_granted => element! {
                                 Text(
-                                    content: format!("  {} {} (already granted)", MAIN_SYMBOLS.tick, resolved.display_name),
+                                    content: format!("  {} {} (already granted)", figures::get().tick, resolved.display_name),
                                     color: theme.inactive,
                                     wrap: TextWrap::Wrap,
                                 )
@@ -594,12 +594,12 @@ fn ComputerUseAppListPanel(
                                 element! {
                                     View(flex_direction: FlexDirection::Column) {
                                         Text(
-                                            content: format!("  {} {}", if is_checked { MAIN_SYMBOLS.circle_filled } else { MAIN_SYMBOLS.circle }, resolved.display_name),
+                                            content: format!("  {} {}", if is_checked { figures::get().circle_filled } else { figures::get().circle }, resolved.display_name),
                                             wrap: TextWrap::Wrap,
                                         )
                                         #(sentinel.map(|category| element! {
                                             Text(
-                                                content: format!("    {} {}", MAIN_SYMBOLS.warning, category.warning_text()),
+                                                content: format!("    {} {}", figures::get().warning, category.warning_text()),
                                                 weight: Weight::Bold,
                                                 wrap: TextWrap::Wrap,
                                             )

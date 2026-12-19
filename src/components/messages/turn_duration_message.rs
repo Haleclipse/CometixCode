@@ -121,10 +121,13 @@ fn budget_suffix(
     };
     let tokens = budget_tokens.unwrap_or(0);
     let usage = if tokens >= limit {
+        // CC `SystemTextMessage.tsx:370`: `figures.tick` (`✔`, `√` without
+        // Unicode).
         format!(
-            "{} used ({} min ✓)",
+            "{} used ({} min {})",
             format_compact_number(tokens),
-            format_compact_number(limit)
+            format_compact_number(limit),
+            crate::constants::figures::get().tick
         )
     } else if limit == 0 {
         format!("{} / 0 (0%)", format_compact_number(tokens))

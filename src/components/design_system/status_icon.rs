@@ -1,7 +1,6 @@
 //! Maps to: CC `components/design-system/StatusIcon.tsx`.
 //! Renders a single status glyph with the official status-to-color mapping.
 
-use crate::constants::figures::MAIN_SYMBOLS;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -25,12 +24,15 @@ pub(crate) fn status_icon_config(
     status: StatusIconStatus,
     theme: &Theme,
 ) -> (&'static str, Option<Color>) {
+    // CC `StatusIcon.tsx:33-37`: `figures.*`, the fallback set without
+    // Unicode.
+    let figures = crate::constants::figures::get();
     match status {
-        StatusIconStatus::Success => (MAIN_SYMBOLS.tick, Some(theme.success)),
-        StatusIconStatus::Error => (MAIN_SYMBOLS.cross, Some(theme.error)),
-        StatusIconStatus::Warning => (MAIN_SYMBOLS.warning, Some(theme.warning)),
-        StatusIconStatus::Info => (MAIN_SYMBOLS.info, Some(theme.suggestion)),
-        StatusIconStatus::Pending => (MAIN_SYMBOLS.circle, None),
+        StatusIconStatus::Success => (figures.tick, Some(theme.success)),
+        StatusIconStatus::Error => (figures.cross, Some(theme.error)),
+        StatusIconStatus::Warning => (figures.warning, Some(theme.warning)),
+        StatusIconStatus::Info => (figures.info, Some(theme.suggestion)),
+        StatusIconStatus::Pending => (figures.circle, None),
         StatusIconStatus::Loading => ("…", None),
     }
 }
@@ -49,8 +51,9 @@ pub fn StatusIcon(props: &StatusIconProps, hooks: Hooks) -> impl Into<AnyElement
     element! {
         Text(
             content: format!("{}{}", icon, if props.with_space { " " } else { "" }),
-            color: color,
-            dim: color.is_none(),
+            // CC `:67` `dimColor={!config.color}`: ThemedText's inactive
+            // foreground, not SGR dim.
+            color: color.or(Some(theme.inactive)),
             wrap: TextWrap::NoWrap,
         )
     }

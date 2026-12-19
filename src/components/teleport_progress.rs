@@ -5,7 +5,7 @@
 //! flow deferred to the teleport service slice; this component ports the
 //! progress UI and step model only.
 
-use crate::constants::figures::MAIN_SYMBOLS;
+use crate::constants::figures;
 use iocraft::prelude::*;
 
 pub const TELEPORT_SPINNER_FRAMES: &[&str] = &["◐", "◓", "◑", "◒"];
@@ -110,23 +110,30 @@ pub fn TeleportProgress(
             }
             #(session_id.map(|session_id| element! {
                 View(margin_bottom: 1u32) {
-                    Text(content: session_id, dim: true, wrap: TextWrap::NoWrap)
+                    // CC `:47` `<Text dimColor>`: ThemedText's inactive
+                    // foreground, not SGR dim.
+                    Text(content: session_id, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }))
             View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
                 #(TELEPORT_PROGRESS_STEPS.iter().enumerate().map(|(index, step)| {
                     let state = teleport_progress_row_state(props.current_step, index);
-                    let (icon, color, dim, bold) = match state {
-                        TeleportProgressRowState::Complete => (MAIN_SYMBOLS.tick.to_string(), Some(Color::Green), false, false),
+                    // CC `:58-80`. The complete tick's `color = 'green'` is no
+                    // theme key, so ThemedText resolves it to `undefined` and
+                    // the tick takes the text colour; a pending row is
+                    // `dimColor` (inactive, which wins over `color`).
+                    let (icon, color, pending, bold) = match state {
+                        TeleportProgressRowState::Complete => (figures::get().tick.to_string(), None, false, false),
                         TeleportProgressRowState::Current => (frame.to_string(), Some(theme.claude), false, true),
-                        TeleportProgressRowState::Pending => (MAIN_SYMBOLS.circle.to_string(), None, true, false),
+                        TeleportProgressRowState::Pending => (figures::get().circle.to_string(), Some(theme.inactive), true, false),
                     };
+                    let label_color = pending.then_some(theme.inactive);
                     element! {
                         View(flex_direction: FlexDirection::Row) {
                             View(width: 2u32) {
-                                Text(content: icon, color: color, dim: dim, wrap: TextWrap::NoWrap)
+                                Text(content: icon, color: color, wrap: TextWrap::NoWrap)
                             }
-                            Text(content: step.label.to_string(), dim: dim, weight: if bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
+                            Text(content: step.label.to_string(), color: label_color, weight: if bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                         }
                     }
                 }).collect::<Vec<_>>())

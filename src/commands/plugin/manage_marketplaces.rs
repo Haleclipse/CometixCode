@@ -138,7 +138,7 @@ pub fn ManageMarketplaces(
                 let mut actions=Vec::new();
                 if updated_count>0 {let plugin_part=if updated_plugin_count>0{format!(" ({updated_plugin_count} {} bumped)",plural(updated_plugin_count,"plugin",None))}else{String::new()};actions.push(format!("Updated {updated_count} {}{plugin_part}",plural(updated_count,"marketplace",None)));}
                 if removed_count>0 {actions.push(format!("Removed {removed_count} {}",plural(removed_count,"marketplace",None)));}
-                if !actions.is_empty(){let message=format!("✔ {}",actions.join(", "));if was_in_details_view{success_message.set(Some(message));}else{set_result(Some(message));crate::utils::process_runtime::runtime_handle_for_detached_work().expect("marketplace timer runtime").spawn(async move{tokio::time::sleep(std::time::Duration::from_millis(2000)).await;set_view_state(ViewState::Menu);});}}
+                if !actions.is_empty(){let message=format!("{} {}",crate::constants::figures::get().tick,actions.join(", "));if was_in_details_view{success_message.set(Some(message));}else{set_result(Some(message));crate::utils::process_runtime::runtime_handle_for_detached_work().expect("marketplace timer runtime").spawn(async move{tokio::time::sleep(std::time::Duration::from_millis(2000)).await;set_view_state(ViewState::Menu);});}}
                 else if !was_in_details_view {set_view_state(ViewState::Menu);}
                 Ok(())
             }.await;

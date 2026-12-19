@@ -1,7 +1,7 @@
 //! Maps to: CC `components/ContextSuggestions.tsx`.
 
 use crate::components::design_system::status_icon::{StatusIcon, StatusIconStatus};
-use crate::constants::figures::MAIN_SYMBOLS;
+use crate::constants::figures;
 use crate::utils::context_suggestions::{ContextSuggestion, SuggestionSeverity};
 use crate::utils::format::format_tokens;
 use iocraft::prelude::*;
@@ -11,7 +11,7 @@ pub fn context_suggestion_savings_text(tokens: Option<u64>) -> Option<String> {
     tokens.map(|tokens| {
         format!(
             " {} save ~{}",
-            MAIN_SYMBOLS.arrow_right,
+            figures::get().arrow_right,
             format_tokens(tokens)
         )
     })
@@ -112,7 +112,7 @@ mod tests {
         let squeeze = |s: &str| s.split_whitespace().collect::<String>();
         let shown = rows
             .concat()
-            .replace(&format!("{} save ~1.5k", MAIN_SYMBOLS.arrow_right), "");
+            .replace(&format!("{} save ~1.5k", figures::get().arrow_right), "");
         assert!(
             squeeze(&shown).ends_with(&squeeze(title)),
             "canvas=\n{text}"

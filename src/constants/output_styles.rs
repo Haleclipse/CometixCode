@@ -109,7 +109,9 @@ pub fn get_output_style_config(settings: &SettingsJson) -> Option<OutputStyleCon
 
 /// Maps to CC `constants/outputStyles.ts` `EXPLANATORY_FEATURE_PROMPT`.
 fn explanatory_feature_prompt() -> String {
-    let star = crate::constants::figures::MAIN_SYMBOLS.star;
+    // CC `outputStyles.ts:33` reads `figures.star` when the module loads: the
+    // fallback set's `✶` without Unicode, which then goes into the prompt.
+    let star = crate::constants::figures::get().star;
     format!(
         r#"
 ## Insights
@@ -137,7 +139,7 @@ You should be clear and educational, providing helpful explanations while remain
 
 /// Maps to CC `constants/outputStyles.ts` `OUTPUT_STYLE_CONFIG.Learning.prompt`.
 fn learning_prompt() -> String {
-    let bullet = crate::constants::figures::MAIN_SYMBOLS.bullet;
+    let bullet = crate::constants::figures::get().bullet;
     format!(
         r#"You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should help users learn more about the codebase through hands-on practice and educational insights.
 

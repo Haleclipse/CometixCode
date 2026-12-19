@@ -14,7 +14,7 @@ use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use crate::components::design_system::loading_state::LoadingState;
-use crate::constants::figures::MAIN_SYMBOLS;
+use crate::constants::figures;
 use crate::utils::settings::{SettingSource, get_setting_source_name};
 use crate::utils::teleport::environment_selection::EnvironmentSelectionInfo;
 use crate::utils::teleport::environments::EnvironmentResource;
@@ -54,7 +54,9 @@ pub fn remote_environment_source_suffix(source: Option<SettingSource>) -> String
 pub fn remote_environment_label(environment: &EnvironmentResource) -> String {
     format!(
         "{} Using {} ({})",
-        MAIN_SYMBOLS.tick, environment.name, environment.environment_id
+        figures::get().tick,
+        environment.name,
+        environment.environment_id
     )
 }
 

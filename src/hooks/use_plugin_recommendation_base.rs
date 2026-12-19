@@ -73,7 +73,11 @@ where
                 Ok(_) => notifications.add_notification(
                     crate::context::notifications::Notification::text(
                         format!("{key_prefix}-installed"),
-                        format!("✓ {plugin_name} installed · restart to apply"),
+                        // CC `usePluginRecommendationBase.tsx:77` `figures.tick`.
+                        format!(
+                            "{} {plugin_name} installed · restart to apply",
+                            crate::constants::figures::get().tick
+                        ),
                         crate::context::notifications::NotificationPriority::Immediate,
                     )
                     .with_color(crate::context::notifications::NotificationColor::Success)
