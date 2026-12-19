@@ -810,7 +810,8 @@ fn orphaned_permission_decision(
 /// the port's steps: the permission gate (`tool_orchestration::run_tools`),
 /// the PreToolUse hooks, the context's `canUseTool` — here the fixed answer —
 /// and the call. What it returns is the messages `runTools` yields, in order:
-/// the hooks' attachments, the tool result, the PostToolUse attachments, the
+/// the hooks' attachments (and, in an internal build, their timing rows'
+/// system messages), the tool result, the PostToolUse attachments, the
 /// tool's new messages and a `continue: false` attachment — an MCP tool's
 /// PostToolUse attachments after that last one. Progress is not
 /// among them (registered). A gate that panics fails the ask, as a throw out
@@ -852,10 +853,11 @@ async fn run_orphaned_tool_use(
             )),
         )
         .await;
-        messages.extend(prepared.hook_model_messages);
         // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the tool
-        // use before any permission check.
+        // use before any permission check, after the hooks' messages; any
+        // other end carries them with the call (`PreparedPreToolUseHooks`).
         if prepared.stop_execution {
+            messages.extend(prepared.hook_model_messages);
             let (_, tool_result) = tool_execution::pre_tool_use_stop_result(
                 &prepared.request.tool_use_id,
                 &prepared.request.tool_name,
@@ -903,8 +905,12 @@ async fn run_orphaned_tool_use(
                 tool_execution::streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
                     &required.request,
                     &required.response,
-                    prepared.prevent_continuation,
-                    prepared.stop_reason.as_deref(),
+                    tool_execution::PreparedPreToolUseHooks {
+                        messages: prepared.hook_messages,
+                        model_messages: prepared.hook_model_messages,
+                        prevent_continuation: prepared.prevent_continuation,
+                        stop_reason: prepared.stop_reason.as_deref(),
+                    },
                     &context,
                     Some(&assistant),
                 ),

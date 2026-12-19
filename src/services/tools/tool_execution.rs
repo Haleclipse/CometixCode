@@ -152,6 +152,25 @@ pub struct PreToolUsePrepareResult {
     pub stop_execution: bool,
 }
 
+/// What the prepare stage's PreToolUse hooks left for the call they ran
+/// ahead of: their messages (rows and history halves) and their
+/// `continue: false`.
+///
+/// Maps to: CC runs those hooks inside `checkPermissionsAndCallTool`
+/// (`toolExecution.ts:798-862`), so their messages are the first of the
+/// call's `resultingMessages`, which reach the stream together with its
+/// result (`streamedCheckPermissionsAndCallTool`, `:557-561`) and are gone
+/// when it throws (`:1589-1737`); their stop ends the turn after the call
+/// (`:1571-1582`). The port prepares the permission prompt before the call,
+/// so the call carries them here instead of the stream getting them early.
+#[derive(Clone, Debug, Default)]
+pub struct PreparedPreToolUseHooks<'a> {
+    pub messages: Vec<RenderableMessage>,
+    pub model_messages: Vec<Message>,
+    pub prevent_continuation: bool,
+    pub stop_reason: Option<&'a str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolExecutionResult {
     pub message: Option<RenderableMessage>,
@@ -2784,8 +2803,7 @@ pub async fn streamed_check_permissions_and_call_tool_after_pre_tool_hooks(
     streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
         request,
         &PermissionPromptResponse::new(choice),
-        false,
-        None,
+        PreparedPreToolUseHooks::default(),
         context,
         assistant_message,
     )
@@ -2795,8 +2813,7 @@ pub async fn streamed_check_permissions_and_call_tool_after_pre_tool_hooks(
 pub async fn streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
     request: &PermissionRequest,
     response: &PermissionPromptResponse,
-    prevent_continuation: bool,
-    stop_reason: Option<&str>,
+    prepared: PreparedPreToolUseHooks<'_>,
     context: &ToolUseContext,
     assistant_message: Option<&AssistantMessage>,
 ) -> ToolExecutionResult {
@@ -2809,24 +2826,46 @@ pub async fn streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_
                 assistant_message,
                 &config,
                 base_env,
-                false,
-                prevent_continuation,
-                stop_reason,
+                Some(prepared),
             )
             .await
         }
         None => {
-            check_permissions_and_call_tool_with_response_async(
+            let result = check_permissions_and_call_tool_with_response_async(
                 request,
                 response,
-                prevent_continuation,
-                stop_reason,
+                prepared.prevent_continuation,
+                prepared.stop_reason,
                 context,
                 assistant_message,
             )
-            .await
+            .await;
+            // Only a hook configuration gone between the prepare stage and
+            // here (a settings change while the prompt was open, a split CC
+            // does not have) leaves messages to carry: best effort, kept
+            // even if the call threw.
+            lead_with_prepared_pre_tool_messages(result, prepared)
         }
     }
+}
+
+/// `result` with the prepare stage's PreToolUse messages ahead of its own,
+/// for a call that returns before its PreToolUse slot (the port's preflight
+/// refusals) or runs without a hook configuration.
+fn lead_with_prepared_pre_tool_messages(
+    mut result: ToolExecutionResult,
+    prepared: PreparedPreToolUseHooks<'_>,
+) -> ToolExecutionResult {
+    let mut hook_messages = prepared.messages.clone();
+    hook_messages.append(&mut result.hook_messages);
+    result.hook_messages = hook_messages;
+    let mut messages = prepared.messages;
+    messages.append(&mut result.pre_tool_messages);
+    result.pre_tool_messages = messages;
+    let mut model_messages = prepared.model_messages;
+    model_messages.append(&mut result.pre_tool_model_messages);
+    result.pre_tool_model_messages = model_messages;
+    result
 }
 
 pub async fn streamed_check_permissions_and_call_tool_with_config(
@@ -3592,8 +3631,6 @@ pub async fn check_permissions_and_call_tool_with_config(
         assistant_message,
         hooks_config,
         base_env,
-        true,
-        false,
         None,
     )
     .await
@@ -3608,17 +3645,24 @@ async fn check_permissions_and_call_tool_with_config_inner(
     assistant_message: Option<&AssistantMessage>,
     hooks_config: &RegisteredHooks,
     base_env: Vec<(String, String)>,
-    run_pre_hooks: bool,
-    prepared_prevent_continuation: bool,
-    prepared_stop_reason: Option<&str>,
+    prepared: Option<PreparedPreToolUseHooks<'_>>,
 ) -> ToolExecutionResult {
+    let preflight_refusal =
+        |result: ToolExecutionResult, prepared: Option<PreparedPreToolUseHooks<'_>>| match prepared
+        {
+            Some(prepared) => lead_with_prepared_pre_tool_messages(result, prepared),
+            None => result,
+        };
     if let Some(result) = mutation_disabled_result(request, context, response.choice) {
-        return result;
+        return preflight_refusal(result, prepared);
     }
     let user_modified = match permission_response_user_modified(request, &response, context) {
         Ok(user_modified) => user_modified,
         Err(error) => {
-            return edit_preflight_error_result(request, context, response.choice, error);
+            return preflight_refusal(
+                edit_preflight_error_result(request, context, response.choice, error),
+                prepared,
+            );
         }
     };
     let mut user_approved_request = response.apply_to_request(request.clone());
@@ -3626,22 +3670,35 @@ async fn check_permissions_and_call_tool_with_config_inner(
         pin_user_approved_edit_destination(&mut user_approved_request);
     }
     let mut hook_messages = Vec::new();
-    let pre_hook_result = if run_pre_hooks {
-        run_pre_tool_use_hooks(
-            request,
-            hooks_config,
-            // CC `toolHooks.ts:464-471` reads `appState.toolPermissionContext
-            // .mode` for PreToolUse at `toolExecution.ts:800` — BEFORE the
-            // permission decision (`:921`). The post events re-read it after
-            // (`toolHooks.ts:52-53`, `:209-210`), hence `context` here and
-            // `new_context` at the post-hook branch below.
-            &tool_hook_context(context),
-            base_env.clone(),
-            Some(&context.abort_controller),
-        )
-        .await
-    } else {
-        ToolHookSeamResult::default()
+    // `None`: the hooks run here, as in CC. `Some`: the prepare stage ran
+    // them, and their messages are this call's first all the same.
+    let (pre_hook_result, prepared_prevent_continuation, prepared_stop_reason) = match prepared {
+        Some(prepared) => (
+            ToolHookSeamResult {
+                messages: prepared.messages,
+                model_messages: prepared.model_messages,
+                ..ToolHookSeamResult::default()
+            },
+            prepared.prevent_continuation,
+            prepared.stop_reason,
+        ),
+        None => (
+            run_pre_tool_use_hooks(
+                request,
+                hooks_config,
+                // CC `toolHooks.ts:464-471` reads `appState.toolPermissionContext
+                // .mode` for PreToolUse at `toolExecution.ts:800` — BEFORE the
+                // permission decision (`:921`). The post events re-read it after
+                // (`toolHooks.ts:52-53`, `:209-210`), hence `context` here and
+                // `new_context` at the post-hook branch below.
+                &tool_hook_context(context),
+                base_env.clone(),
+                Some(&context.abort_controller),
+            )
+            .await,
+            false,
+            None,
+        ),
     };
     let mut pre_tool_model_messages = pre_hook_result.model_messages.clone();
     let mut pre_tool_messages = pre_hook_result.messages;
@@ -3952,7 +4009,12 @@ async fn check_permissions_and_call_tool_with_config_inner(
         _ => message,
     };
     let (post_tool_model_messages, held_back_post_tool_model_messages) = if mcp_tool.is_some() {
-        (Vec::new(), post_hook_result.model_messages)
+        // The timing row goes right after `addToolResult` (`:1543-1562`);
+        // only the hooks' own results wait (`:1584-1586`).
+        post_hook_result
+            .model_messages
+            .into_iter()
+            .partition(|message| matches!(message, Message::System(_)))
     } else {
         (post_hook_result.model_messages, Vec::new())
     };
@@ -4735,8 +4797,6 @@ mod tests {
             None,
             &config,
             Vec::new(),
-            true,
-            false,
             None,
         )
         .await;
@@ -6102,8 +6162,6 @@ mod tests {
             None,
             &config,
             Vec::new(),
-            true,
-            false,
             None,
         )
         .await;
@@ -6734,16 +6792,19 @@ mod tests {
             captured["tool_response"]["file"]["content"],
             "alpha\nbeta\n"
         );
-        // The JSON answer's `hook_success` (`hooks.ts:2614`), then its context.
-        assert_eq!(result.post_tool_model_messages.len(), 2);
-        assert!(matches!(
-            &result.post_tool_model_messages[0],
-            Message::Attachment(success)
-                if success.attachment_type() == "hook_success"
-        ));
-        let Message::Attachment(additional) = &result.post_tool_model_messages[1] else {
-            panic!("expected hook additional-context attachment")
-        };
+        // The JSON answer's `hook_success` (`hooks.ts:2614`), then its
+        // context; an internal build may add the timing row after them.
+        let attachments: Vec<&crate::types::message::AttachmentMessage> = result
+            .post_tool_model_messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Attachment(attachment) => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attachments.len(), 2, "{attachments:?}");
+        assert_eq!(attachments[0].attachment_type(), "hook_success");
+        let additional = attachments[1];
         assert_eq!(
             additional.attachment.to_wire()["hookName"],
             "PostToolUse:Read"
@@ -6888,8 +6949,12 @@ mod tests {
             streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
                 &rerouted.request,
                 &PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
-                rerouted.prevent_continuation,
-                rerouted.stop_reason.as_deref(),
+                PreparedPreToolUseHooks {
+                    messages: rerouted.hook_messages.clone(),
+                    model_messages: rerouted.hook_model_messages.clone(),
+                    prevent_continuation: rerouted.prevent_continuation,
+                    stop_reason: rerouted.stop_reason.as_deref(),
+                },
                 &context,
                 Some(&assistant),
             ),
@@ -7041,9 +7106,7 @@ mod tests {
             None,
             &config,
             vec![],
-            false,
-            false,
-            None,
+            Some(PreparedPreToolUseHooks::default()),
         )
         .await;
 
@@ -11597,8 +11660,7 @@ mod permission_request_mutation_tests {
         let result = streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
             &prepared.request,
             &response,
-            false,
-            None,
+            PreparedPreToolUseHooks::default(),
             &context,
             Some(&assistant),
         )
@@ -11654,8 +11716,7 @@ mod permission_request_mutation_tests {
         let result = streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
             &prepared.request,
             &PermissionPromptResponse::new(prepared.forced_choice.unwrap()),
-            false,
-            None,
+            PreparedPreToolUseHooks::default(),
             &context,
             Some(&assistant),
         )
@@ -12274,8 +12335,6 @@ mod hook_stop_and_throw_tests {
             None,
             &config,
             Vec::new(),
-            true,
-            false,
             None,
         )
         .await;
@@ -14149,8 +14208,6 @@ mod phase_rs_c_tests {
             None,
             &config,
             Vec::new(),
-            true,
-            false,
             None,
         )
         .await;
@@ -14173,8 +14230,6 @@ mod phase_rs_c_tests {
             None,
             &config,
             Vec::new(),
-            true,
-            false,
             None,
         )
         .await;

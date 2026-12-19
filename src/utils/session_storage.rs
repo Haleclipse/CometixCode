@@ -4939,11 +4939,30 @@ pub(crate) fn system_entry_json(
 /// A message as the object CC holds it — the entry its transcript line is
 /// made of before the chain fields are added — or `None` for one CC never
 /// persists (progress). What CC spreads into an SDK message it yields
-/// unnormalized (`queryHelpers.ts:334-338`).
+/// unnormalized (`queryHelpers.ts:334-338`). An attachment is that object
+/// whatever `isLoggableMessage`'s audience gate says: the gate decides what
+/// is written (`attachment_type_is_withheld`), not what is yielded.
 pub(crate) fn message_entry_json(
     message: &crate::types::message::Message,
 ) -> Option<serde_json::Value> {
-    typed_message_entry(message).map(|(entry, _)| entry)
+    match message {
+        crate::types::message::Message::Attachment(attachment) => {
+            Some(attachment_entry_json(attachment))
+        }
+        _ => typed_message_entry(message).map(|(entry, _)| entry),
+    }
+}
+
+/// An attachment message's entry: its `uuid`, `timestamp` and payload.
+fn attachment_entry_json(message: &crate::types::message::AttachmentMessage) -> serde_json::Value {
+    serde_json::json!({
+        "type":"attachment",
+        "uuid":message.uuid,
+        "timestamp":message.timestamp.to_rfc3339(),
+        // Verbatim when this came off a transcript, so undeclared
+        // fields are not dropped on the way back out.
+        "attachment":message.payload_for_transcript()
+    })
 }
 
 /// Union→wire entry for one message, or `None` for messages CC never
@@ -5192,18 +5211,7 @@ fn typed_message_entry(
             if attachment_type_is_withheld(attachment_transcript_type(message)) {
                 return None;
             }
-            let payload = message.payload_for_transcript();
-            Some((
-                serde_json::json!({
-                    "type":"attachment",
-                    "uuid":entry_uuid,
-                    "timestamp":message.timestamp.to_rfc3339(),
-                    // Verbatim when this came off a transcript, so undeclared
-                    // fields are not dropped on the way back out.
-                    "attachment":payload
-                }),
-                entry_uuid,
-            ))
+            Some((attachment_entry_json(message), entry_uuid))
         }
         // CC never writes progress to any JSONL: both `insertMessageChain`
         // callers (`recordTranscript` sessionStorage.ts:1414/1433,

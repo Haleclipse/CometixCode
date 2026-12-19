@@ -22,10 +22,10 @@ pub struct ToolHookSeamResult {
     /// The rows the REPL draws: each yielded attachment's render half (see
     /// `yield_hook_message`) and the internal timing row.
     pub messages: Vec<RenderableMessage>,
-    /// The history half — every yielded attachment under its row's uuid, and
-    /// PermissionDenied's meta retry message — kept apart from the rows so
-    /// execution can preserve their source ordering; the normalizer decides
-    /// which reach the model.
+    /// The history half — every yielded attachment and the timing row under
+    /// their rows' uuids, and PermissionDenied's meta retry message — kept
+    /// apart from the rows so execution can preserve their source ordering;
+    /// the normalizer decides which reach the model.
     pub model_messages: Vec<Message>,
     pub prevent_continuation: bool,
     /// PostToolUse's last `updatedMCPToolOutput` before any stop: CC
@@ -247,11 +247,12 @@ pub async fn run_pre_tool_use_hooks(
     };
     // `toolExecution.ts:848-860`: a `stop` returns before the timing row.
     if !output.stop_execution {
-        output.messages.extend(tool_hook_timing_summary(
+        yield_hook_timing_summary(
+            &mut output,
             "PreToolUse",
             hook_infos,
             hook_start.elapsed().as_millis() as u64,
-        ));
+        );
     }
     output
 }
@@ -390,11 +391,12 @@ pub async fn run_post_tool_use_hooks(
     if !stopped && let Some(thrown) = results.thrown.as_ref() {
         log_thrown_hook_error(thrown);
     }
-    output.messages.extend(tool_hook_timing_summary(
+    yield_hook_timing_summary(
+        &mut output,
         "PostToolUse",
         hook_infos,
         hook_start.elapsed().as_millis() as u64,
-    ));
+    );
     output
 }
 
@@ -687,36 +689,41 @@ fn yielded_hook_info(attachment: &Attachment) -> Option<StopHookInfo> {
 /// `HOOK_TIMING_DISPLAY_THRESHOLD_MS` of wall-clock time as a timing row,
 /// `createStopHookSummaryMessage` (`utils/messages.ts:4398-4426`) with the
 /// yielded attachments' infos and nothing else. PostToolUseFailure and
-/// PermissionRequest have none.
-fn tool_hook_timing_summary(
+/// PermissionRequest have none. It goes onto `resultingMessages` like the
+/// hooks' own messages, so it takes both carriers under one uuid, as
+/// `yield_hook_message` does.
+fn yield_hook_timing_summary(
+    output: &mut ToolHookSeamResult,
     event: &str,
     hook_infos: Vec<StopHookInfo>,
     duration_ms: u64,
-) -> Option<RenderableMessage> {
+) {
     if !crate::utils::build_profile::has_internal_capability(
         crate::utils::build_profile::InternalCapability::Ui,
     ) || hook_infos.is_empty()
         || duration_ms <= crate::services::tools::tool_execution::HOOK_TIMING_DISPLAY_THRESHOLD_MS
     {
-        return None;
+        return;
     }
     let uuid = uuid::Uuid::new_v4().to_string();
-    Some(RenderableMessage {
-        uuid: uuid.clone(),
-        kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
-            base: crate::types::message::SystemBase::with_uuid(uuid),
-            hook_label: Some(event.to_string()),
-            hook_count: hook_infos.len(),
-            hook_infos,
-            hook_errors: Vec::new(),
-            prevented_continuation: false,
-            stop_reason: None,
-            has_output: false,
-            level: crate::types::message::SystemMessageLevel::Suggestion,
-            tool_use_id: None,
-            total_duration_ms: Some(duration_ms),
-        }),
-    })
+    let summary = SystemMessage::StopHookSummary {
+        base: crate::types::message::SystemBase::with_uuid(uuid.clone()),
+        hook_label: Some(event.to_string()),
+        hook_count: hook_infos.len(),
+        hook_infos,
+        hook_errors: Vec::new(),
+        prevented_continuation: false,
+        stop_reason: None,
+        has_output: false,
+        level: crate::types::message::SystemMessageLevel::Suggestion,
+        tool_use_id: None,
+        total_duration_ms: Some(duration_ms),
+    };
+    output.messages.push(RenderableMessage {
+        uuid,
+        kind: RenderableMessageKind::System(summary.clone()),
+    });
+    output.model_messages.push(Message::System(summary));
 }
 
 fn tool_response_for_hook(

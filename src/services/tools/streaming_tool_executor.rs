@@ -11,7 +11,8 @@
 //! request is awaited inside the tool's own run (`canUseTool`), on the worker.
 
 use crate::services::tools::tool_execution::{
-    ToolContextModifier, find_tool_call, prepare_permission_request_before_prompt, run_tool_use,
+    PreparedPreToolUseHooks, ToolContextModifier, find_tool_call,
+    prepare_permission_request_before_prompt, run_tool_use,
     streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response,
 };
 use crate::services::tools::tool_orchestration::MessageUpdate;
@@ -826,39 +827,47 @@ async fn run_tool_use_in_worker(
     let pre_tool_prepare = prepare_permission_request_before_prompt(&request, &context).await;
     let pre_tool_prevent_continuation = pre_tool_prepare.prevent_continuation;
     let pre_tool_stop_reason = pre_tool_prepare.stop_reason.clone();
-    for hook_message in pre_tool_prepare.hook_messages {
-        results.push(MessageUpdate {
-            message: Some(hook_message),
-            model_message: None,
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-    for model_message in pre_tool_prepare.hook_model_messages {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: Some(model_message),
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
+    // The hooks' messages are the call's first `resultingMessages`, which
+    // reach `runToolUse`'s stream with its result (`toolExecution.ts:
+    // 557-561`): held here until the call ends. An abort that takes the
+    // update meanwhile leaves only the synthetic error
+    // (`StreamingToolExecutor.ts:332-345`), and a `canUseTool` that throws
+    // errors the stream (`toolExecution.ts:562-564`): both drop them.
+    let pre_tool_hook_messages = pre_tool_prepare.hook_messages;
+    let pre_tool_hook_model_messages = pre_tool_prepare.hook_model_messages;
     // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the tool use
-    // before any permission check. The `is_error` result of a batch that
-    // threw counts for the Bash sibling cascade like any other
-    // (`StreamingToolExecutor.ts:347-364`). One an abort caused never gets
-    // there: `getAbortReason` (`:335-345`) takes an aborted tool's update
-    // first (`abort_takes_update`, `execute_tool_worker`).
+    // before any permission check, after the hooks' messages. The `is_error`
+    // result of a batch that threw counts for the Bash sibling cascade like
+    // any other (`StreamingToolExecutor.ts:347-364`). One an abort caused
+    // never gets there: `getAbortReason` (`:335-345`) takes an aborted
+    // tool's update first (`abort_takes_update`, `execute_tool_worker`).
     if pre_tool_prepare.stop_execution {
+        for hook_message in pre_tool_hook_messages {
+            results.push(MessageUpdate {
+                message: Some(hook_message),
+                model_message: None,
+                progress: None,
+                tool_result: None,
+                new_context: context.clone(),
+                permission_request: None,
+                blocked_on_permission: false,
+                forced_choice: None,
+                context_modifier: None,
+            });
+        }
+        for model_message in pre_tool_hook_model_messages {
+            results.push(MessageUpdate {
+                message: None,
+                model_message: Some(model_message),
+                progress: None,
+                tool_result: None,
+                new_context: context.clone(),
+                permission_request: None,
+                blocked_on_permission: false,
+                forced_choice: None,
+                context_modifier: None,
+            });
+        }
         let aborted = abort_takes_update(&context.abort_controller, &block.name);
         let (message, tool_result) =
             crate::services::tools::tool_execution::pre_tool_use_stop_result(
@@ -998,8 +1007,12 @@ async fn run_tool_use_in_worker(
     let result = streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
         &request,
         &response,
-        pre_tool_prevent_continuation,
-        pre_tool_stop_reason.as_deref(),
+        PreparedPreToolUseHooks {
+            messages: pre_tool_hook_messages,
+            model_messages: pre_tool_hook_model_messages,
+            prevent_continuation: pre_tool_prevent_continuation,
+            stop_reason: pre_tool_stop_reason.as_deref(),
+        },
         &context,
         Some(&assistant_message),
     )

@@ -2828,24 +2828,26 @@ where
                 .await;
                 let pre_tool_prevent_continuation = pre_tool_prepare.prevent_continuation;
                 let pre_tool_stop_reason = pre_tool_prepare.stop_reason.clone();
-                for hook_message in pre_tool_prepare.hook_messages {
-                    if event_tx.send(QueryEvent::Row(hook_message)).await.is_err() {
-                        return Ok(transitions::Terminal::new("aborted_tools"));
-                    }
-                }
-                for model_message in pre_tool_prepare.hook_model_messages {
-                    if event_tx
-                        .send(QueryEvent::ModelMessage(model_message.clone()))
-                        .await
-                        .is_err()
+                // The hooks' messages are the call's first `resultingMessages`,
+                // which reach the stream with its result (`toolExecution.ts:
+                // 557-561`): held here until the call ends.
+                let pre_tool_hook_messages = pre_tool_prepare.hook_messages;
+                let pre_tool_hook_model_messages = pre_tool_prepare.hook_model_messages;
+                // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the
+                // tool use before any permission check, after the hooks'
+                // messages.
+                if pre_tool_prepare.stop_execution {
+                    if emit_prepared_pre_tool_messages(
+                        &event_tx,
+                        pre_tool_hook_messages,
+                        pre_tool_hook_model_messages,
+                        &mut tool_results,
+                    )
+                    .await
+                    .is_err()
                     {
                         return Ok(transitions::Terminal::new("aborted_tools"));
                     }
-                    append_tool_update_to_tool_results(model_message, &mut tool_results);
-                }
-                // CC `toolExecution.ts:848-860`: a PreToolUse stop answers the
-                // tool use before any permission check.
-                if pre_tool_prepare.stop_execution {
                     let (message, tool_result) =
                         crate::services::tools::tool_execution::pre_tool_use_stop_result(
                             &permission_request.tool_use_id,
@@ -2945,6 +2947,22 @@ where
                     for tool_use_id in &still_in_progress {
                         tool_use_context.mark_complete(tool_use_id);
                     }
+                    // The aborted permission still returns the
+                    // call's `resultingMessages`, which the serial
+                    // loop yields (`toolOrchestration.ts:130-146`):
+                    // the hooks' messages go out ahead of the
+                    // results below.
+                    if emit_prepared_pre_tool_messages(
+                        &event_tx,
+                        pre_tool_hook_messages,
+                        pre_tool_hook_model_messages,
+                        &mut tool_results,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Ok(transitions::Terminal::new("aborted_tools"));
+                    }
                     let unresolved_assistant_messages =
                         assistant_messages_with_unresolved_tool_uses(
                             &assistant_messages,
@@ -2995,6 +3013,9 @@ where
                 };
                 let required = match required {
                     Ok(required) => required,
+                    // `canUseTool` threw ahead of the call's `try`: the
+                    // stream errors (`toolExecution.ts:562-564`) and the
+                    // hooks' messages never reach it.
                     Err(error) => {
                         let failed =
                             crate::services::tools::tool_execution::permission_check_error_result(
@@ -3043,8 +3064,12 @@ where
                     Box::pin(crate::services::tools::tool_execution::streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
                         &permission_request,
                         &response,
-                        pre_tool_prevent_continuation,
-                        pre_tool_stop_reason.as_deref(),
+                        crate::services::tools::tool_execution::PreparedPreToolUseHooks {
+                            messages: pre_tool_hook_messages,
+                            model_messages: pre_tool_hook_model_messages,
+                            prevent_continuation: pre_tool_prevent_continuation,
+                            stop_reason: pre_tool_stop_reason.as_deref(),
+                        },
                         &current_tool_use_context,
                         parent_assistant_message,
                     )),
@@ -3577,6 +3602,32 @@ async fn emit_user_interruption_message(
         .map_err(|_| ())
 }
 
+/// The prepare stage's PreToolUse messages for a call that ends without
+/// running through `streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response`
+/// (which carries them otherwise, `tool_execution::PreparedPreToolUseHooks`):
+/// rows, then their history halves into the history and the tool results.
+async fn emit_prepared_pre_tool_messages(
+    event_tx: &QueryEventSender,
+    messages: Vec<RenderableMessage>,
+    model_messages: Vec<Message>,
+    tool_results: &mut Vec<crate::types::message::UserMessage>,
+) -> Result<(), ()> {
+    for message in messages {
+        event_tx
+            .send(QueryEvent::Row(message))
+            .await
+            .map_err(|_| ())?;
+    }
+    for model_message in model_messages {
+        event_tx
+            .send(QueryEvent::ModelMessage(model_message.clone()))
+            .await
+            .map_err(|_| ())?;
+        append_tool_update_to_tool_results(model_message, tool_results);
+    }
+    Ok(())
+}
+
 /// Maps to CC `query.ts` `createAttachmentMessage({ type:
 /// 'max_turns_reached', maxTurns, turnCount })` at both bounded-continuation
 /// sites: the normal post-tool continuation guard and the aborted-tools guard.
@@ -3790,9 +3841,9 @@ fn append_tool_update_to_tool_results(
         }
         // CC's `.filter(_ => _.type === 'user')` drops everything else: an
         // assistant/system message a hook or tool yields is display-only and
-        // never reaches the next request. (Hook model messages are attachments
-        // and PermissionDenied's meta user message; this keeps the contract
-        // for anything else.)
+        // never reaches the next request. (Hook model messages are attachments,
+        // PermissionDenied's meta user message and the internal timing row's
+        // system message, which this drops.)
         _ => {}
     }
 }
