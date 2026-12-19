@@ -19,10 +19,16 @@ pub type DialogInputGuide = std::sync::Arc<dyn Fn(ExitState) -> AnyElement<'stat
 #[derive(Default, Props)]
 pub struct DialogProps<'a> {
     pub title: String,
-    /// Maps to official `title: React.ReactNode`. When present, these leaves
-    /// replace the plain-string title while preserving the Dialog shell.
-    pub title_children: Vec<AnyElement<'static>>,
+    /// Maps to official `title: React.ReactNode` when it is a flow of styled
+    /// runs (PORTING.md L1 `Explicit structured Ink text-flow carrier`). The
+    /// runs sit inside Dialog's own `<Text bold color={color}>`
+    /// (`Dialog.tsx:78-80`), so they are bold and take the dialog colour
+    /// unless a run sets its own. When present it replaces `title`.
+    pub title_segments: Option<Vec<StyledSegment>>,
     pub subtitle: Option<String>,
+    /// The same for `subtitle: React.ReactNode`, inside `<Text dimColor>`
+    /// (`:81`). When present it replaces `subtitle`.
+    pub subtitle_segments: Option<Vec<StyledSegment>>,
     pub color: Option<Color>,
     pub hide_input_guide: bool,
     pub hide_border: bool,
@@ -81,8 +87,20 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
             .or_else(|| Some(crate::utils::theme::current().permission))
     });
     let title = props.title.clone();
-    let title_children = props.title_children.drain(..).collect::<Vec<_>>();
-    let subtitle = props.subtitle.clone();
+    let title_segments = props.title_segments.clone();
+    // CC `:81` `{subtitle && <Text dimColor>{subtitle}</Text>}`: an empty
+    // string draws nothing; `dimColor` is ThemedText's inactive foreground.
+    let subtitle_segments = props.subtitle_segments.clone().or_else(|| {
+        props
+            .subtitle
+            .clone()
+            .filter(|subtitle| !subtitle.is_empty())
+            .map(|subtitle| vec![StyledSegment::new(subtitle)])
+    });
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let hide_input_guide = props.hide_input_guide;
     let input_guide = props.input_guide.clone();
     let input_guide_children = props.input_guide_children.drain(..).collect::<Vec<_>>();
@@ -179,19 +197,9 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
             View(flex_direction: FlexDirection::Column) {
                 // CC `Dialog.tsx:76-82`: the title and subtitle are plain
                 // `<Text>`s, which wrap.
-                #(if title_children.is_empty() {
-                    vec![element! {
-                        Text(content: title, color: color, weight: Weight::Bold)
-                    }.into_any()]
-                } else {
-                    vec![element! {
-                        View(flex_direction: FlexDirection::Row) {
-                            #(title_children)
-                        }
-                    }.into_any()]
-                })
-                #(subtitle.map(|subtitle| element! {
-                    Text(content: subtitle, dim: true)
+                Text(content: title, segments: title_segments, color: color, weight: Weight::Bold)
+                #(subtitle_segments.map(|segments| element! {
+                    Text(segments: Some(segments), color: inactive)
                 }))
             }
             View(margin_top: 1u32, flex_direction: FlexDirection::Column, gap: 1) {

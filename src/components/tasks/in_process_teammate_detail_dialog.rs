@@ -132,17 +132,27 @@ pub fn InProcessTeammateDetailDialog<'a>(
         return element! { Fragment }.into_any();
     };
     let theme = hooks.use_context::<Theme>();
-    let terminal_label = match teammate.status {
-        TaskStatus::Completed => Some(("Completed", theme.success)),
-        TaskStatus::Failed => Some(("Failed", theme.error)),
-        TaskStatus::Killed => Some(("Stopped", theme.warning)),
-        _ => None,
-    };
-    let subtitle = format!(
-        "{}{}{}{}",
-        terminal_label
-            .map(|(label, _)| format!("{label} · "))
-            .unwrap_or_default(),
+    // CC `:84-115`: any status but `running` gets the label, coloured
+    // `success` / `warning` (killed) / `error`, then the `dimColor` stats.
+    let mut subtitle = Vec::new();
+    if teammate.status != TaskStatus::Running {
+        let mut label = StyledSegment::new(format!(
+            "{} · ",
+            match teammate.status {
+                TaskStatus::Completed => "Completed",
+                TaskStatus::Failed => "Failed",
+                _ => "Stopped",
+            }
+        ));
+        label.styles.color = Some(match teammate.status {
+            TaskStatus::Completed => theme.success,
+            TaskStatus::Killed => theme.warning,
+            _ => theme.error,
+        });
+        subtitle.push(label);
+    }
+    let mut stats = StyledSegment::new(format!(
+        "{}{}{}",
         elapsed_time,
         teammate
             .token_count
@@ -154,7 +164,9 @@ pub fn InProcessTeammateDetailDialog<'a>(
             .filter(|count| *count > 0)
             .map(|count| format!(" · {count} {}", if count == 1 { "tool" } else { "tools" }))
             .unwrap_or_default()
-    );
+    ));
+    stats.styles.color = Some(theme.inactive);
+    subtitle.push(stats);
     let activities = teammate.recent_activities.iter().enumerate().map(|(index, activity)| { let last = index + 1 == teammate.recent_activities.len(); element! { Text(content: format!("{} {activity}", if last { "›" } else { " " }), dim: !last, wrap: TextWrap::Truncate) } }).collect::<Vec<_>>();
     let guide = format!(
         "{}Esc/Enter/Space to close{}{}",
@@ -177,26 +189,21 @@ pub fn InProcessTeammateDetailDialog<'a>(
     let mut done = pending;
     // CC `:75-82`: the name in `toInkColor(identity.color)`, the activity
     // after it in `dimColor` (`ThemedText`'s `inactive`) when there is one;
-    // `Dialog` sets the title bold (`design-system/Dialog.tsx:78-80`), which
-    // this title-children path leaves to its caller.
-    let mut title = vec![
-        MixedTextContent::new(format!("@{}", teammate.agent_name))
-            .color(crate::utils::iocraft_color::to_iocraft_color(
-                teammate.color.as_deref(),
-                *theme,
-            ))
-            .weight(Weight::Bold),
-    ];
+    // `Dialog`'s title text makes both bold.
+    let mut name = StyledSegment::new(format!("@{}", teammate.agent_name));
+    name.styles.color = Some(crate::utils::iocraft_color::to_iocraft_color(
+        teammate.color.as_deref(),
+        *theme,
+    ));
+    let mut title = vec![name];
     if !teammate.activity.is_empty() {
-        title.push(
-            MixedTextContent::new(format!(" ({})", teammate.activity))
-                .color(theme.inactive)
-                .weight(Weight::Bold),
-        );
+        let mut activity = StyledSegment::new(format!(" ({})", teammate.activity));
+        activity.styles.color = Some(theme.inactive);
+        title.push(activity);
     }
     element! { Dialog(
-        title_children: vec![element! { MixedText(contents: title) }.into_any()],
-        subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done),
+        title_segments: Some(title),
+        subtitle_segments: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done),
     ) {
         View(flex_direction: FlexDirection::Column) {
             #((teammate.status == TaskStatus::Running && !activities.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) { Text(content: "Progress".to_string(), weight: Weight::Bold, dim: true) #(activities) } }))

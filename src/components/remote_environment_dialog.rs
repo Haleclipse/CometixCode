@@ -283,15 +283,21 @@ pub fn RemoteEnvironmentDialog<'a>(
 
     let option_labels = remote_environment_option_labels(&environments, theme.inactive);
     let source_suffix = remote_environment_source_suffix(props.info.selected_environment_source);
-    let subtitle = format!(
-        "Currently using: {}{source_suffix}",
-        selected_environment.name
-    );
+    // CC `:191-196` `<Text>Currently using: <Text bold>{name}</Text>
+    // {sourceSuffix}</Text>` (the suffix from `:186-189`), inside Dialog's
+    // `dimColor` subtitle.
+    let mut selected_name = StyledSegment::new(selected_environment.name.clone());
+    selected_name.styles.bold = Some(true);
+    let subtitle = vec![
+        StyledSegment::new("Currently using: "),
+        selected_name,
+        StyledSegment::new(source_suffix),
+    ];
 
     element! {
         Dialog(
             title: REMOTE_ENVIRONMENT_DIALOG_TITLE.to_string(),
-            subtitle: Some(subtitle),
+            subtitle_segments: Some(subtitle),
             hide_input_guide: true,
             on_cancel: move |_| pending_done.set(Some(None)),
         ) {

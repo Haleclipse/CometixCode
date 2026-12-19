@@ -258,6 +258,15 @@ pub fn DiffDialog<'a>(
             }
         })
         .unwrap_or_else(|| "(git diff HEAD)".to_string());
+    // CC `:226-231` `<Text>{headerTitle}{headerSubtitle && <Text dimColor>
+    // {headerSubtitle}</Text>}</Text>`, one flow in Dialog's bold
+    // `background` title.
+    let mut title = vec![StyledSegment::new(header_title)];
+    if !header_subtitle.is_empty() {
+        let mut subtitle = StyledSegment::new(format!(" {header_subtitle}"));
+        subtitle.styles.color = Some(theme.inactive);
+        title.push(subtitle);
+    }
 
     let source_selector =
         if source_count > 1 {
@@ -379,20 +388,7 @@ pub fn DiffDialog<'a>(
     let mut pending_done_for_cancel = pending_done;
     element! {
         Dialog(
-            title: String::new(),
-            title_children: vec![
-                element! {
-                    Text(content: header_title, color: theme.background, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                }.into_any(),
-                element! {
-                    Text(
-                        content: if header_subtitle.is_empty() { String::new() } else { format!(" {header_subtitle}") },
-                        color: theme.inactive,
-                        weight: Weight::Bold,
-                        wrap: TextWrap::NoWrap,
-                    )
-                }.into_any(),
-            ],
+            title_segments: Some(title),
             color: theme.background,
             input_guide: input_guide,
             on_cancel: move |_| {

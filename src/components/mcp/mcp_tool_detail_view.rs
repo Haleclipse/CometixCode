@@ -16,23 +16,6 @@ pub struct MCPToolDetailViewProps<'a> {
     pub on_back: HandlerMut<'a, ()>,
 }
 
-pub fn tool_title_parts(tool: &McpToolInfo, server_name: &str) -> (String, Vec<&'static str>) {
-    let tool_name = get_mcp_display_name(&tool.name, server_name);
-    let full_display_name = tool.user_facing_name.as_deref().unwrap_or(&tool_name);
-    let display_name = extract_mcp_tool_display_name(full_display_name);
-    let mut annotations = Vec::new();
-    if tool.is_read_only {
-        annotations.push("[read-only]");
-    }
-    if tool.is_destructive {
-        annotations.push("[destructive]");
-    }
-    if tool.is_open_world {
-        annotations.push("[open-world]");
-    }
-    (display_name, annotations)
-}
-
 #[component]
 pub fn MCPToolDetailView<'a>(
     props: &mut MCPToolDetailViewProps<'a>,
@@ -45,26 +28,27 @@ pub fn MCPToolDetailView<'a>(
         return element! { View {} }.into_any();
     };
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
-    let (display_name, _) = tool_title_parts(&tool, &server.name);
+    // CC `:25-29`.
     let tool_name = get_mcp_display_name(&tool.name, &server.name);
-    let mut title_children = vec![element! {
-        Text(content: display_name, color: theme.permission, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-    }
-    .into_any()];
+    let full_display_name = tool.user_facing_name.as_deref().unwrap_or(&tool_name);
+    let display_name = extract_mcp_tool_display_name(full_display_name);
+    // CC `:62-69` `titleContent`: the name, then the annotations in their
+    // own colours (`[open-world]` is `dimColor`, ThemedText's inactive), one
+    // flow in Dialog's bold `permission` title.
+    let annotation = |text: &str, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    let mut title = vec![StyledSegment::new(display_name)];
     if tool.is_read_only {
-        title_children.push(element! {
-            Text(content: " [read-only]".to_string(), color: theme.success, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-        }.into_any());
+        title.push(annotation(" [read-only]", theme.success));
     }
     if tool.is_destructive {
-        title_children.push(element! {
-            Text(content: " [destructive]".to_string(), color: theme.error, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-        }.into_any());
+        title.push(annotation(" [destructive]", theme.error));
     }
     if tool.is_open_world {
-        title_children.push(element! {
-            Text(content: " [open-world]".to_string(), color: theme.permission, weight: Weight::Bold, dim: true, wrap: TextWrap::NoWrap)
-        }.into_any());
+        title.push(annotation(" [open-world]", theme.inactive));
     }
     let mut pending_back = hooks.use_state(|| false);
     if pending_back.get() {
@@ -74,8 +58,7 @@ pub fn MCPToolDetailView<'a>(
 
     element! {
         Dialog(
-            title: String::new(),
-            title_children: title_children,
+            title_segments: Some(title),
             subtitle: Some(server.name.clone()),
             input_guide_children: vec![element! {
                 ConfigurableShortcutHint(

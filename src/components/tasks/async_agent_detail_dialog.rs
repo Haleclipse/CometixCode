@@ -109,24 +109,29 @@ pub fn AsyncAgentDetailDialog<'a>(
         return element! { Fragment }.into_any();
     };
     let theme = hooks.use_context::<Theme>();
-    let status = if agent.status == TaskStatus::Running {
-        None
-    } else {
+    // CC `:91-117`: a node — any status but `running` gets the label in
+    // `getTaskStatusColor`, every other status reading "Stopped", then the
+    // `dimColor` stats.
+    let mut subtitle = Vec::new();
+    if agent.status != TaskStatus::Running {
         let label = match agent.status {
             TaskStatus::Completed => "Completed",
             TaskStatus::Failed => "Failed",
-            TaskStatus::Killed => "Stopped",
-            TaskStatus::Pending => "Pending",
-            TaskStatus::Running => "Running",
+            _ => "Stopped",
         };
-        Some(format!(
+        let mut status = StyledSegment::new(format!(
             "{} {label} · ",
             get_task_status_icon(agent.status, TaskStatusOptions::default())
-        ))
-    };
-    let subtitle = format!(
-        "{}{}{}{}",
-        status.unwrap_or_default(),
+        ));
+        status.styles.color = Some(get_task_status_color(
+            &theme,
+            agent.status,
+            TaskStatusOptions::default(),
+        ));
+        subtitle.push(status);
+    }
+    let mut stats = StyledSegment::new(format!(
+        "{}{}{}",
         agent.elapsed,
         agent
             .token_count
@@ -138,7 +143,9 @@ pub fn AsyncAgentDetailDialog<'a>(
             .filter(|count| *count > 0)
             .map(|count| format!(" · {count} {}", if count == 1 { "tool" } else { "tools" }))
             .unwrap_or_default()
-    );
+    ));
+    stats.styles.color = Some(theme.inactive);
+    subtitle.push(stats);
     let plan = crate::utils::messages::extract_tag(&agent.prompt, "plan");
     let display_prompt = if agent.prompt.chars().count() > 300 {
         format!("{}…", agent.prompt.chars().take(297).collect::<String>())
@@ -166,7 +173,7 @@ pub fn AsyncAgentDetailDialog<'a>(
     element! {
         Dialog(
             title: format!("{} › {}", agent.agent_type.as_deref().unwrap_or("agent"), if agent.description.is_empty() { "Async agent" } else { &agent.description }),
-            subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide),
+            subtitle_segments: Some(subtitle), color: Some(theme.background), input_guide: Some(guide),
             on_cancel: move |_| { let mut done = done; done.write().push(Action::Done); },
         ) {
             View(flex_direction: FlexDirection::Column) {

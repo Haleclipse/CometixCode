@@ -4,7 +4,7 @@
 //! through the command's onDone, as CC's does.
 
 use crate::components::design_system::dialog::Dialog;
-use crate::components::fast_icon::FastIcon;
+use crate::components::fast_icon::fast_icon_segment;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -217,12 +217,12 @@ pub fn FastModePicker<'a>(
     };
     element! {
         Dialog(
-            title_children: vec![element! {
-                View(flex_direction: FlexDirection::Row) {
-                    FastIcon(cooldown: is_cooldown)
-                    Text(content: " Fast mode (research preview)".to_string(), weight: Weight::Bold)
-                }
-            }.into_any()],
+            // CC `:131-135` `<Text><FastIcon cooldown /> Fast mode (research
+            // preview)</Text>`, one flow in Dialog's bold `fastMode` title.
+            title_segments: Some(vec![
+                fast_icon_segment(is_cooldown, &theme),
+                StyledSegment::new(" Fast mode (research preview)"),
+            ]),
             subtitle: Some(format!(
             "High-speed mode for {}. Billed as extra usage at a premium rate. Separate rate limits apply.",
             crate::utils::fast_mode::FAST_MODE_MODEL_DISPLAY,

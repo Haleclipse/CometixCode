@@ -43,8 +43,11 @@ pub fn ide_onboarding_metadata(
     } else {
         "extension"
     };
+    // CC `installedVersion ? … : undefined` — JS truthiness, so an empty
+    // version gives no subtitle.
     let subtitle = installation_status
         .and_then(|status| status.installed_version.as_deref())
+        .filter(|version| !version.is_empty())
         .map(|version| format!("installed {plugin_or_extension} v{version}"));
     (
         ide_name,
@@ -99,12 +102,19 @@ pub fn IdeOnboardingDialog<'a>(
         props.terminal_ide_type.as_deref(),
         props.platform.as_deref(),
     );
-    let title = format!("✻ Welcome to Claude Code for {ide_name}");
+    // CC `:47-52`: `<Text color="claude">✻ </Text>` then the welcome text,
+    // one flow in Dialog's bold `ide` title.
+    let mut star = StyledSegment::new("✻ ");
+    star.styles.color = Some(theme.claude);
+    let title = vec![
+        star,
+        StyledSegment::new(format!("Welcome to Claude Code for {ide_name}")),
+    ];
 
     element! {
         Fragment {
             Dialog(
-                title: title,
+                title_segments: Some(title),
                 subtitle: subtitle,
                 color: Some(theme.ide),
                 hide_input_guide: true,

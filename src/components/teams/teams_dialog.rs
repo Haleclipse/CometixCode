@@ -679,12 +679,7 @@ fn TeammateDetailView<'a>(
     );
     element! { View(flex_direction: FlexDirection::Column) {
         Dialog(
-            title_children: vec![element! { Text(
-                segments: Some(title),
-                color: theme.background,
-                weight: Weight::Bold,
-            ) }
-            .into_any()],
+            title_segments: Some(title),
             subtitle: subtitle,
             color: Some(theme.background),
             hide_input_guide: true,
