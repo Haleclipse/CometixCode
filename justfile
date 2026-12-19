@@ -128,7 +128,15 @@ scratch := trim_end_match(tmpdir, "/") / "cometix-test-run-" + replace_regex(uui
 # `GIT_CONFIG_GLOBAL` itself. ripgrep does not read `GIT_CONFIG_GLOBAL` — it
 # takes the global ignore file from `$HOME/.gitconfig` — so with HOME not
 # pinned its global ignore still follows the host.
-iso  := 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC= DISABLE_TELEMETRY= NODE_ENV= CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR= COMETIX_TEST_PROJECT_DIR=' + quote(project) + ' TMPDIR=' + quote(scratch) + ' CLAUDE_CODE_TMPDIR=' + quote(scratch) + ' GIT_CONFIG_GLOBAL=' + quote(home / "gitconfig") + ' GIT_CONFIG_NOSYSTEM=1'
+#
+# TERM is the host terminal's otherwise (`xterm-kitty` from a kitty shell),
+# and several readers branch on it: `figures` picks its Unicode or fallback
+# set (on Windows only a known TERM or WT_SESSION gives Unicode), iocraft's
+# hyperlink and kitty-capability probes, terminal detection in
+# `utils/env.rs`, and every child process a test spawns. Pinning it to
+# `xterm-256color` makes those the same on every host; it changes no
+# terminfo, only the variable the test processes see.
+iso  := 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC= DISABLE_TELEMETRY= NODE_ENV= CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR= COMETIX_TEST_PROJECT_DIR=' + quote(project) + ' TMPDIR=' + quote(scratch) + ' CLAUDE_CODE_TMPDIR=' + quote(scratch) + ' GIT_CONFIG_GLOBAL=' + quote(home / "gitconfig") + ' GIT_CONFIG_NOSYSTEM=1 TERM=xterm-256color'
 # Third pinning layer: model/endpoint/auth variables a HOST Claude Code
 # session can inject via its --settings env block (a host profile may set
 # ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN /
