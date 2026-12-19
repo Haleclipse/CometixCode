@@ -115,20 +115,27 @@ pub fn AgentProgressLine(
     } else {
         None
     };
+    // CC `:59` `<Text dimColor={!isResolved}>`: ThemedText's `inactive` while
+    // unresolved, which every uncolored child inherits; a child with its own
+    // `color` (`inverseText` on a background) keeps it. The tree character,
+    // the `: description` run and the status row are `<Text dimColor>`
+    // (`:58`, `:63`, `:99-100`), `inactive` always. None of it is SGR dim.
+    let inactive = theme.inactive;
+    let parent_color = (!props.is_resolved).then_some(inactive);
 
     element! {
         View(flex_direction: FlexDirection::Column) {
             View(flex_direction: FlexDirection::Row, padding_left: 3u32) {
-                Text(content: format!("{tree_char} "), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: format!("{tree_char} "), color: inactive, wrap: TextWrap::NoWrap)
                 #(if props.hide_type {
                     Some(element! {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: title, weight: Weight::Bold, dim: !props.is_resolved, wrap: TextWrap::NoWrap)
+                            Text(content: title, weight: Weight::Bold, color: parent_color, wrap: TextWrap::NoWrap)
                             // CC `:63` `{name && description && …}` — both guards truthy.
                             #(truthy(&props.name).and(truthy(&props.description)).map(|description| element! {
                                 Text(
                                     content: format!(": {description}"),
-                                    dim: true,
+                                    color: inactive,
                                     wrap: TextWrap::NoWrap,
                                 )
                             }))
@@ -139,25 +146,23 @@ pub fn AgentProgressLine(
                         View(flex_direction: FlexDirection::Row) {
                             Text(
                                 content: title,
-                                color: title_color,
+                                color: title_color.or(parent_color),
                                 background_color: props.color,
                                 weight: Weight::Bold,
-                                dim: !props.is_resolved,
                                 wrap: TextWrap::NoWrap,
                             )
                             // CC `:74` `{description && (…)}` — truthy, so an
                             // empty description renders no ` ()` suffix.
                             #(truthy(&props.description).map(|description| element! {
                                 View(flex_direction: FlexDirection::Row) {
-                                    Text(content: " (".to_string(), dim: !props.is_resolved, wrap: TextWrap::NoWrap)
+                                    Text(content: " (".to_string(), color: parent_color, wrap: TextWrap::NoWrap)
                                     Text(
                                         content: description.clone(),
-                                        color: description_color,
+                                        color: description_color.or(parent_color),
                                         background_color: props.description_color,
-                                        dim: !props.is_resolved,
                                         wrap: TextWrap::NoWrap,
                                     )
-                                    Text(content: ")".to_string(), dim: !props.is_resolved, wrap: TextWrap::NoWrap)
+                                    Text(content: ")".to_string(), color: parent_color, wrap: TextWrap::NoWrap)
                                 }
                             }))
                         }
@@ -169,7 +174,7 @@ pub fn AgentProgressLine(
                     Some(element! {
                         Text(
                             content: format!(" · {}", agent_progress_usage_text(props.tool_use_count, props.tokens)),
-                            dim: !props.is_resolved,
+                            color: parent_color,
                             wrap: TextWrap::NoWrap,
                         )
                     })
@@ -180,8 +185,8 @@ pub fn AgentProgressLine(
             } else {
                 Some(element! {
                     View(flex_direction: FlexDirection::Row, padding_left: 3u32) {
-                        Text(content: if props.is_last { "   ⎿  ".to_string() } else { "│  ⎿  ".to_string() }, dim: true, wrap: TextWrap::NoWrap)
-                        Text(content: status_text, dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: if props.is_last { "   ⎿  ".to_string() } else { "│  ⎿  ".to_string() }, color: inactive, wrap: TextWrap::NoWrap)
+                        Text(content: status_text, color: inactive, wrap: TextWrap::NoWrap)
                     }
                 })
             })

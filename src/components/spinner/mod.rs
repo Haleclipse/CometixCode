@@ -1256,13 +1256,31 @@ fn BriefSpinner(props: &BriefSpinnerProps, mut hooks: Hooks) -> impl Into<AnyEle
         crate::state::app_state::use_app_state(&mut hooks, |state| state.remote_connection_status);
 
     // Dot cycle and shimmer run off the shared clock; the spinner unmounts at
-    // turn end, so no viewport pausing.
-    let frame = hooks.use_animation_frame(if reduced_motion {
-        None
-    } else {
-        Some(Duration::from_millis(120))
-    });
-    let time = frame.time_ms as u64;
+    // turn end, so no viewport pausing. CC `:475` `const [, time] =
+    // useAnimationFrame(…)` discards the viewport ref, so `isVisible` stays
+    // true; `use_animation_frame` would pause with this component's viewport,
+    // so the shared clock is read directly — the same time state and
+    // grid-aligned interval, without the visibility gate.
+    let clock = hooks
+        .try_use_context::<iocraft::components::Clock>()
+        .map(|clock| clock.clone());
+    let mut clock_time = {
+        let clock = clock.clone();
+        hooks.use_state(move || clock.as_ref().map_or(0, |clock| clock.now_ms()))
+    };
+    hooks.use_animation_interval(
+        move || {
+            if let Some(clock) = &clock {
+                clock_time.set(clock.now_ms());
+            }
+        },
+        if reduced_motion {
+            None
+        } else {
+            Some(Duration::from_millis(120))
+        },
+    );
+    let time = clock_time.get() as u64;
 
     // Local and remote tasks are mutually exclusive (a viewer has no local
     // tasks; local mode has no remote count), so they sum.
