@@ -1059,7 +1059,7 @@ pub(super) fn hook_name(event: HookEvent, match_query: Option<&str>) -> String {
 /// Maps to: CC `getHookDisplayText` (`utils/hooks/hooksSettings.ts:68-90`):
 /// a truthy `statusMessage`, else the command; `'callback'` for a callback,
 /// `'function'` for a function hook.
-fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
+pub(super) fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
     match hook {
         crate::schemas::hooks::RegisteredHook::Command(command) => command
             .status
@@ -1097,8 +1097,10 @@ fn is_truthy(value: &serde_json::Value) -> bool {
 /// CC's `hookCommand`, `getHookDisplayText(hook)` (`:2201`), which the
 /// messages carry. The port-side `command`/`duration_ms`/`stdout`/`stderr`
 /// fields stay unset, as CC's `HookResult` has none: the consumers read the
-/// messages (`query/stopHooks.ts:217-255`).
-fn in_repl_command_hook_result(
+/// messages (`query/stopHooks.ts:217-255`). The tool-event executor
+/// (`tool.rs`) is the same CC function and calls this too, then sets those
+/// fields for its own consumers.
+pub(super) fn in_repl_command_hook_result(
     event: HookEvent,
     hook_name: &str,
     tool_use_id: &str,
@@ -1273,8 +1275,9 @@ fn in_repl_command_hook_result(
 /// response is a bare success; otherwise `processHookJSONOutput` with
 /// `command: 'callback'`, `hookName: `${hookEvent}:Callback`` and no
 /// stdout/stderr/exit code. An answer naming another event never gets here:
-/// it throws out of the whole batch first ([`execute_event`]).
-fn in_repl_callback_hook_result(
+/// it throws out of the whole batch first ([`execute_event`], and `tool.rs`'s
+/// `execute_hooks`, which calls this too).
+pub(super) fn in_repl_callback_hook_result(
     event: HookEvent,
     tool_use_id: &str,
     json: &HookJsonOutput,

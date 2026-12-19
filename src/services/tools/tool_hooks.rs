@@ -85,6 +85,8 @@ pub async fn run_pre_tool_use_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
 ) -> ToolHookSeamResult {
+    // `toolExecution.ts:799` `preToolHookStart`.
+    let hook_start = std::time::Instant::now();
     let results = crate::services::hooks::pre_tool::execute_pre_tool_hooks(
         config,
         &request.tool_name,
@@ -237,12 +239,17 @@ pub async fn run_pre_tool_use_hooks(
         }
         _ => processed_input_update,
     };
-    output.messages = render_tool_hook_results(
-        "pre-tool-use",
-        "PreToolUse",
-        &results,
-        output.prevent_continuation,
-    );
+    let (mut rows, hook_infos) =
+        tool_hook_rows("PreToolUse", &hook_name, &request.tool_use_id, &results);
+    // `toolExecution.ts:848-860`: a `stop` returns before the timing row.
+    if !output.stop_execution {
+        rows.extend(tool_hook_timing_summary(
+            "PreToolUse",
+            hook_infos,
+            hook_start.elapsed().as_millis() as u64,
+        ));
+    }
+    output.messages = rows;
     output
 }
 
@@ -259,6 +266,8 @@ pub async fn run_post_tool_use_hooks(
     let response = raw_tool_response
         .cloned()
         .unwrap_or_else(|| tool_response_for_hook(message, &request.tool_name));
+    // `toolExecution.ts:1482` `postToolHookStart`.
+    let hook_start = std::time::Instant::now();
     let results = crate::services::hooks::tool::execute_post_tool_hooks(
         config,
         &request.tool_name,
@@ -359,15 +368,17 @@ pub async fn run_post_tool_use_hooks(
     }
     // The rows of the hooks settled before a stop: CC never yields the
     // stopping hook's `hook_success`, system message or blocking error, so it
-    // counts in no summary (`toolExecution.ts:1500-1525` reads the yielded
-    // attachments); the stop row itself is the attachment above.
+    // counts in no timing row (`toolExecution.ts:1500-1525` reads the yielded
+    // attachments); the stop itself is the attachment above.
     let rendered = &results[..stopped_at.unwrap_or(results.len())];
-    output.messages = render_tool_hook_results(
-        "post-tool-use",
+    let (mut rows, hook_infos) =
+        tool_hook_rows("PostToolUse", &hook_name, &request.tool_use_id, rendered);
+    rows.extend(tool_hook_timing_summary(
         "PostToolUse",
-        rendered,
-        output.prevent_continuation,
-    );
+        hook_infos,
+        hook_start.elapsed().as_millis() as u64,
+    ));
+    output.messages = rows;
     output
 }
 
@@ -453,11 +464,12 @@ pub async fn run_post_tool_use_failure_hooks(
     if let Some(thrown) = results.thrown.as_ref() {
         log_thrown_hook_error(thrown);
     }
-    output.messages = render_tool_hook_results(
-        "post-tool-use-failure",
+    // `toolExecution.ts:1695-1735` makes no timing row for these.
+    (output.messages, _) = tool_hook_rows(
         "PostToolUseFailure",
+        &hook_name,
+        &request.tool_use_id,
         &results,
-        output.prevent_continuation,
     );
     output
 }
@@ -570,104 +582,153 @@ pub async fn run_permission_request_hooks_with_config(
             log_thrown_hook_error(thrown);
         }
     }
-    output.messages =
-        render_tool_hook_results("permission-request", "PermissionRequest", &results, false);
+    // `PermissionContext.ts:222-262` reads only the decision: no rows.
     output
 }
 
-/// Rust/iocraft representation adapter for CC hook progress/summary rows.
-/// Domain effects (permission, input, model attachments, continuation) stay
-/// in the source-named `run_*_hooks` functions above.
-fn render_tool_hook_results(
-    prefix: &str,
+/// The rows a tool-hook consumer yields for its hooks' results, and the
+/// `{command, durationMs}` of every yielded attachment that carries both.
+///
+/// Maps to: the message yields of CC `runPreToolUseHooks`
+/// (`toolHooks.ts:477-479`), `runPostToolUseHooks` (`:67-115`) and
+/// `runPostToolUseFailureHooks` (`:222-267`) over what `executeHooks` yields
+/// of each hook, in its order (`hooks.ts:2758-2778`: blocking error, message,
+/// system message), and the hook infos `toolExecution.ts:811-830` and
+/// `:1500-1530` collect from them. PreToolUse turns a blocking error into
+/// the call's denial with no row of its own (`:481-498`), but yields the
+/// `hook_blocking_error` message a JSON block carries (`hooks.ts:710-735`).
+/// PostToolUse and PostToolUseFailure yield their own `hook_blocking_error`
+/// for it and skip that message (#31301), and replace a cancelled hook's
+/// yields with their own `hook_cancelled` (the history half the callers
+/// push). Each row keeps its message's uuid, or gets a fresh one: the REPL
+/// keys rows by uuid. A message the list never draws (`hook_success`,
+/// `hook_cancelled`; `nullRenderingAttachments.ts`) gives its info but no
+/// row: rows are the render half only.
+fn tool_hook_rows(
     event: &str,
+    hook_name: &str,
+    tool_use_id: &str,
     results: &[crate::services::hooks::HookResult],
-    prevented_continuation: bool,
-) -> Vec<RenderableMessage> {
-    let mut messages = Vec::new();
+) -> (Vec<RenderableMessage>, Vec<StopHookInfo>) {
+    use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
+    use crate::types::message::Attachment;
+    let pre_tool_use = event == "PreToolUse";
+    let fresh = |attachment: Attachment| RenderableMessage {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        kind: RenderableMessageKind::Attachment(attachment),
+    };
+    let mut rows = Vec::new();
     let mut hook_infos = Vec::new();
-    let mut hook_errors = Vec::new();
-    let mut has_output = false;
-    let mut total_duration_ms = 0u64;
-
-    for (index, result) in results.iter().enumerate() {
-        if result.command.is_some() {
-            hook_infos.push(StopHookInfo {
-                command: result.command.clone(),
-                prompt_text: None,
-                duration_ms: result.duration_ms,
-                output: result
-                    .stdout
-                    .as_ref()
-                    .filter(|stdout| !stdout.trim().is_empty())
-                    .cloned(),
-                error: result
-                    .stderr
-                    .as_ref()
-                    .filter(|stderr| !stderr.trim().is_empty())
-                    .cloned(),
-                prevented_continuation: result.prevent_continuation,
-            });
+    for result in results {
+        if !pre_tool_use && result.outcome == crate::services::hooks::HookOutcome::Cancelled {
+            continue;
         }
-        total_duration_ms =
-            total_duration_ms.saturating_add(result.duration_ms.unwrap_or_default());
-        has_output |= result
-            .stdout
-            .as_deref()
-            .is_some_and(|stdout| !stdout.trim().is_empty())
-            || result
-                .stderr
-                .as_deref()
-                .is_some_and(|stderr| !stderr.trim().is_empty())
-            || result.outcome == crate::services::hooks::HookOutcome::Cancelled;
-        if result.outcome == crate::services::hooks::HookOutcome::NonBlockingError {
-            if let Some(stderr) = result
-                .stderr
-                .as_ref()
-                .filter(|stderr| !stderr.trim().is_empty())
-            {
-                hook_errors.push(stderr.clone());
+        if let Some(blocking_error) = result.blocking_error.as_ref().filter(|_| !pre_tool_use) {
+            rows.push(fresh(Attachment::HookBlockingError {
+                blocking_error: blocking_error.clone(),
+                hook_name: hook_name.to_string(),
+                tool_use_id: tool_use_id.to_string(),
+                hook_event: event.to_string(),
+            }));
+        }
+        if let Some(message) = result.message.as_ref().filter(|message| {
+            pre_tool_use || !matches!(message.attachment, Attachment::HookBlockingError { .. })
+        }) {
+            if let Some(info) = yielded_hook_info(&message.attachment) {
+                hook_infos.push(info);
+            }
+            if !is_null_rendering_attachment_type(&message.attachment) {
+                rows.push(RenderableMessage {
+                    uuid: message.uuid.clone(),
+                    kind: RenderableMessageKind::Attachment(message.attachment.clone()),
+                });
             }
         }
-        if let Some(message) = result.system_message.clone() {
-            has_output = true;
-            messages.push(RenderableMessage::system(
-                format!("{prefix}-message-{index}"),
-                message,
-            ));
-        }
-        if let Some(blocking_error) = result.blocking_error.as_ref() {
-            hook_errors.push(blocking_error.blocking_error.clone());
-            messages.push(RenderableMessage::system(
-                format!("{prefix}-blocking-{index}"),
-                blocking_error.blocking_error.clone(),
-            ));
-            has_output = true;
+        if let Some(content) = result.system_message.clone() {
+            rows.push(fresh(Attachment::HookSystemMessage {
+                content,
+                hook_name: hook_name.to_string(),
+                tool_use_id: tool_use_id.to_string(),
+                hook_event: event.to_string(),
+            }));
         }
     }
+    (rows, hook_infos)
+}
 
-    if !hook_infos.is_empty() {
-        // Maps to: CC `createStopHookSummaryMessage(...)`
-        // (utils/messages.ts:4398-4426) with the tool-hook event label.
-        let uuid = format!("{prefix}-summary");
-        messages.push(RenderableMessage {
-            uuid: uuid.clone(),
-            kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                base: crate::types::message::SystemBase::with_uuid(uuid),
-                hook_label: Some(event.to_string()),
-                hook_count: hook_infos.len(),
-                hook_infos,
-                hook_errors,
-                prevented_continuation,
-                stop_reason: None,
-                has_output,
-                level: crate::types::message::SystemMessageLevel::Info,
-                tool_use_id: None,
-                total_duration_ms: Some(total_duration_ms),
-            }),
-        });
+/// CC's `'command' in att && att.command !== undefined && 'durationMs' in att
+/// && att.durationMs !== undefined` (`toolExecution.ts:818-828`,
+/// `:1503-1527`): the info a yielded hook attachment gives the timing row.
+fn yielded_hook_info(attachment: &crate::types::message::Attachment) -> Option<StopHookInfo> {
+    use crate::types::message::Attachment;
+    let (command, duration_ms) = match attachment {
+        Attachment::HookSuccess {
+            command,
+            duration_ms,
+            ..
+        }
+        | Attachment::HookNonBlockingError {
+            command,
+            duration_ms,
+            ..
+        }
+        | Attachment::HookErrorDuringExecution {
+            command,
+            duration_ms,
+            ..
+        }
+        | Attachment::HookCancelled {
+            command,
+            duration_ms,
+            ..
+        } => (command.as_ref()?, (*duration_ms)?),
+        _ => return None,
+    };
+    Some(StopHookInfo {
+        command: Some(command.clone()),
+        prompt_text: None,
+        duration_ms: Some(duration_ms),
+        output: None,
+        error: None,
+        prevented_continuation: false,
+    })
+}
+
+/// Maps to: CC `toolExecution.ts:871-890` (PreToolUse) and `:1543-1562`
+/// (PostToolUse): an internal build shows a hooks run that took longer than
+/// `HOOK_TIMING_DISPLAY_THRESHOLD_MS` of wall-clock time as a timing row,
+/// `createStopHookSummaryMessage` (`utils/messages.ts:4398-4426`) with the
+/// yielded attachments' infos and nothing else. PostToolUseFailure and
+/// PermissionRequest have none.
+fn tool_hook_timing_summary(
+    event: &str,
+    hook_infos: Vec<StopHookInfo>,
+    duration_ms: u64,
+) -> Option<RenderableMessage> {
+    if !crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Ui,
+    ) || hook_infos.is_empty()
+        || duration_ms <= crate::services::tools::tool_execution::HOOK_TIMING_DISPLAY_THRESHOLD_MS
+    {
+        return None;
     }
-    messages
+    let uuid = uuid::Uuid::new_v4().to_string();
+    Some(RenderableMessage {
+        uuid: uuid.clone(),
+        kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
+            base: crate::types::message::SystemBase::with_uuid(uuid),
+            hook_label: Some(event.to_string()),
+            hook_count: hook_infos.len(),
+            hook_infos,
+            hook_errors: Vec::new(),
+            prevented_continuation: false,
+            stop_reason: None,
+            has_output: false,
+            level: crate::types::message::SystemMessageLevel::Suggestion,
+            tool_use_id: None,
+            total_duration_ms: Some(duration_ms),
+        }),
+    })
 }
 
 fn tool_response_for_hook(
@@ -1143,10 +1204,15 @@ mod phase_tp_a_tests {
     /// CC `hooks.ts:2747-2756` yields a hook's `preventContinuation` first and
     /// `toolHooks.ts:118-130` returns on it: only `hook_stopped_continuation`
     /// comes of the stopping hook — its context and blocking error, and every
-    /// hook that settles after it, are dropped — and the summary counts the
-    /// hooks settled before it.
+    /// hook that settles after it, are dropped — and the rows and the timing
+    /// row are the hooks' settled before it.
     #[tokio::test]
     async fn post_tool_use_stops_at_the_first_continue_false_like_official() {
+        // The timing row is internal-only (`toolExecution.ts:1546`); the
+        // run outlasts its threshold, as the stopping hook alone sleeps 1s.
+        let _audience = crate::utils::test_env::AudienceOverrideGuard::set(
+            crate::utils::build_profile::BuildAudience::AnthropicInternal,
+        );
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
@@ -1176,18 +1242,22 @@ mod phase_tp_a_tests {
         assert!(output.prevent_continuation);
         let rendered = format!("{:?}", output.messages);
         assert!(!rendered.contains("stop ctx") && !rendered.contains("after ctx"));
-        let counts: Vec<usize> = output
+        let commands: Vec<Vec<Option<String>>> = output
             .messages
             .iter()
             .filter_map(|message| match &message.kind {
                 RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                    hook_count,
+                    hook_infos,
                     ..
-                }) => Some(*hook_count),
+                }) => Some(hook_infos.iter().map(|info| info.command.clone()).collect()),
                 _ => None,
             })
             .collect();
-        assert_eq!(counts, [1], "only the hook settled before the stop");
+        assert_eq!(
+            commands,
+            [[Some("printf ok".to_string())]],
+            "only the hook settled before the stop"
+        );
     }
 
     /// CC `runPostToolUseFailureHooks` (`toolHooks.ts:193-321`) has no

@@ -7,9 +7,7 @@ use super::compact_summary::{
 };
 use super::messages::*;
 use super::messages_list::MessageLookups;
-use crate::types::message::{
-    RenderableMessage, RenderableMessageKind, SystemMessage, SystemMessageLevel,
-};
+use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
 use iocraft::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -528,117 +526,11 @@ fn render_system(
     is_transcript_mode: bool,
 ) -> AnyElement<'static> {
     match message {
-        SystemMessage::Informational { content, level, .. } => element! {
-            SystemTextMessage(
-                content: content.clone(),
-                add_margin: add_margin,
-                level: Some(*level),
-            )
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:143-145` →
-        // `<SystemAPIErrorMessage message verbose />` (no `addMargin`).
-        SystemMessage::ApiError {
-            error,
-            retry_in_ms,
-            retry_attempt,
-            max_retries,
-            ..
-        } => element! {
-            SystemApiErrorMessage(
-                error: error.clone(),
-                retry_in_ms: *retry_in_ms,
-                retry_attempt: *retry_attempt,
-                max_retries: *max_retries,
-                verbose: verbose,
-            )
-        }
-        .into_any(),
         // CC `Message.tsx:195-202`.
         SystemMessage::CompactBoundary { .. } => element! { CompactBoundaryMessage }.into_any(),
         // CC `Message.tsx:204-207`: renders null.
         SystemMessage::MicrocompactBoundary { .. } => element! {
             View(height: 0u32) {}
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:62-64` → TurnDurationMessage; the display
-        // string derives from `durationMs` at render.
-        SystemMessage::TurnDuration {
-            duration_ms,
-            budget_tokens,
-            budget_limit,
-            budget_nudges,
-            ..
-        } => element! {
-            TurnDurationMessage(
-                duration: crate::utils::format::format_duration(*duration_ms),
-                duration_ms: Some(*duration_ms),
-                budget_tokens: *budget_tokens,
-                budget_limit: *budget_limit,
-                budget_nudges: budget_nudges.unwrap_or(0),
-                add_margin: add_margin,
-            )
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:66-68,403-441`.
-        SystemMessage::MemorySaved { written_paths, .. } => element! {
-            SystemTextMessage(content: format!("Memory saved: {}", written_paths.join(", ")), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:70-84`: dim content row.
-        SystemMessage::AwaySummary { content, .. } => element! {
-            SystemTextMessage(content: content.clone(), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:112-114,483-509`.
-        SystemMessage::BridgeStatus { content, .. } => element! {
-            SystemTextMessage(content: format!("Bridge: {}", content), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
-        }
-        .into_any(),
-        SystemMessage::StopHookSummary {
-            hook_label,
-            hook_count,
-            hook_infos,
-            hook_errors,
-            prevented_continuation,
-            stop_reason,
-            has_output,
-            total_duration_ms,
-            ..
-        } => element! {
-            StopHookSummaryMessage(
-                add_margin: add_margin,
-                verbose: verbose,
-                is_transcript_mode: is_transcript_mode,
-                hook_label: hook_label.clone(),
-                hook_count: *hook_count,
-                hook_infos: hook_infos.clone(),
-                hook_errors: hook_errors.clone(),
-                prevented_continuation: *prevented_continuation,
-                stop_reason: stop_reason.clone(),
-                has_output: *has_output,
-                total_duration_ms: *total_duration_ms,
-            )
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:126-134`: "Allowed {commands.join(', ')}".
-        SystemMessage::PermissionRetry { commands, .. } => element! {
-            SystemTextMessage(content: format!("Allowed {}", commands.join(", ")), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:87-101`.
-        SystemMessage::AgentsKilled { .. } => element! {
-            SystemTextMessage(content: "All background agents stopped".to_string(), add_margin: add_margin, level: Some(SystemMessageLevel::Error))
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:103-109`: ant-only content row.
-        SystemMessage::Thinking { content, .. } => element! {
-            SystemTextMessage(content: format!("Thinking: {}", content), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
-        }
-        .into_any(),
-        // CC `SystemTextMessage.tsx:116-124`.
-        SystemMessage::ScheduledTaskFire { content, .. } => element! {
-            SystemTextMessage(content: format!("✻ {}", content), add_margin: add_margin, level: Some(SystemMessageLevel::Info))
         }
         .into_any(),
         // CC Message.tsx:228-237: local_command system rows render through
@@ -654,11 +546,18 @@ fn render_system(
             )
         }
         .into_any(),
-        // CC renders null for both: neither subtype carries `content`, so
-        // `SystemTextMessage.tsx:158-163` bails before the fallback row.
-        SystemMessage::ApiMetrics { .. } | SystemMessage::FileSnapshot { .. } => {
-            element! { View(height: 0u32) {} }.into_any()
+        // CC `Message.tsx:238-245`: every other subtype goes to
+        // `SystemTextMessage`, whose subtype ladder (`SystemTextMessage.tsx:
+        // 54-172`) lives with it.
+        _ => element! {
+            SystemTextMessage(
+                message: Some(message.clone()),
+                add_margin: add_margin,
+                verbose: verbose,
+                is_transcript_mode: is_transcript_mode,
+            )
         }
+        .into_any(),
     }
 }
 

@@ -7,13 +7,8 @@
 
 use crate::services::hooks::exec::exec_command_hook;
 use crate::services::hooks::matching::get_matching_hooks;
-use crate::services::hooks::parsing::{
-    ParsedHookOutput, parse_hook_output, process_hook_json_output_for_event,
-    rejected_callback_output,
-};
-use crate::services::hooks::{
-    HookBatch, HookBlockingError, HookContext, HookEvent, HookOutcome, HookResult, RegisteredHooks,
-};
+use crate::services::hooks::parsing::rejected_callback_output;
+use crate::services::hooks::{HookBatch, HookContext, HookEvent, HookResult, RegisteredHooks};
 use futures::StreamExt;
 use std::time::{Duration, Instant};
 
@@ -219,11 +214,10 @@ pub(super) async fn execute_hooks(
                     if let Some(thrown) = rejected_callback_output(&value, event.as_str()) {
                         return Err(thrown);
                     }
-                    // Callbacks don't have stdout/stderr/exitCode
-                    // (hooks.ts:4879-4888), so command completion semantics below
-                    // never apply to them.
+                    // `executeHookCallback` (`hooks.ts:4840-4895`): callbacks
+                    // have no stdout/stderr/exitCode (`:4879-4888`).
                     let mut result =
-                        process_hook_json_output_for_event(&json, "callback", event.as_str());
+                        super::lifecycle::in_repl_callback_hook_result(event, tool_use_id, &json);
                     result.command = Some("callback".to_string());
                     result.duration_ms = Some(start.elapsed().as_millis() as u64);
                     result
@@ -236,10 +230,11 @@ pub(super) async fn execute_hooks(
                     let timeout = Duration::from_millis(
                         command.timeout_ms(super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS),
                     );
+                    let hook_name = super::lifecycle::hook_name(event, Some(tool_name));
                     let exec_result = exec_command_hook(
                         command,
                         event.as_str(),
-                        &super::lifecycle::hook_name(event, Some(tool_name)),
+                        &hook_name,
                         input_str,
                         timeout,
                         base_env.to_vec(),
@@ -250,73 +245,25 @@ pub(super) async fn execute_hooks(
                     )
                     .await;
 
-                    let parsed = parse_hook_output(&exec_result.stdout);
-                    let parsed_json = matches!(&parsed, ParsedHookOutput::Json(_));
-                    let mut result = match parsed {
-                        ParsedHookOutput::Json(json) => process_hook_json_output_for_event(
-                            &json,
-                            &command.command,
-                            event.as_str(),
-                        ),
-                        ParsedHookOutput::PlainText(text) => HookResult {
-                            system_message: Some(text),
-                            ..Default::default()
-                        },
-                        ParsedHookOutput::ValidationError { error, .. } => HookResult {
-                            outcome: HookOutcome::NonBlockingError,
-                            system_message: Some(format!("Hook output error: {error}")),
-                            ..Default::default()
-                        },
-                        ParsedHookOutput::Empty => HookResult::default(),
-                    };
-
-                    // CC `executeHooks` applies command completion semantics only after it
-                    // knows whether stdout was valid JSON. In particular, plain/empty exit
-                    // 2 is blocking, valid JSON keeps its payload, and JSON validation
-                    // errors remain non-blocking validation errors.
+                    // CC `executeHooks`' command branch (`hooks.ts:2446-2729`)
+                    // is one function for every event: its result and the
+                    // message it yields are the in-REPL family's.
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    let mut result = super::lifecycle::in_repl_command_hook_result(
+                        event,
+                        &hook_name,
+                        tool_use_id,
+                        &command.command,
+                        &super::lifecycle::hook_display_text(&hook.hook),
+                        duration_ms,
+                        &exec_result,
+                    );
+                    // Port-side fields this family's consumers read besides
+                    // the message (PreToolUse's `hook_cancelled`).
                     result.command = Some(command.command.clone());
-                    result.duration_ms = Some(start.elapsed().as_millis() as u64);
+                    result.duration_ms = Some(duration_ms);
                     result.stdout = Some(exec_result.stdout.clone());
                     result.stderr = Some(exec_result.stderr.clone());
-                    if exec_result.aborted {
-                        // `hooks.ts:2473-2496`: a cancelled hook returns
-                        // before its output is parsed, with its
-                        // `hook_cancelled` and nothing else; whether the
-                        // call stops is the consumer's, off the run's signal.
-                        result = HookResult {
-                            outcome: HookOutcome::Cancelled,
-                            command: result.command.take(),
-                            duration_ms: result.duration_ms,
-                            stdout: result.stdout.take(),
-                            stderr: result.stderr.take(),
-                            ..HookResult::default()
-                        };
-                    } else if !parsed_json
-                        && exec_result.status == 2
-                        && result.outcome == HookOutcome::Success
-                    {
-                        result.outcome = HookOutcome::Blocking;
-                        result.system_message = None;
-                        result.permission_behavior = None;
-                        result.updated_input = None;
-                        result.blocking_error = Some(HookBlockingError {
-                            blocking_error: format!(
-                                "[{}]: {}",
-                                command.command,
-                                if exec_result.stderr.is_empty() {
-                                    "No stderr output"
-                                } else {
-                                    exec_result.stderr.as_str()
-                                }
-                            ),
-                            command: command.command.clone(),
-                        });
-                    } else if !parsed_json
-                        && exec_result.status != 0
-                        && result.outcome == HookOutcome::Success
-                    {
-                        result.outcome = HookOutcome::NonBlockingError;
-                    }
                     result
                 }
             };
@@ -389,6 +336,7 @@ pub(super) async fn execute_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::hooks::HookOutcome;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[cfg(not(windows))]

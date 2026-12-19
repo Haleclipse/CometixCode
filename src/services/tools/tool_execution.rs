@@ -2236,7 +2236,11 @@ async fn tool_call_threw_result(
     };
     let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
+    // CC's catch returns the error result and the failure hooks' messages
+    // only (`toolExecution.ts:1712-1736`): every `resultingMessages` entry —
+    // the PreToolUse rows and timing row, `hook_permission_decision` —
+    // goes with it.
+    pre_tool_messages.clear();
     hook_messages.extend(failure_result.messages.clone());
     ToolExecutionResult {
         message: Some(message),
@@ -3842,10 +3846,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
     // logs it and answers the tool use with a `tool_use_error`. Only the
     // PermissionDenied branch above leaves `thrown` set.
     //
-    // The attachment rows are `resultingMessages` entries in CC (the pre-tool
-    // attachments, the `hook_permission_decision` one) and go with it. The
-    // pre-tool hook summary rows are this port's display adapter
-    // (`tool_hooks.rs#render_tool_hook_results`) and stay, as on every path;
+    // The PreToolUse rows, their timing row and the `hook_permission_decision`
+    // one are `resultingMessages` entries in CC and go with it;
     // PermissionDenied renders none.
     if let Some(thrown) = post_hook_result.thrown.as_ref() {
         crate::utils::log::log_error(crate::utils::log::LogError::new(thrown.clone()));
@@ -3855,7 +3857,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             assistant_message,
             thrown,
         );
-        pre_tool_messages.retain(|row| !matches!(row.kind, RenderableMessageKind::Attachment(_)));
+        pre_tool_messages.clear();
         hook_messages.extend(post_hook_result.messages.clone());
         return ToolExecutionResult {
             message: Some(message),
@@ -3878,7 +3880,9 @@ async fn check_permissions_and_call_tool_with_config_inner(
     // after the tool's new messages and any PreToolUse stop. Other tools'
     // hook messages follow their result at once, as PostToolUseFailure's
     // (`:1704-1735`) and PermissionDenied's (`:1074-1100`) do for every tool.
-    // The display rows stay with the result: they are this port's adapter.
+    // The render rows stay with the result, where CC's timing row sits
+    // (`:1543-1562`); `reorder_messages_for_ui` places the hook rows under
+    // their tool use either way.
     let mcp_tool = ran_post_tool_use_hooks
         .then(|| {
             crate::types::tools::find_tool_by_name(&context.tools, &effective_request.tool_name)
@@ -4472,7 +4476,7 @@ pub(crate) fn transcript_tool_result_to_model_message(
 mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
-    use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
+    use crate::types::message::{RenderableMessage, RenderableMessageKind};
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
     use crate::utils::permissions::permissions::mock_permission_request;
     use crate::utils::test_env::{
@@ -6545,13 +6549,15 @@ mod tests {
         assert!(!context.abort_controller.is_aborted());
         assert!(!result.new_context.abort_controller.is_aborted());
         assert!(result.continuation_messages.is_empty());
-        assert!(result.hook_messages.iter().any(|message| matches!(
-            &message.kind,
-            RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                prevented_continuation: false,
-                ..
-            })
-        )));
+        // An exit-2 block yields only its `blockingError` (`hooks.ts:2643-2664`),
+        // which PreToolUse turns into the denial above with no row of its own
+        // (`toolHooks.ts:481-498`); it carries no hook info either, so there
+        // is no timing row (`toolExecution.ts:818-828`).
+        assert!(
+            result.hook_messages.is_empty(),
+            "{:#?}",
+            result.hook_messages
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7017,11 +7023,13 @@ mod tests {
             PermissionPromptChoice::AllowOnce
         );
         assert!(result.tool_result.is_some());
-        assert!(result.hook_messages.iter().all(|message| !matches!(
-            &message.kind,
-            RenderableMessageKind::System(crate::types::message::SystemMessage::Informational { content: text, .. })
-                if text == "should not rerun"
-        )));
+        // A rerun of this JSON block would yield its `hook_blocking_error` row
+        // (`hooks.ts:710-735`, `toolHooks.ts:477-479`); no row may appear.
+        assert!(
+            result.hook_messages.is_empty(),
+            "{:#?}",
+            result.hook_messages
+        );
     }
 
     #[tokio::test]

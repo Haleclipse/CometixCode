@@ -5,9 +5,7 @@
 //! Hook commands write JSON to stdout. This module parses and validates that
 //! output into typed HookResult fields.
 
-use super::{
-    HookBlockingError, HookElicitationResponse, HookOutcome, HookResult, PermissionBehavior,
-};
+use super::{HookBlockingError, HookElicitationResponse, HookResult, PermissionBehavior};
 // The decision union is types/hooks.ts material (#162); utils/hooks.ts imports
 // it the same way (:66-75).
 use crate::types::hooks::PermissionRequestResult;
@@ -199,30 +197,6 @@ pub enum ParsedHookOutput {
     PlainText(String),
     Json(HookJsonOutput),
     ValidationError { plain_text: String, error: String },
-}
-
-/// Process event-specific JSON only when its discriminator matches the hook
-/// currently being executed. Upstream throws on this mismatch; the Rust hook
-/// runner represents that throw as a non-blocking hook error and, critically,
-/// applies none of the mismatched permission/input fields.
-pub fn process_hook_json_output_for_event(
-    json: &HookJsonOutput,
-    command: &str,
-    expected_hook_event: &str,
-) -> HookResult {
-    if let Some(specific) = json.hook_specific_output.as_ref() {
-        if specific.hook_event_name.as_deref() != Some(expected_hook_event) {
-            return HookResult {
-                outcome: HookOutcome::NonBlockingError,
-                system_message: Some(format!(
-                    "Hook output error: Hook returned incorrect event name: expected '{expected_hook_event}' but got '{}'",
-                    specific.hook_event_name.as_deref().unwrap_or("missing")
-                )),
-                ..HookResult::default()
-            };
-        }
-    }
-    process_hook_json_output(json, command)
 }
 
 /// The error CC's `processHookJSONOutput` throws for a callback hook's
