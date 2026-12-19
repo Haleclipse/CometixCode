@@ -3527,6 +3527,15 @@ mod tests {
             events: Vec<TerminalEvent>,
             mount: ConfigMount,
         ) -> Vec<String> {
+            self.play_settled_mounted_at(events, mount, (140, 60))
+        }
+
+        fn play_settled_mounted_at(
+            &self,
+            events: Vec<TerminalEvent>,
+            mount: ConfigMount,
+            size: (u16, u16),
+        ) -> Vec<String> {
             play_keys(
                 element!(ConfigWriteHarness(
                     store: Some(self.store.clone()),
@@ -3536,7 +3545,7 @@ mod tests {
                     is_connected_to_ide: mount.is_connected_to_ide,
                 ))
                 .into_any(),
-                (140, 60),
+                size,
                 KeyBatch::each(events),
             )
             .settled
@@ -3856,6 +3865,63 @@ mod tests {
             settled.last().unwrap()
         );
         assert_eq!(fixture.store.get().thinking_enabled, Some(false));
+    }
+
+    /// UI-065: on an 80-column terminal the warning wraps inside its row,
+    /// which grows (CC `Config.tsx:2153-2176`, a `<Box width={44}>` label
+    /// beside the value and the warning): the next row starts below the
+    /// warning's last line instead of sharing a line with it, and the search
+    /// box's right corner stays on the screen. The Pane wrapping Settings
+    /// used to take its content's one-line width (it aligned to the start
+    /// and would not shrink), so the warning laid out one line high and drew
+    /// wrapped over the rows below.
+    #[test]
+    fn config_thinking_warning_wraps_inside_its_row_on_an_80_column_terminal() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        fixture
+            .store
+            .replace_with(|state| state.thinking_enabled = Some(true));
+        let settled = fixture.play_settled_mounted_at(
+            thinking_toggles(1),
+            ConfigMount {
+                has_assistant_messages: true,
+                through_settings: true,
+                ..ConfigMount::default()
+            },
+            (80, 40),
+        );
+        let frame = settled
+            .iter()
+            .rev()
+            .find(|frame| frame.contains("Changing thinking mode"))
+            .expect("the warning shows");
+
+        let lines: Vec<&str> = frame.lines().collect();
+        let warning_starts = lines
+            .iter()
+            .position(|line| line.contains("Changing thinking mode"))
+            .expect("the warning's first line");
+        let warning_ends = lines
+            .iter()
+            .position(|line| line.contains("quality."))
+            .unwrap_or_else(|| {
+                panic!("the warning's end is off the screen, laid out wider than it:\n{frame}")
+            });
+        let next_row = lines
+            .iter()
+            .position(|line| line.contains("Expand thinking blocks"))
+            .expect("the next row shows");
+        assert!(
+            warning_ends >= warning_starts && next_row > warning_ends,
+            "the next row must start below the warning's last line:\n{frame}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with('╭') && line.trim_end().ends_with('╮')),
+            "the search box keeps its right corner on the screen:\n{frame}"
+        );
     }
 
     /// CC `:1146-1165`, `:1914-1934`: a CLAUDE.md that imports a file outside
