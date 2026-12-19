@@ -1,7 +1,8 @@
 //! Maps to: CC components/Settings/Config.tsx
 //! Config tab — scrollable setting items list.
 //! CC layout (line 2153-2230):
-//!   - Label column: width=44, selected row has "❯" pointer + suggestion color
+//!   - Label column: width=44, selected row has the `figures.pointer` pointer
+//!     (`❯`, or `>` without Unicode) + suggestion color
 //!   - Value column: default fg, suggestion color when selected
 //!   - Viewport: slice(scrollOffset, scrollOffset + maxVisible)
 //!   - Scroll hints: "↑ N more above" / "↓ N more below"
@@ -25,7 +26,6 @@ use crate::utils::theme;
 use crate::utils::theme::ThemeSetting;
 use iocraft::prelude::*;
 
-const POINTER: &str = "❯";
 const LABEL_WIDTH: u32 = 44;
 const PLACEHOLDER: &str = "Search settings…";
 /// CC `Config.tsx:2170-2174`, leading space included.
@@ -2202,7 +2202,9 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 // !headerFocused && !isSearchMode.
                 let is_sel = actual_idx == selected.get() && !header_focused && !is_search_mode.get();
                 let row_color = if is_sel { Some(t.suggestion) } else { None };
-                let pointer = if is_sel { POINTER } else { " " };
+                // CC `:2156` `figures.pointer`: `❯`, or `>` where the
+                // terminal lacks Unicode.
+                let pointer = if is_sel { crate::constants::figures::get().pointer } else { " " };
                 let (val_text, val_dimmed) = item_display_parts(item);
                 let val_color = row_color;
                 // CC `:2185-2192`: `<Text color><NotifChannelLabel /></Text>`,

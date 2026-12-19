@@ -316,18 +316,33 @@ pub fn RemoteSessionDetailDialog<'a>(
                 }
             );
             let mut done = pending;
+            // CC `:599-604`: `<Text bold>Session URL</Text>:` then a `<Link>`
+            // around a `<Text dimColor>` — `link_segment` is Link's
+            // hyperlink-support branch, the colour ThemedText's inactive.
+            let mut url_label = StyledSegment::new("Session URL");
+            url_label.styles.bold = Some(true);
+            let url_link = session_url_segment(&session.session_url, theme.inactive);
+            // CC `RemoteSessionDetailDialog.tsx:575-640`: the labels box and
+            // the messages box are the Dialog's two children (its `gap={1}`
+            // plus the messages box's `marginTop={1}` between them); each
+            // label is `<Text bold>Name</Text>:` with the colon not bold; the
+            // title is `wrap="truncate-end"`; "Showing last" sits in a
+            // `<Box marginTop={1}>`.
             element! { Dialog(title: "Remote session details".to_string(), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(InputAction::Done)) {
                 View(flex_direction: FlexDirection::Column) {
-                    MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(status_label).color(status_color)])
-                    MixedText(contents: vec![MixedTextContent::new("Runtime: ").weight(Weight::Bold), MixedTextContent::new(session.elapsed.clone())])
-                    MixedText(contents: vec![MixedTextContent::new("Title: ").weight(Weight::Bold), MixedTextContent::new(truncate_to_width(&session.title, 50))])
-                    View(flex_direction: FlexDirection::Row) { Text(content: "Progress: ".to_string(), weight: Weight::Bold) RemoteSessionProgress(session: Some(session.progress.clone())) }
-                    MixedText(contents: vec![MixedTextContent::new("Session URL: ").weight(Weight::Bold), MixedTextContent::new(session.session_url.clone()).weight(Weight::Light)])
-                    #((session.log_message_count > 0).then(|| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                        Text(content: "Recent messages:".to_string(), weight: Weight::Bold) View(flex_direction: FlexDirection::Column, height: 10u32, overflow_y: Overflow::Hidden) { #(messages) }
-                        Text(content: format!("Showing last {} of {} messages", session.recent_messages.len(), session.log_message_count), dim: true, italic: true)
-                    }}))
+                    MixedText(contents: vec![MixedTextContent::new("Status").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(status_label).color(status_color)])
+                    MixedText(contents: vec![MixedTextContent::new("Runtime").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(session.elapsed.clone())])
+                    MixedText(contents: vec![MixedTextContent::new("Title").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(truncate_to_width(&session.title, 50))], wrap: TextWrap::TruncateEnd)
+                    View(flex_direction: FlexDirection::Row) { MixedText(contents: vec![MixedTextContent::new("Progress").weight(Weight::Bold), MixedTextContent::new(": ")]) RemoteSessionProgress(session: Some(session.progress.clone())) }
+                    Text(segments: Some(vec![url_label, StyledSegment::new(": "), url_link]))
                 }
+                #((session.log_message_count > 0).then(|| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                    MixedText(contents: vec![MixedTextContent::new("Recent messages").weight(Weight::Bold), MixedTextContent::new(":")])
+                    View(flex_direction: FlexDirection::Column, height: 10u32, overflow_y: Overflow::Hidden) { #(messages) }
+                    View(margin_top: 1u32) {
+                        Text(content: format!("Showing last {} of {} messages", session.recent_messages.len(), session.log_message_count), color: theme.inactive, italic: true)
+                    }
+                }}))
             }}.into_any()
         }
         RemoteDetailKind::Review => render_review_detail(
@@ -354,6 +369,16 @@ fn option(label: &str, value: &str) -> SelectOptionData {
         value: value.to_string(),
         ..Default::default()
     }
+}
+
+/// CC's `<Link url={sessionUrl}><Text dimColor>{sessionUrl}</Text></Link>`
+/// (`:214-216`, `:451-453`, `:601-603`): `link_segment` decides the
+/// hyperlink-support branch, as `Link.tsx:20-30` does, and the text takes
+/// ThemedText's inactive foreground.
+fn session_url_segment(url: &str, inactive: Color) -> StyledSegment {
+    let mut segment = link_segment(url.to_string(), None, None, None);
+    segment.styles.color = Some(inactive);
+    segment
 }
 
 fn render_review_detail(
@@ -418,7 +443,8 @@ fn render_review_detail(
     };
     element! { Dialog(title: format!("{} ultrareview · {} · {}", if completed { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed, if completed { "ready" } else if running { "running" } else { "failed" }), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            MixedText(contents: stage_contents) Text(content: review_counts_line(session)) Text(content: session.session_url.clone(), dim: true)
+            // CC `:451-453`: `<Link url><Text dimColor>{url}</Text></Link>`.
+            MixedText(contents: stage_contents) Text(content: review_counts_line(session)) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, "dismiss" => MenuAction::Dismiss, _ => MenuAction::Back,
             })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
@@ -476,7 +502,8 @@ fn render_ultraplan_detail(
     element! { Dialog(title: format!("{} ultraplan · {} · {status}", if phase == Some("plan_ready") { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: format!("{} {} {verb} · {} {}", 1 + spawns, if spawns == 0 { "agent" } else { "agents" }, session.tool_uses.len(), if session.tool_uses.len() == 1 { "tool call" } else { "tool calls" }))
-            #(last.map(|last| element! { Text(content: last, dim: true) })) Text(content: session.session_url.clone(), dim: true)
+            // CC `:214-216`: `<Link url><Text dimColor>{url}</Text></Link>`.
+            #(last.map(|last| element! { Text(content: last, dim: true) })) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, _ => MenuAction::Back,
             })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
