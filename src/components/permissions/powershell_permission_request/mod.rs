@@ -812,8 +812,8 @@ mod tests {
             ContextProvider(value: Context::owned(store.clone())) {
                 ContextProvider(value: Context::owned(runtime.clone())) {
                     ContextProvider(value: Context::owned(*theme::current())) {
-                        // The terminal root's layout: a full-width row in a
-                        // full-width column.
+                        // `play_keys`' layout: a full-width row in a
+                        // full-width column (FWR-22).
                         View(flex_direction: FlexDirection::Column, width: 100pct) {
                             View(width: 100pct) {
                                 PowerShellPermissionRequest(

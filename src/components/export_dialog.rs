@@ -405,7 +405,8 @@ mod tests {
 
     /// The dialog recording each result in `trace` and drawing how many it
     /// has given, below it. The dialog sits in a full-width row, as
-    /// `play_keys` mounts an app, so its layout is the one it had unwrapped.
+    /// `play_keys` mounts an app, so its layout is the one `play_keys` gives
+    /// it unwrapped (FWR-22).
     #[component]
     fn CountingExport(
         props: &CountingExportProps,

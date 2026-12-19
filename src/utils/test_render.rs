@@ -177,8 +177,10 @@ pub(crate) async fn play_keys_async(
             "key batch {index} holds no key press or paste, so nothing shows it handled"
         );
     }
-    // The app sits in a full-width row, as the terminal's root does; the
-    // column only stacks the echo below it.
+    // The app sits in a full-width row; the column only stacks the echo below
+    // it. The row stood for the terminal's root, which is a column now, as
+    // Ink's `ink-root` (iocraft FWR-16): moving this harness to match changes
+    // the top-level layout of every test that goes through it (FWR-22).
     let mut app = element! {
         ScriptExit {
             View(flex_direction: FlexDirection::Column, width: 100pct) {

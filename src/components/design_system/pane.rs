@@ -45,9 +45,9 @@ pub fn Pane(props: &mut PaneProps, hooks: Hooks) -> impl Into<AnyElement<'static
     // wider than the terminal — and a wrapping row inside (Config's
     // thinking-mode warning) laid out one line high, then drew over the rows
     // below it (UI-065). Unshrinkable, it kept that width under a row parent
-    // (iocraft's root wrapper is a row, Ink's a column), where a setup dialog
-    // mounts it directly; shrinkable, its terminal-wide `Divider` stops it at
-    // the terminal's width.
+    // (`play_keys` mounts apps in one; iocraft's root wrapper was one too
+    // before it became a column like Ink's, FWR-16); shrinkable, its
+    // terminal-wide `Divider` stops it at the terminal's width.
     element! {
         View(
             flex_direction: FlexDirection::Column,
