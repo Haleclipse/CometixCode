@@ -1,18 +1,25 @@
 //! Maps to: CC `utils/status.tsx`.
 
+use crate::components::design_system::color::{ColorType, color};
+use crate::services::mcp::types::{McpServerConnection, McpServerConnectionType};
 use crate::utils::claudemd::{
     MAX_MEMORY_CHARACTER_COUNT, discover_claude_md_files, get_large_memory_files,
 };
 use crate::utils::doctor_diagnostic::get_doctor_diagnostic;
 use crate::utils::file::get_display_path;
 use crate::utils::format::format_number;
+use crate::utils::ide::{
+    IDEExtensionInstallationStatus, get_ide_client_name, is_jetbrains_ide, to_ide_display_name,
+};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
 use crate::utils::settings::{
-    SettingSource, SettingsJson, get_enabled_setting_sources, get_managed_file_settings_presence,
-    get_settings_for_source,
+    PolicySettingsOrigin, SettingSource, SettingsJson, get_enabled_setting_sources,
+    get_managed_file_settings_presence, get_policy_settings_origin, get_settings_for_source,
 };
+use crate::utils::theme::Theme;
+use iocraft::prelude::{Color, StyledSegment};
 
 /// Maps to: CC `utils/status.tsx:184-198` `buildMemoryDiagnostics`. The
 /// number shown is `content.length`, UTF-16 code units, as
@@ -32,34 +39,43 @@ pub fn build_memory_diagnostics() -> Vec<String> {
         .collect()
 }
 
-/// Returns the value projection of CC's `Property[]`; the owning iocraft
-/// `Status` component supplies the "Setting sources" label.
-///
-/// Maps to: CC `utils/status.tsx#buildSettingSourcesProperties`.
-pub fn build_setting_sources_properties() -> Vec<String> {
-    get_enabled_setting_sources()
+/// Maps to: CC `utils/status.tsx:200-249` `buildSettingSourcesProperties`.
+/// Always one property, even with no source loaded (CC `:243-248`).
+pub fn build_setting_sources_properties() -> Vec<Property> {
+    let source_names = get_enabled_setting_sources()
         .into_iter()
         .filter_map(|source| {
             let settings = get_settings_for_source(source)?;
             if settings == SettingsJson::default() {
                 return None;
             }
+            // CC `:213-237`: no origin skips the policy source.
             if source == SettingSource::Policy {
-                let presence = get_managed_file_settings_presence();
-                return Some(
-                    if presence.has_base && presence.has_drop_ins {
-                        "Enterprise managed settings (file + drop-ins)"
-                    } else if presence.has_drop_ins {
-                        "Enterprise managed settings (drop-ins)"
-                    } else {
-                        "Enterprise managed settings (file)"
+                let name = match get_policy_settings_origin()? {
+                    PolicySettingsOrigin::Remote => "Enterprise managed settings (remote)",
+                    PolicySettingsOrigin::Plist => "Enterprise managed settings (plist)",
+                    PolicySettingsOrigin::Hklm => "Enterprise managed settings (HKLM)",
+                    PolicySettingsOrigin::File => {
+                        let presence = get_managed_file_settings_presence();
+                        if presence.has_base && presence.has_drop_ins {
+                            "Enterprise managed settings (file + drop-ins)"
+                        } else if presence.has_drop_ins {
+                            "Enterprise managed settings (drop-ins)"
+                        } else {
+                            "Enterprise managed settings (file)"
+                        }
                     }
-                    .to_string(),
-                );
+                    PolicySettingsOrigin::Hkcu => "Enterprise managed settings (HKCU)",
+                };
+                return Some(name.to_string());
             }
             Some(get_setting_source_display_name_capitalized(source).to_string())
         })
-        .collect()
+        .collect();
+    vec![Property {
+        label: Some("Setting sources"),
+        value: PropertyValue::Array(source_names),
+    }]
 }
 
 /// Maps to: CC `utils/status.tsx:251-254` `buildInstallationDiagnostics`, the
@@ -109,25 +125,189 @@ pub fn build_installation_health_diagnostics() -> Vec<String> {
     items
 }
 
-/// Rust text projection of CC `utils/status.tsx:36-39` `Property`.
+/// Maps to: CC `utils/status.tsx:47-50` `Property`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Property {
     pub label: Option<&'static str>,
-    pub value: String,
+    pub value: PropertyValue,
+}
+
+/// CC `Property['value']`, `React.ReactNode | Array<string>`, by the three
+/// shapes CC's `PropertyValue` (`Settings/Status.tsx:82-107`) and
+/// `auth status` (`cli/handlers/auth.ts:269-274`) tell apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropertyValue {
+    /// A string. It may carry Chalk SGR (`color(...)`, `chalk.bold`), which
+    /// CC's `<Text>{value}</Text>` writes verbatim.
+    String(String),
+    /// `Array<string>`.
+    Array(Vec<String>),
+    /// A non-string node: one `<Text>` flow.
+    Node(Vec<StyledSegment>),
 }
 
 fn property(label: &'static str, value: impl Into<String>) -> Property {
     Property {
         label: Some(label),
-        value: value.into(),
+        value: PropertyValue::String(value.into()),
     }
 }
 
 fn unlabeled_property(value: impl Into<String>) -> Property {
     Property {
         label: None,
-        value: value.into(),
+        value: PropertyValue::String(value.into()),
     }
+}
+
+/// Maps to: CC `utils/status.tsx:54-67` `buildSandboxProperties`.
+pub fn build_sandbox_properties() -> Vec<Property> {
+    // CC `"external" !== 'ant'`: the build audience.
+    if !crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Ui,
+    ) {
+        return Vec::new();
+    }
+    let is_sandboxed = crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled();
+    vec![property(
+        "Bash Sandbox",
+        if is_sandboxed { "Enabled" } else { "Disabled" },
+    )]
+}
+
+/// Maps to: CC `utils/status.tsx:69-146` `buildIDEProperties`. CC takes the
+/// theme name and resolves `color('error', theme)`; this takes the resolved
+/// theme.
+pub fn build_ide_properties(
+    mcp_clients: &[McpServerConnection],
+    ide_installation_status: Option<&IDEExtensionInstallationStatus>,
+    theme: &Theme,
+) -> Vec<Property> {
+    let ide_client = mcp_clients.iter().find(|client| client.name() == "ide");
+    let cross = crate::constants::figures::get().cross;
+
+    if let Some(status) = ide_installation_status {
+        let ide_name = to_ide_display_name(status.ide_type.as_deref());
+        let plugin_or_extension = if is_jetbrains_ide(status.ide_type.as_deref()) {
+            "plugin"
+        } else {
+            "extension"
+        };
+
+        // CC `:82` `if (ideInstallationStatus.error)` — JS truthiness; the
+        // text is shown as is.
+        if let Some(error) = status.error.as_deref().filter(|error| !error.is_empty()) {
+            let mut icon = StyledSegment::new(cross);
+            icon.styles.color = Some(theme.error);
+            return vec![Property {
+                label: Some("IDE"),
+                value: PropertyValue::Node(vec![
+                    icon,
+                    StyledSegment::new(format!(
+                        " Error installing {ide_name} {plugin_or_extension}: {error}\nPlease restart your IDE and try again."
+                    )),
+                ]),
+            }];
+        }
+
+        if status.installed {
+            // JS template literals print `null` / `undefined` for the missing
+            // versions, and `!==` never equates them.
+            let installed_version = status.installed_version.as_deref();
+            if let Some(client) = ide_client.and_then(McpServerConnection::as_connected) {
+                let server_version = client
+                    .server_info
+                    .as_ref()
+                    .map(|info| info.version.as_str());
+                let installed_text = installed_version.unwrap_or("null");
+                if !matches!((installed_version, server_version), (Some(a), Some(b)) if a == b) {
+                    return vec![property(
+                        "IDE",
+                        format!(
+                            "Connected to {ide_name} {plugin_or_extension} version {installed_text} (server version: {})",
+                            server_version.unwrap_or("undefined")
+                        ),
+                    )];
+                }
+                return vec![property(
+                    "IDE",
+                    format!(
+                        "Connected to {ide_name} {plugin_or_extension} version {installed_text}"
+                    ),
+                )];
+            }
+            return vec![property(
+                "IDE",
+                format!("Installed {ide_name} {plugin_or_extension}"),
+            )];
+        }
+    } else if let Some(client) = ide_client {
+        let ide_name = get_ide_client_name(Some(client)).unwrap_or_else(|| "IDE".to_string());
+        if client.connection_type() == McpServerConnectionType::Connected {
+            return vec![property(
+                "IDE",
+                format!("Connected to {ide_name} extension"),
+            )];
+        }
+        return vec![property(
+            "IDE",
+            format!(
+                "{} Not connected to {ide_name}",
+                color(Some(theme.error), ColorType::Foreground)(cross)
+            ),
+        )];
+    }
+
+    Vec::new()
+}
+
+/// Maps to: CC `utils/status.tsx:148-182` `buildMcpProperties` (theme as in
+/// [`build_ide_properties`]).
+pub fn build_mcp_properties(mcp_clients: &[McpServerConnection], theme: &Theme) -> Vec<Property> {
+    let servers = mcp_clients
+        .iter()
+        .filter(|client| client.name() != "ide")
+        .collect::<Vec<_>>();
+    if servers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut connected = 0usize;
+    let mut pending = 0usize;
+    let mut needs_auth = 0usize;
+    let mut failed = 0usize;
+    for server in servers {
+        match server.connection_type() {
+            McpServerConnectionType::Connected => connected += 1,
+            McpServerConnectionType::Pending => pending += 1,
+            McpServerConnectionType::NeedsAuth => needs_auth += 1,
+            McpServerConnectionType::Failed | McpServerConnectionType::Disabled => failed += 1,
+        }
+    }
+
+    let tint = |key: Color, text: String| color(Some(key), ColorType::Foreground)(text.as_str());
+    let mut parts = Vec::new();
+    if connected > 0 {
+        parts.push(tint(theme.success, format!("{connected} connected")));
+    }
+    if needs_auth > 0 {
+        parts.push(tint(theme.warning, format!("{needs_auth} need auth")));
+    }
+    if pending > 0 {
+        parts.push(tint(theme.inactive, format!("{pending} pending")));
+    }
+    if failed > 0 {
+        parts.push(tint(theme.error, format!("{failed} failed")));
+    }
+
+    vec![property(
+        "MCP servers",
+        format!(
+            "{} {}",
+            parts.join(", "),
+            tint(theme.inactive, "· /mcp".to_string())
+        ),
+    )]
 }
 
 /// Maps to: CC `utils/status.tsx:286-330` `buildAccountProperties`.
@@ -256,6 +436,19 @@ pub fn build_api_provider_properties() -> Vec<Property> {
         }
     }
     properties
+}
+
+/// Maps to: CC `utils/status.tsx:462-472` `getModelDisplayLabel`.
+pub fn get_model_display_label(main_loop_model: Option<&str>) -> String {
+    let mut model_label = crate::utils::model::model::model_display_string(main_loop_model);
+
+    if main_loop_model.is_none() && crate::utils::auth::is_claude_ai_subscriber() {
+        let description =
+            crate::utils::model::model::get_claude_ai_user_default_model_description(false);
+        model_label = format!("{} {description}", chalk::bold("Default"));
+    }
+
+    model_label
 }
 
 #[cfg(test)]

@@ -263,6 +263,27 @@ pub fn get_managed_file_settings_presence() -> ManagedFileSettingsPresence {
     }
 }
 
+/// CC `getPolicySettingsOrigin()`'s result (`settings.ts:375-381`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicySettingsOrigin {
+    Remote,
+    Plist,
+    Hklm,
+    File,
+    Hkcu,
+}
+
+/// Maps to: CC `utils/settings/settings.ts:375-407` `getPolicySettingsOrigin`.
+/// This port has no remote managed settings cache, no MDM (plist/HKLM) and no
+/// HKCU settings source — policy settings load from managed files only
+/// (`load_settings_for_source_uncached`) — so steps 1, 2 and 4 find nothing
+/// and only step 3 remains.
+pub fn get_policy_settings_origin() -> Option<PolicySettingsOrigin> {
+    // 3. managed-settings.json + managed-settings.d/ (`:394-398`).
+    let (file_settings, _) = load_managed_file_settings();
+    file_settings.map(|_| PolicySettingsOrigin::File)
+}
+
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 

@@ -10655,13 +10655,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         stop_hook_spinner_suffix(&stop_hook_spinner_state.read(), is_loading);
     let is_empty_session = displayed_messages.is_empty() && !is_loading;
     let main_screen_width = terminal_cols.max(1) as u32;
-    let (resume_agent_setting, current_resume_session_id, current_resume_session_name) = {
+    let (resume_agent_setting, current_resume_session_id) = {
         let stores = resume_restore_stores.read();
-        (
-            stores.agent_setting.clone(),
-            stores.session_id.clone(),
-            stores.custom_title.clone(),
-        )
+        (stores.agent_setting.clone(), stores.session_id.clone())
     };
     // AppState.teamContext / agent are the single source (CC).
     let inbox_team_context =
@@ -11484,8 +11480,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
-                            session_id: current_resume_session_id.clone(),
-                            session_name: current_resume_session_name.clone(),
                             has_assistant_messages: has_assistant_messages,
                             is_connected_to_ide: is_connected_to_ide,
                         )
@@ -11736,8 +11730,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
-                            session_id: current_resume_session_id.clone(),
-                            session_name: current_resume_session_name.clone(),
                             has_assistant_messages: has_assistant_messages,
                             is_connected_to_ide: is_connected_to_ide,
                         )

@@ -373,13 +373,20 @@ pub fn auth_status(options: AuthStatusOptions) -> i32 {
             .chain(crate::utils::status::build_api_provider_properties());
         let mut has_auth_property = false;
         for property in properties {
-            if property.value == "none" {
+            // CC `auth.ts:269-277`: a string as is, an array joined, any other
+            // node skipped.
+            let value = match property.value {
+                crate::utils::status::PropertyValue::String(value) => value,
+                crate::utils::status::PropertyValue::Array(items) => items.join(", "),
+                crate::utils::status::PropertyValue::Node(_) => continue,
+            };
+            if value == "none" {
                 continue;
             }
             has_auth_property = true;
             match property.label.filter(|label| !label.is_empty()) {
-                Some(label) => write_stdout(&format!("{label}: {}\n", property.value)),
-                None => write_stdout(&format!("{}\n", property.value)),
+                Some(label) => write_stdout(&format!("{label}: {value}\n")),
+                None => write_stdout(&format!("{value}\n")),
             }
         }
         if !has_auth_property && has_api_key_env_var {

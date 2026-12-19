@@ -79,11 +79,6 @@ pub struct SettingsProps<'a> {
     pub on_close: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// Maps to official Settings `defaultTab` prop used by `/usage`.
     pub default_tab: Option<SettingsTab>,
-    /// Readonly session id for the Status tab. This may come from a restored
-    /// transcript; no session file is created when it is absent.
-    pub session_id: Option<String>,
-    /// Readonly current session title for the Status tab.
-    pub session_name: Option<String>,
     /// From the `context` CC passes Settings, for Config's thinking-mode
     /// warning: see `LocalCommandUi::Settings::has_assistant_messages`.
     pub has_assistant_messages: bool,
@@ -299,8 +294,6 @@ pub fn Settings<'a>(
                 #(match tab {
                     SettingsTab::Status => element! {
                         status::Status(
-                            session_id: props.session_id.clone(),
-                            session_name: props.session_name.clone(),
                             diagnostics: diagnostics.read().clone(),
                         )
                     }.into_any(),
