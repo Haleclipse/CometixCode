@@ -134,6 +134,24 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
     }
 }
 
+/// TaskOutput by the name set this file's other TaskOutput dispatch uses
+/// ([`migrated_output_parses`]). CC resolves the tool by `TaskOutput` and its
+/// aliases `AgentOutputTool` / `BashOutputTool` (`TaskOutputTool.tsx:170`,
+/// `:175`), case-sensitively; the extra names and the case folding are this
+/// port's, shared by every TaskOutput dispatch site.
+fn is_task_output_tool(tool_name: &str) -> bool {
+    [
+        "TaskOutput",
+        "BashOutput",
+        "AgentOutput",
+        "TaskOutputTool",
+        "BashOutputTool",
+        "AgentOutputTool",
+    ]
+    .iter()
+    .any(|name| tool_name.eq_ignore_ascii_case(name))
+}
+
 /// Maps to official tool-specific component delegation in:
 /// - `tools/FileEditTool/UI.tsx#renderToolResultMessage`
 /// - `tools/FileEditTool/UI.tsx#renderToolUseRejectedMessage`
@@ -157,8 +175,8 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
 /// prefixes every row with `⎿`) cannot draw: the renderers that return their
 /// own `Box` rather than a `MessageResponse` — EnterPlanMode, ExitPlanMode's
 /// success, EnterWorktree, ExitWorktree, AskUserQuestion, Read's empty
-/// notebook — and WebFetch, whose verbose body sits outside its
-/// `MessageResponse`. Their line forms now serve only text consumers (the
+/// notebook, three TaskOutput branches — and WebFetch, whose verbose body
+/// sits outside its `MessageResponse`. Their line forms now serve only text consumers (the
 /// skill progress text). CC passes those renderers a theme name they ignore; their
 /// ThemedText reads the palette from context, which `theme` stands in for.
 /// SyntheticOutput's renderer returns a bare string into a `Box`, which CC's
@@ -206,6 +224,19 @@ fn official_tool_result_element(
         };
     }
     if status == ToolResultStatus::Success {
+        // CC `TaskOutputTool.tsx:422-562`: three branches are no
+        // `MessageResponse` (see `task_output_needs_element`).
+        if is_task_output_tool(tool_name)
+            && let Some(output) = tool_use_result.and_then(task_output_tool::ui::parse_output)
+            && task_output_tool::ui::task_output_needs_element(&output, verbose)
+        {
+            return Some(
+                element! {
+                    task_output_tool::ui::TaskOutputResultDisplay(output: Some(output), verbose: verbose)
+                }
+                .into_any(),
+            );
+        }
         // CC `WebFetchTool/UI.tsx:31-59`: the summary is a `MessageResponse`
         // with the size bold, and the verbose body sits outside it.
         if tool_name.eq_ignore_ascii_case("WebFetch") {
@@ -815,17 +846,10 @@ fn render_tool_result_lines_by_tool_name(
             options.clone(),
         ));
     }
-    // CC's BashOutputTool / AgentOutputTool are aliases of TaskOutputTool
-    // (TaskOutputTool.tsx:176). Its renderToolUseErrorMessage
-    // (TaskOutputTool.tsx:417-419) is defined but its body IS
-    // FallbackToolUseErrorMessage, so the fallback here is behaviorally 1:1.
-    if tool_name.eq_ignore_ascii_case("TaskOutput")
-        || tool_name.eq_ignore_ascii_case("BashOutput")
-        || tool_name.eq_ignore_ascii_case("AgentOutput")
-        || tool_name.eq_ignore_ascii_case("TaskOutputTool")
-        || tool_name.eq_ignore_ascii_case("BashOutputTool")
-        || tool_name.eq_ignore_ascii_case("AgentOutputTool")
-    {
+    // Its renderToolUseErrorMessage (TaskOutputTool.tsx:417-419) is defined
+    // but its body IS FallbackToolUseErrorMessage, so the fallback here is
+    // behaviorally 1:1.
+    if is_task_output_tool(tool_name) {
         if status == ToolResultStatus::Error {
             return Some(fallback_tool_use_error_lines(content, options));
         }
@@ -1060,7 +1084,9 @@ fn status_tone(status: ToolResultStatus) -> ToolRenderTone {
     }
 }
 
-fn contains_ansi_escape(content: &str) -> bool {
+/// Whether a tool's text carries SGR/OSC escapes. CC's `<Text>` parses them
+/// into styles; iocraft's `Text` strips them, so such text mounts `Ansi`.
+pub(crate) fn contains_ansi_escape(content: &str) -> bool {
     content.contains("\x1b[") || content.contains("\x1b]")
 }
 

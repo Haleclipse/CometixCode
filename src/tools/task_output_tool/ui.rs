@@ -121,7 +121,144 @@ pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// Maps to: CC `TaskOutputTool.tsx:422-562` `TaskOutputResultDisplay`.
+/// Whether [`TaskOutputResultDisplay`] must render this result: the branches
+/// whose CC result is no `MessageResponse` (`TaskOutputTool.tsx:466-496`, the
+/// verbose local_agent success; `:529-548`, remote_agent; `:550-561`, the
+/// default). The rest are a `MessageResponse` — or `BashToolResultMessage` for
+/// local_bash — which the line pipeline's `⎿` stands for.
+pub(crate) fn task_output_needs_element(output: &Output, verbose: bool) -> bool {
+    let Some(task) = output.task.as_ref() else {
+        return false;
+    };
+    match task.task_type.as_str() {
+        "local_bash" => false,
+        "local_agent" => output.retrieval_status == "success" && verbose,
+        _ => true,
+    }
+}
+
+#[derive(Default, iocraft::Props)]
+pub(crate) struct TaskOutputResultDisplayProps {
+    pub output: Option<Output>,
+    pub verbose: bool,
+}
+
+/// Maps to: CC `TaskOutputTool.tsx:422-562` `TaskOutputResultDisplay`, for the
+/// branches [`task_output_needs_element`] selects. It reads the expand
+/// shortcut itself (`:431-435` `useShortcutDisplay`).
+#[iocraft::component]
+pub(crate) fn TaskOutputResultDisplay(
+    props: &TaskOutputResultDisplayProps,
+    mut hooks: iocraft::Hooks,
+) -> impl Into<iocraft::AnyElement<'static>> {
+    use crate::tools::agent_tool::ui::{AgentPromptDisplay, AgentResponseDisplay};
+    use iocraft::prelude::*;
+    let expand_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        crate::keybindings::types::ContextName::Global,
+        "ctrl+o",
+    );
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    let Some(task) = props
+        .output
+        .as_ref()
+        .and_then(|output| output.task.as_ref())
+    else {
+        return element! { View(width: 0u32, height: 0u32) }.into_any();
+    };
+    let verbose = props.verbose;
+    // CC's `<Text>{…}</Text>` parses SGR in the task's strings into styles;
+    // iocraft's `Text` strips it, so escaped text mounts `Ansi`, as the line
+    // pipeline does.
+    let task_text = |content: String, color: Option<Color>| -> AnyElement<'static> {
+        if crate::components::messages::user_tool_result_message::contains_ansi_escape(&content) {
+            element! { Ansi(content: content, color: color) }.into_any()
+        } else {
+            element! { Text(content: content, color: color) }.into_any()
+        }
+    };
+    // CC `&nbsp;&nbsp;{task.description} [{task.status}]` (`:532-534`,
+    // `:553-555`).
+    let heading = format!("\u{a0}\u{a0}{} [{}]", task.description, task.status);
+    match task.task_type.as_str() {
+        "local_agent" => {
+            // CC `:463` `task.result ? countCharInString(task.result, '\n') + 1
+            // : 0`.
+            let line_count = task
+                .result
+                .as_deref()
+                .filter(|result| !result.is_empty())
+                .map_or(0, |result| result.matches('\n').count() + 1);
+            let prompt = task.prompt.clone().filter(|prompt| !prompt.is_empty());
+            let result = task.result.clone().filter(|result| !result.is_empty());
+            let error = task.error.clone().filter(|error| !error.is_empty());
+            // CC `:466-496`.
+            element! {
+                View(flex_direction: FlexDirection::Column) {
+                    #(Some(task_text(format!("{} ({line_count} lines)", task.description), None)))
+                    View(flex_direction: FlexDirection::Column, padding_left: 2u32, margin_top: 1u32) {
+                        #(prompt.map(|prompt| element! { AgentPromptDisplay(prompt: prompt) }))
+                        #(result.map(|result| element! {
+                            View(margin_top: 1u32) {
+                                AgentResponseDisplay(content: vec![result])
+                            }
+                        }))
+                        #(error.map(|error| element! {
+                            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                                Text(content: "Error:", color: theme.error, weight: Weight::Bold)
+                                View(padding_left: 2u32) {
+                                    #(Some(task_text(error, Some(theme.error))))
+                                }
+                            }
+                        }))
+                    }
+                }
+            }
+            .into_any()
+        }
+        // CC `:529-548`.
+        "remote_agent" => element! {
+            View(flex_direction: FlexDirection::Column) {
+                #(Some(task_text(heading, None)))
+                #((!task.output.is_empty() && verbose).then(|| element! {
+                    View(padding_left: 4u32, margin_top: 1u32) {
+                        #(Some(task_text(task.output.clone(), None)))
+                    }
+                }))
+                #((!verbose && !task.output.is_empty()).then(|| element! {
+                    Text(content: format!("     ({expand_shortcut} to expand)"), color: theme.inactive)
+                }))
+            }
+        }
+        .into_any(),
+        // CC `:550-561`: `task.output.slice(0, 500)`, UTF-16 units. A cut
+        // through a surrogate pair turns into U+FFFD here; Node writes the
+        // lone surrogate left by CC's slice out as U+FFFD too.
+        _ => {
+            let output = (!task.output.is_empty()).then(|| {
+                String::from_utf16_lossy(&task.output.encode_utf16().take(500).collect::<Vec<_>>())
+            });
+            element! {
+                View(flex_direction: FlexDirection::Column) {
+                    #(Some(task_text(heading, None)))
+                    #(output.map(|output| element! {
+                        View(padding_left: 4u32) {
+                            #(Some(task_text(output, None)))
+                        }
+                    }))
+                }
+            }
+            .into_any()
+        }
+    }
+}
+
+/// Maps to: CC `TaskOutputTool.tsx:422-562` `TaskOutputResultDisplay`, as
+/// lines. The transcript row draws its `MessageResponse` branches (and
+/// local_bash) from these; the branches [`task_output_needs_element`] selects
+/// render as [`TaskOutputResultDisplay`] there and remain here for the text
+/// consumers.
 pub(crate) fn render_tool_result_message(
     raw_output: Option<&serde_json::Value>,
     options: ToolRenderOptions,
@@ -196,7 +333,12 @@ pub(crate) fn render_tool_result_message(
             )];
             if !task.output.is_empty() {
                 lines.push(ToolRenderLine::new(
-                    format!("    {}", task.output.chars().take(500).collect::<String>()),
+                    format!(
+                        "    {}",
+                        String::from_utf16_lossy(
+                            &task.output.encode_utf16().take(500).collect::<Vec<_>>()
+                        )
+                    ),
                     ToolRenderTone::Normal,
                 ));
             }

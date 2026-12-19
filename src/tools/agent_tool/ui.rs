@@ -953,54 +953,75 @@ pub(crate) fn render_tool_use_tag(input: &serde_json::Value) -> Option<String> {
 // ─── Transcript display blocks ───────────────────────────────────────────
 // CC declares these in this very file (`tools/AgentTool/UI.tsx`), reaching up
 // into the generic message components for the rows themselves. They lived in
-// `components/messages/user_tool_result_message/mod.rs` until the previous
-// batch, which restored CC's ownership; their only consumer,
-// [`render_tool_result_message`], now sits in this file too.
+// `components/messages/user_tool_result_message/mod.rs` until a batch
+// restored CC's ownership. They are mounted by [`render_tool_result_message`]
+// and [`AgentToolUseProgressMessage`] here and by TaskOutput's result
+// (`TaskOutputTool.tsx:474`, `:478`).
 
 #[derive(Default, Props)]
-pub(crate) struct AgentTranscriptMarkdownBlockProps {
-    pub title: String,
-    pub blocks: Vec<String>,
+pub(crate) struct AgentPromptDisplayProps {
+    pub prompt: String,
 }
 
-/// Maps to: CC `tools/AgentTool/UI.tsx:225-263` — `AgentPromptDisplay` (`:225`)
-/// and `AgentResponseDisplay` (`:245`). One parameterized block covers both,
-/// because upstream's two components differ only by the `Text color="success"
-/// bold` title ("Prompt:" vs "Response:"): both render each block through
-/// `Markdown` inside a `paddingLeft={2}` box, and both space the second and
-/// later blocks with `marginTop={index === 0 ? 0 : 1}`.
-///
-/// Blocks are rendered verbatim: `AgentResponseDisplay` maps
-/// `content.map((block, index) => <Box … marginTop={index === 0 ? 0 : 1}>
-/// <Markdown>{block.text}</Markdown></Box>)` (`:256-259`) with no trim and no
-/// empty-block filter, so `["", "hello"]` renders an empty box whose successor
-/// still carries its `marginTop` — a 1-row gap. This block used to trim and
-/// drop empty entries, collapsing that gap.
+/// Maps to: CC `tools/AgentTool/UI.tsx:225-243` `AgentPromptDisplay`: a
+/// `success` bold title over the prompt as `<Markdown>` behind
+/// `paddingLeft={2}`. It has no gutter of its own — the Agent result wraps
+/// it in `<MessageResponse>` (`:384-386`, `:428-430`), the progress view and
+/// TaskOutput place it in their own boxes (`:670`,
+/// `TaskOutputTool.tsx:474`). Its `theme` and `dim` props are deprecated in
+/// CC and unread.
 #[component]
-pub(crate) fn AgentTranscriptMarkdownBlock(
-    props: &AgentTranscriptMarkdownBlockProps,
+pub(crate) fn AgentPromptDisplay(
+    props: &AgentPromptDisplayProps,
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let blocks = props.blocks.clone();
-
     element! {
-        View(flex_direction: FlexDirection::Row) {
-            Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-            View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
-                Text(content: props.title.clone(), color: theme.success, weight: Weight::Bold)
-                #(blocks.into_iter().enumerate().map(|(idx, block)| {
-                    element! {
-                        View(
-                            flex_direction: FlexDirection::Column,
-                            padding_left: 2u32,
-                            margin_top: if idx == 0 { 0u32 } else { 1u32 },
-                        ) {
-                            Markdown(content: block)
-                        }
-                    }
-                }))
+        View(flex_direction: FlexDirection::Column) {
+            Text(content: "Prompt:", color: theme.success, weight: Weight::Bold)
+            View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
+                Markdown(content: props.prompt.clone())
             }
+        }
+    }
+}
+
+#[derive(Default, Props)]
+pub(crate) struct AgentResponseDisplayProps {
+    /// CC `content: { type, text }[]`, as the blocks' texts.
+    pub content: Vec<String>,
+}
+
+/// Maps to: CC `tools/AgentTool/UI.tsx:245-263` `AgentResponseDisplay`: a
+/// `success` bold title, then each block as `<Markdown>` behind
+/// `paddingLeft={2}`, the second and later spaced by `marginTop={1}`. No
+/// gutter, as with [`AgentPromptDisplay`]. Its `theme` prop is deprecated in
+/// CC and unread.
+///
+/// Blocks are rendered verbatim: CC maps `content` (`:256-259`) with no trim
+/// and no empty-block filter, so `["", "hello"]` renders an empty box whose
+/// successor still carries its `marginTop` — a 1-row gap.
+#[component]
+pub(crate) fn AgentResponseDisplay(
+    props: &AgentResponseDisplayProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<Theme>();
+    let blocks = props.content.clone();
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            Text(content: "Response:", color: theme.success, weight: Weight::Bold)
+            #(blocks.into_iter().enumerate().map(|(idx, block)| {
+                element! {
+                    View(
+                        flex_direction: FlexDirection::Column,
+                        padding_left: 2u32,
+                        margin_top: if idx == 0 { 0u32 } else { 1u32 },
+                    ) {
+                        Markdown(content: block)
+                    }
+                }
+            }))
         }
     }
 }
@@ -1355,10 +1376,11 @@ pub(crate) fn render_tool_result_message(
                             #(hint)
                         }
                         #(prompt_block.map(|prompt| element! {
-                            AgentTranscriptMarkdownBlock(
-                                title: "Prompt:".to_string(),
-                                blocks: vec![prompt],
-                            )
+                            MessageResponse {
+                                View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
+                                    AgentPromptDisplay(prompt: prompt)
+                                }
+                            }
                         }))
                     }
                 }
@@ -1374,7 +1396,7 @@ pub(crate) fn render_tool_result_message(
                 .filter(|value| !value.is_empty());
             // CC `:441`: `content && content.length > 0` gates on the RAW
             // array; empty strings inside it still render their gap slot
-            // (see `AgentTranscriptMarkdownBlock`).
+            // (see `AgentResponseDisplay`).
             let response_blocks =
                 (is_transcript_mode && !content.is_empty()).then(|| content.clone());
             let completion = format!(
@@ -1386,11 +1408,13 @@ pub(crate) fn render_tool_result_message(
             Some(
                 element! {
                     View(flex_direction: FlexDirection::Column) {
+                        // CC `:427-431`.
                         #(prompt_block.map(|prompt| element! {
-                            AgentTranscriptMarkdownBlock(
-                                title: "Prompt:".to_string(),
-                                blocks: vec![prompt],
-                            )
+                            MessageResponse {
+                                View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
+                                    AgentPromptDisplay(prompt: prompt)
+                                }
+                            }
                         }))
                         // CC `:432-440`: the verbose transcript renders inside
                         // a SubAgentProvider, which is what suppresses nested
@@ -1408,11 +1432,13 @@ pub(crate) fn render_tool_result_message(
                                 }
                             })
                         })
+                        // CC `:441-445`.
                         #(response_blocks.map(|blocks| element! {
-                            AgentTranscriptMarkdownBlock(
-                                title: "Response:".to_string(),
-                                blocks: blocks,
-                            )
+                            MessageResponse {
+                                View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
+                                    AgentResponseDisplay(content: blocks)
+                                }
+                            }
                         }))
                         // CC `UI.tsx:446` `<MessageResponse height={1}>`: the
                         // completion line shows only its first row.
@@ -1831,10 +1857,7 @@ pub(crate) struct AgentToolUseProgressMessageProps {
 #[component]
 pub(crate) fn AgentToolUseProgressMessage(
     props: &AgentToolUseProgressMessageProps,
-    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
-
     // CC `:532-538` — no progress at all.
     if props.progress_messages.is_empty() {
         return initializing_row();
@@ -1934,16 +1957,11 @@ pub(crate) fn AgentToolUseProgressMessage(
         MessageResponse {
             View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
                 SubAgentProvider {
-                    // CC `:668-672`: the transcript prompt heading inside the
-                    // provider, spaced with `marginBottom={1}`. The body is
-                    // `AgentPromptDisplay` (`:225-243`) — a success-bold title
-                    // over `<Markdown>` behind `paddingLeft={2}`.
+                    // CC `:668-672`: the transcript prompt inside the
+                    // provider, spaced with `marginBottom={1}`.
                     #(prompt_block.map(|prompt| element! {
                         View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
-                            Text(content: "Prompt:".to_string(), color: theme.success, weight: Weight::Bold)
-                            View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
-                                Markdown(content: prompt)
-                            }
+                            AgentPromptDisplay(prompt: prompt)
                         }
                     }))
                     // CC `:692-709`: the `MessageComponent` mount per row. A
