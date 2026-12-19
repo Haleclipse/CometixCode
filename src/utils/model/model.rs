@@ -54,7 +54,7 @@ pub fn get_default_haiku_model() -> String {
 /// not, though their predicates exist (`auth::is_max_subscriber`,
 /// `auth::is_team_premium_subscriber`, `is_opus_1m_merge_enabled`): they read
 /// OAuth tokens, and this default sits on hot paths and in every test that
-/// leaves the model unset (registered, `docs/MODEL_PICKER_CENSUS.md` §5).
+/// leaves the model unset. A known deviation, kept (`docs/MODEL_PICKER_CENSUS.md` §5).
 pub fn get_default_main_loop_model_setting_for_audience(
     audience: crate::utils::build_profile::BuildAudience,
 ) -> String {
