@@ -9,14 +9,15 @@ use crate::components::design_system::divider::Divider;
 use crate::components::search_box::SearchBox;
 use crate::components::session_preview::SessionPreview;
 use crate::components::tag_tabs::TagTabs;
-use crate::constants::xml::TICK_TAG;
 use crate::hooks::use_double_press::use_double_press;
 use crate::hooks::use_search_input::use_search_input;
 use crate::types::logs::LogOption;
 use crate::utils::format::format_log_metadata;
 use crate::utils::fuse::{BitapSearch, FuseOptions, KeyStore};
+use crate::utils::log::get_log_display_title;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::session_storage::get_session_id_from_log;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -75,76 +76,6 @@ struct LogDisplayRow {
     is_child: bool,
 }
 
-fn parse_display_xml_open_tag_at(text: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    if bytes.get(start) != Some(&b'<') {
-        return None;
-    }
-    let mut cursor = start + 1;
-    let first = *bytes.get(cursor)?;
-    if !first.is_ascii_lowercase() {
-        return None;
-    }
-
-    let tag_start = cursor;
-    cursor += 1;
-    while let Some(byte) = bytes.get(cursor) {
-        if byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-' {
-            cursor += 1;
-        } else {
-            break;
-        }
-    }
-    let tag = text[tag_start..cursor].to_string();
-
-    match bytes.get(cursor).copied() {
-        Some(b'>') => Some((tag, cursor + 1)),
-        Some(byte) if byte.is_ascii_whitespace() => {
-            let tag_end = text[cursor..].find('>')?;
-            Some((tag, cursor + tag_end + 1))
-        }
-        _ => None,
-    }
-}
-
-fn strip_display_tags_allow_empty(text: &str) -> String {
-    // Mirrors official `stripDisplayTagsAllowEmpty()` and its backreferenced
-    // lowercase XML-block regex. Rust regexes do not support backreferences,
-    // so scan opener/closing pairs explicitly and remove only matching tags.
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while cursor < text.len() {
-        if let Some((tag, content_start)) = parse_display_xml_open_tag_at(text, cursor) {
-            let closing = format!("</{tag}>");
-            if let Some(relative_close_start) = text[content_start..].find(&closing) {
-                let mut end = content_start + relative_close_start + closing.len();
-                if text[end..].starts_with('\n') {
-                    end += 1;
-                }
-                cursor = end;
-                continue;
-            }
-        }
-
-        let ch = text[cursor..]
-            .chars()
-            .next()
-            .expect("cursor is always on a char boundary");
-        result.push(ch);
-        cursor += ch.len_utf8();
-    }
-    result.trim().to_string()
-}
-
-fn strip_display_tags(text: &str) -> String {
-    let result = strip_display_tags_allow_empty(text);
-    if result.is_empty() {
-        text.to_string()
-    } else {
-        result
-    }
-}
-
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
@@ -167,75 +98,29 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     result
 }
 
+/// CC `LogSelector.tsx:64-67`: `text.replace(/\s+/g, ' ').trim()`, JS `\s`.
 fn normalize_and_truncate_to_width(text: &str, max_width: usize) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_to_width(normalized.trim(), max_width)
-}
-
-/// CC `getLogDisplayTitle(log, defaultTitle?)` (`utils/log.ts:30-58`):
-/// `default_title` comes after the first prompt and before
-/// `Autonomous session` and the session-id prefix.
-fn raw_log_title(log: &LogOption, default_title: Option<&str>) -> String {
-    let is_autonomous_prompt = log.first_prompt.starts_with(&format!("<{TICK_TAG}>"));
-    let stripped_first_prompt = if log.first_prompt.is_empty() {
-        String::new()
-    } else {
-        strip_display_tags_allow_empty(&log.first_prompt)
-    };
-    let use_first_prompt = !stripped_first_prompt.is_empty() && !is_autonomous_prompt;
-
-    let title = log
-        .agent_name
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            log.custom_title
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            log.summary
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            if use_first_prompt {
-                Some(stripped_first_prompt)
-            } else {
-                None
+    let mut normalized = String::with_capacity(text.len());
+    let mut in_space = false;
+    for ch in text.chars() {
+        if crate::utils::string_utils::is_js_whitespace(ch) {
+            if !in_space {
+                normalized.push(' ');
             }
-        })
-        .or_else(|| {
-            default_title
-                .filter(|title| !title.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            if is_autonomous_prompt {
-                Some("Autonomous session".to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            log.session_id
-                .as_deref()
-                .truthy()
-                .map(|session_id| session_id.chars().take(8).collect())
-                .unwrap_or_default()
-        });
-
-    strip_display_tags(&title).trim().to_string()
+            in_space = true;
+        } else {
+            normalized.push(ch);
+            in_space = false;
+        }
+    }
+    truncate_to_width(normalized.js_trim(), max_width)
 }
 
 fn build_log_label(log: &LogOption, max_label_width: usize) -> String {
     let sidechain_suffix = if log.is_sidechain { " (sidechain)" } else { "" };
     let suffix_width = UnicodeWidthStr::width(sidechain_suffix);
     let title = normalize_and_truncate_to_width(
-        &raw_log_title(log, None),
+        &get_log_display_title(log, None),
         max_label_width.saturating_sub(suffix_width).max(1),
     );
     format!("{title}{sidechain_suffix}")
@@ -477,7 +362,7 @@ fn log_matches_query(log: &LogOption, query_lower: &str) -> bool {
         .unwrap_or_default()
         .to_lowercase();
 
-    raw_log_title(log, None)
+    get_log_display_title(log, None)
         .to_lowercase()
         .contains(query_lower)
         || log
@@ -556,7 +441,8 @@ fn searchable_text_from_jsonl(raw: &str) -> String {
     raw.lines()
         .filter_map(|line| crate::utils::json::parse_json_value(line).ok())
         .map(|entry| searchable_text_from_entry(&entry))
-        .filter(|text| !text.trim().is_empty())
+        // CC `.filter(Boolean)` (`LogSelector.tsx:1366`).
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -631,7 +517,7 @@ fn fuzzy_deep_search_match_range(normalized: &str, query: &str) -> Option<(usize
 
 fn extract_deep_search_snippet(text: &str, query_lower: &str) -> Option<String> {
     let query = normalize_search_text(query_lower).to_lowercase();
-    if query.trim().is_empty() {
+    if query.is_empty() {
         return None;
     }
     let normalized = normalize_search_text(text);
@@ -715,7 +601,8 @@ fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
 }
 
 fn deep_search_matches_for_logs(logs: &[LogOption], query_lower: &str) -> Vec<DeepSearchMatch> {
-    if query_lower.trim().is_empty() {
+    // CC `!debouncedDeepSearchQuery` (`:421`): no trim.
+    if query_lower.is_empty() {
         return Vec::new();
     }
 
@@ -742,7 +629,8 @@ fn merge_title_and_deep_search_logs(
     query_lower: &str,
     deep_search_matches: &[DeepSearchMatch],
 ) -> Vec<LogOption> {
-    if query_lower.trim().is_empty() {
+    // CC `if (!searchQuery)` (`:388`): a query of spaces still filters.
+    if query_lower.is_empty() {
         return logs.to_vec();
     }
 
@@ -893,7 +781,7 @@ fn is_search_ctrl_c_swallow_key(code: &KeyCode, modifiers: &KeyModifiers) -> boo
 }
 
 fn should_show_agentic_search_option(query: &str, notice_active: bool) -> bool {
-    !query.trim().is_empty() && is_agentic_search_enabled() && !notice_active
+    !query.js_trim().is_empty() && is_agentic_search_enabled() && !notice_active
 }
 
 /// CC `:194` `isDeepSearchEnabled = "external" === 'ant'`: transcript-text
@@ -1273,7 +1161,7 @@ pub fn LogSelector<'a>(
                             // gone through (the render below); anything else
                             // leaves it now.
                             let idx = clamp_focus(focused_index.get(), displayed_len);
-                            let title = rename_input.text().trim().to_string();
+                            let title = rename_input.text().js_trim().to_string();
                             match display_rows.get(idx) {
                                 Some(row) if !title.is_empty() => {
                                     pending_rename_save.set(Some((
@@ -1749,7 +1637,7 @@ pub fn LogSelector<'a>(
     // CC `:1159-1162` `getLogDisplayTitle(focusedLog, 'Enter new session name')`.
     let rename_placeholder = displayed_rows
         .get(focused)
-        .map(|row| raw_log_title(&row.log, Some("Enter new session name")))
+        .map(|row| get_log_display_title(&row.log, Some("Enter new session name")))
         .unwrap_or_else(|| "Enter new session name".to_string());
     let title_label = log_selector_title_label();
     let footer_text = if let Some(text) = active_exit_pending_footer(
@@ -1990,30 +1878,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn display_tag_stripping_matches_official_backreferenced_regex_shape() {
-        assert_eq!(
-            strip_display_tags_allow_empty(
-                "<ide_opened_file>/tmp/a.rs</ide_opened_file>\nResume this"
-            ),
-            "Resume this"
-        );
-        assert_eq!(
-            strip_display_tags_allow_empty("<hook>one</hook>\n<tick>two</tick>\nReal title"),
-            "Real title"
-        );
-        assert_eq!(strip_display_tags_allow_empty("<hook>one</hook>"), "");
-        assert_eq!(strip_display_tags("<hook>one</hook>"), "<hook>one</hook>");
-        assert_eq!(
-            strip_display_tags_allow_empty("<Button>keep user prose</Button>"),
-            "<Button>keep user prose</Button>"
-        );
-        assert_eq!(
-            strip_display_tags_allow_empty("<ide_opened_file>keep mismatched</ide_selection>"),
-            "<ide_opened_file>keep mismatched</ide_selection>"
-        );
     }
 
     #[test]

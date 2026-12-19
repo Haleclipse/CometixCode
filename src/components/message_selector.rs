@@ -147,9 +147,12 @@ pub fn get_restore_options(
 /// `MessageSelector.tsx` — re-exported from the file-history subsystem.
 pub use crate::utils::file_history::DiffStats;
 
+/// The last text block, JS-trimmed (`lastBlock.text.trim()`,
+/// `MessageSelector.tsx:757-761`, `:917-925`).
 fn last_text_block(message: &UserMessage) -> Option<&str> {
+    use crate::utils::string_utils::JsTrim;
     match message.content.last() {
-        Some(UserContent::Text(text)) => Some(text.trim()),
+        Some(UserContent::Text(text)) => Some(text.js_trim()),
         _ => None,
     }
 }
@@ -237,9 +240,7 @@ pub fn user_message_option_display(
         return "(current)".to_string();
     }
 
-    let raw_message_text = last_text_block(user_message)
-        .unwrap_or("(no prompt)")
-        .trim();
+    let raw_message_text = last_text_block(user_message).unwrap_or("(no prompt)");
     let message_text = crate::utils::display_tags::strip_display_tags(raw_message_text);
 
     if is_empty_message_text(&message_text) {

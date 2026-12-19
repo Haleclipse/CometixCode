@@ -1,6 +1,6 @@
-//! Maps to: CC `utils/log.ts` (error-event frontend only).
-//! Log/session display, loading, and API capture remain with their existing
-//! owners or unported; this file does not claim those independent functions.
+//! Maps to: CC `utils/log.ts` (error-event frontend, and `getLogDisplayTitle`).
+//! Log/session loading and API capture remain with their existing owners or
+//! unported; this file does not claim those independent functions.
 
 use crate::utils::process_env::JsTruthy;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -10,6 +10,52 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
 };
+
+/// Maps to: CC `utils/log.ts:30-58` `getLogDisplayTitle(log, defaultTitle?)`:
+/// the agent name, custom title, summary, then the first prompt unless it is
+/// command-only or an autonomous tick, then `default_title`, then
+/// `Autonomous session`, then the session id's first 8 characters; display
+/// tags stripped and JS-trimmed.
+pub fn get_log_display_title(
+    log: &crate::types::logs::LogOption,
+    default_title: Option<&str>,
+) -> String {
+    use crate::utils::display_tags::{strip_display_tags, strip_display_tags_allow_empty};
+    use crate::utils::string_utils::JsTrim;
+    let is_autonomous_prompt = log
+        .first_prompt
+        .starts_with(&format!("<{}>", crate::constants::xml::TICK_TAG));
+    // Stripped early so a command-only prompt (`/clear`) falls through.
+    let stripped_first_prompt = if log.first_prompt.is_empty() {
+        String::new()
+    } else {
+        strip_display_tags_allow_empty(&log.first_prompt)
+    };
+    let use_first_prompt = !stripped_first_prompt.is_empty() && !is_autonomous_prompt;
+    // JS `||`: an empty string falls through.
+    fn non_empty(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|s| !s.is_empty())
+    }
+    let title = non_empty(&log.agent_name)
+        .or_else(|| non_empty(&log.custom_title))
+        .or_else(|| non_empty(&log.summary))
+        .map(str::to_string)
+        .or_else(|| use_first_prompt.then_some(stripped_first_prompt))
+        .or_else(|| {
+            default_title
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| is_autonomous_prompt.then(|| "Autonomous session".to_string()))
+        .unwrap_or_else(|| {
+            log.session_id
+                .as_deref()
+                .truthy()
+                .map(|session_id| session_id.chars().take(8).collect())
+                .unwrap_or_default()
+        });
+    strip_display_tags(&title).js_trim().to_string()
+}
 
 /// L1 native carrier for JavaScript's built-in Error, not a new CC error class.
 /// The sink consumes the same name/message/optional stack and Axios fields.
