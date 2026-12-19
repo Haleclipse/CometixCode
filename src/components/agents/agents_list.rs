@@ -7,7 +7,6 @@ use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
-use crate::utils::model::agent::get_default_subagent_model;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -46,14 +45,17 @@ impl AgentDisplaySource {
         }
     }
 
+    /// CC `getOverrideSourceLabel` (`agentDisplay.ts:90-92`):
+    /// `getSourceDisplayName(source).toLowerCase()` (`settings/constants.ts:
+    /// 46-65`).
     fn override_label(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Project => "project",
-            Self::Local => "project, gitignored",
+            Self::Local => "local",
             Self::Managed => "managed",
             Self::Plugin => "plugin",
-            Self::Flag => "cli flag",
+            Self::Flag => "flag",
             Self::BuiltIn => "built-in",
         }
     }
@@ -183,12 +185,10 @@ pub fn AgentsList<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let source = props.source.unwrap_or(AgentsListSource::All);
+    // CC `:41-44` `[...agents].sort(compareAgentsByName)`.
     let mut sorted = props.agents.clone();
     sorted.sort_by(|left, right| {
-        left.agent
-            .agent_type
-            .to_ascii_lowercase()
-            .cmp(&right.agent.agent_type.to_ascii_lowercase())
+        crate::tools::agent_tool::agent_display::compare_agents_by_name(&left.agent, &right.agent)
     });
     let selectable = selectable_agents(source, &sorted);
     let has_create = !props.on_create_new.is_default();
@@ -286,13 +286,19 @@ pub fn AgentsList<'a>(
             && selected_key.read().as_ref().is_some_and(|key| {
                 key.0 == resolved.agent.agent_type && key.1 == resolved.display_source
             });
-        let dim = (built_in || resolved.overridden_by.is_some()) && !selected;
-        let color = selected.then_some(theme.suggestion);
-        let model = resolved
-            .agent
-            .model
-            .clone()
-            .unwrap_or_else(|| get_default_subagent_model().to_string());
+        // CC `:74-76`. Each `<Text dimColor={…} color={textColor}>` is
+        // ThemedText's inactive foreground whenever `dimColor` holds — it wins
+        // over `color` — and `textColor` otherwise.
+        let dimmed = built_in || resolved.overridden_by.is_some();
+        let text_color = (!built_in && selected).then_some(theme.suggestion);
+        let lead_color = if dimmed && !selected {
+            Some(theme.inactive)
+        } else {
+            text_color
+        };
+        // CC `:78`, `{resolvedModel && …}`.
+        let model =
+            crate::tools::agent_tool::agent_display::resolve_agent_model_display(&resolved.agent);
         let memory = resolved
             .agent
             .memory
@@ -306,18 +312,24 @@ pub fn AgentsList<'a>(
         });
         element! { View(flex_direction: FlexDirection::Row) {
             // CC `AgentsList.tsx:83` `` `${figures.pointer} ` ``.
-            Text(content: if built_in { "".to_string() } else if selected { format!("{} ", crate::constants::figures::get().pointer) } else { "  ".to_string() }, color: color, dim: dim)
-            Text(content: resolved.agent.agent_type.clone(), color: color, dim: dim)
-            Text(content: format!(" · {model}"), color: color, dim: true)
-            #(memory.map(|memory| element! { Text(content: format!(" · {memory} memory"), color: color, dim: true) }))
-            #(warning.map(|warning| element! { Text(content: warning, color: if selected { Some(theme.warning) } else { None }, dim: !selected) }))
+            Text(content: if built_in { "".to_string() } else if selected { format!("{} ", crate::constants::figures::get().pointer) } else { "  ".to_string() }, color: lead_color)
+            Text(content: resolved.agent.agent_type.clone(), color: lead_color)
+            // CC `:89`, `:95` `dimColor={true}`.
+            #(model.map(|model| element! { Text(content: format!(" · {model}"), color: theme.inactive) }))
+            #(memory.map(|memory| element! { Text(content: format!(" · {memory} memory"), color: theme.inactive) }))
+            // CC `:101-103`.
+            #(warning.map(|warning| element! { Text(content: warning, color: if selected { theme.warning } else { theme.inactive }) }))
         }}.into_any()
     };
 
-    let create_row = has_create.then(|| element! { View(flex_direction: FlexDirection::Row, margin_bottom: 1u32) {
-        // CC `AgentsList.tsx:57` `` `${figures.pointer} ` ``.
-        Text(content: if create_selected.get() { format!("{} Create new agent", crate::constants::figures::get().pointer) } else { "  Create new agent".to_string() }, color: create_selected.get().then_some(theme.suggestion))
-    }});
+    // CC `:53-64` `renderCreateNewOption`, wrapped in a bare `<Box>` when there
+    // are no agents (`:252`) and in `<Box marginBottom={1}>` otherwise (`:295`).
+    let create_row = |margin_bottom: u32| {
+        has_create.then(|| element! { View(flex_direction: FlexDirection::Row, margin_bottom: margin_bottom) {
+            // CC `AgentsList.tsx:57` `` `${figures.pointer} ` ``.
+            Text(content: if create_selected.get() { format!("{} Create new agent", crate::constants::figures::get().pointer) } else { "  Create new agent".to_string() }, color: create_selected.get().then_some(theme.suggestion))
+        }})
+    };
     let non_builtin_count = sorted
         .iter()
         .filter(|agent| agent.display_source != AgentDisplaySource::BuiltIn)
@@ -338,48 +350,108 @@ pub fn AgentsList<'a>(
     };
     let last_change = props.changes.last().cloned();
 
-    let body: AnyElement<'static> = if has_no_agents {
-        let builtins = sorted
+    // CC `:197-210` `renderBuiltInAgentsSection`: a bold `dimColor` title
+    // (ThemedText's inactive) over the built-in rows, indented by two.
+    let builtin_rows = || {
+        sorted
             .iter()
             .filter(|agent| agent.display_source == AgentDisplaySource::BuiltIn)
             .map(&render_agent)
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    };
+    let builtin_section = || {
+        element! { View(flex_direction: FlexDirection::Column, margin_bottom: 1u32, padding_left: 2u32) {
+            Text(content: "Built-in (always available):", weight: Weight::Bold, color: theme.inactive)
+            #(builtin_rows())
+        }}
+        .into_any()
+    };
+    let has_builtin = sorted
+        .iter()
+        .any(|agent| agent.display_source == AgentDisplaySource::BuiltIn);
+
+    let body: AnyElement<'static> = if has_no_agents {
+        // CC `:239-280`.
         element! { View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            #(create_row)
-            Text(content: "No agents found. Create specialized subagents that Claude can delegate to.".to_string(), dim: true)
-            Text(content: "Each subagent has its own context window, custom system prompt, and specific tools.".to_string(), dim: true)
-            Text(content: "Try creating: Code Reviewer, Code Simplifier, Security Reviewer, Tech Lead, or UX Reviewer.".to_string(), dim: true)
-            #((source != AgentsListSource::Source(AgentDisplaySource::BuiltIn) && !builtins.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) {
-                Divider()
-                View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
-                    Text(content: "Built-in (always available):".to_string(), weight: Weight::Bold, dim: true)
-                    #(builtins)
-                }
-            }}))
+            #(create_row(0))
+            Text(content: "No agents found. Create specialized subagents that Claude can delegate to.", color: theme.inactive)
+            Text(content: "Each subagent has its own context window, custom system prompt, and specific tools.", color: theme.inactive)
+            Text(content: "Try creating: Code Reviewer, Code Simplifier, Security Reviewer, Tech Lead, or UX Reviewer.", color: theme.inactive)
+            // CC `:267-270`: a fragment, so the Divider and the section are
+            // two children of this `gap={1}` column.
+            #((source != AgentsListSource::Source(AgentDisplaySource::BuiltIn) && has_builtin).then(|| element! { Divider() }))
+            #((source != AgentsListSource::Source(AgentDisplaySource::BuiltIn) && has_builtin).then(builtin_section))
         }}.into_any()
     } else if source == AgentsListSource::All {
-        let groups = GROUP_ORDER.into_iter().filter_map(|group| {
-            let agents = sorted.iter().filter(|agent| agent.display_source == group).collect::<Vec<_>>();
-            if agents.is_empty() { return None; }
-            let rows = agents.into_iter().map(&render_agent).collect::<Vec<_>>();
-            let path = sorted.iter().find(|agent| agent.display_source == group).and_then(|agent| agent.agent.base_dir.as_ref()).map(|path| path.display().to_string());
-            Some(element! { View(flex_direction: FlexDirection::Column, margin_bottom: 1u32, padding_left: if group == AgentDisplaySource::BuiltIn { 2u32 } else { 0u32 }) {
-                MixedText(contents: vec![
-                    MixedTextContent::new(if group == AgentDisplaySource::BuiltIn { "Built-in agents" } else { group.label() }).weight(Weight::Bold),
-                    MixedTextContent::new(if group == AgentDisplaySource::BuiltIn { " (always available)".to_string() } else { path.map(|path| format!(" ({path})")).unwrap_or_default() }).weight(Weight::Light),
-                ])
-                #(rows)
-            }})
-        }).collect::<Vec<_>>();
-        element! { View(flex_direction: FlexDirection::Column) { #(create_row) #(groups) } }
-            .into_any()
-    } else {
+        // CC `:296-316`: every non-built-in group through `renderAgentGroup`
+        // (`:212-230`: the title row indented by two, a bold `dimColor` title
+        // and a `dimColor` folder path, then the unindented rows), then the
+        // built-in block.
+        let groups = GROUP_ORDER
+            .into_iter()
+            .filter(|group| *group != AgentDisplaySource::BuiltIn)
+            .filter_map(|group| {
+                let agents = sorted
+                    .iter()
+                    .filter(|agent| agent.display_source == group)
+                    .collect::<Vec<_>>();
+                let path = agents
+                    .first()?
+                    .agent
+                    .base_dir
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .filter(|path| !path.is_empty());
+                let rows = agents.into_iter().map(&render_agent).collect::<Vec<_>>();
+                Some(element! { View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
+                    View(padding_left: 2u32) {
+                        Text(content: group.label(), weight: Weight::Bold, color: theme.inactive)
+                        #(path.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive) }))
+                    }
+                    #(rows)
+                }})
+            })
+            .collect::<Vec<_>>();
+        let mut builtin_title = StyledSegment::new("Built-in agents");
+        builtin_title.styles.bold = Some(true);
+        element! { View(flex_direction: FlexDirection::Column) {
+            #(create_row(1))
+            #(groups)
+            // CC `:306-313`: `<Text dimColor><Text bold>Built-in agents</Text>
+            // (always available)</Text>`.
+            #(has_builtin.then(|| element! { View(flex_direction: FlexDirection::Column, margin_bottom: 1u32, padding_left: 2u32) {
+                Text(segments: Some(vec![builtin_title, StyledSegment::new(" (always available)")]), color: theme.inactive)
+                #(builtin_rows())
+            }}))
+        }}
+        .into_any()
+    } else if source == AgentsListSource::Source(AgentDisplaySource::BuiltIn) {
+        // CC `:317-324`.
         let rows = sorted.iter().map(&render_agent).collect::<Vec<_>>();
         element! { View(flex_direction: FlexDirection::Column) {
-            #(create_row)
-            #((source == AgentsListSource::Source(AgentDisplaySource::BuiltIn)).then(|| element! { Text(content: "Built-in agents are provided by default and cannot be modified.".to_string(), dim: true, italic: true) }))
-            #(rows)
+            #(create_row(1))
+            Text(content: "Built-in agents are provided by default and cannot be modified.", color: theme.inactive, italic: true)
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                #(rows)
+            }
         }}.into_any()
+    } else {
+        // CC `:325-336`: the source's own agents, then the built-in section
+        // after a divider.
+        let rows = sorted
+            .iter()
+            .filter(|agent| agent.display_source != AgentDisplaySource::BuiltIn)
+            .map(&render_agent)
+            .collect::<Vec<_>>();
+        element! { View(flex_direction: FlexDirection::Column) {
+            #(create_row(1))
+            #(rows)
+            #(has_builtin.then(|| element! { View(flex_direction: FlexDirection::Column) {
+                Divider()
+                #(Some(builtin_section()))
+            }}))
+        }}
+        .into_any()
     };
 
     element! {
@@ -387,7 +459,10 @@ pub fn AgentsList<'a>(
             title: source_title(source).to_string(), subtitle: Some(subtitle), hide_input_guide: true,
             on_cancel: move |_| pending_action.set(Some(ListAction::Back)),
         ) {
-            #(last_change.map(|change| element! { View(margin_top: 1u32) { Text(content: change, dim: true) } }))
+            // CC `:284-288`, only in the non-empty return: `<Text dimColor>`
+            // around a change message that carries `chalk.bold` (an
+            // `Ansi` keeps it; `Text` would strip it).
+            #(last_change.filter(|_| !has_no_agents).map(|change| element! { View(margin_top: 1u32) { Ansi(content: change, color: Some(theme.inactive)) } }))
             #(vec![body])
         }
     }

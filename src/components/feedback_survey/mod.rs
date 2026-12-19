@@ -83,6 +83,15 @@ pub struct FeedbackSurveyViewProps<'a> {
     pub on_select: HandlerMut<'a, FeedbackSurveyResponse>,
 }
 
+/// The option label both prompts repeat (`FeedbackSurveyView.tsx:50-67`,
+/// `TranscriptSharePrompt.tsx:57-69`): one wrapping `<Text>` holding the key
+/// in `ansi:cyan` (SGR 36) and the label after it.
+fn digit_option(key: &str, label: &str) -> Vec<StyledSegment> {
+    let mut digit = StyledSegment::new(key);
+    digit.styles.color = Some(Color::DarkCyan);
+    vec![digit, StyledSegment::new(label)]
+}
+
 /// Maps to: CC `FeedbackSurveyView.tsx#FeedbackSurveyView`.
 #[component]
 pub fn FeedbackSurveyView<'a>(
@@ -97,26 +106,14 @@ pub fn FeedbackSurveyView<'a>(
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: "● ".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
+                Text(content: "● ".to_string(), color: Color::DarkCyan, wrap: TextWrap::NoWrap)
                 Text(content: message, weight: Weight::Bold, wrap: TextWrap::Wrap)
             }
             View(flex_direction: FlexDirection::Row, margin_left: 2u32) {
-                View(width: 10u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "1".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Bad".to_string(), wrap: TextWrap::NoWrap)
-                }
-                View(width: 10u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "2".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Fine".to_string(), wrap: TextWrap::NoWrap)
-                }
-                View(width: 10u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "3".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Good".to_string(), wrap: TextWrap::NoWrap)
-                }
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "0".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Dismiss".to_string(), wrap: TextWrap::NoWrap)
-                }
+                View(width: 10u32) { Text(segments: Some(digit_option("1", ": Bad"))) }
+                View(width: 10u32) { Text(segments: Some(digit_option("2", ": Fine"))) }
+                View(width: 10u32) { Text(segments: Some(digit_option("3", ": Good"))) }
+                View { Text(segments: Some(digit_option("0", ": Dismiss"))) }
             }
         }
     }
@@ -132,12 +129,14 @@ pub struct TranscriptSharePromptProps<'a> {
 #[component]
 pub fn TranscriptSharePrompt<'a>(
     props: &mut TranscriptSharePromptProps<'a>,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let _ = &props.on_select;
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{BLACK_CIRCLE} "), color: Color::Cyan, wrap: TextWrap::NoWrap)
+                Text(content: format!("{BLACK_CIRCLE} "), color: Color::DarkCyan, wrap: TextWrap::NoWrap)
                 Text(
                     content: "Can Anthropic look at your session transcript to help us improve Claude Code?".to_string(),
                     weight: Weight::Bold,
@@ -145,25 +144,17 @@ pub fn TranscriptSharePrompt<'a>(
                 )
             }
             View(margin_left: 2u32) {
+                // CC `:49-52`: a `<Text dimColor>` whose two JSX lines join
+                // with one space; it wraps.
                 Text(
-                    content: format!("Learn more:{TRANSCRIPT_LEARN_MORE_URL}"),
-                    dim: true,
-                    wrap: TextWrap::NoWrap,
+                    content: format!("Learn more: {TRANSCRIPT_LEARN_MORE_URL}"),
+                    color: theme.inactive,
                 )
             }
             View(flex_direction: FlexDirection::Row, margin_left: 2u32) {
-                View(width: 10u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "1".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Yes".to_string(), wrap: TextWrap::NoWrap)
-                }
-                View(width: 10u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "2".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": No".to_string(), wrap: TextWrap::NoWrap)
-                }
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "3".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Don't ask again".to_string(), wrap: TextWrap::NoWrap)
-                }
+                View(width: 10u32) { Text(segments: Some(digit_option("1", ": Yes"))) }
+                View(width: 10u32) { Text(segments: Some(digit_option("2", ": No"))) }
+                View { Text(segments: Some(digit_option("3", ": Don't ask again"))) }
             }
         }
     }
@@ -183,7 +174,11 @@ pub struct FeedbackSurveyProps<'a> {
 
 /// Maps to: CC `FeedbackSurvey.tsx#FeedbackSurvey`.
 #[component]
-pub fn FeedbackSurvey<'a>(props: &mut FeedbackSurveyProps<'a>) -> impl Into<AnyElement<'static>> {
+pub fn FeedbackSurvey<'a>(
+    props: &mut FeedbackSurveyProps<'a>,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     match props.state {
         FeedbackSurveyState::Closed => element! { View(width: 0u32, height: 0u32) }.into_any(),
         FeedbackSurveyState::Thanks => element! {
@@ -195,13 +190,15 @@ pub fn FeedbackSurvey<'a>(props: &mut FeedbackSurveyProps<'a>) -> impl Into<AnyE
         .into_any(),
         FeedbackSurveyState::Submitted => element! {
             View(margin_top: 1u32) {
-                Text(content: "✓ Thanks for sharing your transcript!".to_string(), color: Color::Green)
+                // CC `:61-62` `<Text color="success">{'✓'} …`.
+                Text(content: "✓ Thanks for sharing your transcript!", color: theme.success)
             }
         }
         .into_any(),
         FeedbackSurveyState::Submitting => element! {
             View(margin_top: 1u32) {
-                Text(content: "Sharing transcript…".to_string(), dim: true)
+                // CC `:71` `<Text dimColor>`.
+                Text(content: "Sharing transcript…", color: theme.inactive)
             }
         }
         .into_any(),
@@ -241,30 +238,41 @@ pub struct FeedbackSurveyThanksProps {
 
 /// Maps to: CC `FeedbackSurvey.tsx#FeedbackSurveyThanks`.
 #[component]
-pub fn FeedbackSurveyThanks(props: &FeedbackSurveyThanksProps) -> impl Into<AnyElement<'static>> {
+pub fn FeedbackSurveyThanks(
+    props: &FeedbackSurveyThanksProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let show_follow_up = props.on_request_feedback_available
         && props.last_response == Some(FeedbackSurveyResponse::Good);
     let feedback_command = "/feedback";
+    // CC `:152-163`: each line is a `<Text dimColor>` (ThemedText's inactive
+    // foreground) that wraps; the follow-up holds `<Text color="ansi:cyan">`,
+    // ANSI cyan (SGR 36).
     let detail = if show_follow_up {
+        let mut key = StyledSegment::new("1");
+        key.styles.color = Some(Color::DarkCyan);
         element! {
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: "(Optional) Press [".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                Text(content: "1".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                Text(content: "] to tell us what went well · /feedback".to_string(), dim: true, wrap: TextWrap::NoWrap)
-            }
+            Text(segments: Some(vec![
+                StyledSegment::new("(Optional) Press ["),
+                key,
+                // The JSX line `went well ` keeps its trailing space and
+                // `{' · '}` brings its own, so CC prints two.
+                StyledSegment::new(format!("] to tell us what went well  · {feedback_command}")),
+            ]), color: theme.inactive)
         }
         .into_any()
     } else if props.last_response == Some(FeedbackSurveyResponse::Bad) {
-        element! { Text(content: "Use /issue to report model behavior issues.".to_string(), dim: true, wrap: TextWrap::NoWrap) }
+        element! { Text(content: "Use /issue to report model behavior issues.", color: theme.inactive) }
             .into_any()
     } else {
-        element! { Text(content: format!("Use {feedback_command} to share detailed feedback anytime."), dim: true, wrap: TextWrap::NoWrap) }
+        element! { Text(content: format!("Use {feedback_command} to share detailed feedback anytime."), color: theme.inactive) }
             .into_any()
     };
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-            Text(content: "Thanks for the feedback!".to_string(), color: Color::Green)
+            Text(content: "Thanks for the feedback!", color: theme.success)
             #(vec![detail])
         }
     }

@@ -33,6 +33,15 @@ pub fn PromptInputModeIndicator(
     } else {
         teammate_color
     };
+    // CC `:59`, `:93` `dimColor={isLoading}`: while loading the character is
+    // ThemedText's inactive foreground, which wins over its `color`.
+    let loading_or = |color: Option<Color>| {
+        if props.is_loading {
+            Some(theme.inactive)
+        } else {
+            color
+        }
+    };
 
     element! {
         View(
@@ -44,7 +53,7 @@ pub fn PromptInputModeIndicator(
         ) {
             #(if props.viewing_agent_name.is_none() && props.mode == PromptInputMode::Bash {
                 Some(element! {
-                    Text(content: "! ".to_string(), color: theme.bash_border, dim: props.is_loading, wrap: TextWrap::NoWrap)
+                    Text(content: "! ".to_string(), color: loading_or(Some(theme.bash_border)), wrap: TextWrap::NoWrap)
                 })
             } else {
                 Some(element! {
@@ -53,7 +62,7 @@ pub fn PromptInputModeIndicator(
                     // before the line break, so CC writes U+00A0 (`!&nbsp;`
                     // likewise, `:94`). A plain space is drawn here; the cell
                     // is the same, but copied text differs (UI-084).
-                    Text(content: format!("{} ", crate::constants::figures::get().pointer), color: color, dim: props.is_loading, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{} ", crate::constants::figures::get().pointer), color: loading_or(color), wrap: TextWrap::NoWrap)
                 })
             })
         }

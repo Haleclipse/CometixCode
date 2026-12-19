@@ -435,15 +435,17 @@ pub fn ToolSelector<'a>(
         let divider = item.is_toggle.then(|| element! { Divider(width: Some(40u32)) });
         element! { Fragment {
             #(divider)
-            #(item.is_header.then(|| element! { View(margin_top: 1u32) {} }))
+            // CC `:445` `isHeader && index > 0`, with CC's index counted after
+            // `slice(1)` — this `index` still counts the Continue row.
+            #((item.is_header && index > 1).then(|| element! { View(margin_top: 1u32) {} }))
             Text(
                 key: item.id.clone(),
                 // CC `ToolSelector.tsx:458-462` `` `${figures.pointer} ` ``.
                 content: if item.is_header { item.label.clone() } else if item.is_toggle { format!("{}[ {} ]", if focused { pointer.as_str() } else { "  " }, item.label) } else { format!("{}{}", if focused { pointer.as_str() } else { "  " }, item.label) },
-                color: if !item.is_header && focused { Some(theme.suggestion) } else { None },
-                dim: item.is_header,
+                // CC `:447-456`: a header is `dimColor` (ThemedText's
+                // inactive); the Text wraps.
+                color: if item.is_header { Some(theme.inactive) } else if focused { Some(theme.suggestion) } else { None },
                 weight: if item.is_toggle && focused { Weight::Bold } else { Weight::Normal },
-                wrap: TextWrap::NoWrap,
             )
         }}
     }).collect::<Vec<_>>();
@@ -459,7 +461,8 @@ pub fn ToolSelector<'a>(
             Divider(width: Some(40u32))
             #(rows)
             View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
-                Text(content: if all_selected { "All tools selected".to_string() } else { format!("{} of {} tools selected", selected_set.len(), all_names.len()) }, dim: true)
+                // CC `:470` `<Text dimColor>`.
+                Text(content: if all_selected { "All tools selected".to_string() } else { format!("{} of {} tools selected", selected_set.len(), all_names.len()) }, color: theme.inactive)
             }
         }
     }

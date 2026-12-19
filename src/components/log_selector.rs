@@ -1771,11 +1771,15 @@ pub fn LogSelector<'a>(
                 }.into_any())
             } else {
                 Some(element! {
+                    // CC `:1057-1066`: one bold `suggestion` `<Text>`; the
+                    // nested `dimColor` count takes the inactive foreground
+                    // and keeps the bold.
                     View(flex_shrink: 0.0f32) {
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: title_label, color: theme.suggestion, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            Text(content: title_count, color: theme.inactive, wrap: TextWrap::NoWrap)
-                        }
+                        Text(segments: Some(vec![StyledSegment::new(title_label), {
+                            let mut count = StyledSegment::new(title_count);
+                            count.styles.color = Some(theme.inactive);
+                            count
+                        }]), color: theme.suggestion, weight: Weight::Bold)
                     }
                 }.into_any())
             })
@@ -1801,7 +1805,9 @@ pub fn LogSelector<'a>(
             #(if show_agentic_option {
                 // CC `LogSelector.tsx:1136` `figures.pointer`.
                 let pointer = if agentic_option_focused { crate::constants::figures::get().pointer } else { " " };
-                let option_color = if agentic_option_focused { theme.suggestion } else { theme.text };
+                // CC `:1133-1139` `color={focused ? 'suggestion' : undefined}`:
+                // unfocused is the terminal's own foreground.
+                let option_color = agentic_option_focused.then_some(theme.suggestion);
                 Some(element! {
                     View(flex_shrink: 0.0f32, flex_direction: FlexDirection::Column) {
                         View(flex_direction: FlexDirection::Row) {
