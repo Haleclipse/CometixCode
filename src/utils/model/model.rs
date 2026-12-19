@@ -47,25 +47,60 @@ pub fn get_default_haiku_model() -> String {
         .unwrap_or_else(|| DEFAULT_HAIKU_MODEL.to_string())
 }
 
-/// Maps to: CC `utils/model/model.ts` `getDefaultMainLoopModelSetting()`.
+/// Stub switch for CC's Max/Team Premium branches of
+/// `getDefaultMainLoopModelSetting` (`utils/model/model.ts:187-195`). The
+/// branches keep CC's calls, but stay off: their predicates read OAuth tokens,
+/// and this default sits on hot paths and in every test that leaves the model
+/// unset. Max/Team Premium subscribers with no model set get Sonnet where CC
+/// sends Opus — a known deviation, kept (`docs/MODEL_PICKER_CENSUS.md` §5).
+const SUBSCRIBER_DEFAULT_OPUS: bool = false;
+
+/// Maps to: CC `utils/model/model.ts:178-200` `getDefaultMainLoopModelSetting()`.
 ///
-/// Only the audience split is taken: ants default to Opus with 1M context,
-/// all other users to Sonnet. The Max/Team Premium branches (`:187-195`) are
-/// not, though their predicates exist (`auth::is_max_subscriber`,
-/// `auth::is_team_premium_subscriber`, `is_opus_1m_merge_enabled`): they read
-/// OAuth tokens, and this default sits on hot paths and in every test that
-/// leaves the model unset. A known deviation, kept (`docs/MODEL_PICKER_CENSUS.md` §5).
+/// The branches follow CC's order and calls; the Max/Team Premium ones are a
+/// stub behind [`SUBSCRIBER_DEFAULT_OPUS`].
 pub fn get_default_main_loop_model_setting_for_audience(
     audience: crate::utils::build_profile::BuildAudience,
 ) -> String {
+    // Ants default to defaultModel from flag config, or Opus 1M if not configured
     if crate::utils::build_profile::audience_has_internal_capability(
         audience,
         crate::utils::build_profile::InternalCapability::Models,
     ) {
-        format!("{}[1m]", get_default_opus_model())
-    } else {
-        get_default_sonnet_model()
+        return crate::utils::model::ant_models::get_ant_model_override_config()
+            .and_then(|config| config.default_model)
+            .unwrap_or_else(|| format!("{}[1m]", get_default_opus_model()));
     }
+
+    // Max users get Opus as default
+    if SUBSCRIBER_DEFAULT_OPUS && crate::utils::auth::is_max_subscriber() {
+        return format!(
+            "{}{}",
+            get_default_opus_model(),
+            if is_opus_1m_merge_enabled() {
+                "[1m]"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // Team Premium gets Opus (same as Max)
+    if SUBSCRIBER_DEFAULT_OPUS && crate::utils::auth::is_team_premium_subscriber() {
+        return format!(
+            "{}{}",
+            get_default_opus_model(),
+            if is_opus_1m_merge_enabled() {
+                "[1m]"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // PAYG (1P and 3P), Enterprise, Team Standard, and Pro get Sonnet as default
+    // Note that PAYG (3P) may default to an older Sonnet model
+    get_default_sonnet_model()
 }
 
 pub fn get_default_main_loop_model_setting() -> String {
@@ -120,21 +155,48 @@ pub fn parse_user_specified_model(model_input: &str) -> String {
     let suffix = if has_1m_tag { "[1m]" } else { "" };
 
     match model_string.as_str() {
-        "opusplan" => format!("{}{}", get_default_sonnet_model(), suffix),
-        "sonnet" => format!("{}{}", get_default_sonnet_model(), suffix),
-        "haiku" => format!("{}{}", get_default_haiku_model(), suffix),
-        "opus" => format!("{}{}", get_default_opus_model(), suffix),
-        "best" => get_default_opus_model(),
-        _ if has_1m_tag => {
-            let without_tag = trimmed
-                .strip_suffix("[1m]")
-                .or_else(|| trimmed.strip_suffix("[1M]"))
-                .unwrap_or(trimmed)
-                .trim();
-            format!("{without_tag}[1m]")
-        }
-        _ => trimmed.to_string(),
+        "opusplan" => return format!("{}{}", get_default_sonnet_model(), suffix),
+        "sonnet" => return format!("{}{}", get_default_sonnet_model(), suffix),
+        "haiku" => return format!("{}{}", get_default_haiku_model(), suffix),
+        "opus" => return format!("{}{}", get_default_opus_model(), suffix),
+        "best" => return get_default_opus_model(),
+        _ => {}
     }
+
+    // CC `model.ts:484-498`.
+    if crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Models,
+    ) {
+        use crate::utils::string_utils::JsTrim;
+        let has_1m_ant_tag = crate::utils::context::has_1m_context(&normalized);
+        let base_ant_model = normalized
+            .strip_suffix("[1m]")
+            .unwrap_or(&normalized)
+            .js_trim();
+
+        if let Some(ant_model) =
+            crate::utils::model::ant_models::resolve_ant_model(Some(base_ant_model))
+        {
+            let suffix = if has_1m_ant_tag { "[1m]" } else { "" };
+            return format!("{}{suffix}", ant_model.model);
+        }
+
+        // Fall through to the alias string if we cannot load the config. The API calls
+        // will fail with this string, but we should hear about it through feedback and
+        // can tell the user to restart/wait for flag cache refresh to get the latest values.
+    }
+
+    // Preserve original case for custom model names (e.g., Azure Foundry deployment IDs)
+    // Only strip [1m] suffix if present, maintaining case of the base model
+    if has_1m_tag {
+        let without_tag = trimmed
+            .strip_suffix("[1m]")
+            .or_else(|| trimmed.strip_suffix("[1M]"))
+            .unwrap_or(trimmed)
+            .trim();
+        return format!("{without_tag}[1m]");
+    }
+    trimmed.to_string()
 }
 
 /// Maps to: CC `utils/model/model.ts` `getMainLoopModel()`.

@@ -94,7 +94,9 @@ pub fn get_default_option_for_user_for_audience(
     ) {
         // CC gates this branch and `getDefaultMainLoopModelSetting()`'s ant
         // branch on the same `USER_TYPE === 'ant'`, so they take the audience
-        // together.
+        // together. The antModels config read inside both
+        // (`ant_models::get_ant_model_override_config`) keys on the build
+        // audience, which every production caller passes here.
         let current_model = render_default_model_setting(
             &crate::utils::model::model::get_default_main_loop_model_setting_for_audience(audience),
         );
@@ -438,16 +440,6 @@ fn get_opus_plan_option() -> ModelOption {
     )
 }
 
-/// Maps to: CC `utils/model/antModels.ts:44-49` `getAntModels`.
-///
-/// TODO(parity): the source reads the `tengu_ant_model_override` GrowthBook
-/// config (`antModels.ts:34-42`), which is unported. CC returns `[]` for the
-/// same reason whenever that config is absent, so the internal-build list
-/// below matches an ant whose flag cache has not delivered the override.
-fn get_ant_model_options() -> Vec<ModelOption> {
-    Vec::new()
-}
-
 // @[MODEL LAUNCH]: Update the model picker lists below to include/reorder
 // options for the new model. Each user tier (ant, Max/Team Premium, Pro/Team
 // Standard/Enterprise, PAYG 1P, PAYG 3P) has its own list.
@@ -460,8 +452,20 @@ fn get_model_options_base(
         audience,
         crate::utils::build_profile::InternalCapability::Models,
     ) {
+        // Build options from antModels config
+        let ant_model_options = crate::utils::model::ant_models::get_ant_models()
+            .into_iter()
+            .map(|m| ModelOption {
+                description: m
+                    .description
+                    .unwrap_or_else(|| format!("[ANT-ONLY] {} ({})", m.label, m.model)),
+                value: Some(m.alias),
+                label: m.label,
+                description_for_model: None,
+            });
+
         let mut options = vec![get_default_option_for_user_for_audience(audience, false)];
-        options.extend(get_ant_model_options());
+        options.extend(ant_model_options);
         options.push(get_merged_opus_1m_option(fast_mode));
         options.push(get_sonnet_46_option());
         options.push(get_sonnet_46_1m_option());
