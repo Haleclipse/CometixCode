@@ -263,7 +263,7 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     });
     // Maps to: CC `Notifications.tsx:80-92`, `:130-163`: the external-editor
     // hint, kept here for the notifier's reason above.
-    let hint_main_loop_model = use_app_state(&mut hooks, |state| state.main_loop_model.clone());
+    let hint_main_loop_model = notifications::use_notifications_main_loop_model(&mut hooks);
     // Maps to: CC Notifications.tsx:80-83 tokenUsage useMemo ([messages]
     // identity dep); the hint and the retained footer height budget below
     // read the same value.
@@ -288,7 +288,7 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
             props.api_key_status,
             VerificationStatus::Invalid | VerificationStatus::Missing
         )
-        && !notifications::is_showing_compact_message(token_usage, hint_main_loop_model.as_deref());
+        && !notifications::is_showing_compact_message(token_usage, &hint_main_loop_model);
     let external_editor_hint = external_editor
         .as_deref()
         .filter(|_| should_show_external_editor_hint)

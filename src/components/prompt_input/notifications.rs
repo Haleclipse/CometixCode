@@ -43,7 +43,14 @@ use std::time::Duration;
 /// Maps to: CC `Notifications.tsx` slow apiKeyHelper warning threshold.
 pub const API_KEY_HELPER_SLOW_THRESHOLD_MS: u64 = 10_000;
 
-const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
+/// Maps to: CC `Notifications.tsx:88` `useMainLoopModel()`: the model the
+/// session's API requests use, resolved from AppState.
+fn main_loop_model_of(state: &crate::state::app_state_store::AppState) -> String {
+    crate::hooks::use_main_loop_model::use_main_loop_model(
+        state.main_loop_model.as_deref(),
+        state.main_loop_model_for_session.as_deref(),
+    )
+}
 
 /// Maps to: CC `Notifications.tsx` overage-mode footer row.
 pub fn overage_indicator(
@@ -112,7 +119,7 @@ pub fn direct_footer_row_count(
     has_current_notification: bool,
     verbose: bool,
     is_brief_only: bool,
-    main_loop_model: Option<&str>,
+    main_loop_model: &str,
     api_key_status: VerificationStatus,
     token_usage: u64,
     api_key_helper_slow: bool,
@@ -128,21 +135,24 @@ pub fn direct_footer_row_count(
     {
         count += 1;
     }
-    let model = main_loop_model.unwrap_or(DEFAULT_MODEL);
-    count += token_warning_hint_row_count(token_usage, model, is_brief_only);
+    count += token_warning_hint_row_count(token_usage, main_loop_model, is_brief_only);
     count += usize::from(memory_visible);
     count += usize::from(sandbox_hint_visible);
     count
 }
 
-/// CC `Notifications.tsx:89-92` `isShowingCompactMessage`, with this
-/// component's model fallback.
-pub(super) fn is_showing_compact_message(token_usage: u64, main_loop_model: Option<&str>) -> bool {
+/// CC `Notifications.tsx:89-92` `isShowingCompactMessage`.
+pub(super) fn is_showing_compact_message(token_usage: u64, main_loop_model: &str) -> bool {
     crate::services::compact::auto_compact::calculate_token_warning_state(
         token_usage as i64,
-        main_loop_model.unwrap_or(DEFAULT_MODEL),
+        main_loop_model,
     )
     .is_above_warning_threshold
+}
+
+/// The resolved main-loop model as a subscribed AppState read.
+pub(super) fn use_notifications_main_loop_model(hooks: &mut Hooks) -> String {
+    crate::state::app_state::use_app_state(hooks, main_loop_model_of)
 }
 
 fn api_key_helper_slow_now(store: &AppStore) -> bool {
@@ -201,7 +211,7 @@ pub fn direct_footer_row_count_from_app(
         has_current_notification,
         state.verbose,
         is_brief_only,
-        state.main_loop_model.as_deref(),
+        &main_loop_model_of(state),
         api_key_status,
         token_usage,
         api_key_helper_slow,
@@ -331,12 +341,7 @@ pub fn Notifications(
     } else {
         false
     };
-    let main_loop_model = crate::state::app_state::use_app_state(&mut hooks, |state| {
-        state
-            .main_loop_model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
-    });
+    let main_loop_model = use_notifications_main_loop_model(&mut hooks);
     // Maps to: CC Notifications.tsx:75 — ideSelection arrives as a prop from
     // the REPL owner; only the connected status derives from AppState.mcp
     // (CC `useIdeConnectionStatus(mcpClients)`).
@@ -472,12 +477,7 @@ pub fn Notifications(
         props.auto_updater_result.as_ref().map(|r| r.status),
     );
     // Maps to: CC `showSuccessMessage={!isShowingCompactMessage}`.
-    let show_success = crate::services::compact::auto_compact::calculate_token_warning_state(
-        token_usage as i64,
-        &main_loop_model,
-    )
-    .is_above_warning_threshold
-        == false;
+    let show_success = !is_showing_compact_message(token_usage, &main_loop_model);
 
     let (col_pl, col_pr) = if props.inline {
         (0u32, 0u32)
@@ -729,7 +729,7 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
+                "claude-sonnet-4-5",
                 VerificationStatus::Valid,
                 0,
                 false,
@@ -743,7 +743,7 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
+                "claude-sonnet-4-5",
                 VerificationStatus::Valid,
                 0,
                 false,

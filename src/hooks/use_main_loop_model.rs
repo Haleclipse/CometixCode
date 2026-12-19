@@ -17,12 +17,16 @@ pub fn use_main_loop_model(
     main_loop_model: Option<&str>,
     main_loop_model_for_session: Option<&str>,
 ) -> String {
-    let default_setting = get_default_main_loop_model_setting();
-    let setting = main_loop_model_for_session
+    // CC's `??` chain reads the default only when both fields are unset;
+    // here an empty or blank field counts as unset too (`main.rs` stores the
+    // initial model as CC's `|| null` does, `main.tsx:3068`).
+    match main_loop_model_for_session
         .filter(|value| !value.trim().is_empty())
         .or_else(|| main_loop_model.filter(|value| !value.trim().is_empty()))
-        .unwrap_or(default_setting.as_str());
-    parse_user_specified_model(setting)
+    {
+        Some(setting) => parse_user_specified_model(setting),
+        None => parse_user_specified_model(&get_default_main_loop_model_setting()),
+    }
 }
 
 /// Convenience wrapper over AppState model fields.

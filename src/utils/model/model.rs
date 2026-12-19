@@ -49,9 +49,12 @@ pub fn get_default_haiku_model() -> String {
 
 /// Maps to: CC `utils/model/model.ts` `getDefaultMainLoopModelSetting()`.
 ///
-/// Cometix does not yet port Max/Team Premium subscriber detection; preserve
-/// the source-level split that affects Query fallback most: ants default to
-/// Opus with 1M context, all other users default to Sonnet.
+/// Only the audience split is taken: ants default to Opus with 1M context,
+/// all other users to Sonnet. The Max/Team Premium branches (`:187-195`) are
+/// not, though their predicates exist (`auth::is_max_subscriber`,
+/// `auth::is_team_premium_subscriber`, `is_opus_1m_merge_enabled`): they read
+/// OAuth tokens, and this default sits on hot paths and in every test that
+/// leaves the model unset (registered, `docs/MODEL_PICKER_CENSUS.md` §5).
 pub fn get_default_main_loop_model_setting_for_audience(
     audience: crate::utils::build_profile::BuildAudience,
 ) -> String {
