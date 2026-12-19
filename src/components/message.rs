@@ -267,6 +267,7 @@ fn render_user(
                     UserToolResultMessage(
                         tool_name: tool_name,
                         content: tool_result.content.clone(),
+                        tool_use_id: tool_result.tool_use_id.0.clone(),
                         is_error: tool_result.is_error,
                         tool_use_result: tool_result.tool_use_result.clone(),
                         tool_input: tool_input,

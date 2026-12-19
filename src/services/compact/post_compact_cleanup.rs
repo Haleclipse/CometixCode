@@ -60,9 +60,11 @@ mod tests {
         );
         crate::context::seed_context_caches_for_test();
         crate::utils::claudemd::seed_memory_files_cache_for_test();
-        crate::utils::classifier_approvals::set_classifier_approval(
+        // The auto-mode approval: its `TRANSCRIPT_CLASSIFIER` gate is on, while
+        // the bash one's `BASH_CLASSIFIER` gate is off and would store nothing.
+        crate::utils::classifier_approvals::set_yolo_classifier_approval(
             "toolu-cleanup",
-            "Bash(echo *)",
+            "allowed",
         );
         crate::services::compact::micro_compact::pin_cache_edits(
             0,
@@ -91,7 +93,8 @@ mod tests {
         );
         assert!(!crate::utils::claudemd::memory_files_cache_is_populated_for_test());
         assert!(
-            crate::utils::classifier_approvals::get_classifier_approval("toolu-cleanup").is_none()
+            crate::utils::classifier_approvals::get_yolo_classifier_approval("toolu-cleanup")
+                .is_none()
         );
         assert!(
             crate::services::compact::micro_compact::cached_microcompact_state_for_test()
@@ -123,7 +126,8 @@ mod tests {
             0
         );
         assert!(
-            crate::utils::classifier_approvals::get_classifier_approval("toolu-cleanup").is_none()
+            crate::utils::classifier_approvals::get_yolo_classifier_approval("toolu-cleanup")
+                .is_none()
         );
         assert!(
             crate::services::compact::micro_compact::cached_microcompact_state_for_test()

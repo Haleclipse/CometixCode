@@ -1100,7 +1100,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                         }
                     }
                 }.into_any(),
-                AgentVerboseProgressRow::ToolResult { tool_name, status, content, tool_use_result } => element! {
+                AgentVerboseProgressRow::ToolResult { tool_name, tool_use_id, status, content, tool_use_result } => element! {
                     MessageResponse(height: Some(1u32)) {
                         // The projection's rows are NoWrap; the X clip cuts a
                         // long first line at its box's edge (UI-078). It sits
@@ -1116,6 +1116,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                                 // hit the cancel/reject leaves anyway.
                                 is_error: status != ToolResultStatus::Success,
                                 content: content,
+                                tool_use_id: tool_use_id,
                                 tool_use_result: tool_use_result,
                                 verbose: verbose,
                                 is_transcript_mode: false,
@@ -1155,6 +1156,9 @@ enum AgentVerboseProgressRow {
     },
     ToolResult {
         tool_name: String,
+        /// CC `UserToolSuccessMessage`'s `toolUseID`, keying the classifier
+        /// approval the row captures.
+        tool_use_id: String,
         status: ToolResultStatus,
         content: String,
         /// CC `message.toolUseResult` — the raw the by-tool-name renderer
@@ -1223,6 +1227,7 @@ fn agent_verbose_progress_rows(
                     )?;
                     Some(AgentVerboseProgressRow::ToolResult {
                         tool_name: tool_use.name.trim().to_string(),
+                        tool_use_id: result.tool_use_id.0.clone(),
                         status: projection.status,
                         content: result.content.trim().to_string(),
                         tool_use_result: result.tool_use_result.clone(),

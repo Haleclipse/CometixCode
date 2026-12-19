@@ -37,6 +37,9 @@ pub struct UserToolResultMessageProps {
     /// cancel → reject → is_error → success). No stored status.
     pub is_error: bool,
     pub content: String,
+    /// Maps to: CC `toolUse.toolUse.id` (`UserToolResultMessage.tsx:91`), the
+    /// success leaf's `toolUseID`.
+    pub tool_use_id: String,
     /// Maps to: CC `message.toolUseResult`, forwarded to the success leaf —
     /// the error leaf never reads it (`UserToolSuccessMessage.tsx:80` is the
     /// only consumer among the leaves).
@@ -122,6 +125,7 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
             UserToolSuccessMessage(
                 tool_name: props.tool_name.clone(),
                 content: props.content.clone(),
+                tool_use_id: props.tool_use_id.clone(),
                 tool_use_result: props.tool_use_result.clone(),
                 tool_input: props.tool_input.clone(),
                 progress_messages: props.progress_messages.clone(),
@@ -132,6 +136,209 @@ pub fn UserToolResultMessage(props: &UserToolResultMessageProps) -> impl Into<An
         }
         .into_any()
     }
+}
+
+/// Maps to: CC `tool.renderToolResultMessage?.(toolResult, progress,
+/// options)` — the per-tool success render that `UserToolSuccessMessage.tsx:
+/// 86-99` calls inside its width column and `CollapsedReadSearchContent.tsx:
+/// 107-115` calls bare. `None` is the renderer's `null`. CC's renderers read
+/// their hooks themselves (`<CtrlOToExpand />`, `useShortcutDisplay`,
+/// `useTheme`, the `MessageResponse` nesting context); the line renderers here
+/// are plain functions, so the mounting component reads them and passes them
+/// in `options`, `theme` and `nested_response`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tool_result_message(
+    tool_name: &str,
+    content: &str,
+    tool_use_result: Option<&serde_json::Value>,
+    tool_input: Option<&serde_json::Value>,
+    progress_messages: &[crate::types::message::ToolUseProgressMessage],
+    style: Option<&str>,
+    is_brief_only: bool,
+    nested_response: bool,
+    options: ToolRenderOptions,
+    theme: &crate::utils::theme::Theme,
+) -> Option<AnyElement<'static>> {
+    use self::utils::ToolRenderBackground;
+    use crate::tools::brief_tool::ui::BriefToolResultMessage;
+    // CC ToolSearch/TodoWrite have no `renderToolResultMessage`: the `?.()`
+    // call is undefined on both mount paths.
+    if success_tool_result_is_nonvisual(tool_name, tool_use_result) {
+        return None;
+    }
+    // CC `tool.outputSchema?.safeParse(toolUseResult)`: a rejected raw renders
+    // nothing (`UserToolSuccessMessage.tsx:80-83`;
+    // `CollapsedReadSearchContent.tsx:75-79`, `:107`). A tool without a parser
+    // here keeps rendering from the content.
+    if let Some(parses) = migrated_output_parses(tool_name)
+        && !tool_use_result.is_some_and(parses)
+    {
+        return None;
+    }
+    let verbose = options.verbose;
+    let is_transcript_mode = options.is_transcript_mode;
+    // The Agent body lives with its owner (`tools/AgentTool/UI.tsx:325-470`).
+    if let Some(agent_transcript) = crate::tools::agent_tool::ui::render_tool_result_message(
+        tool_name,
+        tool_use_result,
+        progress_messages,
+        ToolResultStatus::Success,
+        verbose,
+        is_transcript_mode,
+    ) {
+        return Some(agent_transcript);
+    }
+    // Brief renders from the raw `toolUseResult` on the row, resolved by tool
+    // name exactly as CC's per-tool renderToolResultMessage is
+    // (SendUserMessage is the tool name; Brief is its legacy alias). No raw,
+    // or output the schema rejects, renders nothing
+    // (`UserToolSuccessMessage.tsx:72,81`).
+    if tool_name.eq_ignore_ascii_case("SendUserMessage") || tool_name.eq_ignore_ascii_case("Brief")
+    {
+        let output = tool_use_result.and_then(crate::tools::brief_tool::ui::parse_output)?;
+        let rendered = crate::tools::brief_tool::ui::render_tool_result_message(
+            &output,
+            crate::tools::brief_tool::ui::BriefRenderOptions {
+                is_transcript_mode,
+                is_brief_only,
+            },
+        )?;
+        return Some(element! { BriefToolResultMessage(rendered) }.into_any());
+    }
+    // The file tools — and the results whose CC shape is no single
+    // `MessageResponse` (plan-mode, worktree, AskUserQuestion, WebFetch,
+    // Read's empty notebook, the shells, MCP) — render their success element
+    // from the raw `toolUseResult`, resolved by tool name — CC's per-tool
+    // render runs unconditionally: UserToolSuccessMessage.tsx:86-99 always
+    // calls `tool.renderToolResultMessage`, and FileEditTool's implementation
+    // (UI.tsx:92) destructures `{ style, verbose }` only; `isTranscriptMode` is
+    // passed but ignored.
+    if let Some(element) = official_tool_result_element(
+        tool_name,
+        ToolResultStatus::Success,
+        tool_use_result,
+        tool_input,
+        progress_messages,
+        verbose,
+        style,
+        theme,
+    ) {
+        return Some(element);
+    }
+    // Grep and Glob no longer carry display variants, so the
+    // SearchResultSummary wrap behavior keys on the tool name, as CC's
+    // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
+    // LSP's verbose summary paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter and
+    // `marginLeft={5}` body (`LSPTool/UI.tsx:71-87`); its non-verbose one is a
+    // `MessageResponse`, whose CC gutter is the same five columns (UI-002).
+    let search_result_gutter = tool_name.eq_ignore_ascii_case("Grep")
+        || tool_name.eq_ignore_ascii_case("Glob")
+        || tool_name.eq_ignore_ascii_case("LSP");
+    // The verbose summaries that paint their gutter as text and so keep it
+    // when nested: Grep/Glob (`GrepTool/UI.tsx:53`) and LSP's counted path
+    // only — its count-less fallback is a `MessageResponse` (`LSPTool/UI.tsx:
+    // 194-202`), which renders bare when nested.
+    let painted_search_gutter = tool_name.eq_ignore_ascii_case("Grep")
+        || tool_name.eq_ignore_ascii_case("Glob")
+        || (tool_name.eq_ignore_ascii_case("LSP")
+            && tool_use_result
+                .and_then(lsp_tool::ui::parse_output)
+                .is_some_and(|output| {
+                    output.result_count.is_some() && output.file_count.is_some()
+                }));
+    let lines = render_tool_result_lines_for_result(
+        tool_name,
+        ToolResultStatus::Success,
+        content.trim(),
+        tool_use_result,
+        tool_input,
+        progress_messages,
+        options,
+    );
+
+    Some(
+        element! {
+        View(
+            flex_direction: FlexDirection::Column,
+        ) {
+            #(lines.into_iter().enumerate().map(|(idx, line)| {
+                let line_color = match line.tone {
+                    ToolRenderTone::Normal => None,
+                    ToolRenderTone::Success => Some(theme.success),
+                    ToolRenderTone::Warning => Some(theme.warning),
+                    ToolRenderTone::Error => Some(theme.error),
+                    ToolRenderTone::Inactive => Some(theme.inactive),
+                };
+                let background_color = line.background.map(|background| match background {
+                    ToolRenderBackground::DiffAdded => theme.diff_added,
+                    ToolRenderBackground::DiffRemoved => theme.diff_removed,
+                    ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
+                    ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
+                });
+                let has_ansi = contains_ansi_escape(&line.text);
+                let line_wrap = if search_result_gutter && verbose && idx > 0 {
+                    TextWrap::Wrap
+                } else {
+                    TextWrap::NoWrap
+                };
+                let dim_text = line.dim;
+                let dim_ansi = matches!(line.tone, ToolRenderTone::Inactive) || line.dim;
+                element! {
+                    View(flex_direction: FlexDirection::Row) {
+                        // The projected rows stand for a tool's
+                        // `MessageResponse`; inside another one (an Agent
+                        // transcript row) CC's nested `MessageResponse`
+                        // renders its children bare (`MessageResponse.tsx:
+                        // 12-15`), so neither the `⎿` nor its indent is drawn.
+                        // A verbose summary that paints its `⎿` as text does
+                        // not read the nesting, so CC shows it there too.
+                        #((!nested_response || (painted_search_gutter && verbose)).then(|| element! {
+                            Text(
+                                content: if search_result_gutter {
+                                    if idx == 0 { "  ⎿  ".to_string() } else { "     ".to_string() }
+                                } else if idx == 0 {
+                                    "  ⎿ ".to_string()
+                                } else {
+                                    "    ".to_string()
+                                },
+                                color: theme.inactive,
+                                wrap: TextWrap::NoWrap,
+                            )
+                        }))
+                        #(if has_ansi {
+                            Some(element! {
+                                Ansi(content: line.text, color: line_color, dim_color: dim_ansi, wrap: line_wrap)
+                            }.into_any())
+                        } else if !line.segments.is_empty() {
+                            Some(element! {
+                                View(flex_direction: FlexDirection::Row) {
+                                    #(line.segments.into_iter().map(|segment| {
+                                        let segment_background = segment.background.map(|background| match background {
+                                            ToolRenderBackground::DiffAdded => theme.diff_added,
+                                            ToolRenderBackground::DiffRemoved => theme.diff_removed,
+                                            ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
+                                            ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
+                                        }).or(background_color);
+                                        let segment_color = segment.foreground.or(line_color);
+                                        let segment_dim = dim_text || segment.dim;
+                                        element! {
+                                            Text(content: segment.text, color: segment_color, background_color: segment_background, dim: segment_dim, bold: segment.bold, wrap: TextWrap::NoWrap)
+                                        }
+                                    }))
+                                }
+                            }.into_any())
+                        } else {
+                            Some(element! {
+                                Text(content: line.text, color: line_color, background_color: background_color, dim: dim_text, wrap: line_wrap)
+                            }.into_any())
+                        })
+                    }
+                }
+            }))
+        }
+    }
+        .into_any(),
+    )
 }
 
 /// TaskOutput by the name set this file's other TaskOutput dispatch uses
@@ -258,18 +465,15 @@ fn official_tool_result_element(
             );
         }
         // CC `MCPTool/UI.tsx:115-207`: the warning and each content block are
-        // their own `MessageResponse`. A falsy raw renders nothing
-        // (`UserToolSuccessMessage.tsx:72` `!message.toolUseResult`, JS
-        // truthiness — so CC's `(No content)` branch is never reached there);
-        // a string or an array renders (the schema note on the line pipeline's
-        // MCP branch). Any other value fails `z.string()` (`:80-83`) — and
-        // would throw in `getContentSizeEstimate` past it — so it renders
-        // nothing too.
+        // their own `MessageResponse`. A string or an array renders (the
+        // schema note on the line pipeline's MCP branch) — `""` included, as
+        // `(No content)` in a collapsed group; the success row's falsy check
+        // (`UserToolSuccessMessage.tsx:72`) is its own. Any other value fails
+        // `z.string()` (`:80-83`) and would throw in `getContentSizeEstimate`
+        // past it.
         if crate::services::mcp::utils::is_mcp_tool_name(tool_name) {
             return Some(match tool_use_result {
-                Some(raw @ (serde_json::Value::String(_) | serde_json::Value::Array(_)))
-                    if crate::utils::zod::js_to_boolean(raw) =>
-                {
+                Some(raw @ (serde_json::Value::String(_) | serde_json::Value::Array(_))) => {
                     mcp_tool::ui::render_tool_result_message_element(
                         raw, tool_input, verbose, theme,
                     )
@@ -419,9 +623,9 @@ pub fn render_tool_result_lines(
 /// name rather than through the registry object. `Some` means the tool has a
 /// strict output parser: a Success row whose raw is missing or fails that
 /// parse renders nothing (`UserToolSuccessMessage.tsx:72,81`). Consumers: the
-/// emit gate (`transcript_tool_result_should_emit_ui`) and the resume seed
-/// projection in query.rs. The terminal shape would be the per-tool schema on
-/// `ToolCall` itself.
+/// emit gate (`transcript_tool_result_should_emit_ui`) and
+/// [`render_tool_result_message`]. The terminal shape would be the per-tool
+/// schema on `ToolCall` itself.
 pub(crate) fn migrated_output_parses(tool_name: &str) -> Option<fn(&serde_json::Value) -> bool> {
     let parses: fn(&serde_json::Value) -> bool = match tool_name.to_ascii_lowercase().as_str() {
         "read" => |raw| {
@@ -489,10 +693,13 @@ pub(crate) fn migrated_output_parses(tool_name: &str) -> Option<fn(&serde_json::
         "write" | "filewrite" => {
             |raw| crate::tools::file_write_tool::ui::parse_output(raw).is_some()
         }
-        // MCP dynamic tools: any present raw renders (see the deviation note
-        // in `render_tool_result_lines_by_tool_name` — CC 2.1.88's
-        // z.string() safeParse would null the recorded array shape).
-        name if crate::services::mcp::utils::is_mcp_tool_name(name) => |_raw| true,
+        // MCP dynamic tools: a string or an array parses (see the deviation
+        // note in `render_tool_result_lines_by_tool_name` — CC 2.1.88's
+        // z.string() safeParse would null the recorded array shape); any
+        // other value fails `z.string()`.
+        name if crate::services::mcp::utils::is_mcp_tool_name(name) => {
+            |raw| raw.is_string() || raw.is_array()
+        }
         _ => return None,
     };
     Some(parses)
@@ -1217,8 +1424,10 @@ pub(crate) fn transcript_tool_result_should_emit_ui(
                 if success_tool_result_is_nonvisual(tool_name, raw) {
                     return false;
                 }
+                // CC `:72` `!message.toolUseResult` (JS truthiness), then
+                // `:80-83` the schema.
                 if let Some(parses) = migrated_output_parses(tool_name) {
-                    return matches!(raw, Some(raw) if parses(raw));
+                    return matches!(raw, Some(raw) if crate::utils::zod::js_to_boolean(raw) && parses(raw));
                 }
                 true
             }

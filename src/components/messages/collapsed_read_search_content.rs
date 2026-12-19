@@ -10,10 +10,11 @@ use super::assistant_tool_use_message::{
     tool_use_display_name, tool_use_message_segments, tool_use_tag_element,
 };
 use super::grouped_tool_use_content::row_tool_result_block;
-use super::user_tool_result_message::UserToolResultMessage;
+use super::user_tool_result_message::render_tool_result_message;
 use super::user_tool_result_message::utils::ToolRenderOptions;
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::messages_list::MessageLookups;
+use crate::components::structured_diff::color_diff::SyntaxHighlightTheme;
 use crate::components::tool_use_loader::ToolUseLoader;
 use crate::types::message::{
     CollapsedReadSearchEntry, CollapsedReadSearchGroup, ToolUseProgressMessage,
@@ -213,7 +214,25 @@ struct VerboseToolUseProps {
 /// default main-screen Read its absolute path and line range, and every Bash
 /// command its untruncated text.
 #[component]
-fn VerboseToolUse(props: &VerboseToolUseProps) -> impl Into<AnyElement<'static>> {
+fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // What the tool's result renderer reads through its own hooks in CC
+    // (`useTheme`, `<CtrlOToExpand />`, `useShortcutDisplay`); the Rust
+    // renderer is a plain function, so this row reads them for it.
+    let theme = hooks.use_context::<Theme>();
+    let (terminal_width, _) = hooks.use_terminal_size();
+    let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
+    let transcript_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        crate::keybindings::types::ContextName::Global,
+        "ctrl+o",
+    );
+    let in_virtual_list = hooks
+        .try_use_context::<iocraft::components::InVirtualListContext>()
+        .is_some();
+    let nested_response = hooks
+        .try_use_context::<crate::components::message_response::MessageResponseContext>()
+        .is_some();
     // CC `:63-69`: a tool not in the pool renders nothing (the REPL primitive
     // fallback has no counterpart; this port has no REPL mode). A tool whose
     // facing name is empty — ToolSearch — still draws its loader row.
@@ -260,7 +279,9 @@ fn VerboseToolUse(props: &VerboseToolUseProps) -> impl Into<AnyElement<'static>>
     let tag = input
         .as_ref()
         .and_then(|input| assistant_tool_use_tag(&props.tool_name, Some(input)));
-    // CC `:75-79`, `:107-115`.
+    // CC `:75-79`, `:107-115`: `<Box>{tool.renderToolResultMessage?.(
+    // toolResult, [], { verbose, tools, theme })}</Box>` — the renderer itself,
+    // not `UserToolSuccessMessage`, so no width column and no classifier rows.
     let result = (is_resolved && !is_error)
         .then(|| lookups.and_then(|lookups| lookups.tool_result_by_tool_use_id.get(id)))
         .flatten()
@@ -268,17 +289,30 @@ fn VerboseToolUse(props: &VerboseToolUseProps) -> impl Into<AnyElement<'static>>
         .filter(|tool_result| {
             tool_output_parses(&props.tool_name, tool_result.tool_use_result.as_ref())
         })
-        .map(|tool_result| {
-            element! {
-                UserToolResultMessage(
-                    tool_name: props.tool_name.clone(),
-                    is_error: false,
-                    content: tool_result.content.clone(),
-                    tool_use_result: tool_result.tool_use_result.clone(),
+        .and_then(|tool_result| {
+            render_tool_result_message(
+                &props.tool_name,
+                &tool_result.content,
+                tool_result.tool_use_result.as_ref(),
+                None,
+                &[],
+                None,
+                false,
+                nested_response,
+                ToolRenderOptions {
                     verbose: props.verbose,
-                )
-            }
-        });
+                    is_transcript_mode: false,
+                    terminal_width: terminal_width as usize,
+                    syntax_highlighting: true,
+                    syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+                    transcript_shortcut,
+                    ctrl_o_to_expand,
+                    in_virtual_list,
+                },
+                &theme,
+            )
+        })
+        .map(|rendered| element! { View { #(Some(rendered)) } });
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {

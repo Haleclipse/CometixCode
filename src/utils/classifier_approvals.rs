@@ -27,8 +27,25 @@ pub struct ClassifierChecking {
     pub is_auto: bool,
 }
 
-/// Maps to CC `setClassifierApproval(toolUseID, matchedRule)`.
+/// CC `feature('BASH_CLASSIFIER')` (`classifierApprovals.ts:23`, `:33`).
+fn bash_classifier_enabled() -> bool {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::BashClassifier,
+    )
+}
+
+/// CC `feature('TRANSCRIPT_CLASSIFIER')` (`classifierApprovals.ts:45`, `:54`).
+fn transcript_classifier_enabled() -> bool {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    )
+}
+
+/// Maps to CC `setClassifierApproval(toolUseID, matchedRule)` (`:19-30`).
 pub fn set_classifier_approval(tool_use_id: &str, matched_rule: &str) {
+    if !bash_classifier_enabled() {
+        return;
+    }
     CLASSIFIER_APPROVALS.lock().unwrap().insert(
         tool_use_id.to_string(),
         ClassifierApproval::Bash {
@@ -37,16 +54,22 @@ pub fn set_classifier_approval(tool_use_id: &str, matched_rule: &str) {
     );
 }
 
-/// Maps to CC `getClassifierApproval(toolUseID)`.
+/// Maps to CC `getClassifierApproval(toolUseID)` (`:32-39`).
 pub fn get_classifier_approval(tool_use_id: &str) -> Option<String> {
+    if !bash_classifier_enabled() {
+        return None;
+    }
     match CLASSIFIER_APPROVALS.lock().unwrap().get(tool_use_id) {
         Some(ClassifierApproval::Bash { matched_rule }) => Some(matched_rule.clone()),
         _ => None,
     }
 }
 
-/// Maps to CC `setYoloClassifierApproval(toolUseID, reason)`.
+/// Maps to CC `setYoloClassifierApproval(toolUseID, reason)` (`:41-49`).
 pub fn set_yolo_classifier_approval(tool_use_id: &str, reason: &str) {
+    if !transcript_classifier_enabled() {
+        return;
+    }
     CLASSIFIER_APPROVALS.lock().unwrap().insert(
         tool_use_id.to_string(),
         ClassifierApproval::AutoMode {
@@ -55,8 +78,11 @@ pub fn set_yolo_classifier_approval(tool_use_id: &str, reason: &str) {
     );
 }
 
-/// Maps to CC `getYoloClassifierApproval(toolUseID)`.
+/// Maps to CC `getYoloClassifierApproval(toolUseID)` (`:51-60`).
 pub fn get_yolo_classifier_approval(tool_use_id: &str) -> Option<String> {
+    if !transcript_classifier_enabled() {
+        return None;
+    }
     match CLASSIFIER_APPROVALS.lock().unwrap().get(tool_use_id) {
         Some(ClassifierApproval::AutoMode { reason }) => Some(reason.clone()),
         _ => None,
