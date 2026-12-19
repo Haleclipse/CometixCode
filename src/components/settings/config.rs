@@ -2168,11 +2168,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             // CC :2130-2238 `<Box flexDirection="column">`: the empty-result
             // line, or the scroll hints around the visible rows.
             View(flex_direction: FlexDirection::Column) {
-            // Maps to: CC "↑ N more above"
+            // Maps to: CC `:2137-2141` `{figures.arrowUp} {scrollOffset} more
+            // above`, unindented.
             #(if has_above {
                 Some(element! {
                     Text(
-                        content: format!("  ↑ {} more above", ofs),
+                        content: format!("{} {} more above", crate::constants::figures::get().arrow_up, ofs),
                         color: theme.inactive,
                     )
                 })
@@ -2273,11 +2274,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 }
             }))
 
-            // Maps to: CC "↓ N more below"
+            // Maps to: CC `:2229-2235` `{figures.arrowDown} {N} more below`,
+            // unindented.
             #(if has_below {
                 Some(element! {
                     Text(
-                        content: format!("  ↓ {} more below", count - end),
+                        content: format!("{} {} more below", crate::constants::figures::get().arrow_down, count - end),
                         color: theme.inactive,
                     )
                 })

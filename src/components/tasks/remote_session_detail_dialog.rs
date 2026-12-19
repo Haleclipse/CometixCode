@@ -324,7 +324,7 @@ pub fn RemoteSessionDetailDialog<'a>(
                     View(flex_direction: FlexDirection::Row) { Text(content: "Progress: ".to_string(), weight: Weight::Bold) RemoteSessionProgress(session: Some(session.progress.clone())) }
                     MixedText(contents: vec![MixedTextContent::new("Session URL: ").weight(Weight::Bold), MixedTextContent::new(session.session_url.clone()).weight(Weight::Light)])
                     #((session.log_message_count > 0).then(|| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                        Text(content: "Recent messages:".to_string(), weight: Weight::Bold) View(flex_direction: FlexDirection::Column, height: 10u32, overflow: Overflow::Hidden) { #(messages) }
+                        Text(content: "Recent messages:".to_string(), weight: Weight::Bold) View(flex_direction: FlexDirection::Column, height: 10u32, overflow_y: Overflow::Hidden) { #(messages) }
                         Text(content: format!("Showing last {} of {} messages", session.recent_messages.len(), session.log_message_count), dim: true, italic: true)
                     }}))
                 }

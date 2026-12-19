@@ -1022,9 +1022,12 @@ pub(crate) struct AgentVerboseTranscriptBlockProps {
 /// Every row is wrapped in `<MessageResponse height={1}>` (`:304`), and
 /// `MessageResponse` clamps with `overflowY="hidden"`
 /// (`components/MessageResponse.tsx:18`), so a multi-line row shows exactly
-/// its first line. iocraft's `overflow: Hidden` clips both axes where CC clips
-/// only Y; the X axis is irrelevant here because the overwide case wraps into
-/// the clipped second row in both trees.
+/// its first line. The text and tool-use rows are that row Box unrolled, so
+/// they clip only Y as CC does. The tool-result row stays two-axis: its leaf
+/// `MessageResponse` sits in this row box (a row parent), where taffy's
+/// automatic minimum width keeps it at its min-content width, and only this
+/// box's X clip holds it inside the row. Mounting a real `MessageResponse`
+/// per row, as CC does, removes both seams (UI-078).
 #[component]
 pub(crate) fn AgentVerboseTranscriptBlock(
     props: &AgentVerboseTranscriptBlockProps,
@@ -1041,7 +1044,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                     View(
                         flex_direction: FlexDirection::Row,
                         height: 1u32,
-                        overflow: Overflow::Hidden,
+                        overflow_y: Overflow::Hidden,
                     ) {
                         Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
@@ -1064,7 +1067,7 @@ pub(crate) fn AgentVerboseTranscriptBlock(
                     View(
                         flex_direction: FlexDirection::Row,
                         height: 1u32,
-                        overflow: Overflow::Hidden,
+                        overflow_y: Overflow::Hidden,
                     ) {
                         Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {

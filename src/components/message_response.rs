@@ -19,8 +19,8 @@ pub struct MessageResponseProps {
     pub content: String,
     pub color: Option<Color>,
     pub use_default_color: bool,
-    /// Maps to: CC `height?: number` (`MessageResponse.tsx:9`) — applied to the
-    /// row Box together with `overflowY="hidden"` (`:19`), which clamps a
+    /// Maps to: CC `height?: number` (`MessageResponse.tsx:8`) — applied to the
+    /// row Box together with `overflowY="hidden"` (`:18`), which clamps a
     /// multi-line child to its first line. `AgentTool/UI.tsx` uses it on every
     /// single-line response row (`:304`, `:534`, `:584`, `:647`).
     pub height: Option<u32>,
@@ -56,11 +56,14 @@ pub fn MessageResponse(
         ContextProvider(value: Context::owned(MessageResponseContext)) {
             View(
                 flex_direction: FlexDirection::Row,
-                // CC `:19` `height={height} overflowY="hidden"`. iocraft clips
-                // both axes where CC clips only Y; the overwide case wraps into
-                // the clipped second row in both trees, so X is inert here.
+                // CC `:18` `height={height} overflowY="hidden"`: a vertical
+                // clip only, as Ink clips per axis (`render-node-to-output.ts`).
+                // CC sets it with or without `height`; without one it clips
+                // only when a fixed-height ancestor squeezes the box, which
+                // taffy's automatic minimum size never does (UI-075), so it
+                // is set only with `height` here.
                 height: props.height.map_or(Size::Auto, Size::Length),
-                overflow: if props.height.is_some() { Overflow::Hidden } else { Overflow::Visible },
+                overflow_y: if props.height.is_some() { Overflow::Hidden } else { Overflow::Visible },
             ) {
                 Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 #(Some(body))
@@ -84,7 +87,7 @@ mod tests {
         .to_string()
     }
 
-    /// Maps to: CC `MessageResponse.tsx:9`, `:19` — `height` plus
+    /// Maps to: CC `MessageResponse.tsx:8`, `:18` — `height` plus
     /// `overflowY="hidden"` clamps a multi-line child to its first line.
     #[test]
     fn the_height_prop_clamps_a_multi_line_child() {

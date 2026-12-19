@@ -466,7 +466,7 @@ pub fn Tabs<'a>(props: &'a mut TabsProps, mut hooks: Hooks) -> impl Into<AnyElem
     let body = if let Some(handle) = modal_scroll_ref {
         element!{View(width:width.map(|w|Size::Length(w.into())).unwrap_or(Size::Auto),margin_top:if props.hidden{0u32}else{1u32},flex_shrink:0.0f32){ScrollBox(key:selected_index,handle:Some(handle),keyboard_scroll:Some(false)){#(children)}}}.into_any()
     } else {
-        element!{View(width:width.map(|w|Size::Length(w.into())).unwrap_or(Size::Auto),margin_top:if props.hidden{0u32}else{1u32},height:props.content_height.map(|h|Size::Length(h.into())).unwrap_or(Size::Auto),overflow:if props.content_height.is_some(){Overflow::Hidden}else{Overflow::Visible}){#(children)}}.into_any()
+        element!{View(width:width.map(|w|Size::Length(w.into())).unwrap_or(Size::Auto),margin_top:if props.hidden{0u32}else{1u32},height:props.content_height.map(|h|Size::Length(h.into())).unwrap_or(Size::Auto),overflow_y:if props.content_height.is_some(){Overflow::Hidden}else{Overflow::Visible}){#(children)}}.into_any()
     };
     // AnyElement's existing From<&mut AnyElement<'static>> keeps its inner
     // lifetime. First select that implementation, then shorten the resulting
