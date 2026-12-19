@@ -281,7 +281,6 @@ pub fn ResumeConversation(
     let mut logs = hooks.use_state(Vec::<LogOption>::new);
     let mut show_all_projects = hooks.use_state(|| false);
     let mut loading = hooks.use_state(|| true);
-    let mut loading_more = hooks.use_state(|| false);
     let mut resuming = hooks.use_state(|| false);
     let mut initial_load_sent = hooks.use_state(|| false);
     let mut load_generation = hooks.use_state(|| 0u64);
@@ -315,7 +314,6 @@ pub fn ResumeConversation(
                         generation,
                     } => {
                         loading.set(true);
-                        loading_more.set(false);
                         let paths = worktree_paths.clone();
                         let loaded = run_session_log_task(move || {
                             if show_all {
@@ -347,7 +345,6 @@ pub fn ResumeConversation(
                         {
                             continue;
                         }
-                        loading_more.set(true);
                         let current_generation = *current_generation;
                         let mut result = current_result
                             .take()
@@ -382,7 +379,6 @@ pub fn ResumeConversation(
                             }
                             current_result = Some((current_generation, result));
                         }
-                        loading_more.set(false);
                     }
                 }
             }
@@ -466,7 +462,10 @@ pub fn ResumeConversation(
     if let Some(command) = cross_project_command.read().clone() {
         return element! { CrossProjectMessage(command: command) }.into_any();
     }
-    if loading.get() && logs.read().is_empty() {
+    // CC `:387-393`: any load — the first, a rename's reload, the
+    // all-projects toggle — swaps the selector for the spinner, so the
+    // selector comes back fresh. Loading more keeps it.
+    if loading.get() {
         return element! {
             View(flex_direction: FlexDirection::Row) {
                 Spinner
@@ -501,12 +500,13 @@ pub fn ResumeConversation(
     let load_tx_reload = load_channel.0.clone();
     element! {
         LogSelector(
+            // Each reload is a new selector, as behind CC's spinner (above),
+            // even when the reload settles before a spinner frame is drawn.
+            key: load_generation.get(),
             logs: filtered_logs,
             max_height: max_height,
             initial_search_query: props.initial_search_query.clone(),
             show_all_projects: show_all_projects.get(),
-            is_loading: loading.get() || loading_more.get(),
-            reload_generation: load_generation.get(),
             // CC `onCancel` → `process.exit(1)` (`ResumeConversation.tsx:213-216`).
             on_cancel: move |_| {
                 crate::utils::graceful_shutdown::set_render_exit(

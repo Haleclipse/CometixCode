@@ -52,10 +52,6 @@ pub struct LogSelectorProps<'a> {
     pub show_all_projects: bool,
     /// Maps to: CC `LogSelectorProps.onLoadMore`.
     pub on_load_more: HandlerMut<'a, usize>,
-    /// Maps to: CC `LogSelectorProps.isLoading`.
-    pub is_loading: bool,
-    /// Maps to: CC `LogSelectorProps.reloadGeneration`.
-    pub reload_generation: u64,
     pub on_toggle_all_projects: HandlerMut<'a, ()>,
 }
 
@@ -176,7 +172,10 @@ fn normalize_and_truncate_to_width(text: &str, max_width: usize) -> String {
     truncate_to_width(normalized.trim(), max_width)
 }
 
-fn raw_log_title(log: &LogOption) -> String {
+/// CC `getLogDisplayTitle(log, defaultTitle?)` (`utils/log.ts:30-58`):
+/// `default_title` comes after the first prompt and before
+/// `Autonomous session` and the session-id prefix.
+fn raw_log_title(log: &LogOption, default_title: Option<&str>) -> String {
     let is_autonomous_prompt = log.first_prompt.starts_with(&format!("<{TICK_TAG}>"));
     let stripped_first_prompt = if log.first_prompt.is_empty() {
         String::new()
@@ -210,6 +209,11 @@ fn raw_log_title(log: &LogOption) -> String {
             }
         })
         .or_else(|| {
+            default_title
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
             if is_autonomous_prompt {
                 Some("Autonomous session".to_string())
             } else {
@@ -231,7 +235,7 @@ fn build_log_label(log: &LogOption, max_label_width: usize) -> String {
     let sidechain_suffix = if log.is_sidechain { " (sidechain)" } else { "" };
     let suffix_width = UnicodeWidthStr::width(sidechain_suffix);
     let title = normalize_and_truncate_to_width(
-        &raw_log_title(log),
+        &raw_log_title(log, None),
         max_label_width.saturating_sub(suffix_width).max(1),
     );
     format!("{title}{sidechain_suffix}")
@@ -458,34 +462,6 @@ fn expand_collapse_hint(
     }
 }
 
-fn apply_custom_title_overrides(
-    logs: impl IntoIterator<Item = LogOption>,
-    overrides: &[(String, String)],
-) -> Vec<LogOption> {
-    logs.into_iter()
-        .map(|mut log| {
-            let log_session_id = get_session_id_from_log(&log);
-            if let Some((_, title)) = overrides
-                .iter()
-                .rev()
-                .find(|(session_id, _)| log_session_id.as_deref() == Some(session_id.as_str()))
-            {
-                log.custom_title = Some(title.clone());
-            }
-            log
-        })
-        .collect()
-}
-
-fn upsert_custom_title_override(
-    overrides: &mut Vec<(String, String)>,
-    session_id: &str,
-    title: String,
-) {
-    overrides.retain(|(existing_session_id, _)| existing_session_id != session_id);
-    overrides.push((session_id.to_string(), title));
-}
-
 fn log_matches_query(log: &LogOption, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
@@ -501,7 +477,9 @@ fn log_matches_query(log: &LogOption, query_lower: &str) -> bool {
         .unwrap_or_default()
         .to_lowercase();
 
-    raw_log_title(log).to_lowercase().contains(query_lower)
+    raw_log_title(log, None)
+        .to_lowercase()
+        .contains(query_lower)
         || log
             .git_branch
             .as_deref()
@@ -938,10 +916,13 @@ fn is_agentic_search_focus_key(code: &KeyCode) -> bool {
     matches!(code, KeyCode::Enter | KeyCode::Down)
 }
 
-fn search_footer_text() -> &'static str {
+/// The four footers' `ConfigurableShortcutHint action="confirm:no"
+/// context="Confirmation" fallback="Esc"` (`LogSelector.tsx:1247-1324`) is
+/// `cancel`, the component's `use_shortcut_display` of it.
+fn search_footer_text(cancel: &str) -> String {
     // Official LogSelector keeps the footer action as `Enter to select` even
     // when Enter/Down first moves focus to the optional agentic-search row.
-    "Type to Search · Enter to select · Esc to clear"
+    format!("Type to Search · Enter to select · {cancel} to clear")
 }
 
 fn exit_double_press_key(code: &KeyCode, modifiers: &KeyModifiers) -> Option<&'static str> {
@@ -973,12 +954,12 @@ fn active_exit_pending_footer(
     }
 }
 
-fn rename_footer_text() -> &'static str {
-    "Enter to save · Esc to cancel"
+fn rename_footer_text(cancel: &str) -> String {
+    format!("Enter to save · {cancel} to cancel")
 }
 
-fn agentic_search_option_footer_text() -> &'static str {
-    "Enter to search · ↓ to skip · Esc to cancel"
+fn agentic_search_option_footer_text(cancel: &str) -> String {
+    format!("Enter to search · ↓ to skip · {cancel} to cancel")
 }
 
 fn log_selector_title_label() -> &'static str {
@@ -1021,6 +1002,7 @@ fn list_footer_text(
     show_all_worktrees: bool,
     _has_tag_tabs: bool,
     expand_hint: Option<&str>,
+    cancel: &str,
 ) -> String {
     let mut parts = vec![if show_all_projects {
         "Ctrl+A to show current dir".to_string()
@@ -1040,7 +1022,7 @@ fn list_footer_text(
     parts.push("Ctrl+V to preview".to_string());
     parts.push("Ctrl+R to rename".to_string());
     parts.push("Type to search".to_string());
-    parts.push("Esc to cancel".to_string());
+    parts.push(format!("{cancel} to cancel"));
     if let Some(hint) = expand_hint.filter(|hint| !hint.is_empty()) {
         parts.push(hint.to_string());
     }
@@ -1074,12 +1056,11 @@ pub fn LogSelector<'a>(
     let mut branch_filter_enabled = hooks.use_state(|| false);
     let mut show_all_worktrees = hooks.use_state(|| false);
     let mut expanded_group_session_ids = hooks.use_state(Vec::<String>::new);
-    let mut custom_title_overrides = hooks.use_state(Vec::<(String, String)>::new);
     let mut pending_rename_save =
         hooks.use_state(|| Option::<(String, String, Option<std::path::PathBuf>)>::None);
     let mut is_agentic_search_option_focused = hooks.use_state(|| false);
     let mut agentic_search_notice = hooks.use_state(|| Option::<String>::None);
-    let mut load_more_signature = hooks.use_state(|| Option::<(u64, usize, usize)>::None);
+    let mut load_more_signature = hooks.use_state(|| Option::<(usize, usize, usize)>::None);
     let current_project_path = hooks.use_const(|| {
         crate::bootstrap::state::get_original_cwd()
             .display()
@@ -1135,6 +1116,14 @@ pub fn LogSelector<'a>(
 
     let (terminal_width, terminal_rows) = hooks.use_terminal_size();
     let theme = hooks.use_context::<Theme>();
+    // The footers' `ConfigurableShortcutHint` (`:1247-1324`), built as one
+    // string, so the hook runs here.
+    let cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     // No hooks may move below the preview/list conditional return.
     let columns = props.force_width.unwrap_or(terminal_width as usize);
     let max_height = if props.max_height == 0 {
@@ -1173,10 +1162,9 @@ pub fn LogSelector<'a>(
 
     let query = search.text();
     let query_lower = query.to_lowercase();
-    let title_overrides = custom_title_overrides.read().clone();
-    let logs_with_title_overrides =
-        apply_custom_title_overrides(props.logs.clone(), &title_overrides);
-    let structurally_filtered_logs: Vec<LogOption> = logs_with_title_overrides
+    let structurally_filtered_logs: Vec<LogOption> = props
+        .logs
+        .clone()
         .into_iter()
         .filter(|log| {
             log_matches_structured_filters(
@@ -1229,9 +1217,17 @@ pub fn LogSelector<'a>(
 
     let has_load_more = !props.on_load_more.is_default();
     let load_more_count = visible_count.saturating_mul(3);
+    // CC's `focusedIndex` (`:215`, `:806`, `:815-819`): the focused log's
+    // 1-based place in `displayedLogs`, found by session id — not the row.
+    let focused_log_number =
+        focused_displayed_log_number(displayed_rows.get(focused), &displayed_logs).max(1);
     let should_load_more = has_load_more
-        && focused.saturating_add(visible_count.saturating_mul(2)) >= displayed_logs.len();
-    let current_load_more_signature = (props.reload_generation, focused, displayed_logs.len());
+        && focused_log_number.saturating_add(visible_count.saturating_mul(2))
+            >= displayed_logs.len();
+    // CC's effect deps (`:1013-1019`); `onLoadMore` is stable there
+    // (`ResumeConversation.tsx:164-183`, no deps), and a reload remounts the
+    // selector (`ResumeConversation` keys it by its load generation).
+    let current_load_more_signature = (focused_log_number, visible_count, displayed_logs.len());
 
     hooks.use_propagated_terminal_events({
         let displayed_len = displayed_len;
@@ -1272,26 +1268,25 @@ pub fn LogSelector<'a>(
                             return;
                         }
                         KeyCode::Enter => {
+                            // CC `handleRenameSubmit` (`:668-685`): a title
+                            // to save leaves the box only once the save has
+                            // gone through (the render below); anything else
+                            // leaves it now.
                             let idx = clamp_focus(focused_index.get(), displayed_len);
-                            if let Some(row) = display_rows.get(idx) {
-                                let title = rename_input.text().trim().to_string();
-                                if !title.is_empty() {
-                                    let mut overrides = custom_title_overrides.read().clone();
-                                    upsert_custom_title_override(
-                                        &mut overrides,
-                                        &row.group_session_id,
-                                        title,
-                                    );
-                                    custom_title_overrides.set(overrides);
+                            let title = rename_input.text().trim().to_string();
+                            match display_rows.get(idx) {
+                                Some(row) if !title.is_empty() => {
                                     pending_rename_save.set(Some((
                                         row.group_session_id.clone(),
-                                        rename_input.text().trim().to_string(),
+                                        title,
                                         row.log.full_path.clone(),
                                     )));
                                 }
+                                _ => {
+                                    rename_input.clear();
+                                    view_mode.set(ViewMode::List);
+                                }
                             }
-                            rename_input.clear();
-                            view_mode.set(ViewMode::List);
                             event.stop_propagation();
                             return;
                         }
@@ -1662,7 +1657,14 @@ pub fn LogSelector<'a>(
             &title,
             full_path.as_deref(),
         ) {
-            Ok(()) => (props.on_logs_changed)(()),
+            Ok(()) => {
+                (props.on_logs_changed)(());
+                let mut rename_input = rename_input;
+                rename_input.clear();
+                view_mode.set(ViewMode::List);
+            }
+            // CC's `await saveCustomTitle` rejects before `setViewMode`, so
+            // the box stays open with what was typed.
             Err(error) => crate::utils::debug::log_for_debugging(&format!(
                 "Failed to rename resumed session {session_id}: {error}"
             )),
@@ -1740,27 +1742,28 @@ pub fn LogSelector<'a>(
     let is_rename = view_mode.get() == ViewMode::Rename;
     let agentic_notice = agentic_search_notice.read().clone();
     let agentic_option_focused = is_agentic_search_option_focused.get();
-    let show_agentic_option =
-        should_show_agentic_search_option(&query, agentic_notice.is_some()) && !is_rename;
+    // CC `:1124-1130` reads no view mode: a query typed before Ctrl+R keeps
+    // the row above the rename box.
+    let show_agentic_option = should_show_agentic_search_option(&query, agentic_notice.is_some());
     let rename_value = rename_input.text();
+    // CC `:1159-1162` `getLogDisplayTitle(focusedLog, 'Enter new session name')`.
     let rename_placeholder = displayed_rows
         .get(focused)
-        .map(|row| raw_log_title(&row.log))
-        .filter(|title| !title.is_empty())
+        .map(|row| raw_log_title(&row.log, Some("Enter new session name")))
         .unwrap_or_else(|| "Enter new session name".to_string());
     let title_label = log_selector_title_label();
-    let mut footer_text = if let Some(text) = active_exit_pending_footer(
+    let footer_text = if let Some(text) = active_exit_pending_footer(
         exit_pending_key.get(),
         exit_ctrl_c.is_pending(),
         exit_ctrl_d.is_pending(),
     ) {
         text
     } else if is_rename {
-        rename_footer_text().to_string()
+        rename_footer_text(&cancel_shortcut)
     } else if agentic_option_focused {
-        agentic_search_option_footer_text().to_string()
+        agentic_search_option_footer_text(&cancel_shortcut)
     } else if is_search {
-        search_footer_text().to_string()
+        search_footer_text(&cancel_shortcut)
     } else {
         let expand_hint = (!expand_all_groups)
             .then(|| expand_collapse_hint(displayed_rows.get(focused), &expanded_groups))
@@ -1772,11 +1775,9 @@ pub fn LogSelector<'a>(
             show_all_worktrees.get(),
             !tag_tabs.is_empty(),
             expand_hint,
+            &cancel_shortcut,
         )
     };
-    if props.is_loading && !is_search && !is_rename {
-        footer_text = format!("Loading conversations… · {footer_text}");
-    }
 
     element! {
         View(flex_direction: FlexDirection::Column, height: root_height, overflow: Overflow::Hidden) {
@@ -1928,7 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn progressive_load_more_triggers_once_near_end_and_shows_loading_footer() {
+    fn progressive_load_more_triggers_once_near_end() {
         let requested = Arc::new(AtomicUsize::new(0));
         let call_count = Arc::new(AtomicUsize::new(0));
         let requested_for_handler = requested.clone();
@@ -1947,7 +1948,6 @@ mod tests {
                     on_cancel: move |_| {},
                     on_select: move |_| {},
                     show_all_projects: false,
-                    is_loading: true,
                     on_load_more: move |count: usize| {
                         count_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
                         requested_for_handler.store(count, AtomicOrdering::SeqCst);
@@ -1959,20 +1959,10 @@ mod tests {
         .into_any();
         // No keys: the run mounts, settles and exits, and the count covers
         // every render up to the exit.
-        let frames = crate::utils::test_render::play_keys(app, (80, 24), Vec::new())
-            .frames
-            .iter()
-            .map(canvas_text)
-            .collect::<Vec<_>>();
+        crate::utils::test_render::play_keys(app, (80, 24), Vec::new());
 
         assert_eq!(call_count.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(requested.load(AtomicOrdering::SeqCst), 9);
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame.contains("Loading conversations…")),
-            "loading state must be visible in the selector footer; frames={frames:#?}"
-        );
     }
 
     fn press(code: KeyCode) -> TerminalEvent {
@@ -2268,7 +2258,7 @@ mod tests {
                     sender.send(press(KeyCode::Char('/'))).await.unwrap();
                     step = 1;
                 }
-                1 if last.contains(search_footer_text()) => {
+                1 if last.contains(&search_footer_text("Esc")) => {
                     let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
                     key.modifiers = KeyModifiers::ALT;
                     sender.send(TerminalEvent::Key(key)).await.unwrap();
@@ -2282,7 +2272,7 @@ mod tests {
                     && !last.contains("unrelated peer conversation") =>
                 {
                     assert!(
-                        last.contains(search_footer_text()),
+                        last.contains(&search_footer_text("Esc")),
                         "Meta+Backspace must not exit: {last}"
                     );
                     assert!(
@@ -2298,7 +2288,7 @@ mod tests {
                 }
                 3 if search_line.contains("needle marker") => {
                     assert!(
-                        last.contains(search_footer_text()),
+                        last.contains(&search_footer_text("Esc")),
                         "Ctrl+C must preserve search mode: {last}"
                     );
                     assert!(
@@ -2308,7 +2298,9 @@ mod tests {
                     sender.send(ctrl_char('n')).await.unwrap();
                     step = 4;
                 }
-                4 if !last.contains(search_footer_text()) && last.contains("Type to search") => {
+                4 if !last.contains(&search_footer_text("Esc"))
+                    && last.contains("Type to search") =>
+                {
                     assert!(
                         search_line.contains("needle marker"),
                         "Ctrl+N must retain query: {last}"

@@ -5,6 +5,7 @@
 //! or write global config.
 
 use crate::utils::config::GlobalConfig;
+use crate::utils::string_utils::JsTrim;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -66,8 +67,10 @@ fn editor_display_name(command: &str) -> Option<&'static str> {
     }
 }
 
-fn capitalize_ascii(value: &str) -> String {
-    let mut chars = value.chars();
+/// lodash `capitalize` (`ide.ts:4`): `upperFirst(string.toLowerCase())`.
+fn capitalize(value: &str) -> String {
+    let lower = value.to_lowercase();
+    let mut chars = lower.chars();
     let Some(first) = chars.next() else {
         return String::new();
     };
@@ -99,7 +102,7 @@ pub fn to_ide_display_name(terminal: Option<&str>) -> String {
     }
 
     let trimmed_lower = terminal.to_lowercase();
-    let trimmed_lower = trimmed_lower.trim();
+    let trimmed_lower = trimmed_lower.js_trim();
     if let Some(display_name) = editor_display_name(trimmed_lower) {
         return display_name.to_string();
     }
@@ -115,10 +118,10 @@ pub fn to_ide_display_name(terminal: Option<&str>) -> String {
         if let Some(display_name) = editor_display_name(&command_name) {
             return display_name.to_string();
         }
-        return capitalize_ascii(&command_name);
+        return capitalize(&command_name);
     }
 
-    capitalize_ascii(terminal)
+    capitalize(terminal)
 }
 
 /// Maps to: CC `utils/ide.ts:275-277` `isSupportedJetBrainsTerminal`. CC
