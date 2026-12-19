@@ -4,12 +4,15 @@
 //! actions; this UI boundary does not execute network/process mutation.
 
 use super::remote_session_progress::{
-    RemoteSessionProgress, RemoteSessionProgressData, ReviewStage, format_review_stage_counts,
+    RemoteSessionProgressData, ReviewStage, format_review_stage_counts,
+    remote_session_progress_segments,
 };
 use super::task_status_utils::TaskStatus;
 use crate::components::agents::new_agent_creation::wizard_steps::choice::WizardChoice;
 use crate::components::custom_select::SelectOptionData;
+use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
@@ -50,8 +53,13 @@ pub enum RemoteSessionDetailAction {
     Stop(String),
 }
 
+/// CC `v.replace(/\s+/g, ' ').trim()`, with JS's `\s`.
 fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    value
+        .split(crate::utils::string_utils::is_js_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 pub fn format_tool_use_summary(name: &str, input: &serde_json::Value) -> String {
     if name == crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME {
@@ -67,11 +75,14 @@ pub fn format_tool_use_summary(name: &str, input: &serde_json::Value) -> String 
             .and_then(|values| values.first())
             .and_then(|value| value.as_object())
         {
+            // CC `:62-73`: `question` when it is a non-empty string, else
+            // `header`; `if (q)` then skips an empty header too.
             let question = first
                 .get("question")
                 .and_then(|value| value.as_str())
                 .filter(|value| !value.is_empty())
-                .or_else(|| first.get("header").and_then(|value| value.as_str()));
+                .or_else(|| first.get("header").and_then(|value| value.as_str()))
+                .filter(|value| !value.is_empty());
             if let Some(question) = question {
                 return format!(
                     "Answer in browser: {}",
@@ -82,7 +93,11 @@ pub fn format_tool_use_summary(name: &str, input: &serde_json::Value) -> String 
     }
     object
         .values()
-        .find_map(|value| value.as_str().filter(|value| !value.trim().is_empty()))
+        .find_map(|value| {
+            value
+                .as_str()
+                .filter(|value| !crate::utils::string_utils::JsTrim::js_trim(*value).is_empty())
+        })
         .map(|value| {
             format!(
                 "{name} {}",
@@ -259,9 +274,10 @@ pub fn RemoteSessionDetailDialog<'a>(
     let theme = hooks.use_context::<Theme>();
     if confirming_stop.get() {
         let (title, message, label) = match session.kind {
+            // CC `:353-363`.
             RemoteDetailKind::Review => (
                 "Stop ultrareview?",
-                "This archives the remote session and stops local tracking. Findings so far are discarded.",
+                "This archives the remote session and stops local tracking. The review will not complete and any findings so far are discarded.",
                 "Stop ultrareview",
             ),
             RemoteDetailKind::Ultraplan { .. } => (
@@ -269,6 +285,8 @@ pub fn RemoteSessionDetailDialog<'a>(
                 "This will terminate the Claude Code on the web session.",
                 "Terminate session",
             ),
+            // CC's generic view (`:508-654`) has no stop path and nothing here
+            // sets `confirming_stop` for it; the arm only keeps the match total.
             RemoteDetailKind::Generic => (
                 "Stop remote session?",
                 "This will stop the remote session.",
@@ -283,7 +301,8 @@ pub fn RemoteSessionDetailDialog<'a>(
         let mut choice_cancel = pending_stop;
         return element! { Dialog(title: title.to_string(), color: Some(theme.background), on_cancel: move |_| cancel.set(Some(StopConfirmAction::Back))) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-                Text(content: message.to_string(), dim: true)
+                // CC `:163`, `:359` `<Text dimColor>`.
+                Text(content: message.to_string(), color: theme.inactive)
                 WizardChoice(options: vec![option(label, "stop"), option("Back", "back")], on_select: move |value: String| select.set(Some(if value == "stop" { StopConfirmAction::Confirm } else { StopConfirmAction::Back })), on_cancel: move |_| choice_cancel.set(Some(StopConfirmAction::Back)))
             }
         }}.into_any();
@@ -322,6 +341,15 @@ pub fn RemoteSessionDetailDialog<'a>(
             let mut url_label = StyledSegment::new("Session URL");
             url_label.styles.bold = Some(true);
             let url_link = session_url_segment(&session.session_url, theme.inactive);
+            // The generic view never shows a review session, so the progress
+            // has no rainbow to animate. CC hands both rows the one `session`
+            // (`:597`), so the progress reads the same status as the Status row.
+            let mut progress_label = StyledSegment::new("Progress");
+            progress_label.styles.bold = Some(true);
+            let mut progress_line = vec![progress_label, StyledSegment::new(": ")];
+            let mut progress = session.progress.clone();
+            progress.status = session.status;
+            progress_line.extend(remote_session_progress_segments(&progress, &theme, 0));
             // CC `RemoteSessionDetailDialog.tsx:575-640`: the labels box and
             // the messages box are the Dialog's two children (its `gap={1}`
             // plus the messages box's `marginTop={1}` between them); each
@@ -333,7 +361,8 @@ pub fn RemoteSessionDetailDialog<'a>(
                     MixedText(contents: vec![MixedTextContent::new("Status").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(status_label).color(status_color)])
                     MixedText(contents: vec![MixedTextContent::new("Runtime").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(session.elapsed.clone())])
                     MixedText(contents: vec![MixedTextContent::new("Title").weight(Weight::Bold), MixedTextContent::new(": "), MixedTextContent::new(truncate_to_width(&session.title, 50))], wrap: TextWrap::TruncateEnd)
-                    View(flex_direction: FlexDirection::Row) { MixedText(contents: vec![MixedTextContent::new("Progress").weight(Weight::Bold), MixedTextContent::new(": ")]) RemoteSessionProgress(session: Some(session.progress.clone())) }
+                    // CC `:595-598`: one `<Text>` holding the progress runs.
+                    Text(segments: Some(progress_line))
                     Text(segments: Some(vec![url_label, StyledSegment::new(": "), url_link]))
                 }
                 #((session.log_message_count > 0).then(|| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
@@ -390,38 +419,76 @@ fn render_review_detail(
 ) -> AnyElement<'static> {
     let completed = session.status == TaskStatus::Completed;
     let running = matches!(session.status, TaskStatus::Pending | TaskStatus::Running);
-    let stages = [
-        ("Setup", None),
-        ("Find", Some(ReviewStage::Finding)),
-        ("Verify", Some(ReviewStage::Verifying)),
-        ("Dedupe", Some(ReviewStage::Synthesizing)),
-    ];
-    let stage_contents = stages
-        .into_iter()
-        .enumerate()
-        .flat_map(|(index, (label, stage))| {
-            let current = !completed
-                && if !session.progress.has_review_progress {
-                    stage.is_none()
-                } else {
-                    stage == session.progress.review_stage
-                };
-            let mut values = Vec::new();
-            if index > 0 {
-                values.push(MixedTextContent::new(" → ").weight(Weight::Light));
-            }
-            let mut value = MixedTextContent::new(label);
-            value.color = current.then_some(theme.background);
-            value.weight = if current {
-                Weight::Normal
+    let tinted = |text: &str, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    // CC `:265-297` `StagePipeline`: Setup is current only before the first
+    // progress snapshot; afterwards only the snapshot's stage is, so a snapshot
+    // without a stage lights nothing. The rest are `dimColor` (inactive).
+    let in_setup = !completed && !session.progress.has_review_progress;
+    let mut stage_pipeline = vec![
+        tinted(
+            "Setup",
+            if in_setup {
+                theme.background
             } else {
-                Weight::Light
-            };
-            values.push(value);
-            values
-        })
-        .chain(completed.then(|| MixedTextContent::new(" ✓").color(theme.success)))
-        .collect::<Vec<_>>();
+                theme.inactive
+            },
+        ),
+        tinted(" → ", theme.inactive),
+    ];
+    let stages = [
+        ("Find", ReviewStage::Finding),
+        ("Verify", ReviewStage::Verifying),
+        ("Dedupe", ReviewStage::Synthesizing),
+    ];
+    for (index, (label, stage)) in stages.into_iter().enumerate() {
+        if index > 0 {
+            stage_pipeline.push(tinted(" → ", theme.inactive));
+        }
+        let current = !completed && !in_setup && session.progress.review_stage == Some(stage);
+        stage_pipeline.push(tinted(
+            label,
+            if current {
+                theme.background
+            } else {
+                theme.inactive
+            },
+        ));
+    }
+    if completed {
+        stage_pipeline.push(tinted(" ✓", theme.success));
+    }
+    // CC `:349` `completed ? 'ready' : running ? 'running' : session.status`.
+    let status_label = if completed {
+        "ready"
+    } else if running {
+        "running"
+    } else {
+        session.status.as_str()
+    };
+    // CC `:414-428`: the diamond in `background`, `ultrareview`, then the
+    // `dimColor` elapsed time and status, in Dialog's bold title.
+    let title = vec![
+        tinted(
+            &format!(
+                "{} ",
+                if completed {
+                    crate::constants::figures::DIAMOND_FILLED
+                } else {
+                    crate::constants::figures::DIAMOND_OPEN
+                }
+            ),
+            theme.background,
+        ),
+        StyledSegment::new("ultrareview"),
+        tinted(
+            &format!(" · {} · {status_label}", session.elapsed),
+            theme.inactive,
+        ),
+    ];
     let mut menu = pending;
     // The choice list takes Escape before the `Dialog` does; CC's `Select`
     // has no cancel of its own and leaves it to `Dialog.onCancel`, so the list
@@ -441,10 +508,26 @@ fn render_review_detail(
         options.push(option("Back", "back"));
         options
     };
-    element! { Dialog(title: format!("{} ultrareview · {} · {}", if completed { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed, if completed { "ready" } else if running { "running" } else { "failed" }), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
+    // CC `:431-440` `inputGuide`: Dialog itself keeps the pending-exit text
+    // ahead of these children.
+    let input_guide = vec![
+        element! {
+            Byline {
+                KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())
+                KeyboardShortcutHint(shortcut: "Esc".to_string(), action: "go back".to_string())
+            }
+        }
+        .into_any(),
+    ];
+    element! { Dialog(title_segments: Some(title), color: Some(theme.background), input_guide_children: input_guide, on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            // CC `:451-453`: `<Link url><Text dimColor>{url}</Text></Link>`.
-            MixedText(contents: stage_contents) Text(content: review_counts_line(session)) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
+            Text(segments: Some(stage_pipeline))
+            // CC `:449-454`: the counts and the URL share one inner column.
+            View(flex_direction: FlexDirection::Column) {
+                Text(content: review_counts_line(session))
+                // CC `:451-453`: `<Link url><Text dimColor>{url}</Text></Link>`.
+                Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
+            }
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, "dismiss" => MenuAction::Dismiss, _ => MenuAction::Back,
             })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
@@ -464,21 +547,32 @@ fn render_ultraplan_detail(
     let spawns = session
         .tool_uses
         .iter()
-        .filter(|tool| matches!(tool.name.as_str(), "Agent" | "Task"))
+        .filter(|tool| {
+            tool.name == crate::tools::agent_tool::constants::AGENT_TOOL_NAME
+                || tool.name == crate::tools::agent_tool::constants::LEGACY_AGENT_TOOL_NAME
+        })
         .count();
+    // CC `:213` `lastToolCall && …`: an empty summary draws nothing.
     let last = session
         .tool_uses
         .last()
-        .map(|tool| format_tool_use_summary(&tool.name, &tool.input));
-    let status = phase
-        .map(|phase| {
-            if phase == "needs_input" {
-                "input required"
-            } else {
-                "ready"
-            }
-        })
-        .unwrap_or(if running { "running" } else { "completed" });
+        .map(|tool| format_tool_use_summary(&tool.name, &tool.input))
+        .filter(|summary| !summary.is_empty());
+    // CC `:106-110`: the phase label only while running, else the status.
+    let status = if running {
+        phase
+            .map(|phase| {
+                if phase == "needs_input" {
+                    "input required"
+                } else {
+                    "ready"
+                }
+            })
+            .unwrap_or("running")
+    } else {
+        session.status.as_str()
+    };
+    let plan_ready = phase == Some("plan_ready");
     let verb = phase
         .map(|phase| {
             if phase == "needs_input" {
@@ -499,11 +593,53 @@ fn render_ultraplan_detail(
         options.push(option("Stop ultraplan", "stop"));
     }
     options.push(option("Back", "back"));
-    element! { Dialog(title: format!("{} ultraplan · {} · {status}", if phase == Some("plan_ready") { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
+    let tinted = |text: String, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    // CC `:186-200`: the diamond in `background`, `ultraplan`, then the
+    // `dimColor` elapsed time and status, in Dialog's bold title.
+    let title = vec![
+        tinted(
+            format!(
+                "{} ",
+                if plan_ready {
+                    crate::constants::figures::DIAMOND_FILLED
+                } else {
+                    crate::constants::figures::DIAMOND_OPEN
+                }
+            ),
+            theme.background,
+        ),
+        StyledSegment::new("ultraplan"),
+        tinted(format!(" · {} · {status}", session.elapsed), theme.inactive),
+    ];
+    // CC `:205-211`: a `success` tick leads the line once the plan is ready.
+    let mut counts = Vec::new();
+    if plan_ready {
+        counts.push(tinted(
+            format!("{} ", crate::constants::figures::get().tick),
+            theme.success,
+        ));
+    }
+    counts.push(StyledSegment::new(format!(
+        "{} {} {verb} · {} {}",
+        1 + spawns,
+        if spawns == 0 { "agent" } else { "agents" },
+        session.tool_uses.len(),
+        if session.tool_uses.len() == 1 {
+            "tool call"
+        } else {
+            "tool calls"
+        }
+    )));
+    element! { Dialog(title_segments: Some(title), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: format!("{} {} {verb} · {} {}", 1 + spawns, if spawns == 0 { "agent" } else { "agents" }, session.tool_uses.len(), if session.tool_uses.len() == 1 { "tool call" } else { "tool calls" }))
-            // CC `:214-216`: `<Link url><Text dimColor>{url}</Text></Link>`.
-            #(last.map(|last| element! { Text(content: last, dim: true) })) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
+            Text(segments: Some(counts))
+            // CC `:213` `<Text dimColor>`; `:214-216`:
+            // `<Link url><Text dimColor>{url}</Text></Link>`.
+            #(last.map(|last| element! { Text(content: last, color: theme.inactive) })) Text(segments: Some(vec![session_url_segment(&session.session_url, theme.inactive)]))
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, _ => MenuAction::Back,
             })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))

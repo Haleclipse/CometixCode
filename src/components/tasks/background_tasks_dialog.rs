@@ -957,8 +957,8 @@ fn item_row(item: &BackgroundTasksDialogItem, context: &ItemRowContext<'_>) -> A
                 context.theme,
             ) {
                 Some(segments) => element! { Text(segments: Some(segments), color: row_color) }.into_any(),
-                // A remote session's animated progress stays a component, so it
-                // takes no inherited color.
+                // A remote review's animated line stays a component; all its
+                // runs carry their own colour, so nothing would inherit.
                 None => element! { BackgroundTask(task: Some(row.clone()), max_activity_width: Some(context.max_activity_width)) }.into_any(),
             },
             None => element! { Text(content: item.label.clone(), color: row_color) }.into_any(),

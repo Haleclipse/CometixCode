@@ -1,6 +1,8 @@
 //! Maps to: CC `components/tasks/BackgroundTask.tsx:1-146`.
 
-use super::remote_session_progress::{RemoteSessionProgress, RemoteSessionProgressData};
+use super::remote_session_progress::{
+    RemoteSessionProgress, RemoteSessionProgressData, remote_session_progress_segments,
+};
 use super::shell_progress::{shell_progress_segment, task_status_text_segment};
 use super::task_status_utils::TaskStatus;
 use crate::utils::theme::Theme;
@@ -78,7 +80,7 @@ fn done_unread_status(theme: &Theme, status: TaskStatus, notified: bool) -> Styl
 /// gives them (`BackgroundTasksDialog.tsx:946`) — except those with a color of
 /// their own, which includes every `dimColor` one: `ThemedText` resolves it to
 /// the `inactive` foreground (`design-system/ThemedText.tsx:108-113`). `None`
-/// for a remote agent, whose `RemoteSessionProgress` animates and so stays a
+/// for a remote review, whose `RemoteSessionProgress` animates and so stays a
 /// component.
 pub(crate) fn background_task_segments(
     task: &BackgroundTaskData,
@@ -102,7 +104,32 @@ pub(crate) fn background_task_segments(
             )),
             shell_progress_segment(theme, *status),
         ],
-        BackgroundTaskData::RemoteAgent { .. } => return None,
+        // CC `:38-43`: the review line animates, so it stays a component.
+        BackgroundTaskData::RemoteAgent { progress, .. } if progress.is_remote_review => {
+            return None;
+        }
+        // CC `:45-53`; a non-review `RemoteSessionProgress` does not animate.
+        BackgroundTaskData::RemoteAgent { title, progress } => {
+            let running = matches!(progress.status, TaskStatus::Running | TaskStatus::Pending);
+            let mut diamond = StyledSegment::new(format!(
+                "{} ",
+                if running {
+                    crate::constants::figures::DIAMOND_OPEN
+                } else {
+                    crate::constants::figures::DIAMOND_FILLED
+                }
+            ));
+            diamond.styles.color = Some(theme.inactive);
+            let mut separator = StyledSegment::new(" · ");
+            separator.styles.color = Some(theme.inactive);
+            let mut segments = vec![
+                diamond,
+                StyledSegment::new(truncate(title, activity_limit, true)),
+                separator,
+            ];
+            segments.extend(remote_session_progress_segments(progress, theme, 0));
+            segments
+        }
         BackgroundTaskData::LocalAgent {
             description,
             status,
@@ -202,19 +229,11 @@ pub fn BackgroundTask(props: &BackgroundTaskProps, hooks: Hooks) -> impl Into<An
     if let Some(segments) = background_task_segments(task, props.max_activity_width, &theme) {
         return element! { Text(segments: Some(segments)) }.into_any();
     }
-    let limit = props.max_activity_width.unwrap_or(40);
     match task {
-        BackgroundTaskData::RemoteAgent { progress, .. } if progress.is_remote_review => {
+        // CC `:38-43` `<Text><RemoteSessionProgress session={task} /></Text>`:
+        // the component draws that one `<Text>` itself.
+        BackgroundTaskData::RemoteAgent { progress, .. } => {
             element! { RemoteSessionProgress(session: Some(progress.clone())) }.into_any()
-        }
-        BackgroundTaskData::RemoteAgent { title, progress } => {
-            let running = matches!(progress.status, TaskStatus::Running | TaskStatus::Pending);
-            element! { View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{} ", if running { crate::constants::figures::DIAMOND_OPEN } else { crate::constants::figures::DIAMOND_FILLED }), color: theme.inactive)
-                Text(content: truncate(title, limit, true))
-                Text(content: " · ".to_string(), color: theme.inactive)
-                RemoteSessionProgress(session: Some(progress.clone()))
-            }}.into_any()
         }
         _ => element! { Fragment }.into_any(),
     }

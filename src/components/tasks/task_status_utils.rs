@@ -13,6 +13,20 @@ pub enum TaskStatus {
     Killed,
 }
 
+impl TaskStatus {
+    /// CC `TaskStatus` (`Task.ts:15-20`) is a string union; this is the
+    /// string, which CC renders directly (`${session.status}…`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskStatusOptions {
     pub is_idle: bool,
