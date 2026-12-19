@@ -294,14 +294,21 @@ pub(crate) fn render_tool_result_message(
                         // 12-15`), so neither the `⎿` nor its indent is drawn.
                         // A verbose summary that paints its `⎿` as text does
                         // not read the nesting, so CC shows it there too.
+                        // Both gutters are five columns: a verbose search
+                        // summary's painted `&nbsp;&nbsp;⎿ &nbsp;` over its
+                        // `marginLeft={5}` body (`GrepTool/UI.tsx:53-57`,
+                        // `LSPTool/UI.tsx:76`), and `MessageResponse`'s
+                        // `{'  '}⎿ &nbsp;` (`MessageResponse.tsx:19-21`) — the
+                        // non-verbose summaries' too (`GrepTool/UI.tsx:63`) —
+                        // whose later lines sit in its content box, five in.
                         #((!nested_response || (painted_search_gutter && verbose)).then(|| element! {
                             Text(
-                                content: if search_result_gutter {
-                                    if idx == 0 { "  ⎿  ".to_string() } else { "     ".to_string() }
-                                } else if idx == 0 {
-                                    "  ⎿ ".to_string()
+                                content: if idx > 0 {
+                                    "     ".to_string()
+                                } else if painted_search_gutter && verbose {
+                                    "\u{a0}\u{a0}⎿ \u{a0}".to_string()
                                 } else {
-                                    "    ".to_string()
+                                    "  ⎿ \u{a0}".to_string()
                                 },
                                 color: theme.inactive,
                                 wrap: TextWrap::NoWrap,

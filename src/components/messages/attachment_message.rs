@@ -267,13 +267,19 @@ pub fn AttachmentMessage(
             return element! { Fragment }.into_any();
         }
         let noun = if skill_count == 1 { "skill" } else { "skills" };
+        // CC `:284-289` through `Line` (`:549-568`): `MessageResponse` around
+        // one wrapping `<Text dimColor>` with the bold count inside it.
         return element! {
-            View(
-                flex_direction: FlexDirection::Row,
-            ) {
-                Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: skill_count.to_string(), color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: format!(" {noun} available"), color: theme.inactive)
+            MessageResponse {
+                MixedText(
+                    wrap: TextWrap::Wrap,
+                    contents: vec![
+                        MixedTextContent::new(skill_count.to_string())
+                            .color(theme.inactive)
+                            .weight(Weight::Bold),
+                        MixedTextContent::new(format!(" {noun} available")).color(theme.inactive),
+                    ],
+                )
             }
         }
         .into_any();
@@ -292,13 +298,19 @@ pub fn AttachmentMessage(
         }
         let count = added_types.len();
         let noun = if count == 1 { "type" } else { "types" };
+        // CC `:296-299` through `Line`, as the skill listing above.
         return element! {
-            View(
-                flex_direction: FlexDirection::Row,
-            ) {
-                Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: count.to_string(), color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: format!(" agent {noun} available"), color: theme.inactive)
+            MessageResponse {
+                MixedText(
+                    wrap: TextWrap::Wrap,
+                    contents: vec![
+                        MixedTextContent::new(count.to_string())
+                            .color(theme.inactive)
+                            .weight(Weight::Bold),
+                        MixedTextContent::new(format!(" agent {noun} available"))
+                            .color(theme.inactive),
+                    ],
+                )
             }
         }
         .into_any();

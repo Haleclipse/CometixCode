@@ -65,7 +65,9 @@ pub fn MessageResponse(
                 height: props.height.map_or(Size::Auto, Size::Length),
                 overflow_y: if props.height.is_some() { Overflow::Hidden } else { Overflow::Visible },
             ) {
-                Text(content: "  ⎿ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                // CC `:19-21` `<Text dimColor>{'  '}⎿ &nbsp;</Text>`: five
+                // columns, the last a no-break space.
+                Text(content: "  ⎿ \u{a0}".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 // CC `:22-24` `<Box flexShrink={1} flexGrow={1}>`: the children
                 // share the width left of the gutter as one row box.
                 View(flex_shrink: 1.0f32, flex_grow: 1.0f32) {
