@@ -647,9 +647,10 @@ fn resolve_mcp_startup_config_with_enterprise(
         .filter(|(_, config)| config.transport != crate::services::mcp::types::Transport::Sdk)
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
-    if non_sdk_config_names.iter().any(|name| {
-        crate::services::mcp::normalization::normalize_name_for_mcp(name) == "claude-in-chrome"
-    }) {
+    if non_sdk_config_names
+        .iter()
+        .any(|name| crate::utils::claude_in_chrome::common::is_claude_in_chrome_mcp_server(name))
+    {
         return Err(
             "Error: Invalid MCP configuration: \"claude-in-chrome\" is a reserved MCP name."
                 .to_string(),

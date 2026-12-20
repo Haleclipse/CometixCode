@@ -535,8 +535,33 @@ fn mcp_tool_from_server_tool(
         mcp_connection: Some(crate::types::tools::McpToolConnection::Connected(
             client.clone(),
         )),
+        mcp_rendering_overrides: mcp_rendering_overrides(server_name, &client.config),
         ..Default::default()
     }
+}
+
+/// Maps to: CC `client.ts:1977-1987`, the two spreads' conditions: a stdio
+/// (or untyped) Claude in Chrome server, and under `feature('CHICAGO_MCP')` a
+/// stdio Computer Use server.
+fn mcp_rendering_overrides(
+    server_name: &str,
+    config: &ScopedMcpServerConfig,
+) -> Option<crate::types::tools::McpRenderingOverrides> {
+    use crate::types::tools::McpRenderingOverrides;
+    let stdio = config.transport == Transport::Stdio;
+    let mut overrides = None;
+    if crate::utils::claude_in_chrome::common::is_claude_in_chrome_mcp_server(server_name) && stdio
+    {
+        overrides = Some(McpRenderingOverrides::ClaudeInChrome);
+    }
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ChicagoMcp,
+    ) && stdio
+        && crate::utils::computer_use::common::is_computer_use_mcp_server(server_name)
+    {
+        overrides = Some(McpRenderingOverrides::ComputerUse);
+    }
+    overrides
 }
 
 /// Maps to: CC `fetchToolsForClient`'s result (`client.ts:1766-1990`): one

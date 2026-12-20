@@ -109,29 +109,72 @@ pub fn UserToolSuccessMessage(
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
+    // The `renderToolResultMessage` `services/mcp/client.ts:1977-1987`
+    // spreads over a Claude in Chrome or Computer Use server's tool, with the
+    // server's own name for the tool.
+    let mcp_rendering = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .and_then(|store| {
+            store
+                .get()
+                .mcp
+                .tools
+                .iter()
+                .find(|tool| tool.is_mcp && tool.name == props.tool_name)
+                .and_then(|tool| {
+                    Some((
+                        tool.mcp_rendering_overrides?,
+                        tool.mcp_info.as_ref()?.tool_name.clone(),
+                    ))
+                })
+        });
+
     // CC `:80-103`: the schema gate and `tool.renderToolResultMessage?.()`; a
     // `null` render is a `null` row.
-    let Some(rendered_message) = render_tool_result_message(
-        &props.tool_name,
-        &props.content,
-        props.tool_use_result.as_ref(),
-        props.tool_input.as_ref(),
-        &crate::tool::filter_tool_progress_messages(&props.progress_messages),
-        props.style.as_deref(),
-        is_brief_only,
-        nested_response,
-        ToolRenderOptions {
-            verbose: props.verbose,
-            is_transcript_mode: props.is_transcript_mode,
-            terminal_width: terminal_width as usize,
-            syntax_highlighting: true,
-            syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
-            transcript_shortcut,
-            ctrl_o_to_expand,
-            in_virtual_list,
-        },
-        &theme,
-    ) else {
+    let rendered_message = match mcp_rendering {
+        Some((crate::types::tools::McpRenderingOverrides::ClaudeInChrome, server_tool_name)) => {
+            props.tool_use_result.as_ref().and_then(|raw| {
+                crate::utils::claude_in_chrome::tool_rendering::render_tool_result_message(
+                    raw,
+                    &server_tool_name,
+                    props.verbose,
+                    &theme,
+                )
+            })
+        }
+        Some((crate::types::tools::McpRenderingOverrides::ComputerUse, server_tool_name)) => {
+            props.tool_use_result.as_ref().and_then(|raw| {
+                crate::utils::computer_use::tool_rendering::render_tool_result_message(
+                    raw,
+                    &server_tool_name,
+                    props.verbose,
+                    &theme,
+                )
+            })
+        }
+        None => render_tool_result_message(
+            &props.tool_name,
+            &props.content,
+            props.tool_use_result.as_ref(),
+            props.tool_input.as_ref(),
+            &crate::tool::filter_tool_progress_messages(&props.progress_messages),
+            props.style.as_deref(),
+            is_brief_only,
+            nested_response,
+            ToolRenderOptions {
+                verbose: props.verbose,
+                is_transcript_mode: props.is_transcript_mode,
+                terminal_width: terminal_width as usize,
+                syntax_highlighting: true,
+                syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+                transcript_shortcut,
+                ctrl_o_to_expand,
+                in_virtual_list,
+            },
+            &theme,
+        ),
+    };
+    let Some(rendered_message) = rendered_message else {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     };
 

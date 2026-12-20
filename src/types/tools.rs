@@ -240,8 +240,26 @@ pub struct Tool {
     /// by name.
     #[serde(skip)]
     pub mcp_connection: Option<McpToolConnection>,
+    /// The rendering members `client.ts:1977-1987` spreads over the tool,
+    /// set when it is fetched; `None` keeps the default MCP ones.
+    #[serde(skip)]
+    pub mcp_rendering_overrides: Option<McpRenderingOverrides>,
     /// Maps to: CC `Tool.strict` after model/gate filtering in `toolToAPISchema`.
     pub strict: Option<bool>,
+}
+
+/// Maps to: CC the rendering overrides `services/mcp/client.ts:1977-1987`
+/// spreads over a stdio server's MCP tools: `userFacingName`,
+/// `renderToolUseMessage`, `renderToolUseTag` (Chrome only) and
+/// `renderToolResultMessage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpRenderingOverrides {
+    /// `claudeInChrome/toolRendering.tsx:279-323`
+    /// `getClaudeInChromeMCPToolOverrides`.
+    ClaudeInChrome,
+    /// `computerUse/wrapper.tsx:305` over `computerUse/toolRendering.tsx:39-157`
+    /// (its `call` override is not ported).
+    ComputerUse,
 }
 
 /// Instance identity carrier for CC's overridden Tool.inputSchema.
@@ -288,13 +306,26 @@ impl Tool {
 
     /// Maps to: CC MCP tool `userFacingName()` (`client.ts:1972-1976`):
     /// `` `${client.name} - ${annotations.title || tool.name} (MCP)` ``.
-    /// `None` for a tool that is not from an MCP server.
-    ///
-    /// PARTIAL: CC replaces this for a stdio Claude in Chrome server's tools
-    /// (`client.ts:1977-1982`, `claudeInChrome/toolRendering.tsx:292`); that
-    /// override is not ported.
+    /// `None` for a tool that is not from an MCP server. A stdio Claude in
+    /// Chrome or Computer Use server's tools take theirs from the spread
+    /// overrides (`client.ts:1977-1987`).
     pub fn mcp_user_facing_name(&self) -> Option<String> {
         let info = self.mcp_info.as_ref()?;
+        match self.mcp_rendering_overrides {
+            Some(McpRenderingOverrides::ClaudeInChrome) => {
+                return Some(
+                    crate::utils::claude_in_chrome::tool_rendering::user_facing_name(
+                        &info.tool_name,
+                    ),
+                );
+            }
+            Some(McpRenderingOverrides::ComputerUse) => {
+                return Some(
+                    crate::utils::computer_use::tool_rendering::user_facing_name(&info.tool_name),
+                );
+            }
+            None => {}
+        }
         Some(crate::services::mcp::client::mcp_tool_user_facing_name(
             &info.server_name,
             &crate::services::mcp::client::mcp_tool_display_name(

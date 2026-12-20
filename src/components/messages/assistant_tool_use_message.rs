@@ -132,7 +132,8 @@ pub fn AssistantToolUseMessage(
     // Maps to CC `AssistantToolUseMessage.tsx` `findToolByName(...)`: resolve
     // the live pseudo-tool object rather than reverse-parsing its generated MCP
     // name or recreating its presentation closures in this consumer.
-    let mcp_auth_tool = hooks
+    // Only the members this row reads are taken, not a copy of the tool.
+    let (mcp_auth_tool, mcp_facing_name, mcp_rendering_overrides, mcp_server_tool_name) = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .and_then(|store| {
             let state = store.get();
@@ -141,18 +142,29 @@ pub fn AssistantToolUseMessage(
                 .tools
                 .iter()
                 .find(|tool| tool.is_mcp && tool.name == props.tool_name)?;
-            let Some(crate::types::tools::McpToolConnection::Authenticate {
-                server_name,
-                config,
-            }) = &tool.mcp_connection
-            else {
-                return None;
+            let auth_tool = match &tool.mcp_connection {
+                Some(crate::types::tools::McpToolConnection::Authenticate {
+                    server_name,
+                    config,
+                }) => Some(crate::tools::mcp_auth_tool::create_mcp_auth_tool(
+                    server_name,
+                    config,
+                )),
+                _ => None,
             };
-            Some(crate::tools::mcp_auth_tool::create_mcp_auth_tool(
-                server_name,
-                config,
+            Some((
+                auth_tool,
+                tool.mcp_user_facing_name(),
+                // The members `services/mcp/client.ts:1977-1987` spread over
+                // the tool.
+                tool.mcp_rendering_overrides,
+                tool.mcp_info
+                    .as_ref()
+                    .map(|info| info.tool_name.clone())
+                    .unwrap_or_default(),
             ))
-        });
+        })
+        .unwrap_or_default();
     // CC `:278-281`: the tool's own progress renderers get the call's
     // progress without its hooks' `hook_progress`.
     let tool_progress_messages =
@@ -190,6 +202,29 @@ pub fn AssistantToolUseMessage(
             .expect("checked MCP auth tool")
             .render_tool_use_message()
             .to_string(),
+        // The overrides' `renderToolUseMessage` (`client.ts:1977-1987`).
+        Some(input)
+            if mcp_rendering_overrides
+                == Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome) =>
+        {
+            match crate::utils::claude_in_chrome::tool_rendering::render_chrome_tool_use_message(
+                input,
+                &mcp_server_tool_name,
+                props.verbose,
+            ) {
+                Some(rendered) => rendered,
+                None => return element! { View(width: 0u32, height: 0u32) }.into_any(),
+            }
+        }
+        Some(input)
+            if mcp_rendering_overrides
+                == Some(crate::types::tools::McpRenderingOverrides::ComputerUse) =>
+        {
+            crate::utils::computer_use::tool_rendering::render_tool_use_message(
+                input,
+                &mcp_server_tool_name,
+            )
+        }
         Some(input) => match render_tool_use_message(
             &props.tool_name,
             input,
@@ -216,9 +251,12 @@ pub fn AssistantToolUseMessage(
     // the internal tool name for lookup while rendering the resolved facing
     // name (notably Grep/Glob → Search). This is the row's ONLY name source:
     // CC never lets a rendered summary override it.
+    // An MCP tool's name is its own `userFacingName()` (`client.ts:1972-1976`,
+    // or the spread overrides').
     let user_facing_name = mcp_auth_tool
         .as_ref()
         .map(|tool| tool.user_facing_name().to_string())
+        .or(mcp_facing_name)
         .unwrap_or_else(|| tool_use_display_name(&props.tool_name, props.input.as_ref()));
     let display_tool_name = user_facing_name.as_str();
     let is_unresolved = matches!(status, ToolUseStatus::Queued | ToolUseStatus::Running);
@@ -226,6 +264,17 @@ pub fn AssistantToolUseMessage(
     let should_show_dot = props.should_show_dot.unwrap_or(true);
     let tool_name_min_width = tool_name_min_width(display_tool_name, should_show_dot);
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // Claude in Chrome's `renderToolUseTag` (`toolRendering.tsx:308-310`).
+    let chrome_view_tab_link = (mcp_rendering_overrides
+        == Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome))
+    .then(|| {
+        props.input.as_ref().and_then(|input| {
+            crate::utils::claude_in_chrome::tool_rendering::render_chrome_view_tab_link(
+                input, &theme,
+            )
+        })
+    })
+    .flatten();
     // Maps to CC `AssistantToolUseMessage.tsx:94-95`
     // `tool.userFacingNameBackgroundColor?.(data)` — resolved from the SAME
     // input the facing name came from, never reverse-parsed out of the rendered
@@ -330,6 +379,7 @@ pub fn AssistantToolUseMessage(
                         props.verbose,
                         theme.inactive,
                     ))
+                    #(chrome_view_tab_link)
                 }
                 #(hook_progress)
                 #(auxiliary_element)
@@ -373,7 +423,8 @@ pub(crate) fn tool_use_message_elements(
 /// Read's and TaskOutput's task id (`FileReadTool/UI.tsx:82`,
 /// `TaskOutputTool.tsx:381`) — so it takes the theme's `inactive`, not SGR
 /// dim. Claude in Chrome's linked `color="subtle"` tag
-/// (`utils/claudeInChrome/toolRendering.tsx:184-191`) is not ported.
+/// (`utils/claudeInChrome/toolRendering.tsx:184-191`) is its own element,
+/// `claude_in_chrome::tool_rendering::render_chrome_view_tab_link`.
 pub(crate) fn tool_use_tag_element(
     tag: Option<String>,
     inactive: Color,

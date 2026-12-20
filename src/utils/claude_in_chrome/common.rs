@@ -14,6 +14,46 @@ pub use super::setup_portable::ChromiumBrowser;
 /// Maps to CC `utils/claudeInChrome/common.ts:12`.
 pub const CLAUDE_IN_CHROME_MCP_SERVER_NAME: &str = "claude-in-chrome";
 
+/// Maps to CC `common.ts:411-413` `isClaudeInChromeMCPServer`: the name as
+/// MCP normalizes it.
+pub fn is_claude_in_chrome_mcp_server(name: &str) -> bool {
+    crate::services::mcp::normalization::normalize_name_for_mcp(name)
+        == CLAUDE_IN_CHROME_MCP_SERVER_NAME
+}
+
+/// Maps to CC `common.ts:415`.
+const MAX_TRACKED_TABS: usize = 200;
+
+/// Maps to CC `common.ts:416` `trackedTabIds: Set<number>`, keyed by the
+/// number's bits with `-0` as `0` (`Set`'s SameValueZero).
+static TRACKED_TAB_IDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn tab_id_key(tab_id: f64) -> u64 {
+    if tab_id == 0.0 { 0.0f64 } else { tab_id }.to_bits()
+}
+
+/// Maps to CC `common.ts:418-423` `trackClaudeInChromeTabId`.
+pub fn track_claude_in_chrome_tab_id(tab_id: f64) {
+    let key = tab_id_key(tab_id);
+    let mut tracked = TRACKED_TAB_IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tracked.len() >= MAX_TRACKED_TABS && !tracked.contains(&key) {
+        tracked.clear();
+    }
+    tracked.insert(key);
+}
+
+/// Maps to CC `common.ts:425-427` `isTrackedClaudeInChromeTabId`. Its
+/// reader, `usePromptsFromClaudeInChrome`, is not ported.
+pub fn is_tracked_claude_in_chrome_tab_id(tab_id: f64) -> bool {
+    TRACKED_TAB_IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&tab_id_key(tab_id))
+}
+
 /// Maps to: CC `common.ts:20-37` `BrowserConfig`.
 #[derive(Debug)]
 pub struct BrowserConfig {
