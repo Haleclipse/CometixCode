@@ -7,6 +7,7 @@
 //! Also owns `parseReferences` / `formatImageRef` from the same official file.
 
 use crate::components::prompt_input::input_paste::PastedContent;
+use crate::utils::paste_store;
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use uuid::Uuid;
 
 const MAX_HISTORY_ITEMS: usize = 100;
+/// Maps to: CC `history.ts:20`, in UTF-16 code units (`content.length`).
+const MAX_PASTED_CONTENT_LENGTH: usize = 1024;
 
 /// Maps to: CC `history.ts` parseReferences match object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +112,11 @@ struct LogEntry {
 
 /// CC's `AsyncGenerator<HistoryEntry>` from `makeHistoryReader()`. Dropping it
 /// closes the history file, as `.return()` does (`useHistorySearch.ts:51-58`).
-pub type HistoryReader =
-    std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<HistoryEntry>> + Send>>;
+/// It holds the stored entries; [`find_history_match`] resolves the pasted
+/// contents of the entry it returns.
+pub struct HistoryReader(
+    std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<LogEntry>> + Send>>,
+);
 
 pub fn history_file_path() -> PathBuf {
     crate::utils::env_utils::get_claude_config_home_dir().join("history.jsonl")
@@ -150,7 +155,9 @@ pub fn add_to_history_with_pasted(
                 .to_string_lossy()
                 .into_owned(),
         ),
-        session_id: Some(current_session_id().to_string()),
+        // CC `history.ts:402`: `sessionId: getSessionId()`, which `/clear`
+        // regenerates and a resume switches.
+        session_id: Some(crate::bootstrap::state::get_session_id()),
     };
 
     if let Err(_err) = append_log_entry(&entry) {
@@ -160,7 +167,8 @@ pub fn add_to_history_with_pasted(
 }
 
 /// Maps to: `getHistory()`; returns current-project entries, newest first, with
-/// this process' session entries before other sessions within the scanned window.
+/// the current session's entries (`getSessionId()`, which `/clear` and a
+/// resume change) before other sessions within the scanned window.
 ///
 /// Read by Up/Down history (CC `useArrowKeyHistory.tsx:50`) and shell history
 /// completion (`shellHistoryCompletion.ts:36`), as in CC. The history picker
@@ -172,12 +180,13 @@ pub fn get_history() -> Vec<HistoryEntry> {
     let project = crate::bootstrap::state::get_project_root()
         .to_string_lossy()
         .into_owned();
+    // CC `:192`: `getSessionId()`, also before the log is read.
+    let session = crate::bootstrap::state::get_session_id();
     let path = history_file_path();
     let Ok(content) = fs::read_to_string(path) else {
         return Vec::new();
     };
 
-    let session = current_session_id();
     let mut current_session = Vec::new();
     let mut other_sessions = Vec::new();
 
@@ -189,7 +198,7 @@ pub fn get_history() -> Vec<HistoryEntry> {
             continue;
         }
 
-        let in_current_session = entry.session_id.as_deref() == Some(session);
+        let in_current_session = entry.session_id.as_deref() == Some(session.as_str());
         let history_entry = log_entry_to_history_entry(entry);
         if in_current_session {
             current_session.push(history_entry);
@@ -221,8 +230,9 @@ fn deserialize_log_entry(line: &str) -> serde_json::Result<LogEntry> {
     crate::utils::json::parse_json_as(line)
 }
 
-/// Maps to: CC `history.ts:265-279` `logEntryToHistoryEntry`, over the
-/// inline pasted contents this port writes.
+/// Maps to: CC `history.ts:265-279` `logEntryToHistoryEntry`: pasted contents
+/// inline or from the paste store, as [`pasted_contents_from_json`] resolves
+/// them.
 fn log_entry_to_history_entry(entry: LogEntry) -> HistoryEntry {
     HistoryEntry {
         display: entry.display,
@@ -271,10 +281,11 @@ fn make_log_entry_reader() -> impl futures::Stream<Item = std::io::Result<LogEnt
 
 /// Maps to: CC `history.ts:145-149` `makeHistoryReader()`: every entry of the
 /// global history file, newest first — no project filter and no item limit —
-/// read lazily as [`make_log_entry_reader`] describes.
+/// read lazily as [`make_log_entry_reader`] describes. Its
+/// `logEntryToHistoryEntry` step runs in [`find_history_match`], for the
+/// match only.
 pub fn make_history_reader() -> HistoryReader {
-    use futures::StreamExt;
-    Box::pin(make_log_entry_reader().map(|entry| entry.map(log_entry_to_history_entry)))
+    HistoryReader(Box::pin(make_log_entry_reader()))
 }
 
 /// Maps to: CC `useHistorySearch.ts:101-133`, the loop of `searchHistory`:
@@ -294,7 +305,7 @@ pub fn find_history_match(
     seen: &[String],
 ) -> Option<std::io::Result<HistoryEntry>> {
     use futures::StreamExt;
-    let mut stream = std::mem::replace(reader, Box::pin(futures::stream::empty()));
+    let mut stream = std::mem::replace(&mut reader.0, Box::pin(futures::stream::empty()));
     let query = query.to_owned();
     let seen = seen.to_vec();
     let Some((stream, outcome)) = crate::utils::process_runtime::block_on_from_sync(async move {
@@ -315,30 +326,51 @@ pub fn find_history_match(
             "no runtime to read the prompt history on",
         )));
     };
-    *reader = stream;
-    outcome
+    reader.0 = stream;
+    // CC's generator resolves every entry it yields (`history.ts:145-149`),
+    // asynchronously, so the scan never blocks its event loop. This loop runs
+    // on the render thread, where a paste store read per scanned entry would
+    // stall each keystroke, so only the match is resolved — at the same point
+    // as CC's, which is resolved just before its display is compared.
+    outcome.map(|entry| entry.map(log_entry_to_history_entry))
 }
 
 /// Maps to: CC `history.ts:363-395`, the `storedPastedContents` loop of
 /// `addToPromptHistory`. Images are not written (`:366-368`): CC keeps them
 /// in the session's image-cache (`utils/imageStore.ts`), which history never
-/// reads back. Text is written inline. CC writes text over
-/// `MAX_PASTED_CONTENT_LENGTH` (1024) as a `contentHash` into the paste store;
-/// that store is not ported, so such text stays inline here, which CC reads
-/// as it is (`resolveStoredPastedContent` takes inline content first).
+/// reads back. Text up to `MAX_PASTED_CONTENT_LENGTH` is written inline
+/// (`:371-380`); longer text goes to the paste store under its hash and only
+/// the hash is written (`:380-392`).
 fn pasted_contents_to_json(contents: &BTreeMap<usize, PastedContent>) -> serde_json::Value {
     serde_json::Value::Object(
         contents
             .iter()
             .filter_map(|(id, content)| match content {
-                PastedContent::Text { content, .. } => Some((
-                    id.to_string(),
-                    json!({
-                        "id": id,
-                        "type": "text",
-                        "content": content,
-                    }),
-                )),
+                PastedContent::Text { content, .. }
+                    if content.encode_utf16().count() <= MAX_PASTED_CONTENT_LENGTH =>
+                {
+                    Some((
+                        id.to_string(),
+                        json!({
+                            "id": id,
+                            "type": "text",
+                            "content": content,
+                        }),
+                    ))
+                }
+                PastedContent::Text { content, .. } => {
+                    let hash = paste_store::hash_pasted_text(content);
+                    // `void storePastedText(hash, content.content)` (`:392`).
+                    paste_store::store_pasted_text(&hash, content);
+                    Some((
+                        id.to_string(),
+                        json!({
+                            "id": id,
+                            "type": "text",
+                            "contentHash": hash,
+                        }),
+                    ))
+                }
                 PastedContent::Image { .. } => None,
             })
             .collect(),
@@ -357,14 +389,23 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                 .map(|id| id as usize)
                 .or_else(|| key.parse::<usize>().ok())?;
             // CC `history.ts:230-260` `resolveStoredPastedContent`: inline
-            // content is used when it is non-empty; otherwise a `contentHash`
-            // goes to the paste store, which is not ported here, so the
-            // content is unavailable and `logEntryToHistoryEntry` drops the
-            // entry (`:265-279`), leaving its reference in the prompt as it is.
-            let inline_content = value
+            // content when it is non-empty, otherwise the paste store's text
+            // for a `contentHash`; with neither, `logEntryToHistoryEntry`
+            // drops the entry (`:265-279`), leaving its reference in the
+            // prompt as it is.
+            let stored_content = match value
                 .get("content")
                 .and_then(serde_json::Value::as_str)
-                .filter(|content| !content.is_empty())?;
+                .filter(|content| !content.is_empty())
+            {
+                Some(inline) => inline.to_string(),
+                None => value
+                    .get("contentHash")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|hash| !hash.is_empty())
+                    .and_then(paste_store::retrieve_pasted_text)
+                    .filter(|content| !content.is_empty())?,
+            };
             // CC rebuilds the entry from `id`, `type`, `content`, `mediaType`
             // and `filename` alone (`:234-241`): the kind is the stored
             // `type`, and an image's dimensions and source path are not read
@@ -377,7 +418,7 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                         .get("mediaType")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
-                    data: Some(inline_content.to_string()),
+                    data: Some(stored_content),
                     filename: value
                         .get("filename")
                         .and_then(serde_json::Value::as_str)
@@ -388,7 +429,7 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
             } else {
                 PastedContent::Text {
                     id,
-                    content: inline_content.to_string(),
+                    content: stored_content,
                 }
             };
             Some((id, content))
@@ -421,11 +462,6 @@ fn append_log_entry(entry: &LogEntry) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn current_session_id() -> &'static str {
-    static SESSION_ID: OnceLock<String> = OnceLock::new();
-    SESSION_ID.get_or_init(|| Uuid::new_v4().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,7 +472,7 @@ mod tests {
     }
 
     fn temp_history_home() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("cometix-history-test-{}", Uuid::new_v4()))
+        std::env::temp_dir().join(format!("cometix-history-test-{}", uuid::Uuid::new_v4()))
     }
 
     #[test]
@@ -502,7 +538,7 @@ mod tests {
             pasted_contents: serde_json::json!({}),
             timestamp: 1,
             project: Some(project.to_string()),
-            session_id: Some(current_session_id().to_string()),
+            session_id: Some(crate::bootstrap::state::get_session_id()),
         }
     }
 

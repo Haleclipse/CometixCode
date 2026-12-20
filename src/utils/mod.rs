@@ -143,6 +143,7 @@ pub(crate) mod node_buffer;
 pub(crate) mod node_http;
 pub mod node_os;
 pub mod notebook;
+pub mod paste_store;
 pub mod path;
 pub mod pdf;
 pub mod pdf_utils;
