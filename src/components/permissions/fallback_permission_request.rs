@@ -164,23 +164,29 @@ fn original_cwd_for_label() -> String {
 /// spreading `def` (`Tool.ts:786-791`).
 ///
 /// Dynamic `mcp__*` tools are never in the static registry — CC creates them per
-/// connection in `fetchToolsForClient(...)` — so their `userFacingName` comes
-/// from that owner's Rust counterpart,
-/// `services::mcp::client::mcp_tool_user_facing_name`, keyed off the
-/// `mcp_info` this port already carries on the request (`Tool.mcpInfo`,
-/// `client.ts:1774`). PARTIAL: CC prefers `tool.annotations?.title` over
-/// `tool.name` for the display half (`client.ts:1974`). The title travels on
-/// the `Tool` (`Tool::mcp_user_facing_name`), which CC hands the dialog as
-/// `toolUseConfirm.tool` but this port's dialog props do not carry, so the
-/// raw tool name is used.
+/// connection in `fetchToolsForClient(...)` — so their `userFacingName` is the
+/// session's MCP `Tool` the dialog finds (`mcp_tool`, CC's
+/// `toolUseConfirm.tool`): `Tool::mcp_user_facing_name`, with the annotation
+/// title (`client.ts:1974`) and the spread overrides' names (`:1977-1987`,
+/// which carry no `" (MCP)"`). A request whose tool is not among them (a
+/// worker's, or a server since gone) still has its `mcp_info`
+/// (`Tool.mcpInfo`, `client.ts:1774`), read through
+/// `services::mcp::client::mcp_tool_user_facing_name` with the raw tool name.
 ///
 /// This used to be derived from `request.title`, a field whose only producer
 /// fabricated `"Claude wants to use {tool}"` — a string that does not exist
 /// anywhere in CC. It fed BOTH the body line and the always-allow option label.
-pub fn fallback_user_facing_names(request: &PermissionRequestData) -> (String, bool) {
-    let original = crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
-        .map(|tool| tool.user_facing_name(Some(&request.input)))
-        .filter(|name| !name.is_empty())
+pub fn fallback_user_facing_names(
+    request: &PermissionRequestData,
+    mcp_tool: Option<&crate::types::tools::Tool>,
+) -> (String, bool) {
+    let original = mcp_tool
+        .and_then(crate::types::tools::Tool::mcp_user_facing_name)
+        .or_else(|| {
+            crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
+                .map(|tool| tool.user_facing_name(Some(&request.input)))
+                .filter(|name| !name.is_empty())
+        })
         .or_else(|| {
             request.mcp_info.as_ref().map(|info| {
                 crate::services::mcp::client::mcp_tool_user_facing_name(
@@ -203,19 +209,33 @@ pub fn fallback_user_facing_names(request: &PermissionRequestData) -> (String, b
 ///
 /// A renderer returning `null` produces no children, i.e. `Name()` — CC's
 /// row-hiding meaning for `null` belongs to `AssistantToolUseMessage.tsx:148-150`
-/// and has no counterpart inside a dialog that is already on screen.
-pub fn fallback_tool_preview(request: &PermissionRequestData) -> String {
-    let (user_facing_name, is_mcp) = fallback_user_facing_names(request);
-    let rendered =
-        crate::components::messages::assistant_tool_use_message::render_tool_use_message(
+/// and has no counterpart inside a dialog that is already on screen. An MCP
+/// tool with spread overrides (`client.ts:1977-1987`) renders through them.
+pub fn fallback_tool_preview(
+    request: &PermissionRequestData,
+    mcp_tool: Option<&crate::types::tools::Tool>,
+) -> String {
+    let (user_facing_name, is_mcp) = fallback_user_facing_names(request, mcp_tool);
+    let mcp_rendering = mcp_tool.and_then(|tool| {
+        Some((
+            tool.mcp_rendering_overrides?,
+            tool.mcp_info.as_ref()?.tool_name.as_str(),
+        ))
+    });
+    let rendered = match mcp_rendering {
+        Some((overrides, server_tool_name)) => {
+            overrides.render_tool_use_message(&request.input, server_tool_name, true)
+        }
+        None => crate::components::messages::assistant_tool_use_message::render_tool_use_message(
             &request.tool_name,
             &request.input,
             crate::components::messages::user_tool_result_message::utils::ToolRenderOptions {
                 verbose: true,
                 ..Default::default()
             },
-        )
-        .unwrap_or_default();
+        ),
+    }
+    .unwrap_or_default();
     let suffix = if is_mcp { " (MCP)" } else { "" };
     format!("{user_facing_name}({rendered}){suffix}")
 }
@@ -250,7 +270,18 @@ pub fn FallbackPermissionRequest(
     let request = props.request.clone().unwrap_or_else(default_request);
     // CC `FallbackPermissionRequest.tsx:45`.
     super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
-    let (user_facing_name, _) = fallback_user_facing_names(&request);
+    // CC's `toolUseConfirm.tool` for an MCP request: the session's MCP tool.
+    let app_state = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.get());
+    let mcp_tool = app_state.as_deref().and_then(|state| {
+        state
+            .mcp
+            .tools
+            .iter()
+            .find(|tool| tool.is_mcp && tool.name == request.tool_name)
+    });
+    let (user_facing_name, _) = fallback_user_facing_names(&request, mcp_tool);
     let original_cwd = original_cwd_for_label();
     // CC :124 `shouldShowAlwaysAllowOptions()`.
     let options = fallback_prompt_options(
@@ -286,7 +317,7 @@ pub fn FallbackPermissionRequest(
             on_select(PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         })
     };
-    let preview = fallback_tool_preview(&request);
+    let preview = fallback_tool_preview(&request, mcp_tool);
     let description = truncate_to_lines(&request.description, 3);
 
     element! {
@@ -393,10 +424,10 @@ mod tests {
             tool_name: "create_issue".to_string(),
         });
 
-        let (user_facing_name, is_mcp) = fallback_user_facing_names(&request);
+        let (user_facing_name, is_mcp) = fallback_user_facing_names(&request, None);
         assert_eq!(user_facing_name, "github - create_issue");
         assert!(is_mcp);
-        let preview = fallback_tool_preview(&request);
+        let preview = fallback_tool_preview(&request, None);
         assert!(
             preview.starts_with("github - create_issue("),
             "preview={preview}"

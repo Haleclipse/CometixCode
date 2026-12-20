@@ -230,10 +230,19 @@ pub(crate) fn SkillToolUseProgressMessage(
         }
         .into_any();
     }
+    // CC `:108-124` hands each mounted `MessageComponent` the pool `tools`;
+    // its MCP half is the session's.
+    let app_state = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.get());
     let (rows, hidden_count) =
         crate::components::messages::assistant_tool_use_message::skill_progress_rows(
             &props.progress_messages,
             props.verbose,
+            app_state
+                .as_deref()
+                .map(|state| state.mcp.tools.as_slice())
+                .unwrap_or_default(),
         );
     // CC `:127-131` `+{hiddenCount} more tool {plural(hiddenCount, 'use')}`.
     let hidden_line = (hidden_count > 0).then(|| {

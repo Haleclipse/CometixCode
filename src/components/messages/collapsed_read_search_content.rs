@@ -236,9 +236,16 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
     // CC `:63-69`: a tool not in the pool renders nothing (the REPL primitive
     // fallback has no counterpart; this port has no REPL mode). A tool whose
     // facing name is empty — ToolSearch — still draws its loader row.
-    if crate::types::tools::find_tool_by_name(&props.tools, &props.tool_name).is_none() {
+    let Some(tool) = crate::types::tools::find_tool_by_name(&props.tools, &props.tool_name) else {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
-    }
+    };
+    // The members `services/mcp/client.ts:1977-1987` spread over an MCP tool.
+    let mcp_rendering_overrides = tool.mcp_rendering_overrides;
+    let mcp_server_tool_name = tool
+        .mcp_info
+        .as_ref()
+        .map(|info| info.tool_name.as_str())
+        .unwrap_or_default();
     let id = props.tool_use_id.as_deref().unwrap_or_default();
     let lookups = props.lookups.as_deref();
     // CC `:71-73`.
@@ -251,18 +258,25 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
         .input
         .as_ref()
         .and_then(|raw| assistant_tool_use_parsed_input(&props.tool_name, raw));
-    let user_facing_name = tool_use_display_name(&props.tool_name, input.as_ref());
+    // CC `:83` `tool.userFacingName(input)` on the found tool: an MCP tool's
+    // own (`client.ts:1972-1976`, or the overrides').
+    let user_facing_name = tool
+        .mcp_user_facing_name()
+        .unwrap_or_else(|| tool_use_display_name(&props.tool_name, input.as_ref()));
     let tool_use_message = input
         .as_ref()
-        .and_then(|input| {
-            render_tool_use_message(
+        .and_then(|input| match mcp_rendering_overrides {
+            Some(overrides) => {
+                overrides.render_tool_use_message(input, mcp_server_tool_name, props.verbose)
+            }
+            None => render_tool_use_message(
                 &props.tool_name,
                 input,
                 ToolRenderOptions {
                     verbose: props.verbose,
                     ..ToolRenderOptions::default()
                 },
-            )
+            ),
         })
         .unwrap_or_default();
     let mut header = vec![StyledSegment::new(user_facing_name)];
@@ -279,6 +293,19 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
     let tag = input
         .as_ref()
         .and_then(|input| assistant_tool_use_tag(&props.tool_name, Some(input)));
+    // CC `:105` `input && tool.renderToolUseTag?.(input)`: Claude in Chrome's
+    // (`claudeInChrome/toolRendering.tsx:308-310`).
+    let chrome_view_tab_link = input
+        .as_ref()
+        .filter(|_| {
+            mcp_rendering_overrides
+                == Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome)
+        })
+        .and_then(|input| {
+            crate::utils::claude_in_chrome::tool_rendering::render_chrome_view_tab_link(
+                input, &theme,
+            )
+        });
     // CC `:75-79`, `:107-115`: `<Box>{tool.renderToolResultMessage?.(
     // toolResult, [], { verbose, tools, theme })}</Box>` — the renderer itself,
     // not `UserToolSuccessMessage`, so no width column and no classifier rows.
@@ -289,8 +316,25 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
         .filter(|tool_result| {
             tool_output_parses(&props.tool_name, tool_result.tool_use_result.as_ref())
         })
-        .and_then(|tool_result| {
-            render_tool_result_message(
+        .and_then(|tool_result| match mcp_rendering_overrides {
+            // The overrides' `renderToolResultMessage` (`client.ts:1977-1987`).
+            Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome) => {
+                crate::utils::claude_in_chrome::tool_rendering::render_tool_result_message(
+                    tool_result.tool_use_result.as_ref()?,
+                    mcp_server_tool_name,
+                    props.verbose,
+                    &theme,
+                )
+            }
+            Some(crate::types::tools::McpRenderingOverrides::ComputerUse) => {
+                crate::utils::computer_use::tool_rendering::render_tool_result_message(
+                    tool_result.tool_use_result.as_ref()?,
+                    mcp_server_tool_name,
+                    props.verbose,
+                    &theme,
+                )
+            }
+            None => render_tool_result_message(
                 &props.tool_name,
                 &tool_result.content,
                 tool_result.tool_use_result.as_ref(),
@@ -310,7 +354,7 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
                     in_virtual_list,
                 },
                 &theme,
-            )
+            ),
         })
         .map(|rendered| element! { View { #(Some(rendered)) } });
 
@@ -324,6 +368,7 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
                 )
                 Text(segments: Some(header))
                 #(tool_use_tag_element(tag, theme.inactive))
+                #(chrome_view_tab_link)
             }
             #(result)
         }

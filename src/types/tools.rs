@@ -262,6 +262,31 @@ pub enum McpRenderingOverrides {
     ComputerUse,
 }
 
+impl McpRenderingOverrides {
+    /// The spread `renderToolUseMessage(input, { verbose })`; `tool_name` is
+    /// the server's own tool name the override closes over. `None` is CC's
+    /// `null` (Claude in Chrome only).
+    pub fn render_tool_use_message(
+        self,
+        input: &serde_json::Value,
+        tool_name: &str,
+        verbose: bool,
+    ) -> Option<String> {
+        match self {
+            Self::ClaudeInChrome => {
+                crate::utils::claude_in_chrome::tool_rendering::render_chrome_tool_use_message(
+                    input, tool_name, verbose,
+                )
+            }
+            Self::ComputerUse => Some(
+                crate::utils::computer_use::tool_rendering::render_tool_use_message(
+                    input, tool_name,
+                ),
+            ),
+        }
+    }
+}
+
 /// Instance identity carrier for CC's overridden Tool.inputSchema.
 #[derive(Clone, Debug)]
 pub struct InputSchema(pub &'static crate::utils::zod::Schema);

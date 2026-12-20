@@ -203,27 +203,13 @@ pub fn AssistantToolUseMessage(
             .render_tool_use_message()
             .to_string(),
         // The overrides' `renderToolUseMessage` (`client.ts:1977-1987`).
-        Some(input)
-            if mcp_rendering_overrides
-                == Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome) =>
-        {
-            match crate::utils::claude_in_chrome::tool_rendering::render_chrome_tool_use_message(
-                input,
-                &mcp_server_tool_name,
-                props.verbose,
-            ) {
+        Some(input) if mcp_rendering_overrides.is_some() => {
+            match mcp_rendering_overrides.and_then(|overrides| {
+                overrides.render_tool_use_message(input, &mcp_server_tool_name, props.verbose)
+            }) {
                 Some(rendered) => rendered,
                 None => return element! { View(width: 0u32, height: 0u32) }.into_any(),
             }
-        }
-        Some(input)
-            if mcp_rendering_overrides
-                == Some(crate::types::tools::McpRenderingOverrides::ComputerUse) =>
-        {
-            crate::utils::computer_use::tool_rendering::render_tool_use_message(
-                input,
-                &mcp_server_tool_name,
-            )
         }
         Some(input) => match render_tool_use_message(
             &props.tool_name,
@@ -1440,9 +1426,14 @@ fn task_output_progress_auxiliary_messages(task_description: &str) -> Vec<String
 /// hidden total. Cometix resolves the tool here, so skill tool_result rows show
 /// their typed text. Deliberate hold: it is a visible behaviour change on a
 /// path the carrier swap does not otherwise touch.
+///
+/// `mcp_tools` are the session's MCP tools (`AppState.mcp.tools`), where the
+/// main row (`AssistantToolUseMessage` above) finds an MCP tool's own name and
+/// spread members.
 pub(crate) fn skill_progress_rows(
     progress_messages: &[ToolUseProgressMessage],
     verbose: bool,
+    mcp_tools: &[crate::types::tools::Tool],
 ) -> (Vec<String>, usize) {
     use crate::types::message::{AssistantContent, RenderableMessageKind, UserContent};
 
@@ -1488,8 +1479,41 @@ pub(crate) fn skill_progress_rows(
                             // rendered `Grep (…)` where CC renders `Search (…)`
                             // (`GrepTool.ts:161` `name: 'Grep'` vs `:169-171`
                             // `userFacingName() { return 'Search' }`).
-                            let display_name =
-                                tool_use_display_name(tool_name, Some(&tool_use.input));
+                            //
+                            // An MCP tool's name and summary are its own
+                            // (`client.ts:1972-1987`), as on the main row.
+                            let mcp_tool = mcp_tools
+                                .iter()
+                                .find(|tool| tool.is_mcp && tool.name == tool_name);
+                            let display_name = mcp_tool
+                                .and_then(crate::types::tools::Tool::mcp_user_facing_name)
+                                .unwrap_or_else(|| {
+                                    tool_use_display_name(tool_name, Some(&tool_use.input))
+                                });
+                            let mcp_rendering = mcp_tool.and_then(|tool| {
+                                Some((
+                                    tool.mcp_rendering_overrides?,
+                                    tool.mcp_info.as_ref()?.tool_name.as_str(),
+                                ))
+                            });
+                            // McpAuthTool's own summary (`McpAuthTool.ts:72`).
+                            let mcp_auth_message =
+                                mcp_tool.and_then(|tool| match &tool.mcp_connection {
+                                    Some(
+                                        crate::types::tools::McpToolConnection::Authenticate {
+                                            server_name,
+                                            config,
+                                        },
+                                    ) => Some(
+                                        crate::tools::mcp_auth_tool::create_mcp_auth_tool(
+                                            server_name,
+                                            config,
+                                        )
+                                        .render_tool_use_message()
+                                        .to_string(),
+                                    ),
+                                    _ => None,
+                                });
                             let row = if !assistant_tool_use_should_render(tool_name)
                                 || display_name.is_empty()
                                 || !assistant_tool_use_input_parses(
@@ -1498,14 +1522,23 @@ pub(crate) fn skill_progress_rows(
                                 ) {
                                 String::new()
                             } else {
-                                match render_tool_use_message(
-                                    tool_name,
-                                    &tool_use.input,
-                                    ToolRenderOptions {
-                                        verbose,
-                                        ..Default::default()
-                                    },
-                                ) {
+                                let rendered = mcp_auth_message.or_else(|| match mcp_rendering {
+                                    Some((overrides, server_tool_name)) => overrides
+                                        .render_tool_use_message(
+                                            &tool_use.input,
+                                            server_tool_name,
+                                            verbose,
+                                        ),
+                                    None => render_tool_use_message(
+                                        tool_name,
+                                        &tool_use.input,
+                                        ToolRenderOptions {
+                                            verbose,
+                                            ..Default::default()
+                                        },
+                                    ),
+                                });
+                                match rendered {
                                     // CC `:148-150` — a null summary hides the
                                     // row; an EMPTY one (`:186`
                                     // `renderedToolUseMessage !== ''`) keeps the

@@ -628,14 +628,17 @@ pub(crate) fn extract_last_tool_info(
     // plus a process-wide `ToolCall` behaviour singleton, so `tool.<member>`
     // reads resolve through the singleton the FOUND pool entry names.
     let behavior = crate::services::tools::tool_execution::find_tool_call(tool.name.as_str());
-    // CC `:1105-1107` `tool.userFacingName(...)`. A pool entry with no
-    // registered behaviour (an MCP tool) falls back to its own name, which is
-    // the default `buildTool` installs for the member (`Tool.ts:789`
+    // CC `:1105-1107` `tool.userFacingName(...)`. An MCP tool's is its own
+    // (`services/mcp/client.ts:1972-1976`, or the spread overrides'); any other
+    // pool entry with no registered behaviour falls back to its own name, which
+    // is the default `buildTool` installs for the member (`Tool.ts:789`
     // `userFacingName: () => def.name`).
-    let user_facing_name = behavior.map_or_else(
-        || tool.name.clone(),
-        |behavior| behavior.user_facing_name(parsed_input.as_ref()),
-    );
+    let user_facing_name = tool.mcp_user_facing_name().unwrap_or_else(|| {
+        behavior.map_or_else(
+            || tool.name.clone(),
+            |behavior| behavior.user_facing_name(parsed_input.as_ref()),
+        )
+    });
     // CC `:1109-1117`: the summary is used only when the tool implements the
     // member AND returns a truthy value; otherwise the bare facing name.
     //
@@ -2204,9 +2207,10 @@ mod extract_last_tool_info_tests {
 
     /// CC's `Tool` object carries the members; this port splits them onto a
     /// `ToolCall` singleton resolved by the FOUND pool entry's name. A pool
-    /// entry with no registered behaviour — every MCP tool — therefore shows
-    /// its own name and no summary, which is the default `buildTool` installs
-    /// (`Tool.ts:789` `userFacingName: () => def.name`).
+    /// entry with no registered behaviour and no `mcp_info` — this fixture —
+    /// therefore shows its own name and no summary, which is the default
+    /// `buildTool` installs (`Tool.ts:789` `userFacingName: () => def.name`);
+    /// a fetched MCP tool carries `mcp_info` and shows `server - tool (MCP)`.
     #[test]
     fn a_pool_entry_without_registered_behavior_shows_its_own_name() {
         let messages = vec![
