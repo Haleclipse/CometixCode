@@ -10462,17 +10462,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // re-passing Messages its `isBriefOnly`.
     let is_brief_only =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
-    // PromptInput's `briefOwnsGap` (`PromptInput.tsx:449-458`), for the
-    // spacer under the spinner.
-    let brief_owns_gap = (crate::utils::feature_flags::feature_enabled(
-        crate::utils::feature_flags::FeatureFlag::Kairos,
-    ) || crate::utils::feature_flags::feature_enabled(
-        crate::utils::feature_flags::FeatureFlag::KairosBrief,
-    )) && is_brief_only
-        && {
-            use crate::utils::process_env::JsTruthy;
-            viewing_agent_task_id.as_deref().truthy().is_none()
-        };
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
     let streaming_tool_use_ids_value = streaming_tool_use_ids.read().clone();
     // Maps to: CC `REPL.tsx:5993-6001` — `viewedAgentTask` (teammate OR
@@ -11724,16 +11713,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             } else {
                 None
             })
-            // Preserve the inline-mode gap that followed the old spinner row;
-            // this is an iocraft transport spacer, not Messages ownership.
-            // None where the brief view owns the gap above the input
-            // (PromptInput's `briefOwnsGap`, `PromptInput.tsx:449-458`): the
-            // brief spinner sits flush against it.
-            #(if show_spinner && screen.get() == Screen::Prompt && !brief_owns_gap {
-                Some(element! { View(height: 1u32) {} })
-            } else {
-                None
-            })
+            // CC `REPL.tsx:6218-6242`: nothing between the spinner and the
+            // input but PromptInput's own `marginTop` (`PromptInput.tsx:2979`,
+            // dropped where the brief view owns that gap, `:449-458`).
 
             // Immediate local command UI maps to the native scrollback equivalent of
             // the official bottom slot: it stays after scrollable content and

@@ -2123,11 +2123,6 @@ impl Component for MessagesImpl {
         style.flex_direction = iocraft::taffy::style::FlexDirection::Column;
         updater.set_layout_style_if_changed(style);
 
-        let has_rendered_rows = props
-            .render_range
-            .map_or(!prepared.collapsed.is_empty(), |(start, end)| {
-                start < end.min(prepared.collapsed.len())
-            });
         let mut children = Vec::<AnyElement<'static>>::new();
         if props.show_logo && !props.render_range.is_some_and(|(start, _)| start > 0) {
             let agent_definitions = props.agent_definitions.clone();
@@ -2298,17 +2293,9 @@ impl Component for MessagesImpl {
             );
         }
 
-        // REPL owns SpinnerWithVerb as a sibling of Messages (CC
-        // `screens/REPL.tsx`), so Messages only retains the trailing spacer
-        // when it owns the final visible row. During non-streaming loading the
-        // REPL-owned spinner supplies the final row and spacer.
-        // The existing interactive terminal spacer is not a CC Messages row;
-        // headless exports preserve the source fragment's exact final newline.
-        if props.render_range.is_none()
-            && (props.streaming_text.is_some() || (has_rendered_rows && !props.is_loading))
-        {
-            children.push(element! { View(height: 1u32) {} }.into());
-        }
+        // No trailing row: CC's Messages ends with its last message
+        // (`Messages.tsx:916-1011`), and the gap above the input is
+        // PromptInput's own `marginTop` (`PromptInput.tsx:2979`).
 
         let child_count = children.len();
         updater.update_children(children, None);
