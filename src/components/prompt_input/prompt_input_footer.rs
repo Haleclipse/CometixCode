@@ -342,7 +342,11 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
         crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
     // The left side's own flags (`PromptInputFooterLeftSide.tsx:162`, `:181`).
     let show_vim = props.vim_mode.as_deref() == Some("INSERT") && !props.is_searching;
-    let status_line_rows = usize::from(has_status_line);
+    let status_line_rows = if has_status_line {
+        crate::components::status_line::status_line_row_count(Some(status_line_text.as_str()))
+    } else {
+        0
+    };
     let left_side_rows = super::prompt_input_footer_left_side::left_side_row_count(
         &tasks_state,
         exit_hint_visible,

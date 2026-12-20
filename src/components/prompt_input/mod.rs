@@ -3479,9 +3479,13 @@ pub fn PromptInput<'a>(
     };
     // Maps to: CC PromptInputFooter.tsx:136 `statusLineShouldDisplay(settings)`,
     // re-derived from live AppState per render (no startup snapshot). The
-    // text itself is the Footer's read (CC StatusLine.tsx:195).
+    // text itself is the Footer's read (CC StatusLine.tsx:195); the budget
+    // reads only how many rows it takes, as the Footer counts them.
     let status_line_configured = use_app_state(&mut hooks, |state| {
         crate::components::status_line::status_line_should_display(&state.settings)
+    });
+    let status_line_text_rows = use_app_state(&mut hooks, |state| {
+        crate::components::status_line::status_line_row_count(state.status_line_text.as_deref())
     });
     let rendered_lines = text_input.rendered_lines.clone();
     let base_input_state = BaseInputState::from(&text_input);
@@ -3918,13 +3922,17 @@ pub fn PromptInput<'a>(
         // tasks-pill row unbudgeted: the prompt input row collapsed.
         prompt_input_footer::footer_height_for(
             prompt_input_footer::footer_is_narrow(columns),
-            usize::from(crate::components::status_line::status_line_should_render(
+            if crate::components::status_line::status_line_should_render(
                 input_mode.get(),
                 prompt_input_footer::footer_is_short(terminal_rows),
                 exit_hint.is_some(),
                 false,
                 status_line_configured,
-            )),
+            ) {
+                status_line_text_rows
+            } else {
+                0
+            },
             prompt_input_footer_left_side::left_side_row_count(
                 &footer_tasks_state,
                 exit_hint.is_some(),

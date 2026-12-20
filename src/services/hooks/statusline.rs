@@ -122,12 +122,15 @@ pub async fn execute_status_line_command_with_command(
     normalize_status_line_stdout(&result.stdout)
 }
 
+/// Maps to: CC `utils/hooks.ts:4640-4644` — JS `trim()`, `split('\n')`, each
+/// line JS-trimmed with blank ones dropped, `join('\n')`.
 fn normalize_status_line_stdout(stdout: &str) -> Option<String> {
+    use crate::utils::string_utils::JsTrim;
     let output = stdout
-        .trim()
-        .lines()
+        .js_trim()
+        .split('\n')
         .filter_map(|line| {
-            let line = line.trim();
+            let line = line.js_trim();
             (!line.is_empty()).then_some(line)
         })
         .collect::<Vec<_>>()

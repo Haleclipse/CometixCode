@@ -62,6 +62,23 @@ pub fn status_line_should_render(
         && configured
 }
 
+/// The rows the status line takes: one per line of its text, or the one row
+/// reserved while the command has produced none (see `StatusLine`).
+///
+/// Maps to: CC `StatusLine.tsx:398-405` — `<Text wrap="truncate"><Ansi>` over
+/// the command's `\n`-joined lines (`utils/hooks.ts:4640-4644`) measures one
+/// row per line (`ink/measure-text.ts`). When a line is wider than the column
+/// CC truncates the whole multi-line string at once (`ink/wrap-text.ts`
+/// `truncate`): `\n` is zero-width, so all lines together share one budget
+/// of `columns - 1` cells, earlier lines spending it first — a line after a
+/// long one is cut short or dropped, and the height is the truncated
+/// string's lines. iocraft truncates each line on its own (UI_DISPLAY_DIFFS
+/// UI-116).
+pub fn status_line_row_count(text: Option<&str>) -> usize {
+    text.filter(|text| !text.is_empty())
+        .map_or(1, |text| text.split('\n').count())
+}
+
 /// Maps to: CC `components/StatusLine.tsx#getLastAssistantMessageId`.
 pub fn get_last_assistant_message_id(messages: &[Message]) -> Option<String> {
     messages.iter().rev().find_map(|message| match message {
@@ -517,15 +534,16 @@ pub fn StatusLine(props: &StatusLineProps, mut hooks: Hooks) -> impl Into<AnyEle
     //
     // No explicit width: CC's `<Box paddingX gap={2}>` sits in the footer's
     // left column and is sized by it. That column has the budget's fixed
-    // height, where CC's is natural; not shrinking keeps this row whole if
+    // height, where CC's is natural; not shrinking keeps these rows whole if
     // the left side ever renders more rows than were counted.
     let text = props.text.as_deref().unwrap_or(" ");
+    let rows = status_line_row_count(props.text.as_deref());
 
     element! {
         View(
             flex_direction: FlexDirection::Row,
             flex_shrink: 0.0f32,
-            height: 1u32,
+            height: rows as u32,
             padding_x: padding_x as u32,
             overflow: Overflow::Hidden,
         ) {
