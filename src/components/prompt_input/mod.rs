@@ -692,6 +692,10 @@ pub struct PromptInputProps<'a> {
     /// carrier for the per-submit key seam). `None` keeps a counter local to
     /// this mount, for hosts without the REPL.
     pub next_paste_id: Option<iocraft::hooks::Ref<Option<usize>>>,
+    /// CC `useArrowKeyHistory.tsx:96` `hasShownSearchHintRef`, held by the
+    /// REPL for the same reason as `next_paste_id`. `None` keeps it local to
+    /// this mount.
+    pub has_shown_search_hint: Option<iocraft::hooks::Ref<bool>>,
     /// CC `useTypeahead({ commands })` launch snapshot. Provider-less tests may
     /// omit it and use the same cwd-based resolver as `main.rs`.
     pub commands: Option<Arc<Vec<Command>>>,
@@ -2135,7 +2139,7 @@ pub fn PromptInput<'a>(
         },
     );
     // CC PromptInput.tsx:2142-2146: history is handled by TextInput after cursor movement.
-    let mut arrow_history = use_arrow_key_history(&mut hooks);
+    let mut arrow_history = use_arrow_key_history(&mut hooks, props.has_shown_search_hint);
     // CC hands `useHistorySearch` a closure over `onSubmit` (`:496-500`),
     // declared further down; the closure reads it when called. The submit
     // body is built below this hook, from values the search state decides,
@@ -2169,6 +2173,18 @@ pub fn PromptInput<'a>(
         },
     );
     let history_search_active = history_search.is_active();
+    // CC `:1238-1243`: the history search hint goes when a search starts.
+    hooks.use_effect(
+        {
+            let mut arrow_history = arrow_history.clone();
+            move || {
+                if history_search_active {
+                    arrow_history.dismiss_search_hint();
+                }
+            }
+        },
+        history_search_active,
+    );
     // CC `:2875-2881`: while a history match stands, the text box shows its
     // value without the mode character; `input` holds the display. The text
     // input reads its value from a State, so the shown value is kept in one
@@ -3167,31 +3183,59 @@ pub fn PromptInput<'a>(
             if popped_queue {
                 typeahead_selected.set(0);
             } else {
-                if input_mode.get() == PromptInputMode::Bash {
-                    let with_mode = input_modes::prepend_mode_character_to_input(
-                        &input.read(),
-                        input_mode.get(),
-                    );
-                    input.set(with_mode);
-                    cursor_offset.set(cursor_offset.get().saturating_add(1));
-                }
-                let history_index_before = arrow_history.history_index.get();
-                let reached_footer =
-                    arrow_history.navigate(direction, input, cursor_offset, pasted_contents);
-                if reached_footer && direction == HistoryDirection::Down && !footer_items.is_empty()
-                {
-                    let selected = match direction {
-                        crate::hooks::use_text_input::HistoryDirection::Up => {
-                            footer_items.last().copied()
-                        }
-                        crate::hooks::use_text_input::HistoryDirection::Down => {
-                            footer_items.first().copied()
-                        }
+                let mode_at_press = input_mode.get();
+                // CC's `onSetInput` (`:1223-1231`): `onChange(value)`,
+                // `onModeChange(mode)`, `setPastedContents(contents)`. Of
+                // CC's `onChange` (`:1148-1203`) the history path runs the
+                // undo push and the cancellations; its value-dependent
+                // branches — `?` toggling the help, a leading mode character
+                // at the start, a tab becoming four spaces, the footer
+                // selection cleared — are not ported here; on the typed path
+                // they are handled elsewhere (`?` at the key, a leading `!`
+                // in the render body). The queue pop above is
+                // `trackAndSetInput` (`:1675`) instead.
+                let mut on_set_input =
+                    |value: String,
+                     mode: PromptInputMode,
+                     contents: BTreeMap<usize, input_paste::PastedContent>| {
+                        push_on_change(
+                            input_buffer,
+                            &current_input,
+                            cursor_before_history,
+                            &pasted_before_history,
+                            &value,
+                        );
+                        input.set(value);
+                        cancel_on_change(app_store.as_ref(), help_open);
+                        input_mode.set(mode);
+                        pasted_contents.set(contents);
                     };
-                    select_footer_item(selected);
-                    // CC `:1286-1290`: entering the tasks pill marks its hint
-                    // seen.
-                    if selected == Some(FooterItem::Tasks)
+                // CC's `setCursorOffset`.
+                let mut set_cursor_offset = |offset: usize| cursor_offset.set(offset);
+                let at_bottom = match direction {
+                    HistoryDirection::Up => {
+                        arrow_history.on_history_up(
+                            &current_input,
+                            &pasted_before_history,
+                            mode_at_press,
+                            &mut on_set_input,
+                            &mut set_cursor_offset,
+                        );
+                        false
+                    }
+                    HistoryDirection::Down => {
+                        arrow_history.on_history_down(&mut on_set_input, &mut set_cursor_offset)
+                    }
+                };
+                // CC `:1282-1291`: Down at the bottom of history enters the
+                // footer at its first pill; entering the tasks pill marks its
+                // hint seen.
+                if direction == HistoryDirection::Down
+                    && at_bottom
+                    && let Some(&first) = footer_items.first()
+                {
+                    select_footer_item(Some(first));
+                    if first == FooterItem::Tasks
                         && crate::utils::config::load_global_config().has_seen_tasks_hint
                             != Some(true)
                     {
@@ -3202,30 +3246,7 @@ pub fn PromptInput<'a>(
                         });
                     }
                 }
-                let selected = input.read().clone();
-                let history_mode = input_modes::get_mode_from_input(&selected);
-                let value = input_modes::get_value_from_input(&selected);
-                input_mode.set(history_mode.into());
-                // CC `:1225-1231`: a history entry is set through `onChange`
-                // — only when navigation moved (`useArrowKeyHistory.tsx:130`),
-                // with the mode character already taken off (`:140-143`).
-                // The queue pop above is `trackAndSetInput` (`:1675`).
-                let navigated = arrow_history.history_index.get() != history_index_before;
-                if navigated {
-                    push_on_change(
-                        input_buffer,
-                        &current_input,
-                        cursor_before_history,
-                        &pasted_before_history,
-                        &value,
-                    );
-                }
-                cursor_offset.set(cursor_offset.get().min(value.len()));
-                input.set(value);
                 typeahead_selected.set(0);
-                if navigated {
-                    cancel_on_change(app_store.as_ref(), help_open);
-                }
             }
         }
     }
@@ -3652,7 +3673,6 @@ pub fn PromptInput<'a>(
                 initial_query: Some(initial_query),
                 entries: Some(
                     prompt_history::get_history()
-                        .into_iter()
                         .map(|entry| crate::components::history_search_dialog::TimestampedHistoryEntry::new(entry.display, entry.timestamp_ms).with_pasted_contents(entry.pasted_contents))
                         .collect(),
                 ),

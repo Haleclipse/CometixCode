@@ -175,17 +175,20 @@ pub fn add_to_history_with_pasted(
 /// reads it as well, where CC has `getTimestampedHistory`
 /// (`history.ts:162-180`, the same `getProjectRoot()` filter). Ctrl-R reverse
 /// search does not: it reads [`make_history_reader`], every project.
-pub fn get_history() -> Vec<HistoryEntry> {
+///
+/// As CC's generator yields `await logEntryToHistoryEntry(entry)`
+/// (`:202`, `:214`), an entry's pasted contents are resolved only when the
+/// iterator yields it, so a consumer that stops early resolves no more. The
+/// window is scanned up front, from the whole log read at once (CC reads it in
+/// reverse chunks).
+pub fn get_history() -> impl Iterator<Item = HistoryEntry> {
     // CC `history.ts:191`: the project root is read first, before the log is.
     let project = crate::bootstrap::state::get_project_root()
         .to_string_lossy()
         .into_owned();
     // CC `:192`: `getSessionId()`, also before the log is read.
     let session = crate::bootstrap::state::get_session_id();
-    let path = history_file_path();
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    let content = fs::read_to_string(history_file_path()).unwrap_or_default();
 
     let mut current_session = Vec::new();
     let mut other_sessions = Vec::new();
@@ -198,12 +201,10 @@ pub fn get_history() -> Vec<HistoryEntry> {
             continue;
         }
 
-        let in_current_session = entry.session_id.as_deref() == Some(session.as_str());
-        let history_entry = log_entry_to_history_entry(entry);
-        if in_current_session {
-            current_session.push(history_entry);
+        if entry.session_id.as_deref() == Some(session.as_str()) {
+            current_session.push(entry);
         } else {
-            other_sessions.push(history_entry);
+            other_sessions.push(entry);
         }
 
         if current_session.len() + other_sessions.len() >= MAX_HISTORY_ITEMS {
@@ -215,7 +216,7 @@ pub fn get_history() -> Vec<HistoryEntry> {
         .into_iter()
         .chain(other_sessions)
         .take(MAX_HISTORY_ITEMS)
-        .collect()
+        .map(log_entry_to_history_entry)
 }
 
 /// Maps to: CC `history.ts:102-104` `deserializeLogEntry`: `jsonParse` of the
@@ -576,10 +577,7 @@ mod tests {
             [Some(worktree), Some(worktree_src), Some(project)].map(|p| p.map(str::to_string))
         );
         assert_eq!(
-            get_history()
-                .into_iter()
-                .map(|entry| entry.display)
-                .collect::<Vec<_>>(),
+            get_history().map(|entry| entry.display).collect::<Vec<_>>(),
             ["typed in the worktree"]
         );
     }

@@ -40,6 +40,10 @@ use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::time::Duration;
 
+/// Maps to: CC `Notifications.tsx:49` `FOOTER_TEMPORARY_STATUS_TIMEOUT`, in
+/// milliseconds.
+pub const FOOTER_TEMPORARY_STATUS_TIMEOUT: u64 = 5000;
+
 /// Maps to: CC `Notifications.tsx` slow apiKeyHelper warning threshold.
 pub const API_KEY_HELPER_SLOW_THRESHOLD_MS: u64 = 10_000;
 

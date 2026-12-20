@@ -6273,6 +6273,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // is held here, outside the keyed region, and cleared whenever CC would
     // unmount PromptInput; the next mount seeds it again.
     let mut prompt_next_paste_id = hooks.use_ref(|| Option::<usize>::None);
+    // CC `useArrowKeyHistory.tsx:96` `hasShownSearchHintRef`, held here for
+    // the same reason: the search hint shows once per CC mount.
+    let mut prompt_has_shown_search_hint = hooks.use_ref(|| false);
     // Maps to: CC REPL-owned controlled `input`; PromptInput may unmount while
     // a local command panel is shown, but unsent text survives remount.
     let prompt_input_snapshot = hooks.use_state(String::new);
@@ -11141,9 +11144,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         && active_local_command_ui_snapshot
             .as_ref()
             .is_none_or(|active| !active.should_hide_prompt_input);
-    // CC unmounts PromptInput here, dropping its paste id counter.
-    if !should_render_prompt_input && prompt_next_paste_id.get().is_some() {
-        prompt_next_paste_id.set(None);
+    // CC unmounts PromptInput here, dropping its paste id counter and its
+    // search hint flag.
+    if !should_render_prompt_input {
+        if prompt_next_paste_id.get().is_some() {
+            prompt_next_paste_id.set(None);
+        }
+        if prompt_has_shown_search_hint.get() {
+            prompt_has_shown_search_hint.set(false);
+        }
     }
     let is_local_command_ui_active_for_prompt = active_local_command_ui_snapshot
         .as_ref()
@@ -12058,6 +12067,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // prerequisite for real update-install IO.
                         key: format!("prompt-{}", prompt_input_generation.get()),
                         next_paste_id: Some(prompt_next_paste_id),
+                        has_shown_search_hint: Some(prompt_has_shown_search_hint),
                         debug: debug,
                         // Maps to: CC REPL.tsx:6816 `ideSelection={ideSelection}`.
                         ide_selection: ide_selection.read().clone(),

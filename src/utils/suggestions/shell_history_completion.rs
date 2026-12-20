@@ -4,6 +4,7 @@
 //! applies the source's Bash filtering, 60-second cache and exact-prefix rule.
 
 use crate::utils::prompt_history::HistoryEntry;
+use crate::utils::string_utils::JsTrim;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,16 +25,21 @@ struct Cache {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 
-fn shell_history_commands(entries: &[HistoryEntry]) -> Vec<String> {
+/// CC `shellHistoryCompletion.ts:36-49`: reads `getHistory()` until
+/// `MAX_COMMANDS` unique commands are found, so later entries are not read.
+fn shell_history_commands(entries: impl IntoIterator<Item = HistoryEntry>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     entries
-        .iter()
-        .filter_map(|entry| entry.display.strip_prefix('!'))
-        .map(str::trim)
+        .into_iter()
+        .filter_map(|entry| {
+            entry
+                .display
+                .strip_prefix('!')
+                .map(|command| command.js_trim().to_string())
+        })
         .filter(|command| !command.is_empty())
-        .filter(|command| seen.insert((*command).to_string()))
+        .filter(|command| seen.insert(command.clone()))
         .take(MAX_COMMANDS)
-        .map(ToOwned::to_owned)
         .collect()
 }
 
@@ -46,7 +52,7 @@ fn cached_commands() -> Vec<String> {
     {
         return commands.clone();
     }
-    let commands = shell_history_commands(&crate::utils::prompt_history::get_history());
+    let commands = shell_history_commands(crate::utils::prompt_history::get_history());
     if let Ok(mut cache) = CACHE.lock() {
         cache.commands = Some(commands.clone());
         cache.loaded_at = Some(Instant::now());
@@ -56,7 +62,8 @@ fn cached_commands() -> Vec<String> {
 
 /// Maps to CC `getShellHistoryCompletion`.
 pub fn get_shell_history_completion(input: &str) -> Option<ShellHistoryMatch> {
-    if input.len() < 2 || input.trim().is_empty() {
+    // CC `:95-103`: `input.length < 2` counts UTF-16 units; `trim()` is JS's.
+    if input.encode_utf16().count() < 2 || input.js_trim().is_empty() {
         return None;
     }
     cached_commands()
