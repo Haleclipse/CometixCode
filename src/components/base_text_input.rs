@@ -125,12 +125,23 @@ pub fn BaseTextInput(
     });
     let argument_hint =
         base_text_input_show_argument_hint(&props.value, props.argument_hint.as_deref());
+    // CC `Cursor.ts:275-293`: with the cursor at the end of the text, on its
+    // last line, the ghost's first grapheme takes the cursor cell (inverted
+    // while the cursor shows) and the rest follows it `chalk.dim`
+    // (`TextInput.tsx:133`), ahead of the argument hint.
+    let cursor_at_end =
+        crate::utils::cursor::clamp_cursor(&props.value, props.cursor_offset) == props.value.len();
     let ghost_text = props
         .input_state
         .inline_ghost_text
         .as_ref()
-        .filter(|ghost| ghost.insert_position == props.cursor_offset)
-        .map(|ghost| ghost.text.clone());
+        .filter(|ghost| {
+            cursor_at_end && ghost.insert_position == props.cursor_offset && !ghost.text.is_empty()
+        })
+        .map(|ghost| {
+            let first = crate::utils::intl::first_grapheme(&ghost.text);
+            (first.to_string(), ghost.text[first.len()..].to_string())
+        });
 
     if placeholder.show_placeholder {
         let rendered_placeholder = placeholder.rendered_placeholder.unwrap_or_default();
@@ -249,14 +260,24 @@ pub fn BaseTextInput(
             #(rendered_lines.into_iter().enumerate().map(|(idx, (line, before_highlights, cursor_highlight, after_highlights))| {
                 let show_hint_here = idx == last_idx;
                 let hint = argument_hint_for_render.clone();
+                let ghost = ghost_text.as_ref().filter(|_| idx == last_idx);
                 // CC TextInput hands `useTextInput` an identity `invert` when
                 // the terminal is blurred (or accessibility is on), so the
                 // cursor cell keeps its width but loses its inversion;
                 // `terminal_focus` is that gate here (TextInput folds
                 // accessibility into it; PromptInput and VimTextInput pass the
-                // terminal's focus alone).
-                let cursor_invert =
-                    props.show_cursor && props.terminal_focus && !line.cursor.is_empty();
+                // terminal's focus alone). A ghost's first grapheme is inverted
+                // exactly when `cursorChar` is set, i.e. while the cursor shows.
+                let (cursor_content, cursor_invert) = match ghost {
+                    Some((first, _)) => (first.clone(), props.show_cursor && props.terminal_focus),
+                    None => (
+                        line.cursor.clone(),
+                        props.show_cursor && props.terminal_focus && !line.cursor.is_empty(),
+                    ),
+                };
+                let ghost_rest = ghost
+                    .filter(|(_, rest)| !rest.is_empty())
+                    .map(|(_, rest)| rest.clone());
                 // CC lays the highlight over the inverted cursor text like any
                 // other (`HighlightedInput`'s `Text` around `chalk.inverse`),
                 // so a highlight covering the cell keeps its color there. A
@@ -266,7 +287,7 @@ pub fn BaseTextInput(
                 let cursor_cell = match cursor_highlight {
                     Some(highlight) => element! {
                         Ansi(
-                            content: line.cursor.clone(),
+                            content: cursor_content,
                             color: if highlight.dim_color {
                                 Some(theme.inactive)
                             } else {
@@ -278,10 +299,15 @@ pub fn BaseTextInput(
                     }
                     .into_any(),
                     None => element! {
-                        Text(content: line.cursor.clone(), color: plain_color, invert: cursor_invert, wrap: TextWrap::NoWrap)
+                        Text(content: cursor_content, color: plain_color, invert: cursor_invert, wrap: TextWrap::NoWrap)
                     }
                     .into_any(),
                 };
+                // Inside the value's `<Text dimColor>` when it has no
+                // highlights, so the dimmed rest takes `inactive` there too.
+                let ghost_rest = ghost_rest.map(|rest| element! {
+                    Text(content: rest, color: plain_color, dim: true, wrap: TextWrap::NoWrap)
+                });
                 element! {
                     View(flex_direction: FlexDirection::Row, height: 1u32, overflow: Overflow::Hidden) {
                         #(if before_highlights.is_empty() {
@@ -290,6 +316,7 @@ pub fn BaseTextInput(
                             element! { HighlightedInput(text: line.before, highlights: before_highlights) }.into_any()
                         })
                         #(cursor_cell)
+                        #(ghost_rest)
                         #(if after_highlights.is_empty() {
                             element! { Text(content: line.after, color: plain_color, wrap: TextWrap::NoWrap) }.into_any()
                         } else {
@@ -297,17 +324,9 @@ pub fn BaseTextInput(
                         })
                         #(if show_hint_here {
                             // CC :152-156 `<Text dimColor>` (ThemedText →
-                            // inactive). The ghost text below is `chalk.dim`
-                            // (TextInput.tsx:133), which is SGR dim.
+                            // inactive), after the rendered value.
                             hint.map(|hint| element! {
                                 Text(content: hint, color: dim_color, wrap: TextWrap::NoWrap)
-                            })
-                        } else {
-                            None
-                        })
-                        #(if show_hint_here {
-                            ghost_text.clone().map(|ghost| element! {
-                                Text(content: ghost, dim: true, wrap: TextWrap::NoWrap)
                             })
                         } else {
                             None

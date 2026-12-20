@@ -3873,7 +3873,12 @@ pub fn PromptInput<'a>(
                 #(if vim_enabled {
                     element! {
                         VimTextInput(
-                            managed_input_state: Some(base_input_state.clone()),
+                            // CC `VimTextInput.tsx:21-49` hands `useVimInput`
+                            // no `inlineGhostText`, so vim mode shows no ghost.
+                            managed_input_state: Some(BaseInputState {
+                                inline_ghost_text: None,
+                                ..base_input_state.clone()
+                            }),
                             value: Some(input),
                             cursor_offset: Some(cursor_offset),
                             focus: text_input_focused,
