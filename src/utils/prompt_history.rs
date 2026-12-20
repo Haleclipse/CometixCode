@@ -319,35 +319,27 @@ pub fn find_history_match(
     outcome
 }
 
+/// Maps to: CC `history.ts:363-395`, the `storedPastedContents` loop of
+/// `addToPromptHistory`. Images are not written (`:366-368`): CC keeps them
+/// in the session's image-cache (`utils/imageStore.ts`), which history never
+/// reads back. Text is written inline. CC writes text over
+/// `MAX_PASTED_CONTENT_LENGTH` (1024) as a `contentHash` into the paste store;
+/// that store is not ported, so such text stays inline here, which CC reads
+/// as it is (`resolveStoredPastedContent` takes inline content first).
 fn pasted_contents_to_json(contents: &BTreeMap<usize, PastedContent>) -> serde_json::Value {
     serde_json::Value::Object(
         contents
             .iter()
-            .map(|(id, content)| {
-                let value = match content {
-                    PastedContent::Text { content, .. } => json!({
+            .filter_map(|(id, content)| match content {
+                PastedContent::Text { content, .. } => Some((
+                    id.to_string(),
+                    json!({
                         "id": id,
                         "type": "text",
                         "content": content,
                     }),
-                    PastedContent::Image {
-                        media_type,
-                        data,
-                        filename,
-                        dimensions,
-                        source_path,
-                        ..
-                    } => json!({
-                        "id": id,
-                        "type": "image",
-                        "mediaType": media_type,
-                        "content": data,
-                        "filename": filename,
-                        "dimensions": dimensions,
-                        "sourcePath": source_path,
-                    }),
-                };
-                (id.to_string(), value)
+                )),
+                PastedContent::Image { .. } => None,
             })
             .collect(),
     )
@@ -373,8 +365,12 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .filter(|content| !content.is_empty())?;
+            // CC rebuilds the entry from `id`, `type`, `content`, `mediaType`
+            // and `filename` alone (`:234-241`): the kind is the stored
+            // `type`, and an image's dimensions and source path are not read
+            // back.
             let kind = value.get("type").and_then(serde_json::Value::as_str);
-            let content = if kind == Some("image") || value.get("mediaType").is_some() {
+            let content = if kind == Some("image") {
                 PastedContent::Image {
                     id,
                     media_type: value
@@ -386,14 +382,8 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                         .get("filename")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
-                    dimensions: value
-                        .get("dimensions")
-                        .cloned()
-                        .and_then(|dimensions| serde_json::from_value(dimensions).ok()),
-                    source_path: value
-                        .get("sourcePath")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
+                    dimensions: None,
+                    source_path: None,
                 }
             } else {
                 PastedContent::Text {
@@ -686,13 +676,13 @@ mod tests {
     }
 
     #[test]
-    fn pasted_contents_round_trip_text_and_image_metadata() {
+    fn pasted_contents_write_text_only_and_read_images_like_official() {
         let contents = BTreeMap::from([
             (
                 3,
                 PastedContent::Text {
                     id: 3,
-                    content: "large paste".to_string(),
+                    content: "pasted text".to_string(),
                 },
             ),
             (
@@ -712,9 +702,42 @@ mod tests {
                 },
             ),
         ]);
+        // CC `history.ts:363-395`: text inline with its keys in CC's order,
+        // and the image not written at all.
         assert_eq!(
-            pasted_contents_from_json(&pasted_contents_to_json(&contents)),
-            contents
+            pasted_contents_to_json(&contents),
+            json!({ "3": { "id": 3, "type": "text", "content": "pasted text" } })
+        );
+        // An entry an older writer left with an image reads back as CC's
+        // `resolveStoredPastedContent` rebuilds it (`:234-241`): without its
+        // dimensions and source path.
+        let PastedContent::Image { dimensions, .. } = &contents[&4] else {
+            unreachable!()
+        };
+        let older = json!({
+            "4": {
+                "id": 4,
+                "type": "image",
+                "mediaType": "image/png",
+                "content": "AAAA",
+                "filename": "Pasted image",
+                "dimensions": dimensions,
+                "sourcePath": "/tmp/pasted.png",
+            }
+        });
+        assert_eq!(
+            pasted_contents_from_json(&older),
+            BTreeMap::from([(
+                4,
+                PastedContent::Image {
+                    id: 4,
+                    media_type: Some("image/png".to_string()),
+                    data: Some("AAAA".to_string()),
+                    filename: Some("Pasted image".to_string()),
+                    dimensions: None,
+                    source_path: None,
+                },
+            )])
         );
     }
 
