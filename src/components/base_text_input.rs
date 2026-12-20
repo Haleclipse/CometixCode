@@ -159,7 +159,6 @@ pub fn BaseTextInput(
             cursor: String::new(),
             after: String::new(),
             start: 0,
-            is_preceded_by_newline: true,
         }]
     } else {
         props.input_state.rendered_lines.clone()
@@ -215,34 +214,19 @@ pub fn BaseTextInput(
     // (`textHighlighting.ts:35-57`); the parts below are split from that, so a
     // highlight dropped there cannot win inside one part.
     let highlights = resolve_highlights(&filtered_highlights);
-    // Placement. CC finds a highlight's characters in `renderedValue`, the
-    // lines `Cursor.render` joins with '\n' (`Cursor.ts:219-298`). After a
-    // newline the lines are the same here, so such a line starts where CC's
-    // does: one past the previous rendered line. CC's word wrap
-    // (`MeasuredText`, `wrapAnsi` with trimmed line ends) makes a soft break
-    // at a space cost nothing; this port wraps by character (UI-106), where
-    // counting that join would move the line's highlights one cell left, so a
-    // soft-wrapped line advances by the text it follows instead — CC's result
-    // for a break at a space.
-    let mut previous_line: Option<(usize, usize, usize)> = None;
+    // Placement: CC finds a highlight's characters in `renderedValue`, the
+    // rows `Cursor.render` joins with '\n' (`Cursor.ts:219-298`) — each row's
+    // before, cursor and after, then one for the join. The first visible row
+    // starts at its own offset in the text (CC's `viewportCharOffset` shift).
+    let mut next_position: Option<usize> = None;
     let rendered_lines = lines
         .into_iter()
         .map(|line| {
             let before_len = line.before.encode_utf16().count();
             let cursor_len = line.cursor.encode_utf16().count();
             let after_len = line.after.encode_utf16().count();
-            let line_position = match previous_line {
-                None => line.start,
-                Some((position, _, rendered_len)) if line.is_preceded_by_newline => {
-                    position + rendered_len + 1
-                }
-                Some((position, start, _)) => position + (line.start - start),
-            };
-            previous_line = Some((
-                line_position,
-                line.start,
-                before_len + cursor_len + after_len,
-            ));
+            let line_position = next_position.unwrap_or(line.start);
+            next_position = Some(line_position + before_len + cursor_len + after_len + 1);
             let cursor_start = line_position + before_len;
             let after_start = cursor_start + cursor_len;
             let before_highlights = local_highlights(&highlights, line_position, cursor_start);
@@ -365,7 +349,6 @@ mod tests {
                         cursor: "d".to_string(),
                         after: "ef".to_string(),
                         start: 0,
-                        is_preceded_by_newline: true,
                     }]),
                     value: "abcdef".to_string(),
                     focus: true,

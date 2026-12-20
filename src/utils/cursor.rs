@@ -136,6 +136,27 @@ pub struct Cursor {
     columns: usize,
     offset: usize,
     source_offset: usize,
+    wrapped_lines: WrappedLinesCache,
+}
+
+/// CC `MeasuredText`'s lazily measured `wrappedLines` (`Cursor.ts:1143-1148`),
+/// shared by the cursors moved over one text; a new text measures afresh.
+#[derive(Clone, Default)]
+struct WrappedLinesCache(std::sync::Arc<OnceLock<Vec<WrappedLine>>>);
+
+impl PartialEq for WrappedLinesCache {
+    /// A cache: cursors compare by text, width and offset alone.
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WrappedLinesCache {}
+
+impl std::fmt::Debug for WrappedLinesCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WrappedLinesCache")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,12 +170,11 @@ pub struct RenderedLine {
     pub before: String,
     pub cursor: String,
     pub after: String,
-    /// The UTF-16 offset in the cursor's text where the line begins.
-    /// `BaseTextInput` places highlights from it (see the note there).
+    /// The UTF-16 offset in the cursor's text where the row begins (its
+    /// `startOffset`, before `getWrappedText` trims it). `BaseTextInput` starts
+    /// the first visible row's highlights there, as CC moves them by
+    /// `viewportCharOffset`.
     pub start: usize,
-    /// CC `WrappedLine.isPrecededByNewline` (`Cursor.ts:1371-1374`): the line
-    /// follows a `'\n'` in the text rather than a soft wrap.
-    pub is_preceded_by_newline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,11 +183,16 @@ pub struct CursorPosition {
     pub column: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Maps to: CC `utils/Cursor.ts:1108-1123` `WrappedLine`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WrappedLine {
-    start: usize,
-    end: usize,
-    width: usize,
+    /// The row as `wrapAnsi` returns it, before `getWrappedText` trims it.
+    text: String,
+    /// Where the row starts in the cursor's text (UTF-8 bytes here; CC's
+    /// `startOffset` is the same position in UTF-16 units).
+    start_offset: usize,
+    is_preceded_by_newline: bool,
+    ends_with_newline: bool,
 }
 
 impl Cursor {
@@ -180,9 +205,12 @@ impl Cursor {
         Self {
             text,
             source_offset,
-            // CC reserves one terminal column for the cursor cell.
-            columns: columns.saturating_sub(1).max(1),
+            // CC reserves one terminal column for the cursor cell
+            // (`new MeasuredText(text, columns - 1)`); at one column that is a
+            // zero width, which `wrapAnsi` leaves unwrapped.
+            columns: columns.saturating_sub(1),
             offset,
+            wrapped_lines: WrappedLinesCache::default(),
         }
     }
 
@@ -197,9 +225,10 @@ impl Cursor {
         let offset = utf16_offset_to_byte(&text, source_offset);
         Self {
             text,
-            columns: columns.saturating_sub(1).max(1),
+            columns: columns.saturating_sub(1),
             offset,
             source_offset,
+            wrapped_lines: WrappedLinesCache::default(),
         }
     }
 
@@ -259,44 +288,63 @@ impl Cursor {
         self.with_offset(boundary)
     }
 
-    /// Maps to: `cursor.startOfLine()` (visual wrapped line).
+    /// Maps to: CC `Cursor.ts:428-443` `startOfLine()` (visual wrapped line):
+    /// at a row's start, the previous row's start; else this row's
+    /// (`startOfCurrentLine`, `:414-425`).
     pub fn start_of_line(&self) -> Self {
         let lines = self.wrapped_lines();
-        let (line_idx, col) = self.line_col_with_lines(&lines);
-        if col == 0 && line_idx > 0 {
-            self.with_offset(lines[line_idx - 1].start)
-        } else {
-            self.with_offset(lines[line_idx].start)
+        let CursorPosition { line, column } = get_position_from_offset(lines, self.offset);
+        if column == 0 && line > 0 {
+            return self.with_offset(get_offset_from_position(lines, line - 1, 0));
         }
+        self.with_offset(get_offset_from_position(lines, line, 0))
     }
 
-    /// Maps to: `cursor.endOfLine()` (visual wrapped line).
+    /// Maps to: CC `Cursor.ts:455-460` `endOfLine()` (visual wrapped line):
+    /// the column of the row's width, untrimmed (`getLineLength`, `:1424-1427`).
     pub fn end_of_line(&self) -> Self {
         let lines = self.wrapped_lines();
-        let (line_idx, _) = self.line_col_with_lines(&lines);
-        self.with_offset(lines[line_idx].end)
+        let CursorPosition { line, .. } = get_position_from_offset(lines, self.offset);
+        let column = get_line(lines, line).map_or(0, |wrapped| string_width(&wrapped.text));
+        self.with_offset(get_offset_from_position(lines, line, column))
     }
 
-    /// Maps to: `cursor.up()`.
+    /// Maps to: CC `Cursor.ts:353-375` `up()`: the same column on the row
+    /// above, or its end when that row (as `getWrappedText` shows it) is
+    /// narrower.
     pub fn up(&self) -> Self {
         let lines = self.wrapped_lines();
-        let (line_idx, col) = self.line_col_with_lines(&lines);
-        if line_idx == 0 {
-            self.clone()
-        } else {
-            self.with_offset(offset_for_column(&self.text, lines[line_idx - 1], col))
+        let CursorPosition { line, column } = get_position_from_offset(lines, self.offset);
+        if line == 0 {
+            return self.clone();
         }
+
+        let Some(prev_line) = lines.get(line - 1).map(wrapped_text_of) else {
+            return self.clone();
+        };
+
+        let prev_line_display_width = string_width(prev_line);
+        let column = column.min(prev_line_display_width);
+        self.with_offset(get_offset_from_position(lines, line - 1, column))
     }
 
-    /// Maps to: `cursor.down()`.
+    /// Maps to: CC `Cursor.ts:377-410` `down()`: the same column on the row
+    /// below, or its end when that row is narrower; on the last row the
+    /// cursor stays, and the caller decides (prompt history).
     pub fn down(&self) -> Self {
         let lines = self.wrapped_lines();
-        let (line_idx, col) = self.line_col_with_lines(&lines);
-        if line_idx + 1 >= lines.len() {
-            self.clone()
-        } else {
-            self.with_offset(offset_for_column(&self.text, lines[line_idx + 1], col))
+        let CursorPosition { line, column } = get_position_from_offset(lines, self.offset);
+        if line + 1 >= lines.len() {
+            return self.clone();
         }
+
+        let Some(next_line) = lines.get(line + 1).map(wrapped_text_of) else {
+            return self.clone();
+        };
+
+        let next_line_display_width = string_width(next_line);
+        let column = column.min(next_line_display_width);
+        self.with_offset(get_offset_from_position(lines, line + 1, column))
     }
 
     /// Maps to: `cursor.upLogicalLine()`.
@@ -532,40 +580,46 @@ impl Cursor {
         edit.cursor
     }
 
+    /// Maps to: CC `Cursor.ts:1046-1048` `getPosition()` —
+    /// `measuredText.getPositionFromOffset(this.offset)`.
     pub fn get_position(&self) -> CursorPosition {
-        let lines = self.wrapped_lines();
-        let (line, column) = self.line_col_with_lines(&lines);
-        CursorPosition { line, column }
+        get_position_from_offset(&self.wrapped_lines(), self.offset)
     }
 
+    /// Maps to: CC `Cursor.ts:172-184` `getViewportStartLine`.
     pub fn get_viewport_start_line(&self, max_visible_lines: Option<usize>) -> usize {
         let lines = self.wrapped_lines();
-        let (cursor_line, _) = self.line_col_with_lines(&lines);
-        viewport_range(lines.len(), cursor_line, max_visible_lines).0
+        let CursorPosition { line, .. } = get_position_from_offset(lines, self.offset);
+        viewport_range(lines.len(), line, max_visible_lines).0
     }
 
+    /// Maps to: CC `Cursor.ts:186-191` `getViewportCharOffset` (a byte offset
+    /// here).
     pub fn get_viewport_char_offset(&self, max_visible_lines: Option<usize>) -> usize {
-        let lines = self.wrapped_lines();
-        let start = self.get_viewport_start_line(max_visible_lines);
-        if start == 0 {
-            0
-        } else {
-            lines.get(start).map(|l| l.start).unwrap_or(0)
+        let start_line = self.get_viewport_start_line(max_visible_lines);
+        if start_line == 0 {
+            return 0;
         }
+        self.wrapped_lines()
+            .get(start_line)
+            .map_or(0, |line| line.start_offset)
     }
 
+    /// Maps to: CC `Cursor.ts:193-201` `getViewportCharEnd` (a byte offset
+    /// here).
     pub fn get_viewport_char_end(&self, max_visible_lines: Option<usize>) -> usize {
-        let lines = self.wrapped_lines();
-        let start = self.get_viewport_start_line(max_visible_lines);
+        let start_line = self.get_viewport_start_line(max_visible_lines);
+        let all_lines = self.wrapped_lines();
         let Some(max_visible) = max_visible_lines.filter(|n| *n > 0) else {
             return self.text.len();
         };
-        let end_line = (start + max_visible).min(lines.len());
-        if end_line >= lines.len() {
-            self.text.len()
-        } else {
-            lines[end_line].start
+        let end_line = (start_line + max_visible).min(all_lines.len());
+        if end_line >= all_lines.len() {
+            return self.text.len();
         }
+        all_lines
+            .get(end_line)
+            .map_or(self.text.len(), |line| line.start_offset)
     }
 
     /// Render with a synthetic cursor cell. Maps to `cursor.render(...)` in CC,
@@ -588,88 +642,63 @@ impl Cursor {
         mask: &str,
     ) -> Vec<RenderedLine> {
         let lines = self.wrapped_lines();
-        let (cursor_line, cursor_column) = self.line_col_with_lines(&lines);
-        let (start_line, end_line) = viewport_range(lines.len(), cursor_line, max_visible_lines);
-        // Each visible line's UTF-16 start, counted in one pass, and CC's
-        // `isPrecededByNewline` (`Cursor.ts:1306-1307`).
-        let mut counted = (0, 0);
-        let mut line_start = |line_idx: usize, line: &WrappedLine| {
-            counted.1 += self.text[counted.0..line.start].encode_utf16().count();
-            counted.0 = line.start;
-            let is_preceded_by_newline = line_idx == 0 || self.text[..line.start].ends_with('\n');
-            (counted.1, is_preceded_by_newline)
-        };
-        if !mask.is_empty() {
-            return lines[start_line..end_line]
-                .iter()
-                .enumerate()
-                .map(|(idx, line)| {
-                    let line_idx = start_line + idx;
-                    let raw = &self.text[line.start..line.end];
-                    let (start, is_preceded_by_newline) = line_start(line_idx, line);
-                    let display = masked_line(raw, mask, line_idx + 1 == lines.len());
-                    if line_idx == cursor_line {
-                        RenderedLine {
-                            start,
-                            is_preceded_by_newline,
-                            ..split_at_column(&display, cursor_column, cursor_char)
-                        }
-                    } else {
-                        RenderedLine {
-                            before: display.js_trim_end().to_string(),
-                            cursor: String::new(),
-                            after: String::new(),
-                            start,
-                            is_preceded_by_newline,
-                        }
-                    }
-                })
-                .collect();
-        }
+        let CursorPosition { line, column } = get_position_from_offset(lines, self.offset);
+        let all_lines = get_wrapped_text(lines);
+        let (start_line, end_line) = viewport_range(all_lines.len(), line, max_visible_lines);
 
-        lines[start_line..end_line]
+        // Each visible row's UTF-16 start in the text, counted from the
+        // previous one. A start can go back: around a `\r\n` (which `wrapAnsi`
+        // reads as `\n`) or a lone `\r`, a blank row finds the first `\n` from
+        // `lastNewLinePos + 1` (`"ab\r\ncd\r\n\r\nef"` starts `[0, 4, 3, 10]`,
+        // as in CC).
+        let mut counted = (0, 0);
+        let mut start_of = |wrapped: &WrappedLine| {
+            let (byte, utf16) = counted;
+            let start = wrapped.start_offset;
+            let units = if start >= byte {
+                utf16 + self.text[byte..start].encode_utf16().count()
+            } else {
+                utf16 - self.text[start..byte].encode_utf16().count()
+            };
+            counted = (start, units);
+            units
+        };
+
+        all_lines[start_line..end_line]
             .iter()
             .enumerate()
-            .map(|(idx, line)| {
-                let line_idx = start_line + idx;
-                let raw = &self.text[line.start..line.end];
-                let (start, is_preceded_by_newline) = line_start(line_idx, line);
-                if line_idx != cursor_line {
+            .map(|(i, text)| {
+                let current_line = i + start_line;
+                let start = start_of(&lines[current_line]);
+                let display_text = if mask.is_empty() {
+                    text.clone()
+                } else {
+                    masked_line(text, mask, current_line + 1 == all_lines.len())
+                };
+                // Looking for the line with the cursor.
+                if line != current_line {
                     return RenderedLine {
-                        before: raw.js_trim_end().to_string(),
+                        before: display_text.js_trim_end().to_string(),
                         cursor: String::new(),
                         after: String::new(),
                         start,
-                        is_preceded_by_newline,
                     };
                 }
-
-                let cursor = self.offset.clamp(line.start, line.end);
-                let before = self.text[line.start..cursor].to_string();
-                if cursor < line.end {
-                    let next = next_boundary(&self.text, cursor);
-                    RenderedLine {
-                        before,
-                        cursor: self.text[cursor..next].to_string(),
-                        after: self.text[next..line.end].js_trim_end().to_string(),
-                        start,
-                        is_preceded_by_newline,
-                    }
-                } else {
-                    RenderedLine {
-                        before,
-                        cursor: cursor_char.to_string(),
-                        after: String::new(),
-                        start,
-                        is_preceded_by_newline,
-                    }
+                RenderedLine {
+                    start,
+                    ..split_at_column(&display_text, column, cursor_char)
                 }
             })
             .collect()
     }
 
     fn with_offset(&self, offset: usize) -> Self {
-        Self::from_text(self.text.clone(), self.columns + 1, offset)
+        // The same text (already NFC) and width: CC's `new Cursor(
+        // this.measuredText, offset)` keeps its `MeasuredText`.
+        Self {
+            wrapped_lines: self.wrapped_lines.clone(),
+            ..Self::from_text(self.text.clone(), self.columns + 1, offset)
+        }
     }
 
     fn replace_range(&self, start: usize, end: usize, replacement: &str) -> Self {
@@ -677,28 +706,12 @@ impl Cursor {
             .modify_text(&self.with_offset(end), replacement)
     }
 
-    fn wrapped_lines(&self) -> Vec<WrappedLine> {
-        wrap_lines(&self.text, self.columns)
-    }
-
-    fn line_col_with_lines(&self, lines: &[WrappedLine]) -> (usize, usize) {
-        for (idx, line) in lines.iter().enumerate() {
-            if self.offset < line.start || self.offset > line.end {
-                continue;
-            }
-            // At a soft-wrap boundary, CC reports the cursor on the next line.
-            if self.offset == line.end
-                && idx + 1 < lines.len()
-                && lines[idx + 1].start == line.end
-                && line.start != line.end
-            {
-                continue;
-            }
-            let col = display_width(&self.text[line.start..self.offset]);
-            return (idx, col.min(line.width));
-        }
-        let last = lines.len().saturating_sub(1);
-        (last, lines.get(last).map(|l| l.width).unwrap_or_default())
+    /// Maps to: CC `MeasuredText.wrappedLines` (`Cursor.ts:1143-1148`):
+    /// measured once, then cached.
+    fn wrapped_lines(&self) -> &[WrappedLine] {
+        self.wrapped_lines
+            .0
+            .get_or_init(|| measure_wrapped_text(&self.text, self.columns))
     }
 
     fn find_logical_line_start(&self, from_offset: usize) -> usize {
@@ -766,55 +779,248 @@ fn viewport_range(total: usize, cursor_line: usize, max_visible: Option<usize>) 
     (start, end)
 }
 
-fn wrap_lines(text: &str, columns: usize) -> Vec<WrappedLine> {
-    if text.is_empty() {
-        return vec![WrappedLine {
-            start: 0,
-            end: 0,
-            width: 0,
-        }];
-    }
-
-    let columns = columns.max(1);
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut width = 0usize;
-
-    for (idx, grapheme) in UnicodeSegmentation::grapheme_indices(text, true) {
-        if grapheme == "\n" {
-            out.push(WrappedLine {
-                start,
-                end: idx,
-                width,
-            });
-            start = idx + grapheme.len();
-            width = 0;
-            continue;
-        }
-
-        let g_width = grapheme_width(grapheme);
-        if width > 0 && width + g_width > columns {
-            out.push(WrappedLine {
-                start,
-                end: idx,
-                width,
-            });
-            start = idx;
-            width = 0;
-        }
-        width += g_width;
-    }
-
-    out.push(WrappedLine {
-        start,
-        end: text.len(),
-        width,
-    });
-    out
+/// CC `stringWidth` (`ink/stringWidth.ts`), which `Cursor` and `MeasuredText`
+/// measure with: escapes stripped, controls (tabs too) zero wide.
+fn string_width(text: &str) -> usize {
+    iocraft::string_width(text)
 }
 
-fn offset_for_column(text: &str, line: WrappedLine, target_col: usize) -> usize {
-    offset_for_display_column(text, line.start, line.end, target_col)
+/// Maps to: CC `MeasuredText.measureWrappedText` (`Cursor.ts:1293-1369`):
+/// `wrapAnsi(text, columns, { hard: true, trim: false })` — word wrap, a
+/// break's space left at the row's end — then each row found again in the
+/// text (`indexOf` from the previous row's end) for its start; a blank row is
+/// the next newline after the last one found.
+fn measure_wrapped_text(text: &str, columns: usize) -> Vec<WrappedLine> {
+    let wrapped_text = iocraft::wrap_ansi(
+        text,
+        columns,
+        iocraft::WrapAnsiOptions {
+            hard: true,
+            word_wrap: true,
+            trim: false,
+        },
+    );
+
+    let mut wrapped_lines = Vec::new();
+    let mut search_offset = 0;
+    // CC's `lastNewLinePos`, its `-1` as `None`.
+    let mut last_new_line_pos: Option<usize> = None;
+
+    for (i, line_text) in wrapped_text.split('\n').enumerate() {
+        let is_preceded_by_newline = |start_offset: usize| {
+            i == 0 || (start_offset > 0 && text.as_bytes()[start_offset - 1] == b'\n')
+        };
+
+        if line_text.is_empty() {
+            // For blank lines, find the next newline character after the last
+            // one.
+            let from = last_new_line_pos.map_or(0, |pos| pos + 1);
+            last_new_line_pos = text
+                .get(from..)
+                .and_then(|rest| rest.find('\n'))
+                .map(|pos| from + pos);
+
+            match last_new_line_pos {
+                Some(start_offset) => wrapped_lines.push(WrappedLine {
+                    text: String::new(),
+                    start_offset,
+                    is_preceded_by_newline: is_preceded_by_newline(start_offset),
+                    ends_with_newline: true,
+                }),
+                // If we can't find another newline, this must be the end of
+                // text.
+                None => wrapped_lines.push(WrappedLine {
+                    text: String::new(),
+                    start_offset: text.len(),
+                    is_preceded_by_newline: is_preceded_by_newline(text.len()),
+                    ends_with_newline: false,
+                }),
+            }
+        } else {
+            // For non-blank lines, find the text in the text. CC throws when
+            // it is missing ("Failed to find wrapped line in text" — only an
+            // escape `wrapAnsi` re-opens can do it); the row stays at the
+            // search offset here.
+            let start_offset = text
+                .get(search_offset..)
+                .and_then(|rest| rest.find(line_text))
+                .map_or(search_offset, |pos| search_offset + pos);
+
+            // A found row ends on a char boundary already; the clamp only
+            // guards the not-found fallback.
+            search_offset = clamp_byte_offset(text, start_offset + line_text.len());
+
+            // Check if this line ends with a newline in the text.
+            let potential_newline_pos = start_offset + line_text.len();
+            let ends_with_newline = potential_newline_pos < text.len()
+                && text.as_bytes()[potential_newline_pos] == b'\n';
+
+            if ends_with_newline {
+                last_new_line_pos = Some(potential_newline_pos);
+            }
+
+            wrapped_lines.push(WrappedLine {
+                text: line_text.to_string(),
+                start_offset,
+                is_preceded_by_newline: is_preceded_by_newline(start_offset),
+                ends_with_newline,
+            });
+        }
+    }
+
+    wrapped_lines
+}
+
+/// Maps to: CC `MeasuredText.getWrappedText` (`Cursor.ts:1371-1375`): a
+/// soft-wrapped row without its leading whitespace.
+fn get_wrapped_text(lines: &[WrappedLine]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| wrapped_text_of(line).to_string())
+        .collect()
+}
+
+/// One row of [`get_wrapped_text`].
+fn wrapped_text_of(line: &WrappedLine) -> &str {
+    if line.is_preceded_by_newline {
+        &line.text
+    } else {
+        line.text.js_trim_start()
+    }
+}
+
+/// Maps to: CC `MeasuredText.getLine` (`Cursor.ts:1381-1384`): the row,
+/// clamped to the rows there are.
+fn get_line(lines: &[WrappedLine], line: usize) -> Option<&WrappedLine> {
+    lines.get(line.min(lines.len().saturating_sub(1)))
+}
+
+/// Maps to: CC `MeasuredText.getOffsetFromPosition` (`Cursor.ts:1386-1422`).
+fn get_offset_from_position(lines: &[WrappedLine], line: usize, column: usize) -> usize {
+    let Some(wrapped_line) = get_line(lines, line) else {
+        return 0;
+    };
+
+    // Handle blank lines specially.
+    if wrapped_line.text.is_empty() && wrapped_line.ends_with_newline {
+        return wrapped_line.start_offset;
+    }
+
+    // Account for leading whitespace. CC adds its length in UTF-16 units to
+    // the display column.
+    let leading_whitespace = if wrapped_line.is_preceded_by_newline {
+        0
+    } else {
+        let trimmed = wrapped_line.text.js_trim_start();
+        wrapped_line.text[..wrapped_line.text.len() - trimmed.len()]
+            .encode_utf16()
+            .count()
+    };
+
+    // Convert display column to string index.
+    let display_column_with_leading = column + leading_whitespace;
+    let string_index =
+        display_width_to_string_index(&wrapped_line.text, display_column_with_leading);
+
+    // Calculate the actual offset.
+    let offset = wrapped_line.start_offset + string_index;
+
+    // For normal lines.
+    let line_end = wrapped_line.start_offset + wrapped_line.text.len();
+
+    // Don't allow going past the end of the current line into the next line
+    // unless we're at the very end of the text.
+    let mut max_offset = line_end;
+    let line_display_width = string_width(&wrapped_line.text);
+    if wrapped_line.ends_with_newline && column > line_display_width {
+        // Allow positioning after the newline.
+        max_offset = line_end + 1;
+    }
+
+    offset.min(max_offset)
+}
+
+/// Maps to: CC `MeasuredText.getPositionFromOffset` (`Cursor.ts:1429-1481`).
+fn get_position_from_offset(lines: &[WrappedLine], offset: usize) -> CursorPosition {
+    for (line, current_line) in lines.iter().enumerate() {
+        let next_line = lines.get(line + 1);
+        if offset >= current_line.start_offset
+            && next_line.is_none_or(|next_line| offset < next_line.start_offset)
+        {
+            // Calculate string position within the line.
+            let string_pos_in_line = offset - current_line.start_offset;
+
+            // Handle leading whitespace for wrapped lines.
+            let display_column = if current_line.is_preceded_by_newline {
+                // For lines preceded by newline, calculate display width
+                // directly.
+                string_index_to_display_width(&current_line.text, string_pos_in_line)
+            } else {
+                // For wrapped lines, we need to account for trimmed
+                // whitespace.
+                let trimmed_text = current_line.text.js_trim_start();
+                let leading_whitespace = current_line.text.len() - trimmed_text.len();
+                if string_pos_in_line < leading_whitespace {
+                    // Cursor is in the trimmed whitespace area, position at
+                    // start.
+                    0
+                } else {
+                    // Calculate display width from the trimmed text.
+                    string_index_to_display_width(
+                        trimmed_text,
+                        string_pos_in_line - leading_whitespace,
+                    )
+                }
+            };
+
+            return CursorPosition {
+                line,
+                column: display_column,
+            };
+        }
+    }
+
+    // If we're past the last character, return the end of the last line.
+    let line = lines.len().saturating_sub(1);
+    CursorPosition {
+        line,
+        column: lines.get(line).map_or(0, |last| string_width(&last.text)),
+    }
+}
+
+/// Maps to: CC `MeasuredText.stringIndexToDisplayWidth` (`Cursor.ts:1233-1237`).
+fn string_index_to_display_width(text: &str, index: usize) -> usize {
+    if index == 0 {
+        return 0;
+    }
+    match text.get(..index) {
+        Some(prefix) if index < text.len() => string_width(prefix),
+        _ => string_width(text),
+    }
+}
+
+/// Maps to: CC `MeasuredText.displayWidthToStringIndex` (`Cursor.ts:1240-1267`):
+/// the end of the last grapheme that fits within `target_width`.
+fn display_width_to_string_index(text: &str, target_width: usize) -> usize {
+    if target_width == 0 || text.is_empty() {
+        return 0;
+    }
+
+    let mut current_width = 0;
+    let mut current_offset = 0;
+
+    for segment in get_grapheme_segmenter().segment(text) {
+        let segment_width = string_width(segment.segment);
+
+        if current_width + segment_width > target_width {
+            break;
+        }
+
+        current_width += segment_width;
+        current_offset = segment.index + segment.segment.len();
+    }
+
+    current_offset
 }
 
 fn offset_for_display_column(text: &str, start: usize, end: usize, target_col: usize) -> usize {
@@ -863,8 +1069,7 @@ fn masked_line(text: &str, mask: &str, is_last_line: bool) -> String {
 /// Maps to: CC `utils/Cursor.ts:250-269` — the cursor line split in one pass
 /// over its graphemes, the cursor falling on the first one that reaches past
 /// the cursor's display column, or on the cursor character when none does;
-/// what follows the cursor is trimmed (`:295`). The caller sets `start` and
-/// `is_preceded_by_newline`.
+/// what follows the cursor is trimmed (`:295`). The caller sets `start`.
 fn split_at_column(display: &str, column: usize, cursor_char: &str) -> RenderedLine {
     let mut before = String::new();
     let mut at_cursor = None;
@@ -875,7 +1080,7 @@ fn split_at_column(display: &str, column: usize, cursor_char: &str) -> RenderedL
             after.push_str(segment.segment);
             continue;
         }
-        let next_width = current_width + display_width(segment.segment);
+        let next_width = current_width + string_width(segment.segment);
         if next_width > column {
             at_cursor = Some(segment.segment.to_string());
         } else {
@@ -888,7 +1093,6 @@ fn split_at_column(display: &str, column: usize, cursor_char: &str) -> RenderedL
         cursor: at_cursor.unwrap_or_else(|| cursor_char.to_string()),
         after: after.js_trim_end().to_string(),
         start: 0,
-        is_preceded_by_newline: false,
     }
 }
 
