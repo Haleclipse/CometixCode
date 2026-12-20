@@ -974,10 +974,17 @@ async fn clear_repl_conversation(
     read_file_state: &iocraft::hooks::Ref<crate::tool::SharedFileStateCache>,
     loaded_nested_memory_paths: &crate::tool::SharedOrderedTriggerSet,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
+    mut user_input_baseline: iocraft::hooks::Ref<usize>,
 ) {
     let read_file_state = read_file_state.read().clone();
     let mut set_messages = |messages: Vec<crate::types::message::HookResultMessage>| {
         resume_restore_stores.set(ResumeRestoreStores::default());
+        // CC `REPL.tsx:1674-1677`: a history shrunk below the processing
+        // placeholder's baseline zeroes it, so `/clear` echoes over the
+        // emptied screen until its own row lands.
+        if messages.len() < user_input_baseline.get() {
+            user_input_baseline.set(0);
+        }
         history_state.set(Arc::new(
             messages
                 .into_iter()
@@ -5095,9 +5102,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // non-meta first command (`processUserInput.ts:141-147`); cleared by
     // `resetLoadingState` and `executeUserInput`'s finally. CC's finally runs
     // once the whole turn is over; the port's once the query has started,
-    // after which `isLoading` covers what it fed. Here it only feeds
-    // `showSpinner`; the placeholder row CC renders from it is not ported.
+    // after which `isLoading` covers what it fed. It feeds `showSpinner` and
+    // the placeholder row (`placeholder_text` below).
     let user_input_on_processing = hooks.use_state(|| Option::<String>::None);
+    // Maps to: CC `REPL.tsx:1343-1346` `userInputBaselineRef` — the history
+    // length when the processing input was set (`:1701-1709`), from which the
+    // placeholder looks for its user message landing.
+    let user_input_baseline_ref = hooks.use_ref(|| 0usize);
     // Maps to CC `/context` using `process.stdout.columns || 80`; the same
     // terminal-size hook also owns main-screen responsive rendering below.
     let (terminal_cols, terminal_rows) = hooks.use_terminal_size();
@@ -5830,6 +5841,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &read_file_state,
                         &loaded_nested_memory_paths,
                         &mut resume_restore_stores,
+                        user_input_baseline_ref,
                     )
                     .await;
                     haiku_title_attempted.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -8135,6 +8147,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut response_length_ref = response_length_ref;
         let response_length_ref_for_submit = response_length_ref;
         let mut user_input_on_processing_for_submit = user_input_on_processing;
+        let mut user_input_baseline_ref_for_submit = user_input_baseline_ref;
         let mut active_local_command_ui = active_local_command_ui;
         let mut message_selector_visible = message_selector_visible;
         let mut exit_flow_active = exit_flow_active;
@@ -8421,6 +8434,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     && first_command.mode == "prompt"
                     && !first_command.is_meta
                 {
+                    // CC `setUserInputOnProcessing` (`REPL.tsx:1701-1709`)
+                    // captures the baseline with the input.
+                    let baseline = history_state.read().len();
+                    user_input_baseline_ref_for_submit.set(baseline);
                     user_input_on_processing_for_submit.set(Some(first_command.value.clone()));
                 }
                 // CC `processSlashCommand.tsx:1170` awaits an MCP prompt
@@ -8668,6 +8685,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &read_file_state,
                         &loaded_nested_memory_paths_for_submit,
                         &mut resume_restore_stores,
+                        user_input_baseline_ref_for_submit,
                     )
                     .await;
                     // CC's clear leaves `contentReplacementStateRef` as it is
@@ -9236,6 +9254,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let speculation_acceptance_tx_for_submit = speculation_acceptance_tx.clone();
     let commands_for_submit = commands.clone();
     let mut user_input_on_processing_for_submit = user_input_on_processing;
+    let mut user_input_baseline_ref_for_submit = user_input_baseline_ref;
     let ide_selection_for_submit = ide_selection;
     let mut tip_picked_this_turn_ref_for_submit = tip_picked_this_turn_ref;
     let has_interruptible_tool_in_progress_for_submit =
@@ -9451,6 +9470,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // commands and an accepted speculation returned above.
         use crate::utils::string_utils::JsTrim;
         if !submission.text.starts_with('!') && !submission.text.js_trim().starts_with('/') {
+            // CC `setUserInputOnProcessing` (`REPL.tsx:1701-1709`) captures
+            // the baseline with the input.
+            let baseline = history_state.read().len();
+            user_input_baseline_ref_for_submit.set(baseline);
             user_input_on_processing_for_submit.set(Some(submission.text.clone()));
             // The spinner shows from this render on, so the turn clock
             // restarts now rather than reading from 0 (`:4540-4544`).
@@ -10406,8 +10429,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .as_ref()
         .is_some_and(|input| !input.is_empty());
     // Input processing is loading through the guard's reservation
-    // (`handlePromptSubmit.ts:437`); the processing input itself only feeds
-    // `showSpinner` (`REPL.tsx:2245-2263`).
+    // (`handlePromptSubmit.ts:437`); the processing input itself feeds
+    // `showSpinner` (`REPL.tsx:2245-2263`) and the placeholder row
+    // (`placeholder_text`).
     let is_loading = query_is_loading;
     // Maps to: CC `REPL.tsx:978` `useAppState(s => s.initialMessage)` and the
     // effect's guard (`:4089-4094`): a pending message is processed once
@@ -10572,6 +10596,35 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let displayed_messages = frozen_transcript_rows
         .or(viewed_agent_rows)
         .unwrap_or_else(|| Arc::clone(&messages));
+    // Maps to: CC `REPL.tsx:6018-6030` `placeholderText` — the input being
+    // processed, echoed until its user message lands; not while viewing an
+    // agent. CC keeps `userInputBaselineRef` in step inside `setMessages`
+    // (`:1660-1700`: messages that are not the human turn push it on, the
+    // human turn ends the tracking, a shrink below it zeroes it); this
+    // history has no single writer, so the answer is read here instead:
+    // shown while no human turn has landed past the baseline. That matches
+    // CC for appends; the one write that shrinks the history while an input
+    // is processing, `clear_repl_conversation`, zeroes the baseline as CC's
+    // shrink does, and any other shrink below it hides the row.
+    let placeholder_text = {
+        let baseline = user_input_baseline_ref.get();
+        user_input_on_processing
+            .read()
+            .as_ref()
+            .filter(|input| !input.is_empty())
+            .filter(|_| viewed_agent_task.is_none())
+            .filter(|_| {
+                history_snapshot.get(baseline..).is_some_and(|landed| {
+                    !landed.iter().any(|entry| match entry {
+                        HistoryEntry::Message(message) | HistoryEntry::ModelOnly(message) => {
+                            crate::utils::message_predicates::is_human_turn(message)
+                        }
+                        HistoryEntry::Row(_) => false,
+                    })
+                })
+            })
+            .cloned()
+    };
     // Maps to: CC `REPL.tsx:5563-5574` `handleEnterTranscript` /
     // `handleExitTranscript`, handed to GlobalKeybindingHandlers
     // (`:5774-5775`). Entering records the history length this render saw, as
@@ -11473,6 +11526,32 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 ))
             } else {
                 None
+            })
+
+            // Maps to: CC `REPL.tsx:6192-6202`: the processing placeholder, a
+            // user message row under the transcript. `!disabled` holds (this
+            // REPL has no `disabled` prop; CC's mounts never set it), and the
+            // `centeredModal` gate needs the fullscreen layout (`:6073-6075`),
+            // which this inline port does not draw. CC's transcript screen
+            // is a separate tree without it (`if (screen === 'transcript')`,
+            // `:5805`).
+            #({
+                const FULLSCREEN_LAYOUT: bool = false;
+                let centered_modal = FULLSCREEN_LAYOUT
+                    && crate::utils::fullscreen::is_fullscreen_env_enabled()
+                    && active_local_command_ui_snapshot
+                        .as_ref()
+                        .is_some_and(|active| active.is_local_command_ui);
+                placeholder_text
+                    .clone()
+                    .filter(|_| !is_transcript_screen && !centered_modal)
+                    .map(|text| element! {
+                        crate::components::messages::user_text_message::UserTextMessage(
+                            content: text,
+                            add_margin: true,
+                            verbose: verbose,
+                        )
+                    })
             })
 
             // Non-immediate local command UI maps to official scrollable/document

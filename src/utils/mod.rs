@@ -133,6 +133,7 @@ pub mod mcp_websocket_transport;
 pub mod memoize;
 pub mod memory;
 pub mod memory_file_detection;
+pub mod message_predicates;
 pub mod message_queue_manager;
 pub mod messages;
 pub mod model;
