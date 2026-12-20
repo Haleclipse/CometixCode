@@ -6265,6 +6265,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .map(|code| code.clone());
     let redraw_generation = hooks.use_state(|| 0u64);
     let mut prompt_input_generation = hooks.use_state(|| 0u64);
+    // CC `PromptInput.tsx:513-521` `nextPasteIdRef` lives in PromptInput,
+    // which stays mounted across submits (`REPL.tsx:6814` gives it no key)
+    // and unmounts only while `:6732-6736` hide it or the transcript screen
+    // returns early (`:5805`). This port keys
+    // PromptInput per submit (the seam at its element below), so the counter
+    // is held here, outside the keyed region, and cleared whenever CC would
+    // unmount PromptInput; the next mount seeds it again.
+    let mut prompt_next_paste_id = hooks.use_ref(|| Option::<usize>::None);
     // Maps to: CC REPL-owned controlled `input`; PromptInput may unmount while
     // a local command panel is shown, but unsent text survives remount.
     let prompt_input_snapshot = hooks.use_state(String::new);
@@ -11133,6 +11141,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         && active_local_command_ui_snapshot
             .as_ref()
             .is_none_or(|active| !active.should_hide_prompt_input);
+    // CC unmounts PromptInput here, dropping its paste id counter.
+    if !should_render_prompt_input && prompt_next_paste_id.get().is_some() {
+        prompt_next_paste_id.set(None);
+    }
     let is_local_command_ui_active_for_prompt = active_local_command_ui_snapshot
         .as_ref()
         .is_some_and(|active| active.is_local_command_ui);
@@ -12045,6 +12057,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // updater subtree out of this keyed region is a hard
                         // prerequisite for real update-install IO.
                         key: format!("prompt-{}", prompt_input_generation.get()),
+                        next_paste_id: Some(prompt_next_paste_id),
                         debug: debug,
                         // Maps to: CC REPL.tsx:6816 `ideSelection={ideSelection}`.
                         ide_selection: ide_selection.read().clone(),

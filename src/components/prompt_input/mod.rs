@@ -412,6 +412,35 @@ fn insert_search_dialog_text_at_cursor(
     insert_search_dialog_text(input, cursor_offset, text);
 }
 
+/// Maps to: CC `PromptInput.tsx:3130-3158` `getInitialPasteId`: one past the
+/// largest paste id the session's user messages use — their image paste ids
+/// and the ids referenced in their text blocks — so pastes after
+/// `--continue`/`--resume` do not reuse one. CC scans the text blocks only of
+/// a message whose content is an array; a Rust message holds every content
+/// as blocks, so a string-content message's references count as well, which
+/// can only raise the starting id.
+fn get_initial_paste_id(messages: &[crate::types::message::Message]) -> usize {
+    let mut max_id = 0usize;
+    for message in messages {
+        let crate::types::message::Message::User(user) = message else {
+            continue;
+        };
+        for &id in user.image_paste_ids.iter().flatten() {
+            max_id = max_id.max(id as usize);
+        }
+        for block in &user.content {
+            if let crate::types::message::UserContent::Text(text)
+            | crate::types::message::UserContent::MetaText(text) = block
+            {
+                for reference in prompt_history::parse_references(&text.text) {
+                    max_id = max_id.max(reference.id);
+                }
+            }
+        }
+    }
+    max_id.saturating_add(1)
+}
+
 fn restore_stash_or_clear(
     mut input: State<String>,
     mut cursor_offset: State<usize>,
@@ -658,6 +687,11 @@ pub struct PromptInputProps<'a> {
     /// through `PromptInputFooter` (`:3073`) to `Notifications` for its
     /// component-local tokenUsage derivation.
     pub messages: std::sync::Arc<Vec<crate::types::message::Message>>,
+    /// CC `:513-521` `nextPasteIdRef`, held by the REPL outside this
+    /// component's per-submit key so it lasts as long as CC's mount (L1
+    /// carrier for the per-submit key seam). `None` keeps a counter local to
+    /// this mount, for hosts without the REPL.
+    pub next_paste_id: Option<iocraft::hooks::Ref<Option<usize>>>,
     /// CC `useTypeahead({ commands })` launch snapshot. Provider-less tests may
     /// omit it and use the same cwd-based resolver as `main.rs`.
     pub commands: Option<Arc<Vec<Command>>>,
@@ -881,6 +915,15 @@ pub fn PromptInput<'a>(
     let mut vim_pending_command = hooks.use_state(|| Option::<VimPendingCommand>::None);
     let submit_count = hooks.use_state(|| 0usize);
     let mut pasted_contents = hooks.use_state(std::collections::BTreeMap::new);
+    // CC `:513-521` `nextPasteIdRef`: the paste id counter, seeded once from
+    // the session's messages when the mount first renders and only ever
+    // increased. The REPL holds it across this component's per-submit
+    // remounts (`next_paste_id`); a host without one keeps it per mount.
+    let local_next_paste_id = hooks.use_ref(|| Option::<usize>::None);
+    let mut next_paste_id = props.next_paste_id.unwrap_or(local_next_paste_id);
+    if next_paste_id.get().is_none() {
+        next_paste_id.set(Some(get_initial_paste_id(&props.messages)));
+    }
     let mut last_controlled_revision = hooks.use_state(|| Option::<u64>::None);
     let mut last_insert_revision = hooks.use_state(|| Option::<u64>::None);
     if let Some(update) = props.controlled_input.as_ref() {
@@ -1016,13 +1059,22 @@ pub fn PromptInput<'a>(
     if let Some(image) = completed_image_paste {
         clipboard_image_result.set(None);
         if let Some(image) = image {
-            let id = pasted_contents
-                .read()
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                + 1;
+            // CC `:1556`: `nextPasteIdRef.current++`.
+            // Cometix-specific deviation: an id the input already holds is
+            // skipped, so the image never replaces that content. Long pastes
+            // reach this port as truncation placeholders numbered "max id +
+            // 1" (`maybe_truncate_input`, as CC's `inputPaste.ts:65-67`), not
+            // from this counter, because CC's `onTextPaste` (`:1601-1626`),
+            // which numbers them from it, is not ported. The skip also covers
+            // ids that came back after the counter was reseeded — a queue pop
+            // or message restore after a dialog unmounted PromptInput, an
+            // entry recalled from history — where CC replaces the content.
+            // While the counter issued every id, it never applies.
+            let mut id = next_paste_id.get().unwrap_or(1);
+            while id < usize::MAX && pasted_contents.read().contains_key(&id) {
+                id += 1;
+            }
+            next_paste_id.set(Some(id.saturating_add(1)));
             let mut next = pasted_contents.read().clone();
             next.insert(
                 id,
