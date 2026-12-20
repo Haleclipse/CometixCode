@@ -7,17 +7,26 @@
 //! resumes to the next match, Esc/Tab accept, Ctrl-C cancels, Enter executes,
 //! and backspace on an empty query cancels.
 
+use crate::components::prompt_input::input_modes::{self, PromptInputMode};
+use crate::components::prompt_input::input_paste::PastedContent;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybinding, use_keybindings};
 use crate::utils::cursor::clamp_cursor;
 use crate::utils::prompt_history;
 use iocraft::prelude::*;
+use std::collections::BTreeMap;
+
+type PastedContents = BTreeMap<usize, PastedContent>;
 
 #[derive(Clone, Copy)]
 pub struct UseHistorySearchOptions {
     pub input: State<String>,
     pub cursor_offset: State<usize>,
+    /// CC `currentMode` and `onModeChange`.
+    pub input_mode: State<PromptInputMode>,
+    /// CC `currentPastedContents` and `setPastedContents`.
+    pub pasted_contents: State<PastedContents>,
     pub focus: bool,
 }
 
@@ -26,9 +35,12 @@ struct SearchCells {
     is_searching: State<bool>,
     query: State<String>,
     failed_match: State<bool>,
-    current_match: State<Option<String>>,
+    /// CC `historyMatch`, the whole entry: its pasted contents go with it.
+    current_match: State<Option<prompt_history::HistoryEntry>>,
     original_input: State<String>,
     original_cursor_offset: State<usize>,
+    original_mode: State<PromptInputMode>,
+    original_pasted_contents: State<PastedContents>,
     seen: State<Vec<String>>,
     /// CC `historyReader` (`useHistorySearch.ts:45-47`): the reader a search
     /// resumes. The mutex only makes the `Send` stream `Sync`, as a ref
@@ -59,6 +71,9 @@ pub struct HistorySearchState {
     pub is_searching: State<bool>,
     pub query: State<String>,
     pub failed_match: State<bool>,
+    /// CC's returned `historyMatch`, by its display: the entry the search
+    /// shows, until the search resets.
+    pub history_match: Option<String>,
 }
 
 impl HistorySearchState {
@@ -68,19 +83,22 @@ impl HistorySearchState {
 }
 
 /// `on_accept_history` is CC's first parameter (`onAcceptHistory`), called at
-/// the Enter that executes the search with the entry's display.
+/// the Enter that executes the search with the entry's display and pasted
+/// contents (CC's `{ display, pastedContents }`).
 pub fn use_history_search(
     hooks: &mut Hooks,
-    on_accept_history: Handler<String>,
+    on_accept_history: Handler<(String, PastedContents)>,
     options: UseHistorySearchOptions,
 ) -> HistorySearchState {
     let cells = SearchCells {
         is_searching: hooks.use_state(|| false),
         query: hooks.use_state(String::new),
         failed_match: hooks.use_state(|| false),
-        current_match: hooks.use_state(|| Option::<String>::None),
+        current_match: hooks.use_state(|| Option::<prompt_history::HistoryEntry>::None),
         original_input: hooks.use_state(String::new),
         original_cursor_offset: hooks.use_state(|| 0usize),
+        original_mode: hooks.use_state(|| PromptInputMode::Prompt),
+        original_pasted_contents: hooks.use_state(PastedContents::new),
         seen: hooks.use_state(Vec::<String>::new),
         history_reader: hooks.use_ref(|| std::sync::Mutex::new(None)),
     };
@@ -131,7 +149,7 @@ pub fn use_history_search(
         (
             "historySearch:execute".to_string(),
             Box::new(move || {
-                execute(cells, &on_accept_history);
+                execute(cells, options, &on_accept_history);
                 true
             }),
         ),
@@ -187,6 +205,11 @@ pub fn use_history_search(
         is_searching: cells.is_searching,
         query: cells.query,
         failed_match: cells.failed_match,
+        history_match: cells
+            .current_match
+            .read()
+            .as_ref()
+            .map(|entry| entry.display.clone()),
     }
 }
 
@@ -200,38 +223,69 @@ fn start(mut cells: SearchCells, options: UseHistorySearchOptions) {
     cells
         .original_cursor_offset
         .set(options.cursor_offset.get());
+    cells.original_mode.set(options.input_mode.get());
+    cells
+        .original_pasted_contents
+        .set(options.pasted_contents.read().clone());
     cells.with_history_reader(|reader| *reader = Some(prompt_history::make_history_reader()));
     cells.seen.set(Vec::new());
 }
 
+/// Maps to: CC `useHistorySearch.ts:173-192` `handleAccept`: the match goes
+/// into the input without its mode character, in its mode, with its pasted
+/// contents; without a match only the pasted contents go back to the
+/// original.
 fn accept(cells: SearchCells, mut options: UseHistorySearchOptions) {
-    if let Some(value) = cells.current_match.read().clone() {
+    let current_match = cells.current_match.read().clone();
+    if let Some(entry) = current_match {
+        let value = input_modes::get_value_from_input(&entry.display);
         let offset = options.cursor_offset.get().min(value.len());
         options.input.set(value.clone());
         options.cursor_offset.set(clamp_cursor(&value, offset));
+        options
+            .input_mode
+            .set(input_modes::get_mode_from_input(&entry.display).into());
+        options.pasted_contents.set(entry.pasted_contents);
     } else {
-        restore_original(cells, options);
+        let original = cells.original_pasted_contents.read().clone();
+        options.pasted_contents.set(original);
     }
     clear(cells);
 }
 
-fn cancel(cells: SearchCells, options: UseHistorySearchOptions) {
+/// Maps to: CC `useHistorySearch.ts:195-208` `handleCancel`: the input,
+/// cursor and pasted contents go back to the original. The mode does not —
+/// CC leaves it as the last match set it.
+fn cancel(cells: SearchCells, mut options: UseHistorySearchOptions) {
     restore_original(cells, options);
+    let original = cells.original_pasted_contents.read().clone();
+    options.pasted_contents.set(original);
     clear(cells);
 }
 
-/// Maps to: CC `useHistorySearch.ts:212-232` `handleExecute`: an empty query
-/// submits the input the search started from, otherwise the match, if any;
+/// Maps to: CC `useHistorySearch.ts:211-235` `handleExecute`: an empty query
+/// submits the input the search started from with its pasted contents;
+/// otherwise the match, if any, in its mode and without its mode character;
 /// then the search resets. The submit's `onSubmit` decides about empty text.
-fn execute(cells: SearchCells, on_accept_history: &Handler<String>) {
+fn execute(
+    cells: SearchCells,
+    mut options: UseHistorySearchOptions,
+    on_accept_history: &Handler<(String, PastedContents)>,
+) {
     let query_is_empty = cells.query.read().is_empty();
-    let text = if query_is_empty {
-        Some(cells.original_input.read().clone())
+    if query_is_empty {
+        let display = cells.original_input.read().clone();
+        let pasted_contents = cells.original_pasted_contents.read().clone();
+        on_accept_history((display, pasted_contents));
     } else {
-        cells.current_match.read().clone()
-    };
-    if let Some(text) = text {
-        on_accept_history(text);
+        let current_match = cells.current_match.read().clone();
+        if let Some(entry) = current_match {
+            options
+                .input_mode
+                .set(input_modes::get_mode_from_input(&entry.display).into());
+            let value = input_modes::get_value_from_input(&entry.display);
+            on_accept_history((value, entry.pasted_contents));
+        }
     }
     clear(cells);
 }
@@ -247,8 +301,13 @@ fn search(
     resume: bool,
 ) {
     if query.is_empty() {
+        // `:79-89`: everything the search changed goes back, the mode and
+        // pasted contents too.
         cells.close_history_reader();
         restore_original(cells, options);
+        options.input_mode.set(cells.original_mode.get());
+        let original = cells.original_pasted_contents.read().clone();
+        options.pasted_contents.set(original);
         cells.current_match.set(None);
         cells.failed_match.set(false);
         cells.seen.set(Vec::new());
@@ -270,17 +329,26 @@ fn search(
         return;
     };
     match outcome {
+        // `:115-131`: the match takes the input — its display, mode
+        // character and all — in its mode, with its pasted contents. The text
+        // box shows the value without the mode character while the match
+        // stands (`PromptInput.tsx:2875-2881`, through `history_match`), and
+        // the cursor is placed in that value (`:125-130`).
         Some(Ok(entry)) => {
-            let match_offset = entry.display.rfind(&query).unwrap_or(entry.display.len());
+            let match_position = entry.display.rfind(&query).unwrap_or(entry.display.len());
+            let value = input_modes::get_value_from_input(&entry.display);
+            let cursor = value.rfind(&query).unwrap_or(match_position);
             let mut next_seen = seen;
             next_seen.push(entry.display.clone());
             cells.seen.set(next_seen);
             cells.failed_match.set(false);
-            cells.current_match.set(Some(entry.display.clone()));
             options
-                .cursor_offset
-                .set(clamp_cursor(&entry.display, match_offset));
-            options.input.set(entry.display);
+                .input_mode
+                .set(input_modes::get_mode_from_input(&entry.display).into());
+            options.cursor_offset.set(clamp_cursor(&value, cursor));
+            options.input.set(entry.display.clone());
+            options.pasted_contents.set(entry.pasted_contents.clone());
+            cells.current_match.set(Some(entry));
         }
         // CC keeps the last successful match visible and marks the query as
         // failed when no further result exists.
@@ -308,6 +376,8 @@ fn clear(mut cells: SearchCells) {
     cells.current_match.set(None);
     cells.original_input.set(String::new());
     cells.original_cursor_offset.set(0);
+    cells.original_mode.set(PromptInputMode::Prompt);
+    cells.original_pasted_contents.set(PastedContents::new());
     cells.close_history_reader();
     cells.seen.set(Vec::new());
 }

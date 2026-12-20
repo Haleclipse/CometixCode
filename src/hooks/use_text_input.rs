@@ -397,6 +397,12 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                             }
                             return;
                         }
+                        // CC `mapKey` tests `key.ctrl` (`useTextInput.ts:342`)
+                        // before `key.return` (`:366`): Ctrl+Enter goes to
+                        // `handleCtrl`, which maps no return and does nothing.
+                        KeyCode::Enter if ctrl => {
+                            exit.clear();
+                        }
                         KeyCode::Enter => {
                             exit.clear();
                             if options.multiline

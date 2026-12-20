@@ -928,8 +928,12 @@ pub fn handle_key_down(
 
     // Handle selection and execution via return/enter
     // Shift+Enter and Meta+Enter insert newlines (handled by useTextInput),
-    // so don't accept the suggestion for those.
-    if code == KeyCode::Enter && modifiers.is_empty() {
+    // so don't accept the suggestion for those. Only those two are excluded
+    // (`:1853`): Ctrl+Enter accepts, while the text input ignores it. The
+    // event's `meta` is `parsedKey.meta || parsedKey.option`
+    // (`ink/events/keyboard-event.ts:26`), both Alt here; the kitty
+    // protocol's Meta bit is not decoded (`ink/parse-keypress.ts:471-476`).
+    if code == KeyCode::Enter && !modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
         return Some(KeyDownEffect::HandleEnter(handle_enter(scope)));
     }
     None

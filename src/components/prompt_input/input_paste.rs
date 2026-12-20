@@ -14,8 +14,9 @@ pub enum PastedContent {
     Image {
         id: usize,
         media_type: Option<String>,
-        /// Base64 bytes are present for live clipboard images. History-only
-        /// metadata from older entries may omit them.
+        /// Base64 bytes. Live clipboard images carry them; a history entry
+        /// without them is dropped on read, as CC's
+        /// `resolveStoredPastedContent` drops it (`prompt_history`).
         data: Option<String>,
         /// Maps to: CC `utils/config.ts:54-62` `PastedContent.filename`.
         filename: Option<String>,

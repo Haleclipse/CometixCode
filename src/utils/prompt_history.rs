@@ -364,6 +364,15 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                 .and_then(serde_json::Value::as_u64)
                 .map(|id| id as usize)
                 .or_else(|| key.parse::<usize>().ok())?;
+            // CC `history.ts:230-260` `resolveStoredPastedContent`: inline
+            // content is used when it is non-empty; otherwise a `contentHash`
+            // goes to the paste store, which is not ported here, so the
+            // content is unavailable and `logEntryToHistoryEntry` drops the
+            // entry (`:265-279`), leaving its reference in the prompt as it is.
+            let inline_content = value
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .filter(|content| !content.is_empty())?;
             let kind = value.get("type").and_then(serde_json::Value::as_str);
             let content = if kind == Some("image") || value.get("mediaType").is_some() {
                 PastedContent::Image {
@@ -372,10 +381,7 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
                         .get("mediaType")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
-                    data: value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
+                    data: Some(inline_content.to_string()),
                     filename: value
                         .get("filename")
                         .and_then(serde_json::Value::as_str)
@@ -392,11 +398,7 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
             } else {
                 PastedContent::Text {
                     id,
-                    content: value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    content: inline_content.to_string(),
                 }
             };
             Some((id, content))

@@ -14,6 +14,17 @@ pub enum HistoryMode {
     Bash,
 }
 
+/// CC's `HistoryMode` is a subset of `PromptInputMode`: `onModeChange` takes
+/// `getModeFromInput`'s result as it is.
+impl From<HistoryMode> for PromptInputMode {
+    fn from(mode: HistoryMode) -> Self {
+        match mode {
+            HistoryMode::Prompt => Self::Prompt,
+            HistoryMode::Bash => Self::Bash,
+        }
+    }
+}
+
 pub fn prepend_mode_character_to_input(input: &str, mode: PromptInputMode) -> String {
     match mode {
         PromptInputMode::Bash => format!("!{input}"),

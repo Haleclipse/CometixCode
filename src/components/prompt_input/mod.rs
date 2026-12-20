@@ -242,6 +242,7 @@ fn combined_highlights(
     value: &str,
     cursor_offset: usize,
     slash_command_triggers: &[std::ops::Range<usize>],
+    history_match_query: Option<&str>,
 ) -> Vec<shimmered_input::TextHighlight> {
     let mut highlights = Vec::new();
     let rainbow = [
@@ -334,6 +335,20 @@ fn combined_highlights(
                 priority: 8,
             });
         }
+    }
+    // CC `:885-892`: a history search's match, from the cursor for the
+    // query's length, while the match stands and has not failed.
+    if let Some(query) = history_match_query {
+        let start = value[..cursor].encode_utf16().count();
+        highlights.push(shimmered_input::TextHighlight {
+            start,
+            end: start + query.encode_utf16().count(),
+            color: Some(ThemeColorKey::Warning),
+            dim_color: false,
+            inverse: false,
+            shimmer_color: None,
+            priority: 20,
+        });
     }
     // Maps to: PromptInput.tsx combinedHighlights "btw" branch (solid yellow).
     for trigger in crate::utils::side_question::find_btw_trigger_positions(value) {
@@ -2077,11 +2092,16 @@ pub fn PromptInput<'a>(
         hooks.use_const(|| Arc::new(std::sync::Mutex::new(None)));
     let history_search = use_history_search(
         &mut hooks,
-        // CC `:497-500`. `setPastedContents(entry.pastedContents)` has no
-        // counterpart yet: the search here keeps only an entry's display.
+        // CC `:497-500`: `setPastedContents(entry.pastedContents)`, then
+        // `onSubmit(entry.display)`.
         Handler::from({
             let slot = Arc::clone(&history_accept_submit);
-            move |display: String| {
+            move |(display, entry_pasted_contents): (
+                String,
+                BTreeMap<usize, input_paste::PastedContent>,
+            )| {
+                let mut pasted_contents = pasted_contents;
+                pasted_contents.set(entry_pasted_contents);
                 let submit_body = slot.lock().expect("history accept slot").clone();
                 if let Some(submit_body) = submit_body {
                     submit_body((display, false));
@@ -2091,10 +2111,33 @@ pub fn PromptInput<'a>(
         UseHistorySearchOptions {
             input,
             cursor_offset,
+            input_mode,
+            pasted_contents,
             focus: !local_command_ui_active && !prompt_dialog_active,
         },
     );
     let history_search_active = history_search.is_active();
+    // CC `:2875-2881`: while a history match stands, the text box shows its
+    // value without the mode character; `input` holds the display. The text
+    // input reads its value from a State, so the shown value is kept in one
+    // (L1 carrier for CC's computed `value` prop). The input is not focused
+    // during a search, so nothing edits it.
+    let history_match_value = history_search
+        .history_match
+        .as_deref()
+        .map(input_modes::get_value_from_input);
+    let mut history_match_input = hooks.use_state(String::new);
+    if let Some(value) = history_match_value.as_ref() {
+        let shown_value_changed = history_match_input.read().as_str() != value.as_str();
+        if shown_value_changed {
+            history_match_input.set(value.clone());
+        }
+    }
+    let text_box_value = if history_match_value.is_some() {
+        history_match_input
+    } else {
+        input
+    };
     let queued_commands = crate::hooks::use_command_queue::use_command_queue(&mut hooks);
     // Maps to: CC `exampleCommands.ts:143` `getCurrentProjectConfig()` — a
     // cached read; globalConfig is not part of CC AppState.
@@ -2623,6 +2666,7 @@ pub fn PromptInput<'a>(
                         let selecting = app_store_for_suggestion_keys
                             .as_ref()
                             .is_some_and(|store| store.get().view_selection_mode.is_selecting());
+                        let mut key_goes_to_text_input = false;
                         match action {
                             Some(crate::hooks::use_typeahead::SuggestionAcceptance::Replace {
                                 input: value,
@@ -2699,15 +2743,16 @@ pub fn PromptInput<'a>(
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::SubmitAction,
                             ) => {
-                                // `/cmd` + a directory: the suggestions clear
-                                // and the input submits as it is
-                                // (`useTypeahead.tsx:1642-1646`, then the text
-                                // input's `onSubmit`, which passes the
-                                // all-directory dropdown check).
+                                // `/cmd` + a directory: the suggestions only
+                                // clear (`useTypeahead.tsx:1639-1646`); the
+                                // submit is the text input's own Enter, which
+                                // passes the all-directory dropdown check. So
+                                // the key goes on to the text input, where
+                                // Ctrl+Enter does nothing, as in CC.
+                                autocomplete_dismissed_input_for_events
+                                    .set(Some(current_input.clone()));
                                 typeahead_selected.set(0);
-                                if !selecting {
-                                    submit_body_for_suggestion_keys((current_input.clone(), false));
-                                }
+                                key_goes_to_text_input = true;
                             }
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::ClearSuggestions,
@@ -2718,7 +2763,7 @@ pub fn PromptInput<'a>(
                             }
                             None => {}
                         }
-                        if !selecting {
+                        if !selecting && !key_goes_to_text_input {
                             event.stop_propagation();
                         }
                         return;
@@ -2928,7 +2973,7 @@ pub fn PromptInput<'a>(
                 != crate::state::app_state_store::ViewSelectionMode::None,
             select_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),
-            value: input,
+            value: text_box_value,
             cursor_offset,
             inline_ghost_text: typeahead_inline_ghost_text.clone(),
             focus: text_input_focused,
@@ -3108,10 +3153,7 @@ pub fn PromptInput<'a>(
                 let selected = input.read().clone();
                 let history_mode = input_modes::get_mode_from_input(&selected);
                 let value = input_modes::get_value_from_input(&selected);
-                input_mode.set(match history_mode {
-                    input_modes::HistoryMode::Prompt => PromptInputMode::Prompt,
-                    input_modes::HistoryMode::Bash => PromptInputMode::Bash,
-                });
+                input_mode.set(history_mode.into());
                 // CC `:1225-1231`: a history entry is set through `onChange`
                 // — only when navigation moved (`useArrowKeyHistory.tsx:130`),
                 // with the mode character already taken off (`:140-143`).
@@ -3370,8 +3412,13 @@ pub fn PromptInput<'a>(
     });
     let rendered_lines = text_input.rendered_lines.clone();
     let base_input_state = BaseInputState::from(&text_input);
+    // CC `:723-733` `displayedValue`: a standing history match's value while
+    // the search runs, otherwise the input.
+    let displayed_value = match history_match_value.as_ref() {
+        Some(value) if history_search_active => value.clone(),
+        _ => input.read().clone(),
+    };
     // Maps to: PromptInput.tsx imageRefPositions + inside-chip snap useEffect.
-    let displayed_value = input.read().clone();
     let image_ref_positions = image_ref_positions(&displayed_value);
     let cursor_for_image_snap = cursor_offset.get();
     let mut cursor_offset_for_image_snap = cursor_offset;
@@ -3407,10 +3454,16 @@ pub fn PromptInput<'a>(
         },
         (displayed_value.clone(), Arc::as_ptr(&commands) as usize),
     );
+    // CC `:885`: `isSearchingHistory && historyMatch && !historyFailedMatch`.
+    let history_match_query = (history_search_active
+        && history_search.history_match.is_some()
+        && !history_search.failed_match.get())
+    .then(|| history_search.query.read().clone());
     let input_highlights = combined_highlights(
         &displayed_value,
         cursor_offset.get(),
         &slash_command_triggers,
+        history_match_query.as_deref(),
     );
     // Maps to: CC `PromptInput.tsx:1033-1045`, keyed on the trigger count.
     let think_trigger_count =
@@ -3554,10 +3607,7 @@ pub fn PromptInput<'a>(
                 on_select: move |entry: crate::utils::prompt_history::HistoryEntry| {
                     let history_mode = input_modes::get_mode_from_input(&entry.display);
                     let text = input_modes::get_value_from_input(&entry.display);
-                    input_mode.set(match history_mode {
-                        input_modes::HistoryMode::Prompt => PromptInputMode::Prompt,
-                        input_modes::HistoryMode::Bash => PromptInputMode::Bash,
-                    });
+                    input_mode.set(history_mode.into());
                     cursor_for_select.set(text.len());
                     input_for_select.set(text);
                     pasted_contents.set(entry.pasted_contents);
@@ -3930,7 +3980,7 @@ pub fn PromptInput<'a>(
                                 inline_ghost_text: None,
                                 ..base_input_state.clone()
                             }),
-                            value: Some(input),
+                            value: Some(text_box_value),
                             cursor_offset: Some(cursor_offset),
                             focus: text_input_focused,
                             multiline: true,
@@ -3947,7 +3997,7 @@ pub fn PromptInput<'a>(
                     element! {
                         BaseTextInput(
                             input_state: base_input_state,
-                            value: input.to_string(),
+                            value: text_box_value.to_string(),
                             focus: text_input_focused,
                             show_cursor: text_input_show_cursor,
                             terminal_focus: terminal_focus,
@@ -4822,7 +4872,7 @@ mod tests {
         // CC PromptInput.tsx:904-912 and JS string offsets; slash priority 5
         // must remain below the overlapping /btw warning highlight (15).
         let value = "😀 /help";
-        let highlights = combined_highlights(value, value.len(), &[5..10]);
+        let highlights = combined_highlights(value, value.len(), &[5..10], None);
         let command = highlights
             .iter()
             .find(|h| h.color == Some(ThemeColorKey::Suggestion))
@@ -4832,7 +4882,7 @@ mod tests {
         let canvas = element! {
             ContextProvider(value: Context::owned(current_theme)) {
                 shimmered_input::HighlightedInput(
-                    text: "/btw".to_string(), highlights: combined_highlights("/btw", 4, &[0..4]),
+                    text: "/btw".to_string(), highlights: combined_highlights("/btw", 4, &[0..4], None),
                 )
             }
         }
@@ -4847,7 +4897,7 @@ mod tests {
     /// ShimmeredInput takes: after an astral emoji and a space it starts at 3.
     #[test]
     fn prompt_highlights_place_ultrathink_in_utf16_units() {
-        let rainbow: Vec<(usize, usize)> = combined_highlights("😀 ultrathink", 0, &[])
+        let rainbow: Vec<(usize, usize)> = combined_highlights("😀 ultrathink", 0, &[], None)
             .into_iter()
             .filter(|highlight| highlight.shimmer_color.is_some())
             .map(|highlight| (highlight.start, highlight.end))
