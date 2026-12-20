@@ -130,7 +130,11 @@ impl LogoDisplayData {
         force_full || self.show_project_onboarding || self.has_release_notes
     }
 
-    fn current(main_loop_model: &str) -> Self {
+    fn current(
+        main_loop_model: &str,
+        effort_value: Option<&crate::utils::effort::EffortValue>,
+        app_state_agent: Option<String>,
+    ) -> Self {
         #[cfg(test)]
         LOGO_DISPLAY_DATA_CURRENT_CALLS.with(|calls| calls.set(calls.get() + 1));
 
@@ -216,28 +220,35 @@ impl LogoDisplayData {
             crate::utils::auth::is_claude_ai_subscriber(),
             crate::utils::auth::get_subscription_type().as_deref(),
         );
-        // Maps to CC LogoV2 / CondensedLogo:
-        // `renderModelSetting(useMainLoopModel())` — resolved model marketing name,
-        // not the settings picker label "Default (recommended)". The model is
-        // the caller's `useMainLoopModel()`, AppState's, which a resumed
-        // agent's model override does not reach.
-        let model_display_name = crate::utils::model::model::render_model_name(main_loop_model);
+        // Maps to CC `LogoV2.tsx:162-177` / `CondensedLogo.tsx:35-36`,
+        // `:67-70`: `renderModelSetting(useMainLoopModel())` plus
+        // `getEffortSuffix(model, effortValue)`, untruncated — LogoV2 cuts it
+        // to `LEFT_PANEL_MAX_WIDTH - 20`, CondensedLogo leaves it to
+        // `formatModelAndBilling`. The model is the caller's
+        // `useMainLoopModel()`, AppState's, which a resumed agent's model
+        // override does not reach.
+        let model_display_name = crate::utils::model::model::render_model_setting(main_loop_model)
+            + &crate::utils::effort::get_effort_suffix(main_loop_model, effort_value);
 
         Self {
             version: product::VERSION.to_string(),
             cwd,
             billing_type,
             model_display_name,
-            agent_name: settings
-                .agent
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
+            // CC `LogoV2.tsx:170-171` / `CondensedLogo.tsx:39-40`: AppState's
+            // agent (the `--agent` flag) over the settings one, taken as is
+            // (`logoV2Utils.ts:259`); an empty name shows no agent, as the
+            // `agentName ? …` checks at its uses do.
+            agent_name: app_state_agent
+                .or_else(|| settings.agent.clone())
+                .filter(|value| !value.is_empty()),
             username: account.and_then(|account| account.display_name.clone()),
+            // CC tests `config.oauthAccount?.organizationName` for truth at
+            // each use (`LogoV2.tsx:325-327`, `:461`): an empty name is none.
             organization_name: (!is_demo)
                 .then(|| account.and_then(|account| account.organization_name.clone()))
-                .flatten(),
+                .flatten()
+                .filter(|organization| !organization.is_empty()),
             show_project_onboarding,
             project_onboarding_steps: project_onboarding_state::feed_steps(
                 &project_onboarding_steps,
@@ -303,7 +314,12 @@ pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         main_loop_model.as_deref(),
         main_loop_model_for_session.as_deref(),
     );
-    let data = LogoDisplayData::current(&main_loop_model);
+    // CC `LogoV2.tsx:92-93` / `CondensedLogo.tsx:33-34`.
+    let (effort_value, app_state_agent) =
+        crate::state::app_state::use_app_state(&mut hooks, |state| {
+            (state.effort_value.clone(), state.agent.clone())
+        });
+    let data = LogoDisplayData::current(&main_loop_model, effort_value.as_ref(), app_state_agent);
     let show_full_logo = data.should_show_full_logo(crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_FORCE_FULL_LOGO").as_deref(),
     ));
@@ -356,8 +372,11 @@ fn official_logo_variant(
         .into_any(),
     };
 
+    // CC `LogoV2.tsx:186`, `:279`, `:353`: each variant returns a Fragment,
+    // so the box and every notice are direct children of LogoHeader's
+    // `gap={1}` column (`Messages.tsx:86-93`) — one blank row between each.
     element! {
-        View(flex_direction: FlexDirection::Column) {
+        Fragment {
             #(logo)
             LogoRuntimeNotices(mode: mode, data: data)
         }
@@ -408,40 +427,55 @@ fn LogoRuntimeNotices(
             element! {
                 View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
                     #(organization.map(|organization| element! {
-                        Text(content: format!("Message from {organization}:"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: format!("Message from {organization}:"), color: theme.inactive)
                     }))
-                    Text(content: announcement, wrap: TextWrap::NoWrap)
+                    Text(content: announcement)
                 }
             }
         });
+    // CC compact `LogoV2.tsx:310-316` (`marginTop={1}`, no indent) and
+    // horizontal `:469-475` (`paddingLeft={2}`).
     let sandbox_notice = data
         .show_sandbox_status
         .then(|| matches!(props.mode, LogoLayoutMode::Compact | LogoLayoutMode::Horizontal))
         .filter(|show| *show)
-        .map(|_| element! {
-            View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
-                Text(content: "Your bash commands will be sandboxed. Disable with /sandbox.", color: theme.warning, wrap: TextWrap::NoWrap)
+        .map(|_| {
+            let compact = props.mode == LogoLayoutMode::Compact;
+            element! {
+                View(
+                    margin_top: if compact { 1u32 } else { 0u32 },
+                    padding_left: if compact { 0u32 } else { 2u32 },
+                    flex_direction: FlexDirection::Column,
+                ) {
+                    Text(content: "Your bash commands will be sandboxed. Disable with /sandbox.", color: theme.warning)
+                }
             }
         });
-    // Maps to: CC LogoV2.tsx debug-mode banner (`Debug mode enabled` + Logging to).
-    let debug_notice = crate::utils::debug::is_debug_mode().then(|| {
+    // Maps to: CC LogoV2.tsx debug-mode banner (`Debug mode enabled` +
+    // Logging to), in the condensed (`:191-198`) and horizontal (`:438-445`)
+    // layouts only — the compact one has none. The path is
+    // `getDebugLogPath()` as is, not a display path.
+    let debug_notice = (show_extended_notices && crate::utils::debug::is_debug_mode()).then(|| {
         let sink = if crate::utils::debug::is_debug_to_stderr() {
             "stderr".to_string()
         } else {
-            crate::utils::file::get_display_path(
-                &crate::utils::debug::get_debug_log_path().to_string_lossy(),
-            )
+            crate::utils::debug::get_debug_log_path()
+                .to_string_lossy()
+                .into_owned()
         };
         element! {
             View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
-                Text(content: "Debug mode enabled", color: theme.warning, wrap: TextWrap::NoWrap)
-                Text(content: format!("Logging to: {sink}"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: "Debug mode enabled", color: theme.warning)
+                Text(content: format!("Logging to: {sink}"), color: theme.inactive)
             }
         }
     });
 
+    // A Fragment, as CC writes these inline in LogoV2's Fragment: each shown
+    // notice is its own child of LogoHeader's gap column, and a hidden one
+    // (an empty Fragment) takes no gap.
     element! {
-        View(flex_direction: FlexDirection::Column) {
+        Fragment {
             VoiceModeNotice(
                 feature_enabled: data.voice_feature_enabled,
                 voice_mode_enabled: data.voice_mode_enabled,
@@ -460,8 +494,8 @@ fn LogoRuntimeNotices(
             #(emergency_tip)
             #(tmux_rows.map(|(session, detach)| element! {
                  View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
-                     Text(content: format!("tmux session: {session}"), color: theme.inactive, wrap: TextWrap::NoWrap)
-                     Text(content: detach, color: theme.inactive, wrap: TextWrap::NoWrap)
+                     Text(content: format!("tmux session: {session}"), color: theme.inactive)
+                     Text(content: detach, color: theme.inactive)
                  }
              }))
             #(announcement)
@@ -509,7 +543,7 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
                 View(margin_y: 1u32) {
                     Clawd
                 }
-                Text(content: props.data.model_display_name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: left_panel_model_display_name(&props.data), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: props.data.billing_type.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
             }
@@ -517,21 +551,26 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
     }
 }
 
+/// Maps to: CC `LogoV2.tsx:172-177` `modelDisplayName` — the model and its
+/// effort suffix cut to `LEFT_PANEL_MAX_WIDTH - 20`, the 20 being "the max
+/// length of subscription name ` · Claude Enterprise`".
+fn left_panel_model_display_name(data: &LogoDisplayData) -> String {
+    truncate_to_width(&data.model_display_name, LEFT_PANEL_MAX_WIDTH - 20)
+}
+
 #[component]
 fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let columns = props.columns.max(1);
     let welcome_message = format_welcome_message(props.data.username.as_deref());
+    let model_display_name = left_panel_model_display_name(&props.data);
     let model_line = if let Some(organization) = props.data.organization_name.as_deref() {
         format!(
             "{} · {} · {}",
-            props.data.model_display_name, props.data.billing_type, organization
+            model_display_name, props.data.billing_type, organization
         )
     } else {
-        format!(
-            "{} · {}",
-            props.data.model_display_name, props.data.billing_type
-        )
+        format!("{} · {}", model_display_name, props.data.billing_type)
     };
     let cwd_line = format_cwd_line(&props.data, LEFT_PANEL_MAX_WIDTH);
     let optimal_left_width = calculate_optimal_left_width(&welcome_message, &cwd_line, &model_line);

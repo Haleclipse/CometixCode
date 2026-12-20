@@ -11,7 +11,9 @@ pub struct UserImageMessageProps {
 
 #[component]
 pub fn UserImageMessage(props: &UserImageMessageProps) -> impl Into<AnyElement<'static>> {
-    let label = match props.image_id {
+    // CC `UserImageMessage.tsx:24` `imageId ? … : '[Image]'`: id 0 is falsy.
+    // Seam: CC also links the label to the stored image (`:25-33`).
+    let label = match props.image_id.filter(|id| *id != 0) {
         Some(id) => format!("[Image #{}]", id),
         None => "[Image]".to_string(),
     };

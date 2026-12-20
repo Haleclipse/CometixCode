@@ -176,12 +176,23 @@ fn hook_event_emphasis_line(
     ]
 }
 
-/// CC `queued_command` render reads `attachment.prompt` as string or content
-/// blocks (`AttachmentMessage.tsx:322-326` via `getContentText`).
+/// CC `queued_command` render (`AttachmentMessage.tsx:303-306`): a string
+/// prompt as it is, else `getContentText(prompt) || ''` — the `text` blocks
+/// joined by newlines and trimmed (`utils/messages.ts:2893-2913`); the wire
+/// value is kept as JSON here (`Attachment::QueuedCommand.prompt`).
 fn prompt_text(prompt: &serde_json::Value) -> String {
-    match prompt.as_str() {
-        Some(text) => text.to_string(),
-        None => crate::components::messages::user_tool_result_message::utils::value_to_text(prompt),
+    use crate::utils::string_utils::JsTrim;
+    match prompt {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .js_trim()
+            .to_string(),
+        _ => String::new(),
     }
 }
 
@@ -325,6 +336,34 @@ pub fn AttachmentMessage(
             ) {
                 Text(content: "● ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: format!("{count} {noun} shut down gracefully"), color: theme.inactive)
+            }
+        }
+        .into_any();
+    }
+
+    // CC `AttachmentMessage.tsx:302-322`: a queued command lands as the
+    // user's own prompt — `UserTextMessage` over the prompt's text, then its
+    // pasted images.
+    if let Some(Attachment::QueuedCommand {
+        prompt,
+        image_paste_ids,
+        ..
+    }) = props.attachment.clone()
+    {
+        let image_ids = image_paste_ids.unwrap_or_default();
+        return element! {
+            View(flex_direction: FlexDirection::Column) {
+                crate::components::messages::user_text_message::UserTextMessage(
+                    content: prompt_text(&prompt),
+                    add_margin: props.add_margin,
+                    verbose: props.verbose,
+                    is_transcript_mode: props.is_transcript_mode,
+                )
+                #(image_ids.into_iter().map(|id| element! {
+                    crate::components::messages::user_image_message::UserImageMessage(
+                        image_id: u32::try_from(id).ok(),
+                    )
+                }))
             }
         }
         .into_any();
@@ -603,8 +642,8 @@ pub fn AttachmentMessage(
         ) => {
             unreachable!("hook attachments render in the typed branch above")
         }
-        Some(Attachment::QueuedCommand { prompt, .. }) => {
-            format!("Queued command: {}", prompt_text(&prompt))
+        Some(Attachment::QueuedCommand { .. }) => {
+            unreachable!("queued commands render in the typed branch above")
         }
         Some(Attachment::TeammateMailbox { .. }) => {
             unreachable!("mailbox attachments render in the typed branch above")

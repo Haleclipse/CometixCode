@@ -15,15 +15,44 @@ pub struct FilePathLinkProps {
     pub enabled: Option<bool>,
 }
 
-/// Maps to: CC `pathToFileURL(filePath).href` used by `FilePathLink`.
+/// Maps to: CC `pathToFileURL(filePath).href` used by `FilePathLink`
+/// (`FilePathLink.tsx:18`). Node resolves the path against the process cwd
+/// (`path.resolve`), puts back a trailing separator `path.resolve` drops, and
+/// percent-encodes the result; the encoded set below is what Node 24.12 and
+/// Bun 1.4.2 both produce, checked over every printable ASCII character.
+/// A `file://` input is passed through (Rust-only; CC's callers pass paths).
 pub fn file_path_to_file_url(file_path: &str) -> String {
+    use crate::utils::fs_operations::path::SugarPath;
     if file_path.starts_with("file://") {
         return file_path.to_string();
     }
 
+    // `path.resolve` against `process.cwd()`. Should that be unreadable (Node
+    // would throw), the session cwd stands in rather than failing the render:
+    // linking a relative path as is would read its first segment as a host.
+    let mut resolved = std::path::Path::new(file_path)
+        .try_absolutize()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            let session_cwd = crate::utils::cwd::get_cwd();
+            if session_cwd.is_absolute() {
+                std::path::Path::new(file_path)
+                    .absolutize_with(session_cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                file_path.to_string()
+            }
+        });
+    let ends_with_separator =
+        file_path.ends_with('/') || (cfg!(windows) && file_path.ends_with('\\'));
+    if ends_with_separator && !resolved.ends_with(std::path::MAIN_SEPARATOR) {
+        resolved.push('/');
+    }
+
     #[cfg(windows)]
     {
-        let normalized = file_path.replace('\\', "/");
+        let normalized = resolved.replace('\\', "/");
         if normalized.starts_with("//") {
             return format!("file:{}", percent_encode_file_url_path(&normalized));
         }
@@ -32,18 +61,20 @@ pub fn file_path_to_file_url(file_path: &str) -> String {
 
     #[cfg(not(windows))]
     {
-        format!("file://{}", percent_encode_file_url_path(file_path))
+        format!("file://{}", percent_encode_file_url_path(&resolved))
     }
 }
 
+/// Every byte outside ASCII letters, digits and `!$&'()*+,-./:;=@_` is
+/// percent-encoded (non-ASCII as its UTF-8 bytes), as Node and Bun encode a
+/// file URL's path.
 fn percent_encode_file_url_path(path: &str) -> String {
     let mut out = String::new();
     for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
+        if byte.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=@_".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out

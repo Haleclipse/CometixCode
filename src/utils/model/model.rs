@@ -369,6 +369,17 @@ pub fn get_public_model_name(model: &str) -> String {
     format!("Claude ({model})")
 }
 
+/// Maps to: CC `utils/model/model.ts:334-342` `renderModelSetting`.
+pub fn render_model_setting(setting: &str) -> String {
+    if setting == "opusplan" {
+        return "Opus Plan".to_string();
+    }
+    if crate::utils::model::aliases::is_model_alias(setting) {
+        return crate::utils::string_utils::capitalize(setting);
+    }
+    render_model_name(setting)
+}
+
 /// Maps to: CC `utils/model/model.ts:395-415` `renderModelName`.
 pub fn render_model_name(model: &str) -> String {
     if let Some(public) = get_public_model_display_name(model) {
