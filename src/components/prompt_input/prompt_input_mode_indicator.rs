@@ -53,16 +53,17 @@ pub fn PromptInputModeIndicator(
         ) {
             #(if props.viewing_agent_name.is_none() && props.mode == PromptInputMode::Bash {
                 Some(element! {
-                    Text(content: "! ".to_string(), color: loading_or(Some(theme.bash_border)), wrap: TextWrap::NoWrap)
+                    // CC `:94` `!&nbsp;`.
+                    Text(content: "!\u{a0}".to_string(), color: loading_or(Some(theme.bash_border)), wrap: TextWrap::NoWrap)
                 })
             } else {
                 Some(element! {
                     // CC `PromptInputModeIndicator.tsx:60` `{figures.pointer}&nbsp;`:
                     // the `&nbsp;` is there because JSX drops a plain space
-                    // before the line break, so CC writes U+00A0 (`!&nbsp;`
-                    // likewise, `:94`). A plain space is drawn here; the cell
-                    // is the same, but copied text differs (UI-084).
-                    Text(content: format!("{} ", crate::constants::figures::get().pointer), color: loading_or(color), wrap: TextWrap::NoWrap)
+                    // before the line break, so CC writes U+00A0 — the cell
+                    // a plain space would fill, but a different character
+                    // when copied out of the terminal (UI-084).
+                    Text(content: format!("{}\u{a0}", crate::constants::figures::get().pointer), color: loading_or(color), wrap: TextWrap::NoWrap)
                 })
             })
         }

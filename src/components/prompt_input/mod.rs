@@ -4632,7 +4632,7 @@ mod tests {
             // A non-empty input is what makes the suggestion unshowable.
             keys.try_send(key(KeyCode::Char('x')))
                 .expect("event channel open");
-            while !text.contains("❯ x") {
+            while !text.contains("❯\u{a0}x") {
                 text = render_loop
                     .next()
                     .await
@@ -4812,7 +4812,9 @@ mod tests {
                 KeyBatch::after("? for shortcuts", vec![key(KeyCode::Tab)]),
                 KeyBatch::until(
                     "the input filled with the suggestion",
-                    |text| text.contains("❯ run the tests") && !text.contains("? for shortcuts"),
+                    |text| {
+                        text.contains("❯\u{a0}run the tests") && !text.contains("? for shortcuts")
+                    },
                     vec![key(KeyCode::Enter)],
                 ),
                 KeyBatch::after("submitted=1", Vec::new()),
@@ -4857,7 +4859,7 @@ mod tests {
             false,
             Vec::new(),
         );
-        assert!(text.contains("❯ owner voice"), "canvas=\n{text}");
+        assert!(text.contains("❯\u{a0}owner voice"), "canvas=\n{text}");
     }
 
     /// CC `onChange`'s pushes (`PromptInput.tsx:1148-1193`): none for `?`;
@@ -5349,7 +5351,7 @@ mod tests {
         );
         assert_eq!(opened, 0, "a clear must not turn into rewind: {text}");
         assert!(
-            !text.contains("❯ x"),
+            !text.contains("❯\u{a0}x"),
             "the text clear must still execute: {text}"
         );
     }
@@ -5382,7 +5384,7 @@ mod tests {
                 "picker never closed: {frames:?}"
             );
             assert_eq!(
-                final_frame.contains("❯ x"),
+                final_frame.contains("❯\u{a0}x"),
                 !additional_escape,
                 "{frames:?}"
             );

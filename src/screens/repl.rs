@@ -15251,7 +15251,10 @@ mod tests {
                             "/clear".chars().map(|c| key(KeyCode::Char(c))).collect(),
                         ),
                         script_step(
-                            &["❯ /clear", "Clear conversation history and free up context"],
+                            &[
+                                "❯\u{a0}/clear",
+                                "Clear conversation history and free up context",
+                            ],
                             vec![key(KeyCode::Enter)],
                         ),
                         script_step(&["❯ /clear", "(no content)"], Vec::new()),
@@ -15453,7 +15456,7 @@ mod tests {
                     &mut render_loop,
                     &mut frames,
                     "the /clear suggestion",
-                    |frame| frame.contains("❯ /clear") && frame.contains(suggestion),
+                    |frame| frame.contains("❯\u{a0}/clear") && frame.contains(suggestion),
                 )
                 .await;
                 let _ = event_tx.unbounded_send(key(KeyCode::Enter));
@@ -15480,7 +15483,7 @@ mod tests {
                 }
                 let _ = event_tx.unbounded_send(key(KeyCode::Char('x')));
                 until(&mut render_loop, &mut frames, "the typed key", |frame| {
-                    frame.contains("❯ x")
+                    frame.contains("❯\u{a0}x")
                 })
                 .await;
                 assert!(
@@ -21167,7 +21170,7 @@ mod tests {
             before: vec![TerminalEvent::Paste(pasted.to_string())],
             ready: Box::new(|text| text.contains("[...Truncated text #1 +")),
             queued: Some(queued),
-            restored: Box::new(|text| prompt_input_row_reads(text, "❯ queued follow-up")),
+            restored: Box::new(|text| prompt_input_row_reads(text, "❯\u{a0}queued follow-up")),
             after: vec![key(KeyCode::Enter)],
             done: Box::new(|_| {
                 crate::utils::message_queue_manager::get_command_queue_length() == 1
@@ -21179,7 +21182,8 @@ mod tests {
 
     /// Whether the prompt input's first row reads `row`: the row under the
     /// input box's top border. A queued command's preview row, above the box
-    /// after a blank line, draws the same `❯ text`.
+    /// after a blank line, looks the same (`❯ text`, a plain space where the
+    /// input row has U+00A0).
     fn prompt_input_row_reads(text: &str, row: &str) -> bool {
         let lines = text.lines().collect::<Vec<_>>();
         lines.windows(2).any(|window| {
@@ -22029,7 +22033,7 @@ mod tests {
             // changes, but the highlight does), then the dismissed list.
             let suggestions_shown =
                 |text: &str| text.contains("/add-dir") && text.contains("/advisor");
-            let dismissed = |text: &str| !text.contains("/add-dir") && text.contains("❯ /");
+            let dismissed = |text: &str| !text.contains("/add-dir") && text.contains("❯\u{a0}/");
             let steps: [(TerminalEvent, &str, &dyn Fn(&str) -> bool); 4] = [
                 (
                     key(KeyCode::Char('/')),
@@ -22074,7 +22078,7 @@ mod tests {
         assert!(
             rendered
                 .last()
-                .is_some_and(|text| !text.contains("/add-dir") && text.contains("❯ /")),
+                .is_some_and(|text| !text.contains("/add-dir") && text.contains("❯\u{a0}/")),
             "Esc must dismiss the memoized suggestions without changing input; canvases=\n{}",
             rendered.join("\n--- frame ---\n")
         );
