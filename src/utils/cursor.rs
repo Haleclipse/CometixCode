@@ -8,8 +8,6 @@ use crate::utils::string_utils::JsTrim;
 use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use self::kill_ring::{
     KillDirection, get_last_kill, push_to_kill_ring, record_yank, update_yank_len, yank_pop,
@@ -347,41 +345,65 @@ impl Cursor {
         self.with_offset(get_offset_from_position(lines, line + 1, column))
     }
 
-    /// Maps to: `cursor.upLogicalLine()`.
+    /// Maps to: CC `Cursor.ts:511-531` `upLogicalLine()`: the same column,
+    /// counted in UTF-16 units from the line start, on the logical line above.
     pub fn up_logical_line(&self) -> Self {
         let current_start = self.find_logical_line_start(self.offset);
+
+        // At first line - stay at beginning.
         if current_start == 0 {
             return self.with_offset(0);
         }
 
-        let target_column = display_width(&self.text[current_start..self.offset]);
-        let prev_end = current_start.saturating_sub(1);
-        let prev_start = self.find_logical_line_start(prev_end);
-        self.with_offset(offset_for_display_column(
-            &self.text,
-            prev_start,
-            prev_end,
-            target_column,
-        ))
+        // Calculate target column position.
+        // CC's raw `this.offset - currentStart`: the UTF-16 offset, which NFC
+        // can leave inside a surrogate pair, not the byte view's char start.
+        let current_column = self.source_offset - self.text[..current_start].encode_utf16().count();
+
+        // Find previous line bounds.
+        let prev_line_end = current_start - 1;
+        let prev_line_start = self.find_logical_line_start(prev_line_end);
+
+        self.create_cursor_with_column(prev_line_start, prev_line_end, current_column)
     }
 
-    /// Maps to: `cursor.downLogicalLine()`.
+    /// Maps to: CC `Cursor.ts:533-553` `downLogicalLine()`: the same UTF-16
+    /// column on the logical line below.
     pub fn down_logical_line(&self) -> Self {
         let current_start = self.find_logical_line_start(self.offset);
         let current_end = self.find_logical_line_end(self.offset);
+
+        // At last line - stay at end.
         if current_end >= self.text.len() {
             return self.with_offset(self.text.len());
         }
 
-        let target_column = display_width(&self.text[current_start..self.offset]);
-        let next_start = current_end + 1;
-        let next_end = self.find_logical_line_end(next_start);
-        self.with_offset(offset_for_display_column(
-            &self.text,
-            next_start,
-            next_end,
-            target_column,
-        ))
+        // Calculate target column position.
+        // CC's raw `this.offset - currentStart`: the UTF-16 offset, which NFC
+        // can leave inside a surrogate pair, not the byte view's char start.
+        let current_column = self.source_offset - self.text[..current_start].encode_utf16().count();
+
+        // Find next line bounds.
+        let next_line_start = current_end + 1;
+        let next_line_end = self.find_logical_line_end(next_line_start);
+
+        self.create_cursor_with_column(next_line_start, next_line_end, current_column)
+    }
+
+    /// Maps to: CC `Cursor.ts:483-493` `createCursorWithColumn`: the column
+    /// clamped to the line's UTF-16 length, then snapped back to a grapheme
+    /// boundary so it never lands mid-grapheme.
+    fn create_cursor_with_column(
+        &self,
+        line_start: usize,
+        line_end: usize,
+        target_column: usize,
+    ) -> Self {
+        let line_length = self.text[line_start..line_end].encode_utf16().count();
+        let clamped_column = target_column.min(line_length);
+        let raw_offset =
+            line_start + utf16_offset_to_byte(&self.text[line_start..], clamped_column);
+        self.with_offset(snap_to_grapheme_boundary(&self.text, raw_offset))
     }
 
     /// Maps to: `cursor.prevWord()` using Unicode word segmentation.
@@ -1021,31 +1043,6 @@ fn display_width_to_string_index(text: &str, target_width: usize) -> usize {
     }
 
     current_offset
-}
-
-fn offset_for_display_column(text: &str, start: usize, end: usize, target_col: usize) -> usize {
-    if start >= end || target_col == 0 {
-        return start;
-    }
-
-    let mut width = 0usize;
-    for (rel, grapheme) in UnicodeSegmentation::grapheme_indices(&text[start..end], true) {
-        let idx = start + rel;
-        let next_width = width + grapheme_width(grapheme);
-        if next_width > target_col {
-            return idx;
-        }
-        width = next_width;
-    }
-    end
-}
-
-fn display_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
-}
-
-fn grapheme_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s).max(1)
 }
 
 /// Maps to: CC `utils/Cursor.ts:224-240` — a wrapped line as the mask shows
