@@ -525,14 +525,29 @@ fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyE
         );
     }
 
+    let has_parts = !parts.is_empty();
+    // CC `:609-611`: nothing to show takes no row, but a space holds it in
+    // fullscreen (see `FULLSCREEN_FOOTER`). A row counted for a hint Cometix
+    // does not render (`left_side_row_count`) is held by the footer's left
+    // column.
+    if !has_parts && !tasks_part && mode_part.is_none() {
+        return if super::prompt_input_footer::FULLSCREEN_FOOTER
+            && crate::utils::fullscreen::is_fullscreen_env_enabled()
+        {
+            element! { Text(content: " ".to_string()) }.into_any()
+        } else {
+            element! { View(width: 0u32, height: 0u32) }.into_any()
+        };
+    }
+
     // CC `:614-634`: mode and pill at their natural width, each followed by a
     // separator when something comes after it. CC truncates the parts as one
     // string with an ellipsis (`<Text wrap="truncate">`); separate texts here
     // are clipped at the edge instead (UI_DISPLAY_DIFFS UI-051).
     let separator = || element! { Text(content: " · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) };
-    let has_parts = !parts.is_empty();
     element! {
-        View(flex_direction: FlexDirection::Row, overflow: Overflow::Hidden) {
+        // CC `:616` `<Box height={1} overflow="hidden">`.
+        View(flex_direction: FlexDirection::Row, height: 1u32, overflow: Overflow::Hidden) {
             #(mode_part.map(|mode_part| element! {
                 View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
                     #(Some(mode_part))

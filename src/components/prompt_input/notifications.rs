@@ -318,6 +318,10 @@ pub struct NotificationsProps {
     /// Render as the official footer right-side item instead of as a full-width
     /// document-flow row. This stays main-screen safe; it only changes layout.
     pub inline: bool,
+    /// Maps to: CC `NotificationsProps.isNarrow` (Notifications.tsx:63,78,
+    /// default false), from PromptInputFooter's `columns < 80`
+    /// (PromptInputFooter.tsx:218).
+    pub is_narrow: bool,
 }
 
 #[component]
@@ -489,12 +493,16 @@ pub fn Notifications(
         (2u32, 1u32)
     };
     element! {
+        // Maps to: CC Notifications.tsx:170-175 — rows right-aligned beside
+        // the left column, left-aligned below it when narrow; the column
+        // keeps its width and clips only horizontally.
         View(
             flex_direction: FlexDirection::Column,
-            flex_shrink: 1.0f32,
+            align_items: if props.is_narrow { AlignItems::FLEX_START } else { AlignItems::FLEX_END },
+            flex_shrink: 0.0f32,
             padding_left: col_pl,
             padding_right: col_pr,
-            overflow: Overflow::Hidden,
+            overflow_x: Overflow::Hidden,
         ) {
             // CC order: Ide → notif/overage → apiKeyHelper → auth/debug/verbose
             // → TokenWarning → AutoUpdater → Memory → Sandbox.

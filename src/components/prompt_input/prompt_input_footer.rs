@@ -467,6 +467,7 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                                 ide_selection: props.ide_selection.clone(),
                                                 suppressed: false,
                                                 inline: true,
+                                                is_narrow: is_narrow,
                                             )
                                         })
                                     } else {
