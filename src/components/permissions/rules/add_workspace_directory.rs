@@ -163,7 +163,9 @@ fn DirectoryInput(props: &DirectoryInputProps, hooks: Hooks) -> impl Into<AnyEle
                     SuggestionList(items: props.suggestions.clone(), selected: props.selected_suggestion as i32)
                 }
             }))
-            #(props.error.as_ref().map(|error| element! { Text(content: error.clone(), color: theme.error, wrap: TextWrap::Wrap) }))
+            // CC `:108` `<Text color="error">{error}</Text>`, keeping the
+            // error's bold path (`Ansi`; iocraft's `Text` strips ANSI).
+            #(props.error.as_ref().map(|error| element! { Ansi(content: error.clone(), color: Some(theme.error)) }))
         }
     }
 }

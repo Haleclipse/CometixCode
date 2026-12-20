@@ -22,9 +22,11 @@
 //!
 //! The two hook rows CC bolds (`:359-363` async completion, `:427-434`
 //! permission decision) were un-flattened under #191 via
-//! [`hook_event_emphasis_line`]; the `content`-path rows above are NOT fixed and
-//! need the same `MixedText` treatment plus a `content`-as-spans refactor. Do
-//! not read the two fixed arms as evidence that the rest are aligned.
+//! [`hook_event_emphasis_line`], and the skill/agent listing counts and the
+//! recalled-memories count render as `MixedText` in their own typed branches;
+//! the `content`-path rows above are NOT fixed and need the same `MixedText`
+//! treatment plus a `content`-as-spans refactor. Do not read the fixed arms as
+//! evidence that the rest are aligned.
 
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::diagnostics_display::DiagnosticsDisplay;
@@ -384,19 +386,41 @@ pub fn AttachmentMessage(
             ) {
                 View(flex_direction: FlexDirection::Row) {
                     View(min_width: 2u32, flex_shrink: 0.0f32) {}
-                    Text(content: format!("Recalled {count} {noun}{expand_hint}"), color: theme.inactive)
+                    // CC `:236-244`: one dim `<Text>` with the count bold.
+                    MixedText(
+                        wrap: TextWrap::Wrap,
+                        contents: vec![
+                            MixedTextContent::new("Recalled ").color(theme.inactive),
+                            MixedTextContent::new(count.to_string())
+                                .color(theme.inactive)
+                                .weight(Weight::Bold),
+                            MixedTextContent::new(format!(" {noun}{expand_hint}")).color(theme.inactive),
+                        ],
+                    )
                 }
                 #(if props.verbose || props.is_transcript_mode {
                     Some(element! {
                         View(flex_direction: FlexDirection::Column) {
                             #(memories.iter().map(|memory| {
+                                // CC `:250-255`: the basename as a dim
+                                // `FilePathLink` to the memory file.
+                                let mut link = crate::components::file_path_link::file_path_link_segment(
+                                    &memory.path,
+                                    Some(basename(&memory.path).to_string()),
+                                    None,
+                                );
+                                link.styles.color = Some(theme.inactive);
                                 element! {
                                     View(flex_direction: FlexDirection::Column) {
-                                        MessageResponse(content: basename(&memory.path).to_string(), color: Some(theme.inactive))
+                                        MessageResponse {
+                                            Text(segments: Some(vec![link]))
+                                        }
+                                        // CC `:257-263`: the content through
+                                        // `<Ansi>`, keeping its styling.
                                         #(if props.is_transcript_mode && !memory.content.is_empty() {
                                             Some(element! {
                                                 View(padding_left: 5u32) {
-                                                    Text(content: memory.content.clone())
+                                                    Ansi(content: memory.content.clone())
                                                 }
                                             })
                                         } else {

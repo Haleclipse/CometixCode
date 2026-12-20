@@ -208,15 +208,20 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
     });
 
     let list_group = if props.preview_position == FuzzyPickerPreviewPosition::Right {
+        // CC `FuzzyPicker.tsx:218-230`: the row is as tall as the list plus
+        // the match label's row, and holds a growing spacer when nothing is
+        // focused, so its structure (and gap) does not change with it.
+        let row_height = list_height + u32::from(props.match_label.is_some());
+        let preview = preview.unwrap_or_else(|| element! { View(flex_grow: 1.0f32) }.into_any());
         element! {
-            View(flex_direction: FlexDirection::Row, height: list_height, column_gap: 2u32) {
+            View(flex_direction: FlexDirection::Row, height: row_height, column_gap: 2u32) {
                 View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
                     #(vec![list_block])
                     #(props.match_label.as_ref().map(|label| element! {
                         Text(content: label.clone(), color: theme.inactive)
                     }))
                 }
-                #(preview)
+                #(Some(preview))
             }
         }
         .into_any()

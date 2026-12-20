@@ -33,10 +33,24 @@ pub fn DiagnosticsDisplay(
         return element! {
             View(flex_direction: FlexDirection::Column) {
                 #(props.files.iter().map(|file| {
-                    let heading = diagnostics_display_file_heading(&file.uri, &cwd);
+                    let (relative_path, uri_label) =
+                        diagnostics_display_file_heading_parts(&file.uri, &cwd);
                     element! {
                         View(flex_direction: FlexDirection::Column) {
-                            MessageResponse(content: heading, color: Some(theme.inactive))
+                            // CC `:38-57`: one dim wrapping `<Text>` with the
+                            // path bold.
+                            MessageResponse {
+                                MixedText(
+                                    wrap: TextWrap::Wrap,
+                                    contents: vec![
+                                        MixedTextContent::new(relative_path)
+                                            .color(theme.inactive)
+                                            .weight(Weight::Bold),
+                                        MixedTextContent::new(format!(" {uri_label}:"))
+                                            .color(theme.inactive),
+                                    ],
+                                )
+                            }
                             #(file.diagnostics.iter().map(|diagnostic| {
                                 element! {
                                     MessageResponse(
@@ -53,23 +67,46 @@ pub fn DiagnosticsDisplay(
         .into_any();
     }
 
-    let summary = diagnostics_display_summary(&props.files);
+    // CC `:25-30`, `:80-88`: one dim wrapping `<Text>` with the issue count
+    // bold.
+    let total_issues = props
+        .files
+        .iter()
+        .map(|file| file.diagnostics.len())
+        .sum::<usize>();
+    let file_count = props.files.len();
+    let issue_word = if total_issues == 1 { "issue" } else { "issues" };
+    let file_word = if file_count == 1 { "file" } else { "files" };
     element! {
-        MessageResponse(
-            content: format!("{} {}", summary, ctrl_o_to_expand.unwrap_or_default()),
-            color: Some(theme.inactive),
-        )
+        MessageResponse {
+            MixedText(
+                wrap: TextWrap::Wrap,
+                contents: vec![
+                    MixedTextContent::new("Found ").color(theme.inactive),
+                    MixedTextContent::new(total_issues.to_string())
+                        .color(theme.inactive)
+                        .weight(Weight::Bold),
+                    MixedTextContent::new(format!(
+                        " new diagnostic {issue_word} in {file_count} {file_word} {}",
+                        ctrl_o_to_expand.unwrap_or_default()
+                    ))
+                    .color(theme.inactive),
+                ],
+            )
+        }
     }
     .into_any()
 }
 
-/// Maps to: CC `DiagnosticsDisplay.tsx` normal-mode summary branch.
-pub fn diagnostics_display_summary(files: &[DiagnosticFile]) -> String {
-    crate::services::diagnostic_tracking::format_diagnostics_display_summary(files)
-}
-
 /// Maps to: CC `DiagnosticsDisplay.tsx` verbose file header formatting.
 pub fn diagnostics_display_file_heading(uri: &str, cwd: &Path) -> String {
+    let (relative_path, uri_label) = diagnostics_display_file_heading_parts(uri, cwd);
+    format!("{relative_path} {uri_label}:")
+}
+
+/// The heading's two parts — the path CC sets bold and the URI-kind label
+/// (`DiagnosticsDisplay.tsx:40-54`).
+fn diagnostics_display_file_heading_parts(uri: &str, cwd: &Path) -> (String, String) {
     // CC `DiagnosticsDisplay.tsx:41-46`: string `.replace` swaps the first
     // occurrence only, then Node `relative(getCwd(), …)`.
     let display_path = uri
@@ -83,7 +120,7 @@ pub fn diagnostics_display_file_heading(uri: &str, cwd: &Path) -> String {
     } else {
         format!("({})", uri.split(':').next().unwrap_or(uri))
     };
-    format!("{relative_path} {uri_label}:")
+    (relative_path, uri_label)
 }
 
 #[cfg(test)]

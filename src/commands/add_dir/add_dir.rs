@@ -126,7 +126,12 @@ pub fn AddDirError<'a>(
     element! {
         View(flex_direction: FlexDirection::Column) {
             Text(content: format!("{} /add-dir {}", crate::constants::figures::figures().pointer, props.args), color: inactive)
-            MessageResponse(content: props.message.clone())
+            // CC `:46-48` `<MessageResponse><Text>{message}</Text>`: Ink keeps
+            // the message's `chalk.bold` path (`validation.ts:95-111`);
+            // iocraft's `Text` strips ANSI, `Ansi` renders it.
+            MessageResponse {
+                Ansi(content: props.message.clone())
+            }
         }
     }
 }

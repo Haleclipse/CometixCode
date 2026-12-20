@@ -384,6 +384,13 @@ pub fn models_window(entries: &[(String, ModelUsageStats)], scroll_offset: usize
 pub struct ChartLegend {
     pub model: String,
     pub colored_bullet: String,
+    /// The model's index among the top models, which picks the bullet's
+    /// colour (CC `Stats.tsx:843-848` `bulletColors[i % bulletColors.length]`)
+    /// — not its place in the legend, which skips models with no tokens.
+    /// The chart's lines take colours by series position instead (`:860`
+    /// `colors.slice(0, series.length)`), so once a model is skipped CC's
+    /// bullets and lines disagree; that is CC's behaviour, kept as is.
+    pub bullet_color_index: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,7 +547,7 @@ pub fn generate_token_chart(
 
     let mut series = Vec::<Vec<u64>>::new();
     let mut legend = Vec::<ChartLegend>::new();
-    for model in models.iter().take(3) {
+    for (index, model) in models.iter().take(3).enumerate() {
         let data = recent_data
             .iter()
             .map(|day| day.tokens_by_model.get(model).copied().unwrap_or(0))
@@ -550,6 +557,7 @@ pub fn generate_token_chart(
             legend.push(ChartLegend {
                 model: render_model_name(model),
                 colored_bullet: figures::get().bullet.to_string(),
+                bullet_color_index: index,
             });
         }
     }
@@ -1405,7 +1413,8 @@ fn StatsModelsContent(
                     // `Explicit structured Ink text-flow carrier`).
                     View(flex_direction: FlexDirection::Row) {
                         #(chart.legend.into_iter().enumerate().map(|(index, item)| {
-                            let color = match index {
+                            // CC `:843-848`: by the model's own index.
+                            let color = match item.bullet_color_index % 3 {
                                 0 => theme.suggestion,
                                 1 => theme.success,
                                 _ => theme.warning,

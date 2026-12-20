@@ -288,18 +288,6 @@ pub fn format_diagnostics_summary(files: &[DiagnosticFile]) -> String {
     }
 }
 
-/// Maps to: CC `components/DiagnosticsDisplay.tsx` normal-mode summary text.
-pub fn format_diagnostics_display_summary(files: &[DiagnosticFile]) -> String {
-    let total_issues = files
-        .iter()
-        .map(|file| file.diagnostics.len())
-        .sum::<usize>();
-    let file_count = files.len();
-    let issue_word = if total_issues == 1 { "issue" } else { "issues" };
-    let file_word = if file_count == 1 { "file" } else { "files" };
-    format!("Found {total_issues} new diagnostic {issue_word} in {file_count} {file_word}")
-}
-
 /// Maps to each diagnostic row in CC `components/DiagnosticsDisplay.tsx`.
 pub fn format_single_diagnostic(diagnostic: &Diagnostic) -> String {
     let code = diagnostic
