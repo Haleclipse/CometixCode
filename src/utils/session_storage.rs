@@ -5471,6 +5471,12 @@ fn insert_message_chain(
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// Maps to: CC `utils/sessionStorage.ts:427-429` `isCustomTitleEnabled`,
+/// which is always on.
+pub fn is_custom_title_enabled() -> bool {
+    true
+}
+
 pub fn save_custom_title(
     session_id: &str,
     custom_title: &str,

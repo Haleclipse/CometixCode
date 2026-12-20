@@ -329,31 +329,55 @@ pub fn ResumeConversation(
                             }
                         })
                         .await;
-                        if let Ok(result) = loaded {
-                            if generation == load_generation.get() {
-                                logs.set(result.logs.clone());
-                                current_result = Some((generation, result));
+                        match loaded {
+                            Ok(result) => {
+                                if generation == load_generation.get() {
+                                    logs.set(result.logs.clone());
+                                    current_result = Some((generation, result));
+                                }
+                            }
+                            // CC `:197-199`: the error is logged and
+                            // `sessionLogResultRef` keeps the previous
+                            // result, which loading more still reads; it
+                            // carries this load's generation for that.
+                            Err(error) => {
+                                crate::utils::log::log_error(crate::utils::log::LogError::new(
+                                    error,
+                                ));
+                                if generation == load_generation.get()
+                                    && let Some((current_generation, _)) = current_result.as_mut()
+                                {
+                                    *current_generation = generation;
+                                }
                             }
                         }
                         if generation == load_generation.get() {
                             loading.set(false);
                         }
                     }
-                    SessionLogLoadRequest::More { count, generation } => {
+                    // CC `:164-183` `loadMoreLogs`: a batch that enriches to
+                    // no logs while more remain tries the next batch at once.
+                    // The generation checks are Rust's own: CC has none, so a
+                    // batch landing after a reload began is appended to the
+                    // new list; here it is dropped and its index rolled back,
+                    // so a reload that fails (keeping this result) loads that
+                    // batch again rather than skipping it.
+                    SessionLogLoadRequest::More { count, generation } => loop {
                         let Some((current_generation, result)) = current_result.as_mut() else {
-                            continue;
+                            break;
                         };
                         if generation != *current_generation
                             || generation != load_generation.get()
                             || result.next_index >= result.all_stat_logs.len()
                         {
-                            continue;
+                            break;
                         }
                         let current_generation = *current_generation;
                         let mut result = current_result
                             .take()
                             .expect("validated progressive result must remain present")
                             .1;
+                        let batch_start = result.next_index;
                         let enriched = run_session_log_task(move || {
                             let enriched = crate::utils::session_storage::enrich_logs(
                                 &result.all_stat_logs,
@@ -364,26 +388,35 @@ pub fn ResumeConversation(
                             (result, enriched.logs)
                         })
                         .await;
-                        if let Ok((result, enriched_logs)) = enriched {
-                            if !enriched_logs.is_empty()
-                                && generation == load_generation.get()
-                            {
-                                let mut next_logs = logs.read().clone();
-                                // CC `ResumeConversation.tsx:171-176`: the
-                                // appended logs are numbered after the
-                                // ones already shown.
-                                let offset = next_logs.len();
-                                next_logs.extend(enriched_logs.into_iter().enumerate().map(
-                                    |(index, mut log)| {
-                                        log.value = (offset + index) as i64;
-                                        log
-                                    },
-                                ));
-                                logs.set(next_logs);
-                            }
+                        let Ok((mut result, enriched_logs)) = enriched else {
+                            break;
+                        };
+                        if generation != load_generation.get() {
+                            result.next_index = batch_start;
                             current_result = Some((current_generation, result));
+                            break;
                         }
-                    }
+                        let enriched_nothing = enriched_logs.is_empty();
+                        if !enriched_nothing {
+                            let mut next_logs = logs.read().clone();
+                            // CC `ResumeConversation.tsx:171-176`: the
+                            // appended logs are numbered after the ones
+                            // already shown.
+                            let offset = next_logs.len();
+                            next_logs.extend(enriched_logs.into_iter().enumerate().map(
+                                |(index, mut log)| {
+                                    log.value = (offset + index) as i64;
+                                    log
+                                },
+                            ));
+                            logs.set(next_logs);
+                        }
+                        let more_remain = result.next_index < result.all_stat_logs.len();
+                        current_result = Some((current_generation, result));
+                        if !(enriched_nothing && more_remain) {
+                            break;
+                        }
+                    },
                 }
             }
         }

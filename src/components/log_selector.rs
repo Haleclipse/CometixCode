@@ -883,7 +883,9 @@ fn log_selector_title_count(
     format!(" ({focused_number} of {})", displayed_logs.len())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_footer_text(
+    can_toggle_all_projects: bool,
     show_all_projects: bool,
     current_branch: bool,
     has_multiple_worktrees: bool,
@@ -892,11 +894,15 @@ fn list_footer_text(
     expand_hint: Option<&str>,
     cancel: &str,
 ) -> String {
-    let mut parts = vec![if show_all_projects {
-        "Ctrl+A to show current dir".to_string()
-    } else {
-        "Ctrl+A to show all projects".to_string()
-    }];
+    let mut parts = Vec::new();
+    // CC `:1300-1305`: only with an `onToggleAllProjects` to call.
+    if can_toggle_all_projects {
+        parts.push(if show_all_projects {
+            "Ctrl+A to show current dir".to_string()
+        } else {
+            "Ctrl+A to show all projects".to_string()
+        });
+    }
     if current_branch {
         parts.push("Ctrl+B to toggle branch".to_string());
     }
@@ -1078,7 +1084,9 @@ pub fn LogSelector<'a>(
         &deep_search_matches,
     );
     let max_label_width = columns.saturating_sub(4).max(30);
-    let expand_all_groups = !query_lower.is_empty() || branch_filter_enabled.get();
+    // CC `:1185-1191` `isNodeExpanded`: every group opens in search mode or
+    // under the branch filter — not merely while a query filters the list.
+    let expand_all_groups = view_mode.get() == ViewMode::Search || branch_filter_enabled.get();
     let expanded_groups = expanded_group_session_ids.read().clone();
     let displayed_rows = group_log_rows(
         &displayed_logs,
@@ -1122,7 +1130,7 @@ pub fn LogSelector<'a>(
         let display_rows = displayed_rows.clone();
         let visible_count = visible_count;
         let tag_tabs_len = tag_tabs.len();
-        let has_current_branch = current_branch.is_some();
+        let can_toggle_all_projects = !props.on_toggle_all_projects.is_default();
         let has_multiple_worktrees = has_multiple_worktrees;
         move |event| match event.event() {
             // CC LogSelector.tsx:231-250 → useSearchInput InputEvent bridge.
@@ -1469,15 +1477,19 @@ pub fn LogSelector<'a>(
                         visible_from_index.set(0);
                         event.stop_propagation();
                     }
-                    KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    // CC `:945`: only with an `onToggleAllProjects` to call.
+                    KeyCode::Char('a')
+                        if modifiers.contains(KeyModifiers::CONTROL) && can_toggle_all_projects =>
+                    {
                         pending_toggle_all_projects.set(true);
                         focused_index.set(0);
                         visible_from_index.set(0);
                         event.stop_propagation();
                     }
-                    KeyCode::Char('b')
-                        if modifiers.contains(KeyModifiers::CONTROL) && has_current_branch =>
-                    {
+                    // CC `:948-953`: toggles whether or not a branch is known
+                    // (the filter itself needs one, `:365`); the toggle alone
+                    // opens every group (`:1185-1191`).
+                    KeyCode::Char('b') if modifiers.contains(KeyModifiers::CONTROL) => {
                         branch_filter_enabled.set(!branch_filter_enabled.get());
                         focused_index.set(0);
                         visible_from_index.set(0);
@@ -1546,7 +1558,10 @@ pub fn LogSelector<'a>(
             full_path.as_deref(),
         ) {
             Ok(()) => {
-                (props.on_logs_changed)(());
+                // CC `:679-681`.
+                if crate::utils::session_storage::is_custom_title_enabled() {
+                    (props.on_logs_changed)(());
+                }
                 let mut rename_input = rename_input;
                 rename_input.clear();
                 view_mode.set(ViewMode::List);
@@ -1653,10 +1668,14 @@ pub fn LogSelector<'a>(
     } else if is_search {
         search_footer_text(&cancel_shortcut)
     } else {
-        let expand_hint = (!expand_all_groups)
+        // CC `:646-666` `getExpandCollapseHint`: gated on
+        // `isCustomTitleEnabled()` only, so it shows under the branch filter
+        // too, from the groups the user expanded.
+        let expand_hint = crate::utils::session_storage::is_custom_title_enabled()
             .then(|| expand_collapse_hint(displayed_rows.get(focused), &expanded_groups))
             .flatten();
         list_footer_text(
+            !props.on_toggle_all_projects.is_default(),
             props.show_all_projects,
             current_branch.is_some(),
             has_multiple_worktrees,
