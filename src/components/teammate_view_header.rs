@@ -120,6 +120,10 @@ mod tests {
     /// and overlaps them from 30 columns down — UI-055). Down to 16 columns
     /// every character of the line is drawn once, and the prompt follows it
     /// with no blank line between (the UI-047 symptom of two shrinking texts).
+    /// Rows inside the hint may hold only a space: at a width of a few
+    /// columns `wrapAnsi` with `trim: false` gives the separating spaces rows
+    /// of their own (Bun.wrapAnsi(" · esc to return", 1, …) starts
+    /// `" \n·\n \ne…"`), as CC draws them.
     #[test]
     fn the_first_line_wraps_the_hint_in_a_narrow_terminal() {
         assert_eq!(
@@ -147,10 +151,8 @@ mod tests {
                 .position(|line| line.starts_with("Investigate"))
                 .unwrap_or_else(|| panic!("width {width} lost the prompt:\n{text}"));
             assert!(
-                lines[..prompt_at]
-                    .iter()
-                    .all(|line| !line.trim().is_empty()),
-                "width {width} blank line in the header:\n{text}"
+                prompt_at > 0 && !lines[prompt_at - 1].trim().is_empty(),
+                "width {width} blank line before the prompt:\n{text}"
             );
             assert!(
                 lines[0].starts_with("Viewing @worker"),

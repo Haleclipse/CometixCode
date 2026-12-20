@@ -1887,9 +1887,12 @@ mod tests {
             24,
         );
 
+        // wrapAnsi breaks only at spaces and hard-breaks a longer word by
+        // code point: Bun.wrapAnsi("(nb_dir/demo.ipynb@cell-a)", 9,
+        // { hard: true, trim: false }) is "(nb_dir/d\nemo.ipynb\n@cell-a)".
         assert_eq!(
             canvas.to_string(),
-            "⏺ Edit Notebook(nb_dir/\n               demo.ipyn\n               b@cell-a)\n"
+            "⏺ Edit Notebook(nb_dir/d\n               emo.ipynb\n               @cell-a)\n"
         );
         let url = crate::components::file_path_link::file_path_to_file_url(&notebook_path);
         assert_eq!(hyperlink_text(&canvas, &url), "nb_dir/demo.ipynb");
@@ -1925,9 +1928,11 @@ mod tests {
             false,
             18,
         );
+        // Bun.wrapAnsi("(src/very_long_name.rs)", 10, { hard: true,
+        // trim: false }) is "(src/very_\nlong_name.\nrs)".
         assert_eq!(
             narrow_edit.to_string(),
-            "⏺ Update(src/\n        very_long_\n        name.rs)\n"
+            "⏺ Update(src/very_\n        long_name.\n        rs)\n"
         );
         let narrow_edit_url =
             crate::components::file_path_link::file_path_to_file_url(&narrow_edit_path);

@@ -1663,14 +1663,19 @@ mod tests {
 
         let text = canvas.to_string();
         assert!(text.contains("Error: green plain"), "canvas=\n{text:?}");
+        // The gutter is MessageResponse's five columns (`  ⎿ ` + NBSP), so
+        // `Error: ` fills columns 5-11, `green` starts at 12 and the reset
+        // `plain` at 18.
         assert!(
             canvas
-                .resolved_text_style(11, 0)
-                .is_some_and(|style| style.color == Some(Color::DarkGreen))
+                .resolved_text_style(12, 0)
+                .is_some_and(|style| style.color == Some(Color::DarkGreen)),
+            "canvas=\n{text:?}\nstyle at 12: {:?}",
+            canvas.resolved_text_style(12, 0)
         );
         assert!(
             canvas
-                .resolved_text_style(17, 0)
+                .resolved_text_style(18, 0)
                 .is_some_and(|style| style.color == Some(theme.error))
         );
     }
