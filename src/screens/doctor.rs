@@ -309,7 +309,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                     Text(content: format!("└ Update permissions: {}", if has_permissions { "Yes" } else { "No (requires sudo)" }))
                 }))
                 Text(content: format!("└ Auto-update channel: {auto_update_channel}"))
-                Text(content: "└ Failed to fetch versions".to_string(), dim: true)
+                Text(content: "└ Failed to fetch versions".to_string(), color: theme.inactive)
             }
 
             SandboxDoctorSection()

@@ -121,9 +121,11 @@ pub fn AddDirError<'a>(
         ready.set(false);
         (props.on_done)(());
     }
+    // CC `:43` `<Text dimColor>`: ThemedText's `inactive` foreground.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         View(flex_direction: FlexDirection::Column) {
-            Text(content: format!("{} /add-dir {}", crate::constants::figures::figures().pointer, props.args), dim: true)
+            Text(content: format!("{} /add-dir {}", crate::constants::figures::figures().pointer, props.args), color: inactive)
             MessageResponse(content: props.message.clone())
         }
     }

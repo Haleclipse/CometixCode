@@ -160,7 +160,7 @@ pub fn IdeAutoConnectDialog<'a>(
             )
             Text(
                 content: "You can also configure this in /config or with the --ide flag".to_string(),
-                dim: true,
+                color: theme.inactive,
                 wrap: TextWrap::NoWrap,
             )
         }

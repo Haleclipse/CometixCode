@@ -235,7 +235,7 @@ pub fn FastModePicker<'a>(
                 element! { View(margin_left: 2u32) { Text(content: reason, color: theme.error) } }.into_any()
             } else {
                 // CC `:159-170`: the state, padded to three cells, then the
-                // dim pricing.
+                // pricing in ThemedText's `dimColor` (`inactive`).
                 element! {
                     View(flex_direction: FlexDirection::Row, column_gap: 2u32, margin_left: 2u32) {
                         Text(content: "Fast mode".to_string(), weight: Weight::Bold)
@@ -244,12 +244,12 @@ pub fn FastModePicker<'a>(
                             color: if enabled.get() { theme.fast_mode } else { theme.text },
                             weight: if enabled.get() { Weight::Bold } else { Weight::Normal },
                         )
-                        Text(content: pricing.clone(), dim: true)
+                        Text(content: pricing.clone(), color: theme.inactive)
                     }
                 }.into_any()
             })
             View(flex_direction: FlexDirection::Row) {
-                Text(content: "Learn more: ".to_string(), dim: true)
+                Text(content: "Learn more: ".to_string(), color: theme.inactive)
                 Link(url: "https://code.claude.com/docs/en/fast-mode".to_string())
             }
         }

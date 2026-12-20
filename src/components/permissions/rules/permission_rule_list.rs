@@ -268,7 +268,7 @@ pub fn RuleDetails<'a>(
             View(flex_direction: FlexDirection::Column, margin_left: 2u32, margin_right: 2u32) {
                 Text(content: permission_rule_value_to_string(&rule.rule_value), weight: Weight::Bold)
                 PermissionRuleDescription(rule_value: Some(rule.rule_value.clone()))
-                Text(content: rule_source_text(rule), dim: true)
+                Text(content: rule_source_text(rule), color: theme.inactive)
             }
         }
     };
@@ -295,7 +295,7 @@ pub fn RuleDetails<'a>(
                     )
                 }
                 View(margin_left: 3u32) {
-                    Text(content: footer.clone(), dim: true)
+                    Text(content: footer.clone(), color: theme.inactive)
                 }
             }
         }
@@ -323,7 +323,7 @@ pub fn RuleDetails<'a>(
                     )
                 }
                 View(margin_left: 3u32) {
-                    Text(content: footer.clone(), dim: true)
+                    Text(content: footer.clone(), color: theme.inactive)
                 }
             }
         }
@@ -1177,7 +1177,7 @@ pub fn PermissionRuleList<'a>(
                 }
             }
             View(margin_top: 1u32, padding_left: 1u32) {
-                Text(content: footer.to_string(), dim: true)
+                Text(content: footer.to_string(), color: theme.inactive)
             }
         }
     }.into_any()

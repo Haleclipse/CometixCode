@@ -109,14 +109,23 @@ pub fn BackgroundHint(
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
+    // CC `:65` `<Text dimColor>` around the hint: ThemedText's `inactive`
+    // foreground, which the hint's uncolored text inherits.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         View(padding_left: 5u32) {
-            crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint(
-                shortcut: shortcut,
-                action: "run in background".to_string(),
-                parens: true,
-                dim: true,
-            )
+            ContextProvider(value: Context::owned(
+                crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+                    color: Some(inactive),
+                    ..Default::default()
+                },
+            )) {
+                crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint(
+                    shortcut: shortcut,
+                    action: "run in background".to_string(),
+                    parens: true,
+                )
+            }
         }
     }
     .into_any()

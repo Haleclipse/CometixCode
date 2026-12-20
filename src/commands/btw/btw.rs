@@ -257,7 +257,7 @@ fn BtwSideQuestionView<'a>(
                         weight: Weight::Bold,
                         wrap: TextWrap::NoWrap,
                     )
-                    Text(content: question, dim: true, wrap: TextWrap::Wrap)
+                    Text(content: question, color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 View(
                     margin_top: 1u32,
@@ -301,7 +301,7 @@ fn BtwSideQuestionView<'a>(
                             content: format!(
                                 "{UP_ARROW}/{DOWN_ARROW} to scroll · Space, Enter, or Escape to dismiss"
                             ),
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Wrap,
                         )
                     }

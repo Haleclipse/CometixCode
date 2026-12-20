@@ -158,7 +158,7 @@ pub fn AgentEditor<'a>(
                 (props.on_back)(());
             }
             return element! { View(flex_direction: FlexDirection::Column) {
-                Text(content: format!("Source: {}", get_agent_source_display_name(Some(agent.source))), dim: true)
+                Text(content: format!("Source: {}", get_agent_source_display_name(Some(agent.source))), color: theme.inactive)
                 View(margin_top: 1u32) {
                     WizardChoice(
                         options: vec![

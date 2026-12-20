@@ -250,7 +250,7 @@ pub fn MCPStdioServerMenu<'a>(
                     Spinner
                     Text(content: " Restarting MCP server process".to_string(), wrap: TextWrap::NoWrap)
                 }
-                Text(content: "This may take a few moments.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }.into_any();
     }
@@ -288,17 +288,17 @@ pub fn MCPStdioServerMenu<'a>(
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Command: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: command, dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: command, color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     #(if server.config.args.is_empty() { None } else { Some(element! {
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "Args: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            Text(content: server.config.args.join(" "), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: server.config.args.join(" "), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     })})
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Config location: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: describe_mcp_config_file_path(server.scope), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     #(if server.official_client_type() == McpServerConnectionType::Connected {
                         Some(element! {
@@ -313,7 +313,7 @@ pub fn MCPStdioServerMenu<'a>(
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Tools: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} tools", server.tools.len()), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                         }.into_any())
                     } else { None })
@@ -333,14 +333,14 @@ pub fn MCPStdioServerMenu<'a>(
                     Some(element! {
                         Text(
                             content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("Ctrl-C")),
-                            dim: true,
+                            color: theme.inactive,
                             italic: true,
                             wrap: TextWrap::NoWrap,
                         )
                     }.into_any())
                 } else {
                     Some(element! {
-                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true, color: None })) {
+                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: false, italic: true, color: Some(theme.inactive) })) {
                             Byline {
                                 KeyboardShortcutHint(shortcut: "↑↓".to_string(), action: "navigate".to_string())
                                 KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

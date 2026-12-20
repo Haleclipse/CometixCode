@@ -395,7 +395,14 @@ pub struct FeedbackProps {
 
 /// Maps to: CC `components/Feedback.tsx#Feedback` render states.
 #[component]
-pub fn Feedback(props: &FeedbackProps) -> impl Into<AnyElement<'static>> {
+pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC's `<Text dimColor>` (`Feedback.tsx:410/451/478`, Dialog's input
+    // guide `Dialog.tsx:87`) is ThemedText: the `inactive` foreground, not
+    // SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let data = props.data.clone();
     let guide = feedback_input_guide(&data);
     let version = data.version.as_deref().unwrap_or("unknown").to_string();
@@ -411,7 +418,7 @@ pub fn Feedback(props: &FeedbackProps) -> impl Into<AnyElement<'static>> {
                         #(data.error.as_ref().map(|error| element! {
                             View(flex_direction: FlexDirection::Column) {
                                 Text(content: error.clone(), color: Color::Red, wrap: TextWrap::Wrap)
-                                Text(content: "Edit and press Enter to retry, or Esc to cancel", dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "Edit and press Enter to retry, or Esc to cancel", color: inactive, wrap: TextWrap::NoWrap)
                             }
                         }))
                     }
@@ -427,7 +434,7 @@ pub fn Feedback(props: &FeedbackProps) -> impl Into<AnyElement<'static>> {
                             }))
                             Text(content: "- Current session transcript")
                         }
-                        Text(content: "We will use your feedback to debug related issues or to improve Claude Code's functionality (eg. to reduce the risk of bugs occurring in the future).", dim: true, wrap: TextWrap::Wrap)
+                        Text(content: "We will use your feedback to debug related issues or to improve Claude Code's functionality (eg. to reduce the risk of bugs occurring in the future).", color: inactive, wrap: TextWrap::Wrap)
                         Text(content: "Press Enter to confirm and submit.")
                     }
                 }.into_any(),
@@ -444,14 +451,14 @@ pub fn Feedback(props: &FeedbackProps) -> impl Into<AnyElement<'static>> {
                             element! { Text(content: "Thank you for your report!", color: Color::Green, wrap: TextWrap::NoWrap) }
                         })
                         #(data.feedback_id.as_ref().map(|feedback_id| element! {
-                            Text(content: format!("Feedback ID: {feedback_id}"), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: format!("Feedback ID: {feedback_id}"), color: inactive, wrap: TextWrap::NoWrap)
                         }))
                         Text(content: "Press Enter to open your browser and draft a GitHub issue, or any other key to close.", wrap: TextWrap::Wrap)
                     }
                 }.into_any(),
             })
             #(guide.map(|guide| element! {
-                Text(content: guide, dim: true, italic: true, wrap: TextWrap::NoWrap)
+                Text(content: guide, color: inactive, italic: true, wrap: TextWrap::NoWrap)
             }))
         }
     }

@@ -34,7 +34,7 @@ pub fn LoadingState(props: &LoadingStateProps, hooks: Hooks) -> impl Into<AnyEle
                 )
             }
             #(props.subtitle.as_ref().map(|subtitle| element! {
-                Text(content: subtitle.clone(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: subtitle.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
             }))
         }
     }

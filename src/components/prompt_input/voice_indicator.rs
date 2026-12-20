@@ -42,7 +42,7 @@ pub fn VoiceIndicator(
     match props.voice_state {
         VoiceState::Idle => element! { Fragment }.into_any(),
         VoiceState::Recording => {
-            element! { Text(content: "listening…".to_string(), dim: true) }.into_any()
+            element! { Text(content: "listening…".to_string(), color: theme.inactive) }.into_any()
         }
         VoiceState::Processing => {
             let pulse = if reduced {
@@ -56,9 +56,10 @@ pub fn VoiceIndicator(
 }
 
 #[component]
-pub fn VoiceWarmupHint() -> impl Into<AnyElement<'static>> {
+pub fn VoiceWarmupHint(hooks: Hooks) -> impl Into<AnyElement<'static>> {
     if cfg!(feature = "voice_mode") {
-        element! { Text(content: "keep holding…".to_string(), dim: true) }.into_any()
+        let inactive = hooks.use_context::<Theme>().inactive;
+        element! { Text(content: "keep holding…".to_string(), color: inactive) }.into_any()
     } else {
         element! { Fragment }.into_any()
     }

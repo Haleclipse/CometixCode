@@ -65,7 +65,13 @@ pub fn teleport_stash_options() -> Vec<SelectOptionData> {
 
 /// Maps to: CC `components/TeleportStash.tsx#TeleportStash`.
 #[component]
-pub fn TeleportStash(props: &TeleportStashProps) -> impl Into<AnyElement<'static>> {
+pub fn TeleportStash(props: &TeleportStashProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC `:98-100`, `:124` `<Text dimColor>` is ThemedText: the `inactive`
+    // foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     match &props.state {
         TeleportStashState::Loading => element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32) {
@@ -80,9 +86,9 @@ pub fn TeleportStash(props: &TeleportStashProps) -> impl Into<AnyElement<'static
             View(flex_direction: FlexDirection::Column, padding: 1u32) {
                 Text(content: format!("Error: {error}"), weight: Weight::Bold, color: Color::Red, wrap: TextWrap::Wrap)
                 View(flex_direction: FlexDirection::Row, margin_top: 1u32) {
-                    Text(content: "Press ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Press ".to_string(), color: inactive, wrap: TextWrap::NoWrap)
                     Text(content: "Escape".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: " to cancel".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: " to cancel".to_string(), color: inactive, wrap: TextWrap::NoWrap)
                 }
             }
         }
@@ -101,7 +107,7 @@ pub fn TeleportStash(props: &TeleportStashProps) -> impl Into<AnyElement<'static
                     Text(content: "Teleport will switch git branches. The following changes were found:".to_string(), wrap: TextWrap::Wrap)
                     View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
                         #(if changed_files.is_empty() {
-                            vec![element! { Text(content: "No changes detected".to_string(), dim: true, wrap: TextWrap::NoWrap) }]
+                            vec![element! { Text(content: "No changes detected".to_string(), color: inactive, wrap: TextWrap::NoWrap) }]
                         } else if show_file_count {
                             vec![element! { Text(content: format!("{} files changed", changed_files.len()), wrap: TextWrap::NoWrap) }]
                         } else {

@@ -225,7 +225,6 @@ pub fn AutoUpdater(props: &AutoUpdaterProps, mut hooks: Hooks) -> impl Into<AnyE
                             latest_version.as_deref().unwrap_or(""),
                         ),
                         color: theme.inactive,
-                        dim: true,
                         wrap: TextWrap::Truncate,
                     )
                 })
@@ -237,8 +236,7 @@ pub fn AutoUpdater(props: &AutoUpdaterProps, mut hooks: Hooks) -> impl Into<AnyE
                     View {
                         Text(
                             content: "Auto-updating…".to_string(),
-                            color: theme.text,
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Truncate,
                         )
                     }

@@ -167,7 +167,7 @@ pub fn InProcessTeammateDetailDialog<'a>(
     ));
     stats.styles.color = Some(theme.inactive);
     subtitle.push(stats);
-    let activities = teammate.recent_activities.iter().enumerate().map(|(index, activity)| { let last = index + 1 == teammate.recent_activities.len(); element! { Text(content: format!("{} {activity}", if last { "›" } else { " " }), dim: !last, wrap: TextWrap::Truncate) } }).collect::<Vec<_>>();
+    let activities = teammate.recent_activities.iter().enumerate().map(|(index, activity)| { let last = index + 1 == teammate.recent_activities.len(); element! { Text(content: format!("{} {activity}", if last { "›" } else { " " }), color: (!last).then_some(theme.inactive), wrap: TextWrap::Truncate) } }).collect::<Vec<_>>();
     let guide = format!(
         "{}Esc/Enter/Space to close{}{}",
         if props.on_back.is_default() {
@@ -206,8 +206,8 @@ pub fn InProcessTeammateDetailDialog<'a>(
         subtitle_segments: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done),
     ) {
         View(flex_direction: FlexDirection::Column) {
-            #((teammate.status == TaskStatus::Running && !activities.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) { Text(content: "Progress".to_string(), weight: Weight::Bold, dim: true) #(activities) } }))
-            View(flex_direction: FlexDirection::Column, margin_top: 1u32) { Text(content: "Prompt".to_string(), weight: Weight::Bold, dim: true) Text(content: truncate_to_width(&teammate.prompt, 300)) }
+            #((teammate.status == TaskStatus::Running && !activities.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) { Text(content: "Progress".to_string(), weight: Weight::Bold, color: theme.inactive) #(activities) } }))
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) { Text(content: "Prompt".to_string(), weight: Weight::Bold, color: theme.inactive) Text(content: truncate_to_width(&teammate.prompt, 300)) }
             #((teammate.status == TaskStatus::Failed).then(|| teammate.error.clone()).flatten().map(|error| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) { Text(content: "Error".to_string(), weight: Weight::Bold, color: theme.error) Text(content: error, color: theme.error) } }))
         }
     }}.into_any()

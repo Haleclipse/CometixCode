@@ -2,6 +2,7 @@
 
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::design_system::dialog::Dialog;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext;
 use crate::skills::load_skills_dir::{
     SkillCommand, SkillLoadedFrom, SkillSource, SkillsPathSource,
     estimate_skill_frontmatter_tokens, get_skills_path,
@@ -185,6 +186,15 @@ pub fn SkillsMenu<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let mut pending_done = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
+    // CC `<Text dimColor>` is ThemedText's `inactive` foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
+    let hint_style = KeyboardShortcutHintStyleContext {
+        color: Some(inactive),
+        ..Default::default()
+    };
     let done = { pending_done.read().clone() };
     if let Some(done) = done {
         pending_done.set(None);
@@ -210,12 +220,14 @@ pub fn SkillsMenu<'a>(
                 hide_input_guide: true,
                 on_cancel: cancel,
             ) {
-                Text(content: "Create skills in .claude/skills/ or ~/.claude/skills/".to_string(), dim: true)
-                ConfigurableShortcutHint(
-                    action: "confirm:no".to_string(), context: "Confirmation".to_string(),
-                    fallback: "Esc".to_string(), description: "close".to_string(),
-                    dim: true, italic: true,
-                )
+                Text(content: "Create skills in .claude/skills/ or ~/.claude/skills/".to_string(), color: inactive)
+                ContextProvider(value: Context::owned(hint_style)) {
+                    ConfigurableShortcutHint(
+                        action: "confirm:no".to_string(), context: "Confirmation".to_string(),
+                        fallback: "Esc".to_string(), description: "close".to_string(),
+                        italic: true,
+                    )
+                }
             }
         };
     }
@@ -234,13 +246,13 @@ pub fn SkillsMenu<'a>(
             let plugin = skill.plugin_name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default();
             element! { View(flex_direction: FlexDirection::Row) {
                 Text(content: skill.command_name().to_string())
-                Text(content: format!("{plugin} · ~{} description tokens", format_tokens(estimate_row_frontmatter_tokens(skill))), dim: true)
+                Text(content: format!("{plugin} · ~{} description tokens", format_tokens(estimate_row_frontmatter_tokens(skill))), color: inactive)
             }}
         }).collect::<Vec<_>>();
         Some(element! { View(flex_direction: FlexDirection::Column) {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: source_title(source).to_string(), weight: Weight::Bold, dim: true)
-                #(subtitle.map(|value| element! { Text(content: format!(" ({value})"), dim: true) }))
+                Text(content: source_title(source).to_string(), weight: Weight::Bold, color: inactive)
+                #(subtitle.map(|value| element! { Text(content: format!(" ({value})"), color: inactive) }))
             }
             #(items)
         }})
@@ -254,11 +266,13 @@ pub fn SkillsMenu<'a>(
             on_cancel: cancel,
         ) {
             View(flex_direction: FlexDirection::Column, gap: 1) { #(rows) }
-            ConfigurableShortcutHint(
-                action: "confirm:no".to_string(), context: "Confirmation".to_string(),
-                fallback: "Esc".to_string(), description: "close".to_string(),
-                dim: true, italic: true,
-            )
+            ContextProvider(value: Context::owned(hint_style)) {
+                ConfigurableShortcutHint(
+                    action: "confirm:no".to_string(), context: "Confirmation".to_string(),
+                    fallback: "Esc".to_string(), description: "close".to_string(),
+                    italic: true,
+                )
+            }
         }
     }
 }

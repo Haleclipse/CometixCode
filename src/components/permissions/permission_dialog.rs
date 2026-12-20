@@ -21,7 +21,8 @@ pub struct PermissionDialogProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     /// Rust-side text equivalent of official `titleRight` ReactNode.
     pub title_right: Option<String>,
-    /// Preserves callers such as hooks/PromptDialog that pass a dim Text node.
+    /// Callers such as hooks/PromptDialog pass a `<Text dimColor>` node
+    /// (`PromptDialog.tsx:35-37`): ThemedText's `inactive` foreground.
     pub title_right_dim: bool,
     pub children: Vec<AnyElement<'static>>,
 }
@@ -59,7 +60,7 @@ pub fn PermissionDialog(
                         worker_badge: props.worker_badge.clone(),
                     )
                     #(props.title_right.as_ref().map(|title_right| element! {
-                        Text(content: title_right.clone(), dim: props.title_right_dim, wrap: TextWrap::NoWrap)
+                        Text(content: title_right.clone(), color: props.title_right_dim.then_some(theme.inactive), wrap: TextWrap::NoWrap)
                     }))
                 }
             }

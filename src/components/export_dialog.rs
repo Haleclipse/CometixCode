@@ -263,6 +263,9 @@ pub fn ExportDialog(
     };
     // Maps to: CC `ExportDialog.tsx#renderInputGuide:103-130`. The filename
     // branch precedes pending exit state; Dialog only delivers that state.
+    // Dialog renders the guide inside `<Text dimColor italic>`
+    // (`Dialog.tsx:87`), which the plain exit text inherits.
+    let inactive = theme.inactive;
     let render_input_guide = move |exit_state: ExitState| {
         if show_filename_input.get() {
             element! {
@@ -274,7 +277,7 @@ pub fn ExportDialog(
         }.into_any()
         } else if exit_state.pending {
             element! {
-                Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")))
+                Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")), color: inactive, italic: true)
             }
             .into_any()
         } else {

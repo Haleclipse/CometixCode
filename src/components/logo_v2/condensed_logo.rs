@@ -41,6 +41,7 @@ pub fn CondensedLogo(
         show_guest_passes_upsell,
     );
 
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     let text_width = props.columns.saturating_sub(15).max(20);
     let version_prefix = format!("{LOGO_DISPLAY_NAME} v");
     let truncated_version = truncate_to_width(
@@ -72,21 +73,21 @@ pub fn CondensedLogo(
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: LOGO_DISPLAY_NAME.to_string(), bold: true, wrap: TextWrap::NoWrap)
                         Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: format!("v{truncated_version}"), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: format!("v{truncated_version}"), color: inactive, wrap: TextWrap::NoWrap)
                     }
                     #(if model_billing.should_split {
                         element! {
                             View(flex_direction: FlexDirection::Column) {
-                                Text(content: model_billing.truncated_model.clone(), dim: true, wrap: TextWrap::NoWrap)
-                                Text(content: model_billing.truncated_billing.clone(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: model_billing.truncated_model.clone(), color: inactive, wrap: TextWrap::NoWrap)
+                                Text(content: model_billing.truncated_billing.clone(), color: inactive, wrap: TextWrap::NoWrap)
                             }
                         }.into_any()
                     } else {
                         element! {
-                            Text(content: format!("{} · {}", model_billing.truncated_model, model_billing.truncated_billing), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: format!("{} · {}", model_billing.truncated_model, model_billing.truncated_billing), color: inactive, wrap: TextWrap::NoWrap)
                         }.into_any()
                     })
-                    Text(content: cwd_line, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: cwd_line, color: inactive, wrap: TextWrap::NoWrap)
                     #(if show_guest_passes_upsell {
                         Some(element! { GuestPassesUpsell }.into_any())
                     } else {

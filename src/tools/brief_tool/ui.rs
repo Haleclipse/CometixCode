@@ -132,11 +132,13 @@ pub struct AttachmentListProps {
 
 /// Maps to: CC `tools/BriefTool/UI.tsx:81-105` `AttachmentList`.
 #[component]
-pub fn AttachmentList(props: &AttachmentListProps) -> impl Into<AnyElement<'static>> {
+pub fn AttachmentList(props: &AttachmentListProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     if props.attachments.is_empty() {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
+    // CC `:95`, `:99` `<Text dimColor>`: ThemedText's `inactive` foreground.
+    let inactive = hooks.use_context::<Theme>().inactive;
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             #(props.attachments.iter().map(|attachment| {
@@ -148,7 +150,7 @@ pub fn AttachmentList(props: &AttachmentListProps) -> impl Into<AnyElement<'stat
                     ) {
                         Text(
                             content: format!("{} {kind} ", figures().pointer_small),
-                            dim: true,
+                            color: inactive,
                             wrap: TextWrap::NoWrap,
                         )
                         Text(
@@ -157,7 +159,7 @@ pub fn AttachmentList(props: &AttachmentListProps) -> impl Into<AnyElement<'stat
                         )
                         Text(
                             content: format!(" ({})", format_file_size(attachment.size)),
-                            dim: true,
+                            color: inactive,
                             wrap: TextWrap::NoWrap,
                         )
                     }
@@ -217,7 +219,7 @@ pub fn BriefToolResultMessage(
                         Some(element! {
                             Text(
                                 content: format!(" {}", props.rendered.timestamp),
-                                dim: true,
+                                color: theme.inactive,
                                 wrap: TextWrap::NoWrap,
                             )
                         })

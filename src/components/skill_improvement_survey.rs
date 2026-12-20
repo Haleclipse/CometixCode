@@ -75,11 +75,18 @@ pub fn skill_improvement_survey_response_from_input(
 #[component]
 pub fn SkillImprovementSurvey(
     props: &SkillImprovementSurveyProps,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     if !skill_improvement_survey_should_render(props.is_open, &props.input_value) {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
+    // CC `:92` `<Text dimColor>` is ThemedText: the `inactive` foreground,
+    // not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let updates = props.updates.clone();
 
     element! {
@@ -90,7 +97,7 @@ pub fn SkillImprovementSurvey(
             }
             View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
                 #(updates.into_iter().map(|update| element! {
-                    Text(content: format!("{BULLET_OPERATOR} {}", update.change), dim: true, wrap: TextWrap::Wrap)
+                    Text(content: format!("{BULLET_OPERATOR} {}", update.change), color: inactive, wrap: TextWrap::Wrap)
                 }).collect::<Vec<_>>())
             }
             View(flex_direction: FlexDirection::Row, margin_left: 2u32, margin_top: 1u32) {

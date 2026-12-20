@@ -349,7 +349,7 @@ pub fn NewMessagesPill(
             View(on_click: move |_| (on_click)(())) {
                 Text(
                     background_color: theme.user_message_bg,
-                    dim: true,
+                    color: theme.inactive,
                     content: content,
                     wrap: TextWrap::NoWrap,
                 )

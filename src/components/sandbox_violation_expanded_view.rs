@@ -94,14 +94,14 @@ pub fn SandboxViolationExpandedView(
                     View(padding_left: 2u32) {
                         Text(
                             content: format!("{}{command} {}", sandbox_violation_format_time(violation.timestamp), violation.line),
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Wrap,
                         )
                     }
                 }
             }).collect::<Vec<_>>())
             View(padding_left: 2u32) {
-                Text(content: format!("… showing last {shown_count} of {total_count}"), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: format!("… showing last {shown_count} of {total_count}"), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }
     }

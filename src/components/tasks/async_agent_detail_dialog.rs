@@ -154,7 +154,7 @@ pub fn AsyncAgentDetailDialog<'a>(
     };
     let activities = agent.recent_activities.iter().enumerate().map(|(index, activity)| {
         let last = index + 1 == agent.recent_activities.len();
-        element! { Text(content: format!("{} {activity}", if last { "›" } else { " " }), dim: !last, wrap: TextWrap::Truncate) }
+        element! { Text(content: format!("{} {activity}", if last { "›" } else { " " }), color: (!last).then_some(theme.inactive), wrap: TextWrap::Truncate) }
     }).collect::<Vec<_>>();
     let guide = format!(
         "{}Esc/Enter/Space to close{}",
@@ -178,10 +178,10 @@ pub fn AsyncAgentDetailDialog<'a>(
         ) {
             View(flex_direction: FlexDirection::Column) {
                 #((agent.status == TaskStatus::Running && !activities.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) {
-                    Text(content: "Progress".to_string(), weight: Weight::Bold, dim: true) #(activities)
+                    Text(content: "Progress".to_string(), weight: Weight::Bold, color: theme.inactive) #(activities)
                 }}))
                 #(plan.map(|content| element! { View(margin_top: 1u32) { UserPlanMessage(content: content, add_margin: false) } }).or_else(|| Some(element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                    Text(content: "Prompt".to_string(), weight: Weight::Bold, dim: true) Text(content: display_prompt)
+                    Text(content: "Prompt".to_string(), weight: Weight::Bold, color: theme.inactive) Text(content: display_prompt)
                 }})))
                 #((agent.status == TaskStatus::Failed).then(|| agent.error.clone()).flatten().map(|error| element! { View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                     Text(content: "Error".to_string(), weight: Weight::Bold, color: get_task_status_color(&theme, TaskStatus::Failed, TaskStatusOptions::default())) Text(content: error, color: theme.error)

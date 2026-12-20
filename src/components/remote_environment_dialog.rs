@@ -345,12 +345,13 @@ pub fn RemoteEnvironmentDialog<'a>(
                     )
                 }.into_any())
             })
-            // CC `:224-234` `<Text dimColor><Byline>…</Byline></Text>`.
+            // CC `:224-234` `<Text dimColor><Byline>…</Byline></Text>`: the
+            // hints inherit ThemedText's inactive foreground, not SGR dim.
             View(flex_direction: FlexDirection::Row) {
                 ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                    dim: true,
+                    dim: false,
                     italic: false,
-                    color: None,
+                    color: Some(theme.inactive),
                 })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

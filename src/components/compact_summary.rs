@@ -48,6 +48,11 @@ pub fn compact_summary_metadata_text(metadata: &CompactSummaryMetadata) -> Strin
 #[component]
 pub fn CompactSummary(props: &CompactSummaryProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    let hint_style =
+        crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+            color: Some(theme.inactive),
+            ..Default::default()
+        };
     let is_transcript_mode = props.screen == CompactSummaryScreen::Transcript;
     let text_content = props.text_content.clone();
     let metadata = props.metadata.clone();
@@ -67,18 +72,22 @@ pub fn CompactSummary(props: &CompactSummaryProps, hooks: Hooks) -> impl Into<An
                             element! {
                                 MessageResponse {
                                     View(flex_direction: FlexDirection::Column) {
-                                        Text(content: metadata_text, dim: true, wrap: TextWrap::Wrap)
+                                        Text(content: metadata_text, color: theme.inactive, wrap: TextWrap::Wrap)
                                         #(user_context.map(|context| element! {
-                                            Text(content: format!("Context: “{context}”"), dim: true, wrap: TextWrap::Wrap)
+                                            Text(content: format!("Context: “{context}”"), color: theme.inactive, wrap: TextWrap::Wrap)
                                         }))
+                                        // CC `:46-53` `<Text dimColor>` around the
+                                        // hint: `inactive`.
                                         View(flex_direction: FlexDirection::Row) {
-                                            ConfigurableShortcutHint(
-                                                action: "app:toggleTranscript".to_string(),
-                                                context: "Global".to_string(),
-                                                fallback: "ctrl+o".to_string(),
-                                                description: "expand history".to_string(),
-                                                parens: true,
-                                            )
+                                            ContextProvider(value: Context::owned(hint_style)) {
+                                                ConfigurableShortcutHint(
+                                                    action: "app:toggleTranscript".to_string(),
+                                                    context: "Global".to_string(),
+                                                    fallback: "ctrl+o".to_string(),
+                                                    description: "expand history".to_string(),
+                                                    parens: true,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -108,15 +117,21 @@ pub fn CompactSummary(props: &CompactSummaryProps, hooks: Hooks) -> impl Into<An
                         Text(content: "Compact summary".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                         #(if !is_transcript_mode {
                             Some(element! {
+                                // CC `:80-89`: inside `<Text bold>`, a
+                                // `<Text dimColor>` around the hint — bold and
+                                // `inactive`.
                                 View(flex_direction: FlexDirection::Row) {
-                                    Text(content: " ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                                    ConfigurableShortcutHint(
-                                        action: "app:toggleTranscript".to_string(),
-                                        context: "Global".to_string(),
-                                        fallback: "ctrl+o".to_string(),
-                                        description: "expand".to_string(),
-                                        parens: true,
-                                    )
+                                    Text(content: " ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                    ContextProvider(value: Context::owned(hint_style)) {
+                                        ConfigurableShortcutHint(
+                                            action: "app:toggleTranscript".to_string(),
+                                            context: "Global".to_string(),
+                                            fallback: "ctrl+o".to_string(),
+                                            description: "expand".to_string(),
+                                            parens: true,
+                                            bold: true,
+                                        )
+                                    }
                                 }
                             })
                         } else {

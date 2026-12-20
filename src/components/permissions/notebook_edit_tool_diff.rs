@@ -106,11 +106,13 @@ pub fn NotebookEditToolDiff(
         crate::state::app_state::use_app_state(&mut hooks, |state| {
             state.settings.syntax_highlighting_disabled.unwrap_or(false)
         });
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     let rendered = snapshot.read().clone().map(|notebook_data| {
         notebook_edit_diff_element(
             &input,
             notebook_data.as_deref(),
             syntax_highlighting_disabled,
+            inactive,
         )
     });
 
@@ -128,6 +130,7 @@ fn notebook_edit_diff_element(
     input: &NotebookEditToolDiffInput,
     notebook_data: Option<&NotebookContent>,
     syntax_highlighting_disabled: bool,
+    inactive: Color,
 ) -> AnyElement<'static> {
     let old_source = notebook_data
         .and_then(|notebook| notebook_cell_source(notebook, input.cell_id.as_deref()))
@@ -184,7 +187,7 @@ fn notebook_edit_diff_element(
             View(border_style: BorderStyle::Round, flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32) {
                 View(padding_bottom: 1u32, flex_direction: FlexDirection::Column) {
                     Text(content: display_path, weight: Weight::Bold, wrap: TextWrap::Wrap)
-                    Text(content: description, dim: true, wrap: TextWrap::Wrap)
+                    Text(content: description, color: inactive, wrap: TextWrap::Wrap)
                 }
                 #(body)
             }

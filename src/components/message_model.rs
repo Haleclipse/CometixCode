@@ -42,7 +42,7 @@ pub fn MessageModel(props: &MessageModelProps, hooks: Hooks) -> impl Into<AnyEle
 
     element! {
         View(min_width: min_width) {
-            Text(content: model, color: theme.inactive, dim: true, wrap: TextWrap::NoWrap)
+            Text(content: model, color: theme.inactive, wrap: TextWrap::NoWrap)
         }
     }
 }

@@ -226,9 +226,9 @@ fn render_server_item(
         View(flex_direction: FlexDirection::Row) {
             Text(content: pointer, color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
             Text(content: server.name.clone(), color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
-            Text(content: " · ".to_string(), dim: !selected, wrap: TextWrap::NoWrap)
-            Text(content: status_icon(server.official_client_type()).to_string(), color: icon_color, dim: !selected, wrap: TextWrap::NoWrap)
-            Text(content: format!(" {}", server_status_text(&server)), dim: !selected, wrap: TextWrap::NoWrap)
+            Text(content: " · ".to_string(), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
+            Text(content: status_icon(server.official_client_type()).to_string(), color: icon_color, wrap: TextWrap::NoWrap)
+            Text(content: format!(" {}", server_status_text(&server)), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
         }
     }.into_any()
 }
@@ -260,9 +260,9 @@ fn render_agent_server_item(
         View(flex_direction: FlexDirection::Row) {
             Text(content: pointer, color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
             Text(content: agent_server.name.clone(), color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
-            Text(content: " · ".to_string(), dim: !selected, wrap: TextWrap::NoWrap)
-            Text(content: icon.to_string(), color: if agent_server.needs_auth { theme.warning } else { theme.inactive }, dim: !selected, wrap: TextWrap::NoWrap)
-            Text(content: format!(" {status}"), dim: !selected, wrap: TextWrap::NoWrap)
+            Text(content: " · ".to_string(), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
+            Text(content: icon.to_string(), color: if agent_server.needs_auth { theme.warning } else { theme.inactive }, wrap: TextWrap::NoWrap)
+            Text(content: format!(" {status}"), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
         }
     }.into_any()
 }
@@ -408,7 +408,7 @@ pub fn MCPListPanel<'a>(
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
                                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
                                     Text(content: label, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    #(path.map(|path| element! { Text(content: format!(" ({path})"), dim: true, wrap: TextWrap::NoWrap) }))
+                                    #(path.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::NoWrap) }))
                                 }
                                 #(servers_for_scope.into_iter().enumerate().map(|(offset, server)| {
                                     render_server_item(server, start_index + offset, selected_index.get(), theme)
@@ -439,7 +439,7 @@ pub fn MCPListPanel<'a>(
                                     }).collect::<Vec<_>>();
                                     element! {
                                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                            View(padding_left: 2u32) { Text(content: format!("@{agent_name}"), dim: true, wrap: TextWrap::NoWrap) }
+                                            View(padding_left: 2u32) { Text(content: format!("@{agent_name}"), color: theme.inactive, wrap: TextWrap::NoWrap) }
                                             #(rows.into_iter().map(|(offset, agent_server)| render_agent_server_item(agent_server, start_index + offset, selected_index.get(), theme)))
                                         }
                                     }
@@ -454,7 +454,7 @@ pub fn MCPListPanel<'a>(
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
                                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
                                     Text(content: heading.0, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    #(heading.1.map(|path| element! { Text(content: format!(" ({path})"), dim: true, wrap: TextWrap::NoWrap) }))
+                                    #(heading.1.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::NoWrap) }))
                                 }
                                 #(dynamic_servers.into_iter().enumerate().map(|(offset, server)| render_server_item(server, start_index + offset, selected_index.get(), theme)))
                             }
@@ -462,17 +462,17 @@ pub fn MCPListPanel<'a>(
                     })
                     View(flex_direction: FlexDirection::Column) {
                         #(if has_failed_clients {
-                            Some(element! { Text(content: if debug_mode { "※ Error logs shown inline with --debug".to_string() } else { "※ Run claude --debug to see error logs".to_string() }, dim: true, wrap: TextWrap::NoWrap) })
+                            Some(element! { Text(content: if debug_mode { "※ Error logs shown inline with --debug".to_string() } else { "※ Run claude --debug to see error logs".to_string() }, color: theme.inactive, wrap: TextWrap::NoWrap) })
                         } else { None })
                         View(flex_direction: FlexDirection::Row) {
                             Link(url: "https://code.claude.com/docs/en/mcp".to_string())
-                            Text(content: " for help".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: " for help".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }
                 }
             }
             View(padding_left: 1u32, padding_right: 1u32) {
-                ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true, color: None })) {
+                ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: false, italic: true, color: Some(theme.inactive) })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "↑↓".to_string(), action: "navigate".to_string())
                         KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())

@@ -125,6 +125,8 @@ pub fn HooksConfigMenu<'a>(
 
     let mode = mode_state.read().clone();
     if hooks_disabled {
+        // CC `<Text dimColor>` is ThemedText: the theme's inactive foreground.
+        let theme = *hooks.use_context::<crate::utils::theme::Theme>();
         let mut pending_done_for_cancel = pending_done;
         let managed_suffix = if disabled_by_policy {
             " by a managed settings file"
@@ -152,16 +154,16 @@ pub fn HooksConfigMenu<'a>(
                             wrap: TextWrap::Wrap,
                         )
                         View(margin_top: 1u32) {
-                            Text(content: "When hooks are disabled:".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: "When hooks are disabled:".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
-                        Text(content: "· No hook commands will execute".to_string(), dim: true, wrap: TextWrap::Wrap)
-                        Text(content: "· StatusLine will not be displayed".to_string(), dim: true, wrap: TextWrap::Wrap)
-                        Text(content: "· Tool operations will proceed without hook validation".to_string(), dim: true, wrap: TextWrap::Wrap)
+                        Text(content: "· No hook commands will execute".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                        Text(content: "· StatusLine will not be displayed".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                        Text(content: "· Tool operations will proceed without hook validation".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     #((!disabled_by_policy).then(|| element! {
                         Text(
                             content: "To re-enable hooks, remove \"disableAllHooks\" from settings.json or ask Claude.".to_string(),
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Wrap,
                         )
                     }))

@@ -24,8 +24,17 @@ pub struct BashModeProgressProps {
 
 /// Maps to: CC `components/BashModeProgress.tsx#BashModeProgress`.
 #[component]
-pub fn BashModeProgress(props: &BashModeProgressProps) -> impl Into<AnyElement<'static>> {
+pub fn BashModeProgress(
+    props: &BashModeProgressProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
     let progress = props.progress.clone();
+    // CC `BashTool/UI.tsx:145` `<Text dimColor>Running…</Text>` is ThemedText:
+    // the `inactive` foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
@@ -45,7 +54,7 @@ pub fn BashModeProgress(props: &BashModeProgressProps) -> impl Into<AnyElement<'
             } else {
                 element! {
                     MessageResponse {
-                        Text(content: "Running…".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: "Running…".to_string(), color: inactive, wrap: TextWrap::NoWrap)
                     }
                 }.into_any()
             })

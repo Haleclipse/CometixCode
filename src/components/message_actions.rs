@@ -414,7 +414,11 @@ pub struct MessageActionsBarProps {
 
 /// Maps to: CC `components/messageActions.tsx#MessageActionsBar`.
 #[component]
-pub fn MessageActionsBar(props: &MessageActionsBarProps) -> impl Into<AnyElement<'static>> {
+pub fn MessageActionsBar(
+    props: &MessageActionsBarProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let Some(cursor) = props.cursor.clone() else {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     };
@@ -428,17 +432,17 @@ pub fn MessageActionsBar(props: &MessageActionsBarProps) -> impl Into<AnyElement
                 #(actions.into_iter().enumerate().flat_map(|(index, action)| {
                     let mut row = Vec::<AnyElement<'static>>::new();
                     if index > 0 {
-                        row.push(element! { Text(content: " · ".to_string(), dim: true, wrap: TextWrap::NoWrap) }.into_any());
+                        row.push(element! { Text(content: " · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any());
                     }
                     row.push(element! { Text(content: action.key.to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap) }.into_any());
-                    row.push(element! { Text(content: format!(" {}", message_action_label(action)), dim: true, wrap: TextWrap::NoWrap) }.into_any());
+                    row.push(element! { Text(content: format!(" {}", message_action_label(action)), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any());
                     row
                 }).collect::<Vec<_>>())
-                Text(content: " · ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: " · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: format!("{}{}", fig.arrow_up, fig.arrow_down), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: " navigate · ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: " navigate · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: "esc".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: " back".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: " back".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }
     }.into_any()

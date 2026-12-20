@@ -142,7 +142,6 @@ pub fn FileEditToolUseRejectedMessage(
                                 Text(
                                     content: format!("… +{} lines", preview.hidden_lines),
                                     color: theme.inactive,
-                                    dim: true,
                                     wrap: TextWrap::NoWrap,
                                 )
                             })

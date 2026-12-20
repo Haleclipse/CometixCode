@@ -96,7 +96,6 @@ pub fn PackageManagerAutoUpdater(
                     Text(
                         content: format!("currentVersion: {}", current_version()),
                         color: theme.inactive,
-                        dim: true,
                         wrap: TextWrap::Truncate,
                     )
                 })

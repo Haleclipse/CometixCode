@@ -25,25 +25,32 @@ pub fn WizardNavigationFooter(
     let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let custom = props.instructions.drain(..).collect::<Vec<_>>();
     let instruction_text = props.instruction_text.clone();
+    // CC `:30` `<Text dimColor>`: ThemedText's `inactive` foreground (no SGR
+    // dim), which the instructions' uncolored hint text inherits.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
 
     let body: AnyElement<'static> = if let Some(hint) = exit_state.hint() {
-        element! { Text(content: hint.to_string(), dim: true, wrap: TextWrap::NoWrap) }.into_any()
+        element! { Text(content: hint.to_string(), color: inactive, wrap: TextWrap::NoWrap) }
+            .into_any()
     } else if !custom.is_empty() {
         element! { View(flex_direction: FlexDirection::Row) { #(custom) } }.into_any()
     } else if let Some(text) = instruction_text {
-        element! { Text(content: text, dim: true, wrap: TextWrap::NoWrap) }.into_any()
+        element! { Text(content: text, color: inactive, wrap: TextWrap::NoWrap) }.into_any()
     } else {
         element! {
             Byline {
                 KeyboardShortcutHint(
-                    shortcut: "↑↓".to_string(), action: "navigate".to_string(), dim: true,
+                    shortcut: "↑↓".to_string(), action: "navigate".to_string(),
                 )
                 KeyboardShortcutHint(
-                    shortcut: "Enter".to_string(), action: "select".to_string(), dim: true,
+                    shortcut: "Enter".to_string(), action: "select".to_string(),
                 )
                 ConfigurableShortcutHint(
                     action: "confirm:no".to_string(), context: "Confirmation".to_string(),
-                    fallback: "Esc".to_string(), description: "go back".to_string(), dim: true,
+                    fallback: "Esc".to_string(), description: "go back".to_string(),
                 )
             }
         }
@@ -53,9 +60,9 @@ pub fn WizardNavigationFooter(
     element! {
         View(margin_left: 3u32, margin_top: 1u32) {
             ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                dim: true,
+                dim: false,
                 italic: false,
-                color: None,
+                color: Some(inactive),
             })) { #(vec![body]) }
         }
     }

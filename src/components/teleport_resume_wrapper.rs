@@ -67,7 +67,11 @@ pub fn teleport_resume_loading_lines(session_title: &str) -> (String, String) {
 
 /// Maps to: CC `components/TeleportResumeWrapper.tsx#TeleportResumeWrapper`.
 #[component]
-pub fn TeleportResumeWrapper(props: &TeleportResumeWrapperProps) -> impl Into<AnyElement<'static>> {
+pub fn TeleportResumeWrapper(
+    props: &TeleportResumeWrapperProps,
+    hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let _ = props.source.as_official_str();
     match &props.state {
         TeleportResumeWrapperState::Resuming { selected_session } => {
@@ -78,7 +82,7 @@ pub fn TeleportResumeWrapper(props: &TeleportResumeWrapperProps) -> impl Into<An
                         Spinner
                         Text(content: title, weight: Weight::Bold, wrap: TextWrap::NoWrap)
                     }
-                    Text(content: detail, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: detail, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }
             .into_any()
@@ -90,11 +94,11 @@ pub fn TeleportResumeWrapper(props: &TeleportResumeWrapperProps) -> impl Into<An
             element! {
                 View(flex_direction: FlexDirection::Column, padding: 1u32) {
                     Text(content: "Failed to resume session".to_string(), weight: Weight::Bold, color: Color::Red, wrap: TextWrap::NoWrap)
-                    Text(content: error.message.clone(), dim: true, wrap: TextWrap::Wrap)
+                    Text(content: error.message.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                     View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                        Text(content: "Press ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         Text(content: "Esc".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: " to cancel".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: " to cancel".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }
             }

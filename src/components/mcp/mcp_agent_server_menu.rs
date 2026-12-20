@@ -298,12 +298,12 @@ pub fn MCPAgentServerMenu<'a>(
                 }
                 #(authorization_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: "If your browser doesn't open automatically, copy this URL manually:".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: "If your browser doesn't open automatically, copy this URL manually:".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         Link(url: url)
                     }
                 }.into_any()))
                 View(margin_left: 3u32) {
-                    Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }
         }.into_any();
@@ -337,23 +337,23 @@ pub fn MCPAgentServerMenu<'a>(
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Type: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: agent_server.transport.as_str().to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: agent_server.transport.as_str().to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 #(agent_server.url.as_ref().map(|url| element! {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "URL: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: url.clone(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: url.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }))
                 #(agent_server.command.as_ref().map(|command| element! {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Command: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: command.clone(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: command.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }))
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Used by: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: agent_server.source_agents.join(", "), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: agent_server.source_agents.join(", "), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
                     Text(content: "Status: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
@@ -376,7 +376,7 @@ pub fn MCPAgentServerMenu<'a>(
                         }
                     }.into_any())
                 } else { None })
-                Text(content: "This server connects only when running the agent.".to_string(), dim: true, wrap: TextWrap::Wrap)
+                Text(content: "This server connects only when running the agent.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                 #({ auth_error.read().clone() }.map(|error| element! {
                     View {
                         Text(content: format!("Error: {error}"), color: theme.error, wrap: TextWrap::Wrap)

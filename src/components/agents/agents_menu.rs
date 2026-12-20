@@ -214,7 +214,7 @@ pub fn AgentsMenu<'a>(
                 Dialog(title: agent.agent_type.clone(), hide_input_guide: true, on_cancel: move |_| back.set(MenuMode::List)) {
                     View(flex_direction: FlexDirection::Column) {
                         WizardChoice(options: options, on_select: move |value| select.set(Some(value)), on_cancel: move |_| back.set(MenuMode::List))
-                        #(last_change.map(|message| element! { View(margin_top: 1u32) { Text(content: message, dim: true) } }))
+                        #(last_change.map(|message| element! { View(margin_top: 1u32) { Text(content: message, color: theme.inactive) } }))
                     }
                 }
                 AgentNavigationFooter()
@@ -245,7 +245,7 @@ pub fn AgentsMenu<'a>(
                 Dialog(title: "Delete agent".to_string(), color: Some(theme.error), on_cancel: move |_| cancel.set(MenuMode::Agent(cancel_agent.clone()))) {
                     View(flex_direction: FlexDirection::Column) {
                         MixedText(contents: vec![MixedTextContent::new("Are you sure you want to delete the agent "), MixedTextContent::new(agent.agent_type.clone()).weight(Weight::Bold), MixedTextContent::new("?")])
-                        View(margin_top: 1u32) { Text(content: format!("Source: {}", agent.source.official_name()), dim: true) }
+                        View(margin_top: 1u32) { Text(content: format!("Source: {}", agent.source.official_name()), color: theme.inactive) }
                         View(margin_top: 1u32) {
                             WizardChoice(
                                 options: vec![

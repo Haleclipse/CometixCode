@@ -137,7 +137,7 @@ pub fn Feed(props: &FeedProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
             } else {
                 Some(element! {
                     View(flex_direction: FlexDirection::Column) {
-                        #(props.config.lines.clone().into_iter().map(|line| render_feed_line(line, actual_width, max_timestamp_width)))
+                        #(props.config.lines.clone().into_iter().map(|line| render_feed_line(line, actual_width, max_timestamp_width, theme.inactive)))
                         #(props.config.footer.as_ref().map(|footer| element! {
                             Text(content: truncate_to_width(footer, actual_width), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                         }))
@@ -174,6 +174,7 @@ fn render_feed_line(
     line: FeedLine,
     actual_width: usize,
     max_timestamp_width: usize,
+    inactive: Color,
 ) -> AnyElement<'static> {
     let text_width = if max_timestamp_width > 0 {
         actual_width.saturating_sub(max_timestamp_width + 2).max(10)
@@ -187,7 +188,7 @@ fn render_feed_line(
     if max_timestamp_width > 0 {
         element! {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: padded_timestamp, dim: true, wrap: TextWrap::NoWrap)
+                Text(content: padded_timestamp, color: inactive, wrap: TextWrap::NoWrap)
                 Text(content: "  ".to_string(), wrap: TextWrap::NoWrap)
                 Text(content: text, wrap: TextWrap::NoWrap)
             }

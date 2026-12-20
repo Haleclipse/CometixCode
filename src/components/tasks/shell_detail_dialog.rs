@@ -259,9 +259,10 @@ pub fn ShellDetailDialog<'a>(
         .map(|line| element! { Text(content: line.clone(), wrap: TextWrap::Truncate) })
         .collect::<Vec<_>>();
     let output_block: AnyElement<'static> = if !output_ready {
-        element! { Text(content: "Loading output…", dim: true) }.into_any()
+        element! { Text(content: "Loading output…", color: theme.inactive) }.into_any()
     } else if output_value.content.is_empty() {
-        element! { Text(content: "No output available".to_string(), dim: true) }.into_any()
+        element! { Text(content: "No output available".to_string(), color: theme.inactive) }
+            .into_any()
     } else {
         element! { View(border_style: BorderStyle::Round, padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Column, height: 12u32) { #(rows) } }.into_any()
     };
@@ -305,7 +306,7 @@ pub fn ShellDetailDialog<'a>(
             MixedText(contents: vec![MixedTextContent::new(if shell.is_monitor { "Script: " } else { "Command: " }).weight(Weight::Bold), MixedTextContent::new(truncate_to_width(&shell.command, 280))])
             Text(content: "Output:".to_string(), weight: Weight::Bold)
             #(vec![output_block])
-            #((!output_value.content.is_empty()).then(|| element! { Text(content: format!("Showing {} lines{}", lines.len(), if incomplete { format!(" of {}", format_file_size(output_value.bytes_total)) } else { String::new() }), dim: true, italic: true) }))
+            #((!output_value.content.is_empty()).then(|| element! { Text(content: format!("Showing {} lines{}", lines.len(), if incomplete { format!(" of {}", format_file_size(output_value.bytes_total)) } else { String::new() }), color: theme.inactive, italic: true) }))
         }
     }}.into_any()
 }

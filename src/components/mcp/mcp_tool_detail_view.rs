@@ -73,11 +73,11 @@ pub fn MCPToolDetailView<'a>(
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Tool name: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: tool_name, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: tool_name, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Full name: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: tool.name.clone(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: tool.name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 #(tool.description.as_ref().filter(|description| !description.is_empty()).map(|description| element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
@@ -96,12 +96,12 @@ pub fn MCPToolDetailView<'a>(
                                     View(flex_direction: FlexDirection::Row) {
                                         Text(content: format!("• {}", param.name), wrap: TextWrap::NoWrap)
                                         #(if param.required {
-                                            Some(element! { Text(content: " (required)".to_string(), dim: true, wrap: TextWrap::NoWrap) })
+                                            Some(element! { Text(content: " (required)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) })
                                         } else { None })
                                         Text(content: ": ".to_string(), wrap: TextWrap::NoWrap)
-                                        Text(content: param.type_name.clone(), dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: param.type_name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                         #(param.description.as_ref().map(|description| element! {
-                                            Text(content: format!(" - {description}"), dim: true, wrap: TextWrap::Wrap)
+                                            Text(content: format!(" - {description}"), color: theme.inactive, wrap: TextWrap::Wrap)
                                         }))
                                     }
                                 }))

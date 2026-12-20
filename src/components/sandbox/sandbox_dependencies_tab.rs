@@ -70,7 +70,7 @@ pub fn SandboxDependenciesTab(
                     Text(content: "ripgrep (rg): ".to_string(), wrap: TextWrap::NoWrap)
                     Text(content: if rg_missing { "not found".to_string() } else { "found".to_string() }, color: if rg_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
                 }
-                #(if rg_missing { Some(element! { Text(content: format!("  · {rg_install_hint}"), dim: true, wrap: TextWrap::NoWrap) }) } else { None })
+                #(if rg_missing { Some(element! { Text(content: format!("  · {rg_install_hint}"), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
             }
             #(if !is_mac {
                 Some(element! {
@@ -79,23 +79,23 @@ pub fn SandboxDependenciesTab(
                             Text(content: "bubblewrap (bwrap): ".to_string(), wrap: TextWrap::NoWrap)
                             Text(content: if bwrap_missing { "not installed".to_string() } else { "installed".to_string() }, color: if bwrap_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
                         }
-                        #(if bwrap_missing { Some(element! { Text(content: "  · apt install bubblewrap".to_string(), dim: true, wrap: TextWrap::NoWrap) }) } else { None })
+                        #(if bwrap_missing { Some(element! { Text(content: "  · apt install bubblewrap".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "socat: ".to_string(), wrap: TextWrap::NoWrap)
                             Text(content: if socat_missing { "not installed".to_string() } else { "installed".to_string() }, color: if socat_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
                         }
-                        #(if socat_missing { Some(element! { Text(content: "  · apt install socat".to_string(), dim: true, wrap: TextWrap::NoWrap) }) } else { None })
+                        #(if socat_missing { Some(element! { Text(content: "  · apt install socat".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "seccomp filter: ".to_string(), wrap: TextWrap::NoWrap)
                             Text(content: if seccomp_missing { "not installed".to_string() } else { "installed".to_string() }, color: if seccomp_missing { theme.warning } else { theme.success }, wrap: TextWrap::NoWrap)
-                            #(if seccomp_missing { Some(element! { Text(content: " (required to block unix domain sockets)".to_string(), dim: true, wrap: TextWrap::NoWrap) }) } else { None })
+                            #(if seccomp_missing { Some(element! { Text(content: " (required to block unix domain sockets)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
                         }
                         #(if seccomp_missing {
                             Some(element! {
                                 View(flex_direction: FlexDirection::Column) {
-                                    Text(content: "  · npm install -g @anthropic-ai/sandbox-runtime".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                                    Text(content: "  · or copy vendor/seccomp/* from sandbox-runtime and set".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                                    Text(content: "    sandbox.seccomp.bpfPath and applyPath in settings.json".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                    Text(content: "  · npm install -g @anthropic-ai/sandbox-runtime".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                    Text(content: "  · or copy vendor/seccomp/* from sandbox-runtime and set".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                    Text(content: "    sandbox.seccomp.bpfPath and applyPath in settings.json".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 }
                             })
                         } else { None })

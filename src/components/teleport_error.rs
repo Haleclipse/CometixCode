@@ -91,7 +91,13 @@ pub fn teleport_login_options() -> Vec<SelectOptionData> {
 
 /// Maps to: CC `components/TeleportError.tsx#TeleportError`.
 #[component]
-pub fn TeleportError(props: &TeleportErrorProps) -> impl Into<AnyElement<'static>> {
+pub fn TeleportError(props: &TeleportErrorProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC `:119-122` `<Text dimColor>` is ThemedText: the `inactive`
+    // foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let Some(current_error) = props.current_error else {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     };
@@ -118,8 +124,8 @@ pub fn TeleportError(props: &TeleportErrorProps) -> impl Into<AnyElement<'static
             element! {
                 Dialog(title: "Log in to Claude".to_string()) {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: "Teleport requires a Claude.ai account.".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                        Text(content: "Your Claude Pro/Max subscription will be used by Claude Code.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: "Teleport requires a Claude.ai account.".to_string(), color: inactive, wrap: TextWrap::NoWrap)
+                        Text(content: "Your Claude Pro/Max subscription will be used by Claude Code.".to_string(), color: inactive, wrap: TextWrap::NoWrap)
                     }
                     Select(
                         options: options,

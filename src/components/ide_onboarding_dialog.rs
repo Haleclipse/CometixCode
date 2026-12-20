@@ -136,18 +136,18 @@ pub fn IdeOnboardingDialog<'a>(
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "• Cmd+Esc".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: " for Quick Launch".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: " for Quick Launch".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: format!("• {mention_shortcut}"), wrap: TextWrap::NoWrap)
-                        Text(content: " to reference files or lines in your input".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: " to reference files or lines in your input".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }
             }
             View(padding_left: 1u32, padding_right: 1u32) {
                 Text(
                     content: "Press Enter to continue".to_string(),
-                    dim: true,
+                    color: theme.inactive,
                     italic: true,
                     wrap: TextWrap::NoWrap,
                 )

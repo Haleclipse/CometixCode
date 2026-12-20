@@ -11,6 +11,7 @@ use crate::components::clickable_image_ref::ClickableImageRef;
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select_option::SelectOption;
 use crate::components::design_system::byline::Byline;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext;
 use crate::components::prompt_input::input_paste::PastedContent;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybinding, use_keybindings};
@@ -460,14 +461,23 @@ pub fn SelectInputOption(
         props.max_index_width + 4
     } as u32;
     let description = props.description.clone().filter(|s| !s.is_empty());
-    let desc_color = if props.is_selected {
+    // CC :350-355: ThemedText `dimColor` resolves to `inactive` and replaces
+    // the selected/focused color; it is not SGR dim.
+    let desc_color = if props.dim_description {
+        Some(theme.inactive)
+    } else if props.is_selected {
         Some(theme.success)
     } else if props.is_focused {
         Some(theme.suggestion)
     } else {
         None
     };
-    let dim_description = props.dim_description;
+    // CC :370 `<Text dimColor>` around the image hints: their uncolored text
+    // inherits `inactive`.
+    let image_hint_style = KeyboardShortcutHintStyleContext {
+        color: Some(theme.inactive),
+        ..Default::default()
+    };
     let mut image_hints = Vec::<AnyElement<'static>>::new();
     if image_ids.len() > 1 {
         image_hints.push(
@@ -477,7 +487,6 @@ pub fn SelectInputOption(
                     context: "Attachments".to_string(),
                     fallback: "→".to_string(),
                     description: "next".to_string(),
-                    dim: true,
                 )
             }
             .into_any(),
@@ -489,7 +498,6 @@ pub fn SelectInputOption(
                     context: "Attachments".to_string(),
                     fallback: "←".to_string(),
                     description: "prev".to_string(),
-                    dim: true,
                 )
             }
             .into_any(),
@@ -502,7 +510,6 @@ pub fn SelectInputOption(
                 context: "Attachments".to_string(),
                 fallback: "backspace".to_string(),
                 description: "remove".to_string(),
-                dim: true,
             )
         }
         .into_any(),
@@ -514,7 +521,6 @@ pub fn SelectInputOption(
                 context: "Attachments".to_string(),
                 fallback: "esc".to_string(),
                 description: "cancel".to_string(),
-                dim: true,
             )
         }
         .into_any(),
@@ -545,7 +551,7 @@ pub fn SelectInputOption(
                 // value and input shrink.
                 View(flex_direction: FlexDirection::Row, flex_shrink: 99.0f32) {
                     View(flex_shrink: 0.0f32) {
-                        Text(content: padded_index, dim: true, wrap: TextWrap::Wrap)
+                        Text(content: padded_index, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     #((!children.is_empty()).then(|| element! {
                         View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
@@ -557,7 +563,7 @@ pub fn SelectInputOption(
             }
             #(description.map(|desc| element! {
                 View(padding_left: desc_padding) {
-                    Text(content: desc, color: desc_color, dim: dim_description, wrap: TextWrap::Wrap)
+                    Text(content: desc, color: desc_color, wrap: TextWrap::Wrap)
                 }
             }))
             #(if image_ids.is_empty() { None } else { Some(element! {
@@ -570,9 +576,13 @@ pub fn SelectInputOption(
                     }))
                     View(flex_grow: 1.0f32, justify_content: JustifyContent::FLEX_START, flex_direction: FlexDirection::Row) {
                         #(if images_selected {
-                            Some(element! { Byline { #(image_hints) } }.into_any())
+                            Some(element! {
+                                ContextProvider(value: Context::owned(image_hint_style)) {
+                                    Byline { #(image_hints) }
+                                }
+                            }.into_any())
                         } else if is_focused {
-                            Some(element! { Text(content: "(↓ to select)".to_string(), dim: true, wrap: TextWrap::NoWrap) }.into_any())
+                            Some(element! { Text(content: "(↓ to select)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any())
                         } else {
                             None
                         })

@@ -160,11 +160,13 @@ pub fn LoginCommand<'a>(
             outcome.set(Some(success));
         }
     };
-    // CC :94-105.
-    let render_input_guide = |exit_state: ExitState| {
+    // CC :94-105. Dialog renders the guide inside `<Text dimColor italic>`
+    // (`Dialog.tsx:87`), which the plain exit text inherits.
+    let inactive = theme.inactive;
+    let render_input_guide = move |exit_state: ExitState| {
         if exit_state.pending {
             element! {
-                Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")))
+                Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")), color: inactive, italic: true)
             }
             .into_any()
         } else {

@@ -131,7 +131,7 @@ pub fn MemoryCommand<'a>(
                     on_cancel: move |_| pending_close_for_selector.set(true),
                 )
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "Learn more: ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Learn more: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     Link(url: "https://code.claude.com/docs/en/memory".to_string())
                 }
             }

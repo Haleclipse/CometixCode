@@ -54,18 +54,18 @@ pub fn WorkerPendingPermission(
                 }
             }))
             View() {
-                Text(content: "Tool: ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "Tool: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: props.tool_name.clone(), wrap: TextWrap::Wrap)
             }
             View() {
-                Text(content: "Action: ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "Action: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: props.description.clone(), wrap: TextWrap::Wrap)
             }
             #(team_name.map(|team_name| element! {
                 View(margin_top: 1u32) {
                     Text(
                         content: format!("Permission request sent to team \"{team_name}\" leader"),
-                        dim: true,
+                        color: theme.inactive,
                         wrap: TextWrap::Wrap,
                     )
                 }

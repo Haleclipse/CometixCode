@@ -54,7 +54,7 @@ pub fn MessageTimestamp(
 
     element! {
         View(min_width: min_width) {
-            Text(content: text, color: theme.inactive, dim: true, wrap: TextWrap::NoWrap)
+            Text(content: text, color: theme.inactive, wrap: TextWrap::NoWrap)
         }
     }
 }

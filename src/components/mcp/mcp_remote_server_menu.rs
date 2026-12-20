@@ -845,7 +845,7 @@ pub fn MCPRemoteServerMenu<'a>(
                 #(authorization_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                             Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                         }
                         Link(url: url)
@@ -854,9 +854,9 @@ pub fn MCPRemoteServerMenu<'a>(
                 #(if show_manual_callback_input {
                     Some(element! {
                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                            Text(content: "If the redirect page shows a connection error, paste the URL from your browser's address bar:".to_string(), dim: true, wrap: TextWrap::Wrap)
+                            Text(content: "If the redirect page shows a connection error, paste the URL from your browser's address bar:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "URL > ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "URL > ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 TextInput(
                                     value: callback_url_input.to_string(),
                                     has_focus: true,
@@ -866,7 +866,7 @@ pub fn MCPRemoteServerMenu<'a>(
                         }
                     }.into_any())
                 } else { None })
-                Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }.into_any();
     }
@@ -884,7 +884,7 @@ pub fn MCPRemoteServerMenu<'a>(
                 #(claude_ai_auth_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                             Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                         }
                         Link(url: url)
@@ -892,7 +892,7 @@ pub fn MCPRemoteServerMenu<'a>(
                 }.into_any()))
                 View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                     Text(content: "Press Enter after authenticating in your browser.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
-                    Text(content: "Esc to back".to_string(), dim: true, italic: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                 }
             }
         }.into_any();
@@ -912,7 +912,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             #(clear_url_value.map(|url| element! {
                                 View(flex_direction: FlexDirection::Column) {
                                     View(flex_direction: FlexDirection::Row) {
-                                        Text(content: "If your browser didn't open automatically, copy this URL manually ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: "If your browser didn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                         Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                                     }
                                     Link(url: url)
@@ -920,7 +920,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             }.into_any()))
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                                 Text(content: "Press Enter when done.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
-                                Text(content: "Esc to back".to_string(), dim: true, italic: true, wrap: TextWrap::NoWrap)
+                                Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                             }
                         }
                     }.into_any())
@@ -930,7 +930,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             Text(content: "This will open claude.ai in the browser. Find the MCP server in the list and click \"Disconnect\".".to_string(), wrap: TextWrap::Wrap)
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                                 Text(content: "Press Enter to open the browser.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
-                                Text(content: "Esc to back".to_string(), dim: true, italic: true, wrap: TextWrap::NoWrap)
+                                Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                             }
                         }
                     }.into_any())
@@ -951,7 +951,7 @@ pub fn MCPRemoteServerMenu<'a>(
                     Spinner
                     Text(content: " Establishing connection to MCP server".to_string(), wrap: TextWrap::NoWrap)
                 }
-                Text(content: "This may take a few moments.".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }.into_any();
     }
@@ -999,11 +999,11 @@ pub fn MCPRemoteServerMenu<'a>(
                     })})
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "URL: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: url, dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: url, color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Config location: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: describe_mcp_config_file_path(server.scope), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     #(if server.official_client_type() == McpServerConnectionType::Connected {
                         Some(element! {
@@ -1018,7 +1018,7 @@ pub fn MCPRemoteServerMenu<'a>(
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Tools: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} tools", server.tools.len()), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                         }.into_any())
                     } else { None })
@@ -1043,14 +1043,14 @@ pub fn MCPRemoteServerMenu<'a>(
                     Some(element! {
                         Text(
                             content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("Ctrl-C")),
-                            dim: true,
+                            color: theme.inactive,
                             italic: true,
                             wrap: TextWrap::NoWrap,
                         )
                     }.into_any())
                 } else {
                     Some(element! {
-                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true, color: None })) {
+                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: false, italic: true, color: Some(theme.inactive) })) {
                             Byline {
                                 KeyboardShortcutHint(shortcut: "↑↓".to_string(), action: "navigate".to_string())
                                 KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

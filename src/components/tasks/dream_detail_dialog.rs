@@ -120,15 +120,15 @@ pub fn DreamDetailDialog<'a>(
         .cloned()
         .collect::<Vec<_>>();
     let hidden = visible.len().saturating_sub(VISIBLE_TURNS);
+    let theme = hooks.use_context::<Theme>();
     let shown = visible.into_iter().skip(hidden).map(|turn| element! { View(flex_direction: FlexDirection::Column) {
-        Text(content: turn.text) #((turn.tool_use_count > 0).then(|| element! { Text(content: format!("  ({} {})", turn.tool_use_count, if turn.tool_use_count == 1 { "tool" } else { "tools" }), dim: true) }))
+        Text(content: turn.text) #((turn.tool_use_count > 0).then(|| element! { Text(content: format!("  ({} {})", turn.tool_use_count, if turn.tool_use_count == 1 { "tool" } else { "tools" }), color: theme.inactive) }))
     }}.into_any()).collect::<Vec<_>>();
     let turn_rows: Vec<AnyElement<'static>> = if shown.is_empty() {
-        vec![element! { Text(content: if task.status == TaskStatus::Running { "Starting…".to_string() } else { "(no text output)".to_string() }, dim: true) }.into_any()]
+        vec![element! { Text(content: if task.status == TaskStatus::Running { "Starting…".to_string() } else { "(no text output)".to_string() }, color: theme.inactive) }.into_any()]
     } else {
         shown
     };
-    let theme = hooks.use_context::<Theme>();
     let status_color = match task.status {
         TaskStatus::Running | TaskStatus::Pending => theme.background,
         TaskStatus::Completed => theme.success,
@@ -174,7 +174,7 @@ pub fn DreamDetailDialog<'a>(
     element! { Dialog(title: "Memory consolidation".to_string(), subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(match task.status { TaskStatus::Running => "running", TaskStatus::Pending => "pending", TaskStatus::Completed => "completed", TaskStatus::Failed => "failed", TaskStatus::Killed => "killed" }).color(status_color)])
-            #((hidden > 0).then(|| element! { Text(content: format!("({hidden} earlier {})", if hidden == 1 { "turn" } else { "turns" }), dim: true) }))
+            #((hidden > 0).then(|| element! { Text(content: format!("({hidden} earlier {})", if hidden == 1 { "turn" } else { "turns" }), color: theme.inactive) }))
             #(turn_rows)
         }
     }}.into_any()

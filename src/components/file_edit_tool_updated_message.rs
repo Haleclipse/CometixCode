@@ -92,7 +92,7 @@ pub fn FileEditToolUpdatedMessage(
         if !is_condensed(props.style.as_deref()) && !props.verbose {
             element! {
                 MessageResponse {
-                    Text(content: preview_hint.clone(), color: theme.inactive, dim: true, wrap: TextWrap::Wrap)
+                    Text(content: preview_hint.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
             }
             .into_any()

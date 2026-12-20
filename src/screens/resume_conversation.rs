@@ -142,10 +142,12 @@ fn NoConversationsMessage(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         app.exit();
     }
 
+    // CC `:440` `<Text dimColor>`: ThemedText's `inactive` foreground.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         View(flex_direction: FlexDirection::Column) {
             Text(content: "No conversations found to resume.".to_string())
-            Text(content: "Press Ctrl+C to exit and start a new conversation.".to_string(), dim: true)
+            Text(content: "Press Ctrl+C to exit and start a new conversation.".to_string(), color: inactive)
         }
     }
 }
@@ -174,6 +176,8 @@ fn CrossProjectMessage(
         app.exit();
     });
 
+    // CC `:465` `<Text dimColor>`: ThemedText's `inactive` foreground.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: "This conversation is from a different directory.".to_string())
@@ -181,7 +185,7 @@ fn CrossProjectMessage(
                 Text(content: "To resume, run:".to_string())
                 Text(content: format!(" {}", props.command))
             }
-            Text(content: "(Command copied to clipboard)".to_string(), dim: true)
+            Text(content: "(Command copied to clipboard)".to_string(), color: inactive)
         }
     }
 }

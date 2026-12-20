@@ -420,10 +420,12 @@ pub fn ThemePicker<'a>(
         } else {
             element! {
                 View {
+                    // CC `:211` `<Text dimColor italic>`: ThemedText's
+                    // inactive foreground, which the hints inherit.
                     ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                        dim: true,
+                        dim: false,
                         italic: true,
-                        color: None,
+                        color: Some(palette.inactive),
                     })) {
                         Byline {
                             KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

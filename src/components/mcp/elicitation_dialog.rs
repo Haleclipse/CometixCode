@@ -340,7 +340,7 @@ fn ElicitationFormDialog(
                         Text(content: pointer.to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
                         Text(content: marker, color: if has_value { theme.success } else if field.is_required { theme.error } else { theme.text }, wrap: TextWrap::NoWrap)
                         Text(content: format!("{}: ", field.title), weight: if index == 0 { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        Text(content: value, dim: field.value.is_none(), italic: field.value.is_none(), wrap: TextWrap::NoWrap)
+                        Text(content: value, color: field.value.is_none().then_some(theme.inactive), italic: field.value.is_none(), wrap: TextWrap::NoWrap)
                     }
                 }
                 .into_any(),
@@ -349,7 +349,7 @@ fn ElicitationFormDialog(
                 out.push(
                     element! {
                         View(margin_left: 6u32) {
-                            Text(content: description.clone(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: description.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }
                     .into_any(),
@@ -374,9 +374,9 @@ fn ElicitationFormDialog(
                 #(rows)
                 View(gap: 1u32) {
                     Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.text }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, dim: !accept_focused, wrap: TextWrap::NoWrap)
+                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                     Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.text }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, dim: !decline_focused, wrap: TextWrap::NoWrap)
+                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.inactive }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                 }
             }
         }
@@ -524,17 +524,17 @@ fn ElicitationURLDialog(
                         Text(content: url_parts.domain.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                         Text(content: url_parts.after_domain.clone(), wrap: TextWrap::NoWrap)
                     }
-                    Text(content: "Waiting for the server to confirm completion…".to_string(), dim: true, italic: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                     View(gap: 1u32) {
                         Text(content: if open_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                        Text(content: " Reopen URL  ".to_string(), color: if open_focused { theme.success } else { theme.text }, weight: if open_focused { Weight::Bold } else { Weight::Normal }, dim: !open_focused, wrap: TextWrap::NoWrap)
+                        Text(content: " Reopen URL  ".to_string(), color: if open_focused { theme.success } else { theme.inactive }, weight: if open_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                         Text(content: if action_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                        Text(content: format!(" {action_label}"), color: if action_focused { theme.success } else { theme.text }, weight: if action_focused { Weight::Bold } else { Weight::Normal }, dim: !action_focused, wrap: TextWrap::NoWrap)
+                        Text(content: format!(" {action_label}"), color: if action_focused { theme.success } else { theme.inactive }, weight: if action_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                         #(if show_cancel { Some(element! {
                             Fragment {
                                 Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
                                 Text(content: if cancel_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                                Text(content: " Cancel".to_string(), color: if cancel_focused { theme.error } else { theme.text }, weight: if cancel_focused { Weight::Bold } else { Weight::Normal }, dim: !cancel_focused, wrap: TextWrap::NoWrap)
+                                Text(content: " Cancel".to_string(), color: if cancel_focused { theme.error } else { theme.inactive }, weight: if cancel_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                             }
                         }) } else { None })
                     }
@@ -562,9 +562,9 @@ fn ElicitationURLDialog(
                 }
                 View(gap: 1u32) {
                     Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.text }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, dim: !accept_focused, wrap: TextWrap::NoWrap)
+                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                     Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.text }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, dim: !decline_focused, wrap: TextWrap::NoWrap)
+                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.inactive }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                 }
             }
         }

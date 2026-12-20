@@ -107,8 +107,9 @@ pub fn add_workspace_directory_view_state(
 
 /// Maps to: CC `AddWorkspaceDirectory.tsx:55-62#PermissionDescription`.
 #[component]
-fn PermissionDescription() -> impl Into<AnyElement<'static>> {
-    element! { Text(content: PERMISSION_DESCRIPTION, dim: true, wrap: TextWrap::Wrap) }
+fn PermissionDescription(hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let inactive = hooks.use_context::<Theme>().inactive;
+    element! { Text(content: PERMISSION_DESCRIPTION, color: inactive, wrap: TextWrap::Wrap) }
 }
 
 #[derive(Default, Props)]

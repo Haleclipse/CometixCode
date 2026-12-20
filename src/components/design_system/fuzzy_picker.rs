@@ -201,7 +201,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
     let preview = focused.and_then(|item| item.preview).map(|preview| {
         element! {
             View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
-                Text(content: preview, dim: true, wrap: TextWrap::Wrap)
+                Text(content: preview, color: theme.inactive, wrap: TextWrap::Wrap)
             }
         }
         .into_any()
@@ -213,7 +213,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
                 View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
                     #(vec![list_block])
                     #(props.match_label.as_ref().map(|label| element! {
-                        Text(content: label.clone(), dim: true)
+                        Text(content: label.clone(), color: theme.inactive)
                     }))
                 }
                 #(preview)
@@ -225,7 +225,7 @@ pub fn FuzzyPicker(props: &FuzzyPickerProps, mut hooks: Hooks) -> impl Into<AnyE
             View(flex_direction: FlexDirection::Column) {
                 #(vec![list_block])
                 #(props.match_label.as_ref().map(|label| element! {
-                    Text(content: label.clone(), dim: true)
+                    Text(content: label.clone(), color: theme.inactive)
                 }))
                 #(preview)
             }

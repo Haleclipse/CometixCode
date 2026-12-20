@@ -146,7 +146,7 @@ pub fn ConfirmStep<'a>(
     let warnings = validation
         .warnings
         .into_iter()
-        .map(|warning| element! { Text(content: format!(" • {warning}"), dim: true) })
+        .map(|warning| element! { Text(content: format!(" • {warning}"), color: theme.inactive) })
         .collect::<Vec<_>>();
     let errors = validation
         .errors

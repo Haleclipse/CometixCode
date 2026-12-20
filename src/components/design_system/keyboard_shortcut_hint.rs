@@ -11,8 +11,9 @@ pub struct KeyboardShortcutHintStyleContext {
     pub italic: bool,
     /// The parent's resolved foreground color, which the hint's own uncolored
     /// Ink `<Text>` inherits — e.g. `theme.inactive` under a `<Text dimColor>`
-    /// parent. `CtrlOToExpand` and the Agent rows set it; Dialog's footer
-    /// (`Dialog.tsx:87-88`) and other footers still pass SGR `dim` (UI-021).
+    /// parent, as Dialog's footer (`Dialog.tsx:87-88`), `CtrlOToExpand`, the
+    /// Agent rows and the other `<Text dimColor>` footers set it. `dim` is for
+    /// a parent that really is SGR dim (`chalk.dim`).
     pub color: Option<Color>,
 }
 

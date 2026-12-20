@@ -202,8 +202,7 @@ pub fn ContextVisualization(
                                 element! {
                                     Text(
                                         content: category_symbol(&square.category_name, square.square_fullness).to_string(),
-                                        color: if dim { None } else { Some(square.color) },
-                                        dim: dim,
+                                        color: if dim { theme.inactive } else { square.color },
                                         wrap: TextWrap::NoWrap,
                                     )
                                 }
@@ -212,12 +211,12 @@ pub fn ContextVisualization(
                     }).collect::<Vec<_>>())
                 }
                 View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
-                    Text(content: format!("{} · {}/{} tokens ({}%)", data.model, format_tokens(data.total_tokens), format_tokens(data.raw_max_tokens), data.percentage), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{} · {}/{} tokens ({}%)", data.model, format_tokens(data.total_tokens), format_tokens(data.raw_max_tokens), data.percentage), color: theme.inactive, wrap: TextWrap::NoWrap)
                     #(collapse_lines.into_iter().enumerate().map(|(idx, line)| element! {
-                        Text(content: line, dim: idx == 0, color: if idx == 0 { None } else { Some(theme.warning) }, wrap: TextWrap::Wrap)
+                        Text(content: line, color: if idx == 0 { theme.inactive } else { theme.warning }, wrap: TextWrap::Wrap)
                     }).collect::<Vec<_>>())
                     Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                    Text(content: "Estimated usage by category".to_string(), dim: true, italic: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Estimated usage by category".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                     #(visible_categories.into_iter().map(|cat| {
                         let token_display = format_tokens(cat.tokens);
                         let percent_display = percent(cat.tokens, data.raw_max_tokens);
@@ -225,24 +224,24 @@ pub fn ContextVisualization(
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "⛁".to_string(), color: cat.color, wrap: TextWrap::NoWrap)
                                 Text(content: format!(" {}: ", cat.name), wrap: TextWrap::NoWrap)
-                                Text(content: format!("{token_display} tokens ({percent_display})"), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{token_display} tokens ({percent_display})"), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                         }
                     }).collect::<Vec<_>>())
                     #(if free_space_tokens > 0 {
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "⛶".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "⛶".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 Text(content: " Free space: ".to_string(), wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} ({})", format_tokens(free_space_tokens), percent(free_space_tokens, data.raw_max_tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{} ({})", format_tokens(free_space_tokens), percent(free_space_tokens, data.raw_max_tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                         })
                     } else { None })
                     #(autocompact_category.map(|cat| element! {
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "⛝".to_string(), color: cat.color, wrap: TextWrap::NoWrap)
-                            Text(content: format!(" {}: ", cat.name), dim: true, wrap: TextWrap::NoWrap)
-                            Text(content: format!("{} tokens ({})", format_tokens(cat.tokens), percent(cat.tokens, data.raw_max_tokens)), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: format!(" {}: ", cat.name), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: format!("{} tokens ({})", format_tokens(cat.tokens), percent(cat.tokens, data.raw_max_tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }))
                 }
@@ -256,19 +255,19 @@ pub fn ContextVisualization(
                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "MCP tools".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" · /mcp{}", if has_deferred_mcp_tools { " (loaded on-demand)" } else { "" }), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!(" · /mcp{}", if has_deferred_mcp_tools { " (loaded on-demand)" } else { "" }), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                             #(if has_deferred_mcp_tools {
                                 let mut blocks = Vec::<AnyElement<'static>>::new();
                                 if !loaded.is_empty() {
                                     blocks.push(element! {
                                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                            Text(content: "Loaded".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                            Text(content: "Loaded".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                             #(loaded.iter().map(|tool| element! {
                                                 View(flex_direction: FlexDirection::Row) {
                                                     Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::Wrap)
                                                     View(flex_shrink: 0.0f32) {
-                                                        Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                        Text(content: format!("{} tokens", format_tokens(tool.tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                                                     }
                                                 }
                                             }).collect::<Vec<_>>())
@@ -278,9 +277,9 @@ pub fn ContextVisualization(
                                 if !available.is_empty() {
                                     blocks.push(element! {
                                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                            Text(content: "Available".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                            Text(content: "Available".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                             #(available.iter().map(|tool| element! {
-                                                Text(content: format!("└ {}", tool.name), dim: true, wrap: TextWrap::Wrap)
+                                                Text(content: format!("└ {}", tool.name), color: theme.inactive, wrap: TextWrap::Wrap)
                                             }).collect::<Vec<_>>())
                                         }
                                     }.into_any());
@@ -291,7 +290,7 @@ pub fn ContextVisualization(
                                     View(flex_direction: FlexDirection::Row) {
                                         Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::Wrap)
                                         View(flex_shrink: 0.0f32) {
-                                            Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                            Text(content: format!("{} tokens", format_tokens(tool.tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                                         }
                                     }
                                 }.into_any()).collect::<Vec<_>>()
@@ -305,16 +304,16 @@ pub fn ContextVisualization(
                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Custom agents".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: " · /agents".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: " · /agents".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                             #(group_by_source(&data.agents).into_iter().map(|(source, agents)| element! {
                                 View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                    Text(content: source, dim: true, wrap: TextWrap::NoWrap)
+                                    Text(content: source, color: theme.inactive, wrap: TextWrap::NoWrap)
                                     #(agents.into_iter().map(|agent| element! {
                                         View(flex_direction: FlexDirection::Row) {
                                             Text(content: format!("└ {}: ", agent.agent_type), wrap: TextWrap::Wrap)
                                             View(flex_shrink: 0.0f32) {
-                                                Text(content: format!("{} tokens", format_tokens(agent.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                Text(content: format!("{} tokens", format_tokens(agent.tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                                             }
                                         }
                                     }).collect::<Vec<_>>())
@@ -329,7 +328,7 @@ pub fn ContextVisualization(
                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Memory files".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: " · /memory".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: " · /memory".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                             }
                             // CC `:387-390` `<Box><Text>└ {path}: </Text><Text
                             // dimColor>{tokens} tokens</Text></Box>`: a path longer
@@ -345,7 +344,7 @@ pub fn ContextVisualization(
                                 View(flex_direction: FlexDirection::Row) {
                                     Text(content: format!("└ {}: ", get_display_path(&file.path)), wrap: TextWrap::Wrap)
                                     View(flex_shrink: 0.0f32) {
-                                        Text(content: format!("{} tokens", format_tokens(file.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: format!("{} tokens", format_tokens(file.tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                                     }
                                 }
                             }).collect::<Vec<_>>())
@@ -359,16 +358,16 @@ pub fn ContextVisualization(
                             View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                                 View(flex_direction: FlexDirection::Row) {
                                     Text(content: "Skills".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    Text(content: " · /skills".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                    Text(content: " · /skills".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 }
                                 #(group_by_source(&skills.skill_frontmatter).into_iter().map(|(source, skills)| element! {
                                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                        Text(content: source, dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: source, color: theme.inactive, wrap: TextWrap::NoWrap)
                                         #(skills.into_iter().map(|skill| element! {
                                             View(flex_direction: FlexDirection::Row) {
                                                 Text(content: format!("└ {}: ", skill.name), wrap: TextWrap::Wrap)
                                                 View(flex_shrink: 0.0f32) {
-                                                    Text(content: format!("{} tokens", format_tokens(skill.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                    Text(content: format!("{} tokens", format_tokens(skill.tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
                                                 }
                                             }
                                         }).collect::<Vec<_>>())

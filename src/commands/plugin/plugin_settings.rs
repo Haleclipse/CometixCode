@@ -492,41 +492,46 @@ pub fn PluginSettings(
         // Source's five <Text> </Text> rows remain one-cell blank lines.
         // Existing Text NoWrap preserves this literal: iocraft Wrap trims its
         // trailing space during measurement, turning it into zero-height text.
-        ViewState::Help => element! {
-            View(flex_direction: FlexDirection::Column) {
-                Text(content: "Plugin Command Usage:", weight: Weight::Bold)
-                Text(content: " ", wrap: TextWrap::NoWrap)
-                Text(content: "Installation:", dim: true)
-                Text(content: " /plugin install - Browse and install plugins")
-                Text(content: " /plugin install <marketplace> - Install from specific marketplace")
-                Text(content: " /plugin install <plugin> - Install specific plugin")
-                Text(content: " /plugin install <plugin>@<market> - Install plugin from marketplace")
-                Text(content: " ", wrap: TextWrap::NoWrap)
-                Text(content: "Management:", dim: true)
-                Text(content: " /plugin manage - Manage installed plugins")
-                Text(content: " /plugin enable <plugin> - Enable a plugin")
-                Text(content: " /plugin disable <plugin> - Disable a plugin")
-                Text(content: " /plugin uninstall <plugin> - Uninstall a plugin")
-                Text(content: " ", wrap: TextWrap::NoWrap)
-                Text(content: "Marketplaces:", dim: true)
-                Text(content: " /plugin marketplace - Marketplace management menu")
-                Text(content: " /plugin marketplace add - Add a marketplace")
-                Text(content: " /plugin marketplace add <path/url> - Add marketplace directly")
-                Text(content: " /plugin marketplace update - Update marketplaces")
-                Text(content: " /plugin marketplace update <name> - Update specific marketplace")
-                Text(content: " /plugin marketplace remove - Remove a marketplace")
-                Text(content: " /plugin marketplace remove <name> - Remove specific marketplace")
-                Text(content: " /plugin marketplace list - List all marketplaces")
-                Text(content: " ", wrap: TextWrap::NoWrap)
-                Text(content: "Validation:", dim: true)
-                Text(content: " /plugin validate <path> - Validate a manifest file or directory")
-                Text(content: " ", wrap: TextWrap::NoWrap)
-                Text(content: "Other:", dim: true)
-                Text(content: " /plugin - Main plugin menu")
-                Text(content: " /plugin help - Show this help")
-                Text(content: " /plugins - Alias for /plugin")
-            }
-        }.into_any(),
+        ViewState::Help => {
+            // CC `:858-903` `<Text dimColor>` section headers: ThemedText's
+            // `inactive` foreground.
+            let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
+            element! {
+                View(flex_direction: FlexDirection::Column) {
+                    Text(content: "Plugin Command Usage:", weight: Weight::Bold)
+                    Text(content: " ", wrap: TextWrap::NoWrap)
+                    Text(content: "Installation:", color: inactive)
+                    Text(content: " /plugin install - Browse and install plugins")
+                    Text(content: " /plugin install <marketplace> - Install from specific marketplace")
+                    Text(content: " /plugin install <plugin> - Install specific plugin")
+                    Text(content: " /plugin install <plugin>@<market> - Install plugin from marketplace")
+                    Text(content: " ", wrap: TextWrap::NoWrap)
+                    Text(content: "Management:", color: inactive)
+                    Text(content: " /plugin manage - Manage installed plugins")
+                    Text(content: " /plugin enable <plugin> - Enable a plugin")
+                    Text(content: " /plugin disable <plugin> - Disable a plugin")
+                    Text(content: " /plugin uninstall <plugin> - Uninstall a plugin")
+                    Text(content: " ", wrap: TextWrap::NoWrap)
+                    Text(content: "Marketplaces:", color: inactive)
+                    Text(content: " /plugin marketplace - Marketplace management menu")
+                    Text(content: " /plugin marketplace add - Add a marketplace")
+                    Text(content: " /plugin marketplace add <path/url> - Add marketplace directly")
+                    Text(content: " /plugin marketplace update - Update marketplaces")
+                    Text(content: " /plugin marketplace update <name> - Update specific marketplace")
+                    Text(content: " /plugin marketplace remove - Remove a marketplace")
+                    Text(content: " /plugin marketplace remove <name> - Remove specific marketplace")
+                    Text(content: " /plugin marketplace list - List all marketplaces")
+                    Text(content: " ", wrap: TextWrap::NoWrap)
+                    Text(content: "Validation:", color: inactive)
+                    Text(content: " /plugin validate <path> - Validate a manifest file or directory")
+                    Text(content: " ", wrap: TextWrap::NoWrap)
+                    Text(content: "Other:", color: inactive)
+                    Text(content: " /plugin - Main plugin menu")
+                    Text(content: " /plugin help - Show this help")
+                    Text(content: " /plugins - Alias for /plugin")
+                }
+            }.into_any()
+        }
         ViewState::Validate { path } => element! {
             ValidatePlugin(path: path, on_complete: props.on_complete.clone())
         }.into_any(),
@@ -1051,21 +1056,30 @@ fn ErrorsTabContent(
             ErrorRowAction::None | ErrorRowAction::ManagedOnly { .. }
         )
     });
+    // CC `:565`, `:568`, `:592`, `:599`, `:615` `<Text dimColor>` (and
+    // `dimColor italic`) are ThemedText's `inactive` foreground, which the
+    // uncolored hint text inside them inherits.
+    let hint_style =
+        crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+            color: Some(theme.inactive),
+            italic: true,
+            ..Default::default()
+        };
     if rows.is_empty() {
-        return element!{View(flex_direction:FlexDirection::Column){View(margin_left:1u32){Text(content:"No plugin errors",dim:true)}View(margin_top:1u32){crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"back",dim:true,italic:true)}}}.into_any();
+        return element!{View(flex_direction:FlexDirection::Column){View(margin_left:1u32){Text(content:"No plugin errors",color:theme.inactive)}View(margin_top:1u32){ContextProvider(value:Context::owned(hint_style)){crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"back",italic:true)}}}}.into_any();
     }
     element!{View(flex_direction:FlexDirection::Column){
         #(rows.into_iter().enumerate().map(|(idx,row)|element!{View(key:idx,margin_left:1u32,margin_bottom:1u32,flex_direction:FlexDirection::Column){
             // CC `PluginSettings.tsx:589` `{isSelected ? figures.pointer : figures.cross}{' '}`.
-            View{Text(content:format!("{} ",if idx==clamped{crate::constants::figures::get().pointer}else{crate::constants::figures::get().cross}),color:if idx==clamped{theme.suggestion}else{theme.error})Text(content:row.label,weight:if idx==clamped{Weight::Bold}else{Weight::Normal})#(row.scope.map(|scope|element!{Text(content:format!(" ({scope})"),dim:true)}))}
-            View(margin_left:3u32){Text(content:row.message,color:theme.error)}#(row.guidance.filter(|s|!s.is_empty()).map(|guidance|element!{View(margin_left:3u32){Text(content:guidance,dim:true,italic:true)}}))
+            View{Text(content:format!("{} ",if idx==clamped{crate::constants::figures::get().pointer}else{crate::constants::figures::get().cross}),color:if idx==clamped{theme.suggestion}else{theme.error})Text(content:row.label,weight:if idx==clamped{Weight::Bold}else{Weight::Normal})#(row.scope.map(|scope|element!{Text(content:format!(" ({scope})"),color:theme.inactive)}))}
+            View(margin_left:3u32){Text(content:row.message,color:theme.error)}#(row.guidance.filter(|s|!s.is_empty()).map(|guidance|element!{View(margin_left:3u32){Text(content:guidance,color:theme.inactive,italic:true)}}))
         }}))
         #(action_message.read().clone().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32,margin_left:1u32){Text(content:message,color:theme.claude)}}))
-        View(margin_top:1u32){crate::components::design_system::byline::Byline{
-            crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"select:previous",context:"Select",fallback:"↑",description:"navigate",dim:true,italic:true)
-            #(has_action.then(||element!{crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"resolve",dim:true,italic:true)}))
-            crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"back",dim:true,italic:true)
-        }}
+        View(margin_top:1u32){ContextProvider(value:Context::owned(hint_style)){crate::components::design_system::byline::Byline{
+            crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"select:previous",context:"Select",fallback:"↑",description:"navigate",italic:true)
+            #(has_action.then(||element!{crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"resolve",italic:true)}))
+            crate::components::configurable_shortcut_hint::ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"back",italic:true)
+        }}}
     }}.into_any()
 }
 

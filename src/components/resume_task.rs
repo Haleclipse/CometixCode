@@ -230,12 +230,15 @@ pub fn resume_task_error_guidance_lines(error_type: ResumeTaskLoadErrorType) -> 
     }
 }
 
-fn render_error_guidance(error_type: ResumeTaskLoadErrorType) -> AnyElement<'static> {
+fn render_error_guidance(
+    error_type: ResumeTaskLoadErrorType,
+    inactive: Color,
+) -> AnyElement<'static> {
     let lines = resume_task_error_guidance_lines(error_type);
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32, margin_bottom: 1u32) {
             #(lines.into_iter().map(|line| element! {
-                Text(content: line.to_string(), dim: true, wrap: TextWrap::Wrap)
+                Text(content: line.to_string(), color: inactive, wrap: TextWrap::Wrap)
             }).collect::<Vec<_>>())
         }
     }
@@ -245,6 +248,7 @@ fn render_error_guidance(error_type: ResumeTaskLoadErrorType) -> AnyElement<'sta
 /// Maps to: CC `components/ResumeTask.tsx#ResumeTask`.
 #[component]
 pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     // CC `ResumeTask.tsx:51` `useShortcutDisplay('confirm:no', 'Confirmation', 'Esc')`.
     let esc_key = crate::keybindings::use_shortcut_display::use_shortcut_display(
         &mut hooks,
@@ -273,22 +277,24 @@ pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyEle
                     Spinner
                     Text(content: "Loading Claude Code sessions…".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                 }
-                Text(content: if *retrying { "Retrying…".to_string() } else { "Fetching your Claude Code sessions…".to_string() }, dim: true, wrap: TextWrap::NoWrap)
+                Text(content: if *retrying { "Retrying…".to_string() } else { "Fetching your Claude Code sessions…".to_string() }, color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }
         .into_any(),
         ResumeTaskState::LoadError { error_type } => {
-            let guidance = render_error_guidance(*error_type);
+            let guidance = render_error_guidance(*error_type, theme.inactive);
             element! {
                 View(flex_direction: FlexDirection::Column, padding: 1u32) {
                     Text(content: "Error loading Claude Code sessions".to_string(), weight: Weight::Bold, color: Color::Red, wrap: TextWrap::NoWrap)
                     #(Some(guidance))
                     View(flex_direction: FlexDirection::Row) {
-                        Text(content: "Press ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                        Text(content: "Ctrl+R".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: " to retry · Press ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                        Text(content: esc_key.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: " to cancel".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        // CC's `<Text bold>` keys sit inside the `<Text dimColor>`
+                        // and take its `inactive` foreground.
+                        Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: "Ctrl+R".to_string(), weight: Weight::Bold, color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: " to retry · Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: esc_key.clone(), weight: Weight::Bold, color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: " to cancel".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }
             }
@@ -303,9 +309,9 @@ pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyEle
                     }))
                 }
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "Press ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                    Text(content: esc_key.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: " to cancel".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: esc_key.clone(), weight: Weight::Bold, color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: " to cancel".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }
         }
@@ -336,9 +342,9 @@ pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyEle
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Select a session to resume".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                         #(if show_scroll_position {
-                            Some(element! { Text(content: format!(" ({} of {})", focused_index + 1, sessions.len()), dim: true, wrap: TextWrap::NoWrap) }.into_any())
+                            Some(element! { Text(content: format!(" ({} of {})", focused_index + 1, sessions.len()), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any())
                         } else { None })
-                        #(current_repo.as_ref().map(|repo| element! { Text(content: format!(" ({repo})"), dim: true, wrap: TextWrap::NoWrap) }.into_any()))
+                        #(current_repo.as_ref().map(|repo| element! { Text(content: format!(" ({repo})"), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any()))
                         Text(content: ":".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                     }
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32, flex_grow: 1.0f32) {
@@ -353,16 +359,25 @@ pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyEle
                             layout: SelectLayout::Expanded,
                         )
                     }
+                    // CC `ResumeTask.tsx:252` wraps the Byline in
+                    // `<Text dimColor>`: the hints take `inactive`.
                     View(flex_direction: FlexDirection::Row) {
-                        Byline {
-                            KeyboardShortcutHint(shortcut: "↑/↓".to_string(), action: "select".to_string())
-                            KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())
-                            ConfigurableShortcutHint(
-                                action: "confirm:no".to_string(),
-                                context: "Confirmation".to_string(),
-                                fallback: "Esc".to_string(),
-                                description: "cancel".to_string(),
-                            )
+                        ContextProvider(value: Context::owned(
+                            crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext {
+                                color: Some(theme.inactive),
+                                ..Default::default()
+                            },
+                        )) {
+                            Byline {
+                                KeyboardShortcutHint(shortcut: "↑/↓".to_string(), action: "select".to_string())
+                                KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())
+                                ConfigurableShortcutHint(
+                                    action: "confirm:no".to_string(),
+                                    context: "Confirmation".to_string(),
+                                    fallback: "Esc".to_string(),
+                                    description: "cancel".to_string(),
+                                )
+                            }
                         }
                     }
                 }

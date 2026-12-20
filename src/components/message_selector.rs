@@ -557,7 +557,7 @@ fn restore_code_confirmation_element(
     if diff_stats.files_changed.is_empty() {
         return Some(
             element! {
-                Text(content: "The code has not changed (nothing will be restored).", dim: true)
+                Text(content: "The code has not changed (nothing will be restored).", color: theme.inactive)
             }
             .into_any(),
         );
@@ -568,10 +568,10 @@ fn restore_code_confirmation_element(
     Some(
         element! {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: "The code will be restored ", dim: true, wrap: TextWrap::NoWrap)
-                Text(content: format!("+{insertions} "), color: theme.diff_added_word, dim: true, wrap: TextWrap::NoWrap)
-                Text(content: format!("-{deletions}"), color: theme.diff_removed_word, dim: true, wrap: TextWrap::NoWrap)
-                Text(content: format!(" in {file_label}."), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "The code will be restored ", color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: format!("+{insertions} "), color: theme.diff_added_word, wrap: TextWrap::NoWrap)
+                Text(content: format!("-{deletions}"), color: theme.diff_removed_word, wrap: TextWrap::NoWrap)
+                Text(content: format!(" in {file_label}."), color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }
         .into_any(),
@@ -1134,7 +1134,7 @@ pub fn MessageSelector<'a>(
                         border_left_dim_color: Some(true),
                     ) {
                         #(message_element)
-                        Text(content: time_line, dim: true)
+                        Text(content: time_line, color: theme.inactive)
                     }
                 }
                 .into_any()
@@ -1155,13 +1155,13 @@ pub fn MessageSelector<'a>(
                         restore_code_confirmation_element(diff_stats_for_restore.as_ref(), &theme)
                     } else {
                         Some(
-                            element! { Text(content: "The code will be unchanged.", dim: true) }
+                            element! { Text(content: "The code will be unchanged.", color: theme.inactive) }
                                 .into_any(),
                         )
                     };
                 element! {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: conversation_line, dim: true)
+                        Text(content: conversation_line, color: theme.inactive)
                         #(code_line)
                     }
                 }
@@ -1232,7 +1232,7 @@ pub fn MessageSelector<'a>(
             if can_restore_code {
                 children.push(element! {
                     View(margin_bottom: 1u32) {
-                        Text(content: format!("{} Rewinding does not affect files edited manually or via bash.", fig.warning), dim: true)
+                        Text(content: format!("{} Rewinding does not affect files edited manually or via bash.", fig.warning), color: theme.inactive)
                     }
                 }.into_any());
             }
@@ -1280,23 +1280,24 @@ pub fn MessageSelector<'a>(
                                 // (+N diffAddedWord / -N diffRemovedWord).
                                 element! {
                                     View(height: 1u32, flex_direction: FlexDirection::Row) {
-                                        Text(content: file_label, dim: !selected, color: theme.inactive, wrap: TextWrap::NoWrap)
-                                        Text(content: format!("+{insertions} "), dim: !selected, color: theme.diff_added_word, wrap: TextWrap::NoWrap)
-                                        Text(content: format!("-{deletions}"), dim: !selected, color: theme.diff_removed_word, wrap: TextWrap::NoWrap)
+                                        Text(content: file_label, color: theme.inactive, wrap: TextWrap::NoWrap)
+                                        Text(content: format!("+{insertions} "), color: theme.diff_added_word, wrap: TextWrap::NoWrap)
+                                        Text(content: format!("-{deletions}"), color: theme.diff_removed_word, wrap: TextWrap::NoWrap)
                                     }
                                 }
                                 .into_any()
                             }
                             Some(_) => element! {
                                 View(height: 1u32) {
-                                    Text(content: "No code changes", dim: !selected, color: theme.inactive, wrap: TextWrap::NoWrap)
+                                    Text(content: "No code changes", color: theme.inactive, wrap: TextWrap::NoWrap)
                                 }
                             }
                             .into_any(),
-                            // CC :599-601 — <Text dimColor color="warning">.
+                            // CC :599-601 — <Text dimColor color="warning">;
+                            // ThemedText's dimColor wins over color.
                             None => element! {
                                 View(height: 1u32) {
-                                    Text(content: format!("{} No code restore", fig.warning), dim: true, color: theme.warning, wrap: TextWrap::NoWrap)
+                                    Text(content: format!("{} No code restore", fig.warning), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 }
                             }
                             .into_any(),
@@ -1367,7 +1368,7 @@ pub fn MessageSelector<'a>(
                 #(confirm_children)
                 #(pick_list_children)
                 #(show_hint.then(move || element! {
-                    Text(content: hint_line, dim: true, italic: true)
+                    Text(content: hint_line, color: theme.inactive, italic: true)
                 }))
             }
         }

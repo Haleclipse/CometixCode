@@ -260,16 +260,16 @@ pub fn BridgeDialog<'a>(
                 View(flex_direction: FlexDirection::Column) {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: status_text, color: status_color, wrap: TextWrap::NoWrap)
-                        Text(content: context_suffix, dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: context_suffix, color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                     #(truthy(error).map(|error| element! {
                         Text(content: error, color: theme.error, wrap: TextWrap::NoWrap)
                     }))
                     #(environment_id.map(|environment_id| element! {
-                        Text(content: format!("Environment: {environment_id}"), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: format!("Environment: {environment_id}"), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }))
                     #(session_id.map(|session_id| element! {
-                        Text(content: format!("Session: {session_id}"), dim: true, wrap: TextWrap::NoWrap)
+                        Text(content: format!("Session: {session_id}"), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }))
                 }
                 #(if !qr_lines.is_empty() {
@@ -284,11 +284,11 @@ pub fn BridgeDialog<'a>(
                     None
                 })
                 #(footer_text.map(|footer_text| element! {
-                    Text(content: footer_text, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: footer_text, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }))
                 Text(
                     content: "d to disconnect · space for QR code · Enter/Esc to close".to_string(),
-                    dim: true,
+                    color: theme.inactive,
                     wrap: TextWrap::NoWrap,
                 )
             }

@@ -151,11 +151,12 @@ pub fn ThinkingToggle<'a>(
         }
     };
 
-    // Maps to CC footer: `<Text dimColor italic>{…Byline…}</Text>`.
+    // Maps to CC footer: `<Text dimColor italic>{…Byline…}</Text>` (`:108`),
+    // whose dimColor is ThemedText's inactive foreground, not SGR dim.
     let footer_style = KeyboardShortcutHintStyleContext {
-        dim: true,
+        dim: false,
         italic: true,
-        color: None,
+        color: Some(theme.inactive),
     };
 
     // CC :76-134.

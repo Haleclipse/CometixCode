@@ -31,19 +31,26 @@ struct PlanDisplayProps {
 
 /// Maps to: CC `commands/plan/plan.tsx#PlanDisplay`.
 #[component]
-fn PlanDisplay(props: &PlanDisplayProps) -> impl Into<AnyElement<'static>> {
+fn PlanDisplay(props: &PlanDisplayProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC `:26`, `:32-34` `<Text dimColor>`: ThemedText's `inactive`
+    // foreground. The static render mounts no theme provider, so the current
+    // theme stands in for the ThemeProvider CC's `render` wraps every root in.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     element! {
         View(flex_direction: FlexDirection::Column) {
             Text(content: "Current Plan".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-            Text(content: props.plan_path.clone(), dim: true, wrap: TextWrap::Wrap)
+            Text(content: props.plan_path.clone(), color: inactive, wrap: TextWrap::Wrap)
             View(margin_top: 1u32) {
                 Text(content: props.plan_content.clone(), wrap: TextWrap::Wrap)
             }
             #(props.editor_name.clone().map(|editor_name| element! {
                 View(flex_direction: FlexDirection::Row, margin_top: 1u32, flex_wrap: FlexWrap::Wrap) {
-                    Text(content: "\"/plan open\"".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                    Text(content: " to edit this plan in ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                    Text(content: editor_name, weight: Weight::Bold, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "\"/plan open\"".to_string(), color: inactive, wrap: TextWrap::NoWrap)
+                    Text(content: " to edit this plan in ".to_string(), color: inactive, wrap: TextWrap::NoWrap)
+                    Text(content: editor_name, weight: Weight::Bold, color: inactive, wrap: TextWrap::NoWrap)
                 }
             }))
         }

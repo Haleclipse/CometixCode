@@ -100,7 +100,7 @@ pub fn PromptStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ) {
             View(flex_direction: FlexDirection::Column) {
                 Text(content: "Enter the system prompt for your agent:".to_string())
-                Text(content: "Be comprehensive for best results".to_string(), dim: true)
+                Text(content: "Be comprehensive for best results".to_string(), color: theme.inactive)
                 View(margin_top: 1u32) {
                     TextInput(
                         value: value, cursor_offset: cursor, focus: true, show_cursor: true, columns: 80usize,

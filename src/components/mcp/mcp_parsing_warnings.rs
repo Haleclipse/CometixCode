@@ -92,25 +92,25 @@ fn render_section(
                     Text(content: get_scope_label(scope).to_string(), wrap: TextWrap::NoWrap)
                 }
                 View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Location: ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                    Text(content: describe_mcp_config_file_path(scope), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Location: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: describe_mcp_config_file_path(scope), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 View(flex_direction: FlexDirection::Column, margin_left: 1u32) {
                     #(section.parsing_errors.into_iter().map(|error| {
                         element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "└ ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "└ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 Text(content: "[Error]".to_string(), color: theme.error, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {}", format_error_detail(&error)), dim: true, wrap: TextWrap::Wrap)
+                                Text(content: format!(" {}", format_error_detail(&error)), color: theme.inactive, wrap: TextWrap::Wrap)
                             }
                         }
                     }))
                     #(section.warnings.into_iter().map(|warning| {
                         element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "└ ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: "└ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 Text(content: "[Warning]".to_string(), color: theme.warning, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {}", format_error_detail(&warning)), dim: true, wrap: TextWrap::Wrap)
+                                Text(content: format!(" {}", format_error_detail(&warning)), color: theme.inactive, wrap: TextWrap::Wrap)
                             }
                         }
                     }))
@@ -136,7 +136,7 @@ pub fn McpParsingWarnings(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32, margin_bottom: 1u32) {
             Text(content: "MCP Config Diagnostics".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
             View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                Text(content: "For help configuring MCP servers, see: ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "For help configuring MCP servers, see: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Link(url: "https://code.claude.com/docs/en/mcp".to_string())
             }
             #(sections.into_iter().filter_map(|section| render_section(section, theme)))

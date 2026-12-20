@@ -619,10 +619,13 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
     }
 
     let navigation = select_state.navigation.snapshot();
+    // CC `:238`/`:252` `<Text dimColor>`: ThemedText's `inactive` foreground,
+    // which the Byline's uncolored hint children inherit.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         Pane {
             View(flex_direction: FlexDirection::Column, gap: 1u32) {
-                Text(content: "Select content to copy:".to_string(), dim: true)
+                Text(content: "Select content to copy:".to_string(), color: inactive)
                 Select(
                     options: options,
                     focused_index: navigation.focused_index().unwrap_or(0),
@@ -632,9 +635,9 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
                     layout: SelectLayout::Expanded,
                 )
                 ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                    dim: true,
+                    dim: false,
                     italic: false,
-                    color: None,
+                    color: Some(inactive),
                 })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "enter".to_string(), action: "copy".to_string())

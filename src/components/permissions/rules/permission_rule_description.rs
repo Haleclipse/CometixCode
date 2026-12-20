@@ -62,7 +62,7 @@ pub fn PermissionRuleDescription(
     props: &PermissionRuleDescriptionProps,
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let _ = hooks;
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     let Some(rule) = props.rule_value.as_ref() else {
         return element! { View }.into_any();
     };
@@ -77,7 +77,8 @@ pub fn PermissionRuleDescription(
         }
         PermissionRuleDescriptionKind::NoDescription => return element! { View }.into_any(),
     };
-    // L1 Explicit structured Ink text-flow carrier: nested bold inherits dim.
+    // L1 Explicit structured Ink text-flow carrier: CC's `<Text dimColor>` is
+    // ThemedText's `inactive` foreground, which the nested bold run inherits.
     let mut segments = vec![StyledSegment::new(prefix)];
     if let Some(value) = emphasized {
         let mut part = StyledSegment::new(value);
@@ -85,7 +86,7 @@ pub fn PermissionRuleDescription(
         segments.push(part);
     }
     segments.push(StyledSegment::new(suffix));
-    element! { Text(segments: Some(segments), dim: true, wrap: TextWrap::Wrap) }.into_any()
+    element! { Text(segments: Some(segments), color: inactive, wrap: TextWrap::Wrap) }.into_any()
 }
 
 #[cfg(test)]

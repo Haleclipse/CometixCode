@@ -126,7 +126,7 @@ pub fn WorkflowMultiselectDialog<'a>(
             on_cancel: move |_| dialog_cancel_pending.set(Some(WorkflowAction::ShowError)),
         ) {
             View(flex_direction: FlexDirection::Column) {
-                Text(content: "More workflow examples (issue triage, CI fixes, etc.) at:".to_string(), dim: true, wrap: TextWrap::Wrap)
+                Text(content: "More workflow examples (issue triage, CI fixes, etc.) at:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                 Link(url: WORKFLOW_EXAMPLES_URL.to_string())
             }
             SelectMulti(

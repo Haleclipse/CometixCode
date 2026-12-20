@@ -158,11 +158,11 @@ pub fn EffortCallout(props: &EffortCalloutProps, hooks: Hooks) -> impl Into<AnyE
                 }
                 View(flex_direction: FlexDirection::Row, margin_bottom: 1u32) {
                     Text(content: effort_level_to_symbol("low").to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                    Text(content: " low · ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: " low · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     Text(content: effort_level_to_symbol("medium").to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                    Text(content: " medium · ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: " medium · ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     Text(content: effort_level_to_symbol("high").to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                    Text(content: " high".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: " high".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
                 Select(
                     options: options,

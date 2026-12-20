@@ -106,6 +106,14 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
     let input_guide_children = props.input_guide_children.drain(..).collect::<Vec<_>>();
     let exit_hint = exit_state.hint().map(str::to_string);
     let body = props.children.drain(..).collect::<Vec<_>>();
+    // CC `:86-90` `<Text dimColor italic>` around the input guide: ThemedText
+    // resolves `dimColor` to the theme's `inactive` foreground (no SGR dim),
+    // which the guide's uncolored hint text inherits along with the italic.
+    let input_guide_style = KeyboardShortcutHintStyleContext {
+        dim: false,
+        italic: true,
+        color: Some(inactive),
+    };
     let input_guide_element: Option<AnyElement<'static>> = if hide_input_guide {
         None
     } else if let Some(render_input_guide) = props.input_guide_renderer.as_ref() {
@@ -113,11 +121,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
         Some(
             element! {
                 View(margin_top: 1u32) {
-                    ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                        dim: true,
-                        italic: true,
-                        color: None,
-                    })) {
+                    ContextProvider(value: Context::owned(input_guide_style)) {
                         #(input_guide)
                     }
                 }
@@ -132,7 +136,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                 View(margin_top: 1u32) {
                     Text(
                         content: exit_hint,
-                        dim: true,
+                        color: inactive,
                         italic: true,
                     )
                 }
@@ -143,11 +147,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
         Some(
             element! {
                 View(margin_top: 1u32) {
-                    ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                        dim: true,
-                        italic: true,
-                        color: None,
-                    })) {
+                    ContextProvider(value: Context::owned(input_guide_style)) {
                         #(input_guide_children)
                     }
                 }
@@ -160,7 +160,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                 View(margin_top: 1u32) {
                     Text(
                         content: input_guide,
-                        dim: true,
+                        color: inactive,
                         italic: true,
                     )
                 }
@@ -171,11 +171,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
         Some(
             element! {
                 View(margin_top: 1u32) {
-                    ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                        dim: true,
-                        italic: true,
-                        color: None,
-                    })) {
+                    ContextProvider(value: Context::owned(input_guide_style)) {
                         Byline {
                             KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())
                             ConfigurableShortcutHint(

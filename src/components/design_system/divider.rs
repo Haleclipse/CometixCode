@@ -4,7 +4,11 @@
 //!     and title.
 //!   - effectiveWidth = max(0, (width ?? terminalWidth) - padding)
 //!   - Renders: <Text color={color} dimColor={!color}>{char.repeat(effectiveWidth)}</Text>
+//!   - `Text` is ThemedText: `dimColor` is the theme's `inactive` foreground,
+//!     not SGR dim; the title's nested `<Text dimColor><Ansi>` is `inactive`
+//!     whatever the outer color.
 
+use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -32,8 +36,12 @@ pub struct DividerProps {
 #[component]
 pub fn Divider(props: &DividerProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (term_width, _) = hooks.use_terminal_size();
-    let color = props.color;
-    let dim = props.color.is_none();
+    let inactive = hooks
+        .try_use_context::<Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
+    // CC `color={color} dimColor={!color}`.
+    let color = props.color.or(Some(inactive));
     let character = props.character.as_deref().unwrap_or("─");
     let effective_width = props
         .width
@@ -47,18 +55,18 @@ pub fn Divider(props: &DividerProps, mut hooks: Hooks) -> impl Into<AnyElement<'
         let right_width = side_width - left_width;
         element! {
             View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-                Text(content: format!("{} ", character.repeat(left_width)), color: color, dim: dim, wrap: TextWrap::NoWrap)
-                // CC nests Ansi inside a dim Text. Carry that parent style
-                // separately so an explicit ANSI bold span remains both bold
-                // and dim without changing direct `Ansi dimColor` semantics.
-                Ansi(content: title.to_string(), inherited_dim: true, wrap: TextWrap::NoWrap)
-                Text(content: format!(" {}", character.repeat(right_width)), color: color, dim: dim, wrap: TextWrap::NoWrap)
+                Text(content: format!("{} ", character.repeat(left_width)), color: color, wrap: TextWrap::NoWrap)
+                // CC nests Ansi inside a `<Text dimColor>`: its uncolored
+                // spans inherit `inactive`, and an explicit ANSI bold span
+                // stays bold (no direct `Ansi dimColor`).
+                Ansi(content: title.to_string(), color: Some(inactive), wrap: TextWrap::NoWrap)
+                Text(content: format!(" {}", character.repeat(right_width)), color: color, wrap: TextWrap::NoWrap)
             }
         }
         .into_any()
     } else {
         element! {
-            Text(content: character.repeat(effective_width), color: color, dim: dim, wrap: TextWrap::NoWrap)
+            Text(content: character.repeat(effective_width), color: color, wrap: TextWrap::NoWrap)
         }
         .into_any()
     };
@@ -71,7 +79,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn divider_inherited_dim_keeps_ansi_title_bold_like_official() {
+    fn divider_inactive_title_keeps_ansi_bold_like_official() {
         let canvas = element! {
             Divider(width: 8u32, title: "\u{1b}[1m10\u{1b}[22m".to_string())
         }
@@ -80,7 +88,7 @@ mod tests {
         assert_eq!(canvas.get_text(0, 0, 8, 1), "── 10 ──");
         let count = canvas.resolved_text_style(3, 0).expect("count style");
         assert_eq!(count.weight, Weight::Bold);
-        assert!(count.dim);
-        assert!(count.is_dim());
+        assert_eq!(count.color, Some(crate::utils::theme::current().inactive));
+        assert!(!count.is_dim());
     }
 }

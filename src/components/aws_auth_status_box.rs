@@ -75,13 +75,13 @@ pub fn AwsAuthStatusBox(
                             if let Some((before, url, after)) = split_url_line(&line) {
                                 element! {
                                     View(flex_direction: FlexDirection::Row) {
-                                        Text(content: before.to_string(), dim: true, wrap: TextWrap::NoWrap)
-                                        Text(content: url.to_string(), dim: true, href: Some(url.to_string()), wrap: TextWrap::NoWrap)
-                                        Text(content: after.to_string(), dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: before.to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                        Text(content: url.to_string(), color: theme.inactive, href: Some(url.to_string()), wrap: TextWrap::NoWrap)
+                                        Text(content: after.to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                     }
                                 }.into_any()
                             } else {
-                                element! { Text(content: line, dim: true, wrap: TextWrap::NoWrap) }.into_any()
+                                element! { Text(content: line, color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any()
                             }
                         }).collect::<Vec<_>>())
                     }

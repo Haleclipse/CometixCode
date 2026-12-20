@@ -3546,7 +3546,7 @@ pub fn PromptInput<'a>(
                 border_right: false,
                 width: 100pct,
             ) {
-                Text(content: "Save and close editor to continue...".to_string(), dim: true, italic: true)
+                Text(content: "Save and close editor to continue...".to_string(), color: theme.inactive, italic: true)
             }
         }
         .into_any();
@@ -3983,7 +3983,7 @@ pub fn PromptInput<'a>(
             // commands and the stash notice.
             #(props.has_suppressed_dialogs.then(|| element! {
                 View(margin_top: 1u32, margin_left: 2u32) {
-                    Text(content: "Waiting for permission…", dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Waiting for permission…", color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }))
             PromptInputStashNotice(has_stash: stashed_prompt.read().is_some())

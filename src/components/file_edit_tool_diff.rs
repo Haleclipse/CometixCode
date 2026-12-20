@@ -81,7 +81,7 @@ pub fn FileEditToolDiff(
                         )
                     }.into_any())
                 } else {
-                    Some(element! { Text(content: "…".to_string(), dim: true) }.into_any())
+                    Some(element! { Text(content: "…".to_string(), color: theme.inactive) }.into_any())
                 })
             }
         }

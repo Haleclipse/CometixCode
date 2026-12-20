@@ -155,6 +155,7 @@ pub fn MCPToolListView<'a>(
         (props.on_back)(());
     }
 
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let options = tools
         .iter()
         .enumerate()
@@ -181,7 +182,7 @@ pub fn MCPToolListView<'a>(
             on_cancel: move |_| pending_dialog_back.set(true),
         ) {
             #(if options.is_empty() {
-                Some(element! { Text(content: "No tools available".to_string(), dim: true, wrap: TextWrap::NoWrap) }.into_any())
+                Some(element! { Text(content: "No tools available".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any())
             } else {
                 Some(element! {
                     Select(

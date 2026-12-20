@@ -13,7 +13,9 @@ use crate::components::custom_select::{
     Select, SelectInputOptionMeta, SelectLayout, SelectOptionData, UseSelectInputOptions,
     UseSelectStateProps, use_select_input, use_select_state,
 };
-use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::{
+    KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
+};
 use crate::components::spinner::Spinner;
 use crate::components::text_input::TextInput;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
@@ -632,20 +634,28 @@ pub(crate) fn ConsoleOAuthFlow(
     }
 }
 
-/// CC `:327-345`: the hint, then the URL as a dim Link (OSC 8 where the
-/// terminal supports it, so the wrapped URL stays one link).
+/// CC `:327-345`: the hint, then the URL as a Link around a `<Text dimColor>`
+/// (`theme.inactive`; OSC 8 where the terminal supports it, so the wrapped
+/// URL stays one link).
 fn render_url_to_copy(url: &str, url_copied: bool, theme: Theme) -> AnyElement<'static> {
     let mut link = link_segment(url.to_string(), None, None, None);
-    link.styles.dim = Some(true);
+    link.styles.color = Some(theme.inactive);
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32, padding_bottom: 1u32) {
             View(padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Row) {
-                Text(content: "Browser didn't open? Use the url below to sign in ".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                Text(content: "Browser didn't open? Use the url below to sign in ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                 #(if url_copied {
                     element! { Text(content: "(Copied!)".to_string(), color: theme.success, wrap: TextWrap::NoWrap) }.into_any()
                 } else {
+                    // CC `:336-338`: the hint inside `<Text dimColor>` takes
+                    // its inactive color.
                     element! {
-                        KeyboardShortcutHint(shortcut: "c".to_string(), action: "copy".to_string(), parens: true, dim: true)
+                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
+                            color: Some(theme.inactive),
+                            ..Default::default()
+                        })) {
+                            KeyboardShortcutHint(shortcut: "c".to_string(), action: "copy".to_string(), parens: true)
+                        }
                     }.into_any()
                 })
             }
@@ -662,8 +672,8 @@ fn render_setup_token_success(token: String, theme: Theme) -> AnyElement<'static
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                 Text(content: "Your OAuth token (valid for 1 year):".to_string())
                 Text(content: token, color: theme.warning)
-                Text(content: "Store this token securely. You won't be able to see it again.".to_string(), dim: true)
-                Text(content: "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>".to_string(), dim: true)
+                Text(content: "Store this token securely. You won't be able to see it again.".to_string(), color: theme.inactive)
+                Text(content: "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>".to_string(), color: theme.inactive)
             }
         }
     }
@@ -710,6 +720,7 @@ pub(crate) fn OAuthStatusMessage(
             props.text_input_columns,
             props.handle_submit_code.clone(),
             url.clone(),
+            theme,
         ),
         OAuthStatus::CreatingApiKey => render_creating_api_key(),
         OAuthStatus::AboutToRetry { .. } => element! {
@@ -912,6 +923,7 @@ fn render_platform_setup(theme: Theme) -> AnyElement<'static> {
 
 /// CC `:546-579`: the spinner until the paste prompt shows, then the masked
 /// code input.
+#[allow(clippy::too_many_arguments)]
 fn render_waiting_for_login(
     forced_method_message: Option<String>,
     show_paste_prompt: bool,
@@ -920,11 +932,12 @@ fn render_waiting_for_login(
     text_input_columns: usize,
     handle_submit_code: Handler<(String, String)>,
     url: String,
+    theme: Theme,
 ) -> AnyElement<'static> {
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             #(forced_method_message.map(|message| element! {
-                View { Text(content: message, dim: true) }
+                View { Text(content: message, color: theme.inactive) }
             }))
             #((!show_paste_prompt).then(|| element! {
                 View(flex_direction: FlexDirection::Row) {
@@ -980,8 +993,8 @@ fn render_success(
             #(email.map(|email| element! {
                 View(flex_direction: FlexDirection::Row) {
                     // CC :604-607: the email's Text inherits the dimColor.
-                    Text(content: "Logged in as ".to_string(), dim: true, wrap: TextWrap::NoWrap)
-                    Text(content: email, dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: "Logged in as ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: email, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
             }))
             View(flex_direction: FlexDirection::Row) {

@@ -124,21 +124,19 @@ pub fn fallback_tool_use_error_lines(
         .collect::<Vec<_>>();
     if render.hidden_lines > 0 {
         let shortcut = transcript_shortcut;
-        lines.push(
-            ToolRenderLine::new(
-                format!(
-                    "… +{} {} ({shortcut} to see all)",
-                    render.hidden_lines,
-                    if render.hidden_lines == 1 {
-                        "line"
-                    } else {
-                        "lines"
-                    },
-                ),
-                ToolRenderTone::Inactive,
-            )
-            .with_dim(true),
-        );
+        // CC `<Text dimColor>` (`:66-73`): the Inactive tone alone, no SGR dim.
+        lines.push(ToolRenderLine::new(
+            format!(
+                "… +{} {} ({shortcut} to see all)",
+                render.hidden_lines,
+                if render.hidden_lines == 1 {
+                    "line"
+                } else {
+                    "lines"
+                },
+            ),
+            ToolRenderTone::Inactive,
+        ));
     }
     lines
 }
@@ -176,12 +174,11 @@ pub fn FallbackToolUseErrorMessage(
                                     if render.hidden_lines == 1 { "line" } else { "lines" },
                                 ),
                                 color: theme.inactive,
-                                dim: true,
                                 wrap: TextWrap::NoWrap,
                             )
-                            Text(content: shortcut, color: theme.inactive, dim: true, weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                            Text(content: shortcut, color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
                             Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: "to see all)".to_string(), color: theme.inactive, dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: "to see all)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     })
                 } else {

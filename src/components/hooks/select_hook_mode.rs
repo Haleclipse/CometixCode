@@ -95,6 +95,7 @@ pub fn SelectHookMode<'a>(
     }
 
     use_select_bindings(&mut hooks, option_count, focused_index, pending_selection);
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
 
     let title = if metadata.matcher_metadata.is_some() {
         format!(
@@ -136,8 +137,8 @@ pub fn SelectHookMode<'a>(
             #(if option_count == 0 {
                 vec![element! {
                     View(flex_direction: FlexDirection::Column, gap: 1u32) {
-                        Text(content: "No hooks configured for this event.".to_string(), dim: true, wrap: TextWrap::Wrap)
-                        Text(content: "To add hooks, edit settings.json directly or ask Claude.".to_string(), dim: true, wrap: TextWrap::Wrap)
+                        Text(content: "No hooks configured for this event.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                        Text(content: "To add hooks, edit settings.json directly or ask Claude.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                 }.into_any()]
             } else {

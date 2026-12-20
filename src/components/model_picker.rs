@@ -395,11 +395,12 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
         None
     };
     let exit_state = props.exit_state;
-    // CC `:297-313`: `<Text dimColor italic>`.
+    // CC `:297-313`: `<Text dimColor italic>`, whose dimColor is ThemedText's
+    // `inactive` foreground, not SGR dim.
     let footer_style = KeyboardShortcutHintStyleContext {
-        dim: true,
+        dim: false,
         italic: true,
-        color: None,
+        color: Some(theme.inactive),
     };
 
     element! {
@@ -492,7 +493,7 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
                             element! {
                                 Text(
                                     content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("Ctrl-C")),
-                                    dim: true,
+                                    color: theme.inactive,
                                     italic: true,
                                 )
                             }.into_any()

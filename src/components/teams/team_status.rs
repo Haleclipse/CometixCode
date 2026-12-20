@@ -24,6 +24,6 @@ pub fn TeamStatus(props: &TeamStatusProps, hooks: Hooks) -> impl Into<AnyElement
     let theme = hooks.use_context::<Theme>();
     element! { View(flex_direction: FlexDirection::Row) {
         Text(content: format!("{count} {}", if count == 1 { "teammate" } else { "teammates" }), color: theme.background, invert: props.teams_selected)
-        #((props.show_hint && props.teams_selected).then(|| element! { Text(content: " · Enter to view".to_string(), dim: true) }))
+        #((props.show_hint && props.teams_selected).then(|| element! { Text(content: " · Enter to view".to_string(), color: theme.inactive) }))
     }}.into_any()
 }

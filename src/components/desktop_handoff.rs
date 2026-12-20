@@ -137,7 +137,7 @@ pub fn DesktopHandoff<'a>(
         DesktopHandoffState::Error => element! {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32) {
                 Text(content: format!("Error: {}", props.error.clone().unwrap_or_else(|| "Unknown error".to_string())), color: theme.error)
-                Text(content: "Press any key to continue…".to_string(), dim: true)
+                Text(content: "Press any key to continue…".to_string(), color: theme.inactive)
             }
         }
         .into_any(),

@@ -21,11 +21,16 @@ pub fn OrderedListItem(
         .try_use_context::<OrderedListItemContext>()
         .map(|context| context.marker.clone())
         .unwrap_or_default();
+    // CC `<Text dimColor>`: ThemedText's `inactive` foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let body = props.children.drain(..).collect::<Vec<_>>();
 
     element! {
         View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
-            Text(content: marker, dim: true, wrap: TextWrap::NoWrap)
+            Text(content: marker, color: inactive, wrap: TextWrap::NoWrap)
             View(flex_direction: FlexDirection::Column) {
                 #(body)
             }

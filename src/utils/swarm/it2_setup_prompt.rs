@@ -331,7 +331,10 @@ fn render_initial_prompt(
     .into_any()
 }
 
-fn render_installing(package_manager: Option<PythonPackageManager>) -> AnyElement<'static> {
+fn render_installing(
+    package_manager: Option<PythonPackageManager>,
+    theme: crate::utils::theme::Theme,
+) -> AnyElement<'static> {
     let pm = package_manager
         .map(|pm| pm.official_name().to_string())
         .unwrap_or_else(|| "Python".to_string());
@@ -341,7 +344,7 @@ fn render_installing(package_manager: Option<PythonPackageManager>) -> AnyElemen
                 Spinner
                 Text(content: format!(" Installing it2 using {pm}…"))
             }
-            Text(content: "This may take a moment.".to_string(), dim: true)
+            Text(content: "This may take a moment.".to_string(), color: theme.inactive)
         }
     }
     .into_any()
@@ -358,8 +361,8 @@ fn render_install_failed(
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: "Installation failed".to_string(), color: theme.error)
-            #(error.map(|message| element! { Text(content: message, dim: true, wrap: TextWrap::Wrap) }))
-            Text(content: format!("You can try installing manually: {}", manual_install_command(package_manager)), dim: true, wrap: TextWrap::Wrap)
+            #(error.map(|message| element! { Text(content: message, color: theme.inactive, wrap: TextWrap::Wrap) }))
+            Text(content: format!("You can try installing manually: {}", manual_install_command(package_manager)), color: theme.inactive, wrap: TextWrap::Wrap)
             View(margin_top: 1u32) {
                 #(Some(render_select(options, focused_index)))
             }
@@ -377,7 +380,7 @@ fn render_api_instructions(theme: crate::utils::theme::Theme) -> AnyElement<'sta
                 #(instructions.into_iter().map(|line| element! { Text(content: line.to_string(), wrap: TextWrap::Wrap) }))
             }
             View(margin_top: 1u32) {
-                Text(content: "Press Enter when ready to verify…".to_string(), dim: true)
+                Text(content: "Press Enter when ready to verify…".to_string(), color: theme.inactive)
             }
         }
     }
@@ -398,7 +401,7 @@ fn render_success(theme: crate::utils::theme::Theme) -> AnyElement<'static> {
     element! {
         View(flex_direction: FlexDirection::Column) {
             Text(content: "✓ iTerm2 split pane support is ready".to_string(), color: theme.success)
-            Text(content: "Teammates will now appear as split panes.".to_string(), dim: true)
+            Text(content: "Teammates will now appear as split panes.".to_string(), color: theme.inactive)
         }
     }
     .into_any()
@@ -414,7 +417,7 @@ fn render_failed(
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: "Verification failed".to_string(), color: theme.error)
-            #(error.map(|message| element! { Text(content: message, dim: true, wrap: TextWrap::Wrap) }))
+            #(error.map(|message| element! { Text(content: message, color: theme.inactive, wrap: TextWrap::Wrap) }))
             Text(content: "Make sure:".to_string())
             View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
                 Text(content: "· Python API is enabled in iTerm2 preferences".to_string())
@@ -610,7 +613,7 @@ pub fn It2SetupPrompt<'a>(
         It2SetupStep::Initial => {
             render_initial_prompt(current_pm, tmux_available, current_focused, *theme)
         }
-        It2SetupStep::Installing => render_installing(current_pm),
+        It2SetupStep::Installing => render_installing(current_pm, *theme),
         It2SetupStep::InstallFailed => render_install_failed(
             current_pm,
             current_error,
@@ -645,7 +648,7 @@ pub fn It2SetupPrompt<'a>(
                 Text(content: "iTerm2 Split Pane Setup".to_string(), color: theme.permission, weight: Weight::Bold)
                 #(Some(content))
                 #(if show_footer {
-                    Some(element! { Text(content: footer_text, dim: true, italic: true) })
+                    Some(element! { Text(content: footer_text, color: theme.inactive, italic: true) })
                 } else { None })
             }
         }

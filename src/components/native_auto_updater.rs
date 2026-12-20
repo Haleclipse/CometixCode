@@ -226,7 +226,6 @@ pub fn NativeAutoUpdater(
                             latest_version.as_deref().unwrap_or(""),
                         ),
                         color: theme.inactive,
-                        dim: true,
                         wrap: TextWrap::Truncate,
                     )
                 })
@@ -237,7 +236,7 @@ pub fn NativeAutoUpdater(
             #(if props.is_updating {
                 Some(element! {
                     View {
-                        Text(content: "Checking for updates".to_string(), color: theme.inactive, dim: true, wrap: TextWrap::Truncate)
+                        Text(content: "Checking for updates".to_string(), color: theme.inactive, wrap: TextWrap::Truncate)
                     }
                 }.into_any())
             } else if show_success {

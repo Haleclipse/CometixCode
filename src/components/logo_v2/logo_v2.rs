@@ -509,9 +509,9 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
                 View(margin_y: 1u32) {
                     Clawd
                 }
-                Text(content: props.data.model_display_name.clone(), dim: true, wrap: TextWrap::NoWrap)
-                Text(content: props.data.billing_type.clone(), dim: true, wrap: TextWrap::NoWrap)
-                Text(content: cwd_line, dim: true, wrap: TextWrap::NoWrap)
+                Text(content: props.data.model_display_name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: props.data.billing_type.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
             }
         }
     }
@@ -588,8 +588,8 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                         }
                         Clawd
                         View(flex_direction: FlexDirection::Column, align_items: AlignItems::CENTER) {
-                            Text(content: model_line, dim: true, wrap: TextWrap::NoWrap)
-                            Text(content: cwd_line, dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: model_line, color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }
                     View(

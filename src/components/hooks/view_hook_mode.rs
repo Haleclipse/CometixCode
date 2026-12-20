@@ -66,19 +66,19 @@ pub fn ViewHookMode<'a>(
                         Text(content: "Source: ".to_string(), wrap: TextWrap::NoWrap)
                         Text(
                             content: hook_source_description_display_string(selected_hook.source).to_string(),
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Wrap,
                         )
                     }
                     #(plugin_name.map(|plugin_name| element! {
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "Plugin: ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: plugin_name, dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: plugin_name, color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }))
                 }
                 View(flex_direction: FlexDirection::Column) {
-                    Text(content: format!("{}:", selected_hook.config.content_label()), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{}:", selected_hook.config.content_label()), color: theme.inactive, wrap: TextWrap::NoWrap)
                     View(
                         border_style: BorderStyle::Round,
                         border_color: theme.inactive,
@@ -91,12 +91,12 @@ pub fn ViewHookMode<'a>(
                 #(status_message.map(|status_message| element! {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Status message: ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: status_message, dim: true, wrap: TextWrap::Wrap)
+                        Text(content: status_message, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                 }))
                 Text(
                     content: "To modify or remove this hook, edit settings.json directly or ask Claude to help.".to_string(),
-                    dim: true,
+                    color: theme.inactive,
                     wrap: TextWrap::Wrap,
                 )
             }

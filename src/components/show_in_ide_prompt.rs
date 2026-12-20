@@ -211,7 +211,7 @@ pub fn ShowInIDEPrompt<'a>(
                     Text(content: show_in_ide_symlink_warning(target, &props.cwd), color: theme.warning)
                 }))
                 #(if props.is_supported_vscode_terminal {
-                    Some(element! { Text(content: "Save file to continue…".to_string(), dim: true) })
+                    Some(element! { Text(content: "Save file to continue…".to_string(), color: theme.inactive) })
                 } else { None })
                 View(flex_direction: FlexDirection::Column) {
                     View(flex_direction: FlexDirection::Row) {
@@ -227,7 +227,7 @@ pub fn ShowInIDEPrompt<'a>(
                     )
                 }
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                    Text(content: if show_tab_hint { "Esc to cancel · Tab to amend".to_string() } else { "Esc to cancel".to_string() }, dim: true)
+                    Text(content: if show_tab_hint { "Esc to cancel · Tab to amend".to_string() } else { "Esc to cancel".to_string() }, color: theme.inactive)
                 }
             }
         }

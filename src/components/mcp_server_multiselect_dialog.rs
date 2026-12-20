@@ -157,12 +157,13 @@ pub fn MCPServerMultiselectDialog<'a>(
                 )
             }
             // CC `:103-113` `<Text dimColor italic>`: the parent's style, which
-            // the hints inherit (as Dialog's own footer does).
+            // the hints inherit (as Dialog's own footer does); ThemedText's
+            // dimColor is the `inactive` foreground, not SGR dim.
             View(padding_left: 1u32, padding_right: 1u32) {
                 ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
-                    dim: true,
+                    dim: false,
                     italic: true,
-                    color: None,
+                    color: Some(theme.inactive),
                 })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "Space".to_string(), action: "select".to_string())

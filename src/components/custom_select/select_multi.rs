@@ -572,7 +572,7 @@ pub fn SelectMulti<'a>(
                                         // CC :176-178.
                                         Some(element! {
                                             View(flex_shrink: 0.0f32) {
-                                                Text(content: padded_index.clone(), dim: true, wrap: TextWrap::Wrap)
+                                                Text(content: padded_index.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                                             }
                                         })
                                     } else { None })

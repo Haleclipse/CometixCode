@@ -5,7 +5,9 @@
 //! showing this hint — is behind [`SESSION_BACKGROUNDING_ENABLED`], which CC
 //! 2.1.88's build fixes false, so the hint never shows.
 
-use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::{
+    KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
+};
 use iocraft::prelude::*;
 use std::sync::Arc;
 
@@ -103,11 +105,21 @@ pub fn SessionBackgroundHint(
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
-    // CC `:96-98`: `<Text dimColor>` around the hint (the hint's `dim`, as
-    // every port of that wrapper does; UI-021).
+    // CC `:96-98`: `<Text dimColor>` around the hint, ThemedText's `inactive`
+    // foreground (not SGR dim), which the hint's uncolored Text inherits.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     element! {
         View(padding_left: 2u32) {
-            KeyboardShortcutHint(shortcut: shortcut, action: "background".to_string(), dim: true)
+            ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
+                dim: false,
+                italic: false,
+                color: Some(inactive),
+            })) {
+                KeyboardShortcutHint(shortcut: shortcut, action: "background".to_string())
+            }
         }
     }
     .into_any()

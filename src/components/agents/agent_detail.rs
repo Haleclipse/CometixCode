@@ -148,7 +148,7 @@ pub fn AgentDetail<'a>(
 
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
-            Text(content: path, dim: true)
+            Text(content: path, color: theme.inactive)
             View(flex_direction: FlexDirection::Column) {
                 MixedText(contents: vec![
                     MixedTextContent::new("Description").weight(Weight::Bold),

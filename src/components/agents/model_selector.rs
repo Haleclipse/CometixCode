@@ -4,6 +4,7 @@ use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
+use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
 fn model_options(initial_model: Option<&str>) -> Vec<SelectOptionData> {
@@ -84,6 +85,7 @@ pub fn ModelSelector<'a>(
     let mut pending = hooks.use_state(|| None::<ModelAction>);
     let mut pending_complete = hooks.use_state(|| None::<Option<String>>);
     let mut pending_cancel = hooks.use_state(|| false);
+    let inactive = hooks.use_context::<Theme>().inactive;
 
     let completion = {
         let value = pending_complete.read();
@@ -147,7 +149,7 @@ pub fn ModelSelector<'a>(
     element! {
         View(flex_direction: FlexDirection::Column) {
             View(margin_bottom: 1u32) {
-                Text(content: "Model determines the agent's reasoning capabilities and speed.".to_string(), dim: true)
+                Text(content: "Model determines the agent's reasoning capabilities and speed.".to_string(), color: inactive)
             }
             Select(
                 options: options,

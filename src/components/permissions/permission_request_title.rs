@@ -31,11 +31,11 @@ pub fn PermissionRequestTitle(
             View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
                 Text(content: props.title.clone(), color: color, weight: Weight::Bold, wrap: TextWrap::NoWrap)
                 #(props.worker_badge.as_ref().map(|badge| element! {
-                    Text(content: format!("· @{}", badge.name), dim: true, wrap: TextWrap::NoWrap)
+                    Text(content: format!("· @{}", badge.name), color: theme.inactive, wrap: TextWrap::NoWrap)
                 }))
             }
             #(props.subtitle.as_ref().map(|subtitle| element! {
-                Text(content: subtitle.clone(), dim: true, wrap: TextWrap::TruncateStart)
+                Text(content: subtitle.clone(), color: theme.inactive, wrap: TextWrap::TruncateStart)
             }))
         }
     }

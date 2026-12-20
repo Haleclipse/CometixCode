@@ -114,7 +114,7 @@ pub fn SelectEventMode<'a>(
                             )
                             Text(
                                 content: "Only hooks from managed settings can run. User-defined hooks from ~/.claude/settings.json, .claude/settings.json, and .claude/settings.local.json are blocked.".to_string(),
-                                dim: true,
+                                color: theme.inactive,
                                 wrap: TextWrap::Wrap,
                             )
                         }
@@ -124,7 +124,7 @@ pub fn SelectEventMode<'a>(
                     View(flex_direction: FlexDirection::Row) {
                         Text(
                             content: format!("{info} This menu is read-only. To add or modify hooks, edit settings.json directly or ask Claude. "),
-                            dim: true,
+                            color: theme.inactive,
                             wrap: TextWrap::Wrap,
                         )
                         Link(

@@ -60,6 +60,12 @@ pub fn StructuredDiffList(
             state.settings.syntax_highlighting_disabled.unwrap_or(false)
         });
     let skip_highlighting = props.skip_highlighting || syntax_highlighting_disabled;
+    // CC `<Text dimColor>...</Text>` separator is ThemedText: the `inactive`
+    // foreground, not SGR dim.
+    let inactive = hooks
+        .try_use_context::<crate::utils::theme::Theme>()
+        .map(|theme| theme.inactive)
+        .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let children = props
         .hunks
         .iter()
@@ -68,7 +74,7 @@ pub fn StructuredDiffList(
             let mut children = Vec::<AnyElement<'static>>::new();
             if index > 0 {
                 children.push(
-                    element! { Text(content: "...".to_string(), dim: true, wrap: TextWrap::NoWrap) }
+                    element! { Text(content: "...".to_string(), color: inactive, wrap: TextWrap::NoWrap) }
                         .into_any(),
                 );
             }

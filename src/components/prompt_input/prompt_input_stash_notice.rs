@@ -10,10 +10,12 @@ pub struct PromptInputStashNoticeProps {
 #[component]
 pub fn PromptInputStashNotice(
     props: &PromptInputStashNoticeProps,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     if !props.has_stash {
         return element! { Fragment }.into_any();
     }
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     element! {
         View(padding_left: 2u32) {
             Text(
@@ -21,7 +23,7 @@ pub fn PromptInputStashNotice(
                     "{} Stashed (auto-restores after submit)",
                     crate::constants::figures::get().pointer_small
                 ),
-                dim: true,
+                color: inactive,
                 wrap: TextWrap::NoWrap,
             )
         }
