@@ -60,6 +60,8 @@ pub(crate) struct MessagesPreparedPipeline {
     pub lookups: Arc<MessageLookups>,
     pub has_truncated_messages: bool,
     pub hidden_message_count: usize,
+    /// CC `Messages.tsx:483-506`, a `useMemo` over `normalizedMessages`.
+    pub latest_bash_output_uuid: Option<String>,
 }
 
 /// Maps to: CC `Messages.tsx:460-480`, the backward search inside
@@ -164,6 +166,30 @@ pub(crate) fn last_thinking_block_id(
         return Some("streaming".to_string());
     }
     last_thinking_block_in_turn(normalized)
+}
+
+/// Maps to: CC `Messages.tsx:483-506` `latestBashOutputUUID`.
+/// Find the latest user bash output message (from ! commands)
+/// This allows us to show full output for the most recent bash command
+pub(crate) fn latest_bash_output_uuid(normalized: &[RenderableMessage]) -> Option<String> {
+    use crate::types::message::UserContent;
+    // Iterate backwards to find the last user message with bash output
+    normalized.iter().rev().find_map(|msg| {
+        let RenderableMessageKind::User { message } = &msg.kind else {
+            return None;
+        };
+        // Check if any text content is bash output
+        message
+            .content
+            .iter()
+            .any(|block| match block {
+                UserContent::Text(text) | UserContent::MetaText(text) => {
+                    text.text.starts_with("<bash-stdout") || text.text.starts_with("<bash-stderr")
+                }
+                _ => false,
+            })
+            .then(|| msg.uuid.clone())
+    })
 }
 
 /// Borrow-preserving Rust view over CC `computeSliceStart(...)`'s suffix.
@@ -1684,6 +1710,9 @@ impl Component for MessageRows {
         let streaming_tool_use_ids = Arc::clone(&props.streaming_tool_use_ids);
         let tools = Arc::clone(&props.tools);
         let last_thinking_block_id = props.last_thinking_block_id.clone();
+        // CC `Messages.tsx:835` hands every row `latestBashOutputUUID`; it is
+        // part of `prepared`, whose rebuild already changes this list's key.
+        let latest_bash_output_uuid = props.prepared.latest_bash_output_uuid.clone();
         let theme = props.theme;
         let rendered_count = end.saturating_sub(start);
 
@@ -1718,6 +1747,7 @@ impl Component for MessageRows {
                     &in_progress_tool_use_ids,
                     &streaming_tool_use_ids,
                     last_thinking_block_id.as_deref(),
+                    latest_bash_output_uuid.as_deref(),
                     theme,
                 );
                 let is_static = static_memo_key.is_some();
@@ -1753,6 +1783,8 @@ impl Component for MessageRows {
                             tools: Arc::clone(&tools),
                             // CC `Messages.tsx:834`.
                             last_thinking_block_id: last_thinking_block_id.clone(),
+                            // CC `Messages.tsx:835`.
+                            latest_bash_output_uuid: latest_bash_output_uuid.clone(),
                         )
                     }
                 }
@@ -1965,6 +1997,7 @@ impl Component for MessagesImpl {
                     lookups: Arc::new(lookups),
                     has_truncated_messages,
                     hidden_message_count,
+                    latest_bash_output_uuid: latest_bash_output_uuid(&normalized),
                 }
             },
             // `verbose` joins the deps because the compact-boundary slice reads

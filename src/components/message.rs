@@ -7,6 +7,7 @@ use super::compact_summary::{
 };
 use super::messages::*;
 use super::messages_list::MessageLookups;
+use crate::components::shell::ExpandShellOutputProvider;
 use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
 use iocraft::prelude::*;
 use std::collections::HashSet;
@@ -44,18 +45,36 @@ pub struct MessageProps {
     /// screen, the one thinking block left visible (`Messages.tsx:455-481`);
     /// `None` hides none.
     pub last_thinking_block_id: Option<String>,
+    /// Maps to: CC `Message.tsx:79` `latestBashOutputUUID` — the latest `!`
+    /// command output (`Messages.tsx:483-506`).
+    pub latest_bash_output_uuid: Option<String>,
 }
 
 #[component]
 pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
     match &props.message.kind {
-        RenderableMessageKind::User { message } => render_user(
-            message,
-            props.add_margin,
-            props.verbose,
-            props.is_transcript_mode,
-            props.lookups.as_ref(),
-        ),
+        RenderableMessageKind::User { message } => {
+            let content = render_user(
+                message,
+                props.add_margin,
+                props.verbose,
+                props.is_transcript_mode,
+                props.lookups.as_ref(),
+            );
+            // Check if this message is the latest bash output - if so, wrap content
+            // with provider so OutputLine can show full output via context
+            // (CC `Message.tsx:165-188`).
+            if props.latest_bash_output_uuid.as_deref() == Some(props.message.uuid.as_str()) {
+                element! {
+                    ExpandShellOutputProvider {
+                        #(Some(content))
+                    }
+                }
+                .into_any()
+            } else {
+                content
+            }
+        }
         RenderableMessageKind::Assistant { message } => render_assistant(
             &props.message.uuid,
             message,

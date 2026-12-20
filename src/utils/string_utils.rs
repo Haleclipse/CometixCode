@@ -1,5 +1,22 @@
 //! Maps to: CC `utils/stringUtils.ts`.
 
+/// Maps to: CC `utils/stringUtils.ts:9-11` `escapeRegExp`:
+/// `str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')`, for a pattern a JS-semantics
+/// engine (regress) compiles.
+pub fn escape_reg_exp(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Maps to: CC `utils/stringUtils.ts#capitalize` —
 /// `str.charAt(0).toUpperCase() + str.slice(1)`.
 pub fn capitalize(s: &str) -> String {

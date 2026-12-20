@@ -69,16 +69,10 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
         return element! { View }.into_any();
     }
 
+    // CC `UserTextMessage.tsx:67-72`.
     if starts_with_tag(text, BASH_STDOUT_TAG) || starts_with_tag(text, BASH_STDERR_TAG) {
-        let stdout = extract_tag(text, BASH_STDOUT_TAG).unwrap_or_default();
-        let stderr = extract_tag(text, BASH_STDERR_TAG).unwrap_or_default();
-        let (output, is_error) = if !stderr.trim().is_empty() {
-            (stderr, true)
-        } else {
-            (stdout, false)
-        };
         return element! {
-            UserBashOutputMessage(output: output, is_error: is_error, add_margin: props.add_margin)
+            UserBashOutputMessage(content: text.to_string(), verbose: props.verbose)
         }
         .into_any();
     }
@@ -115,14 +109,24 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
         .into_any();
     }
 
-    if let Some(input) = extract_tag(text, BASH_INPUT_TAG) {
+    // CC `UserTextMessage.tsx:111-113`: dispatched on a case-sensitive
+    // `includes`; `UserBashInputMessage` returns null when `extractTag`
+    // finds nothing (`UserBashInputMessage.tsx:15-18`).
+    if text.contains(&format!("<{BASH_INPUT_TAG}>")) {
+        let Some(input) = extract_tag(text, BASH_INPUT_TAG) else {
+            return element! { View }.into_any();
+        };
         return element! {
             UserBashInputMessage(command: input, add_margin: props.add_margin)
         }
         .into_any();
     }
 
-    if let Some(command) = extract_tag(text, COMMAND_MESSAGE_TAG) {
+    // CC `:116-118`, and `UserCommandMessage.tsx:17-23`'s null.
+    if text.contains(&format!("<{COMMAND_MESSAGE_TAG}>")) {
+        let Some(command) = extract_tag(text, COMMAND_MESSAGE_TAG) else {
+            return element! { View }.into_any();
+        };
         let args = extract_tag(text, COMMAND_ARGS_TAG).unwrap_or_default();
         return element! {
             UserCommandMessage(command: command, args: args, add_margin: props.add_margin)
@@ -251,8 +255,10 @@ fn collapse_fork_boilerplate(text: &str) -> String {
         .to_string()
 }
 
+/// CC `param.text.startsWith('<tag')` (`UserTextMessage.tsx:68-69`,
+/// `:76-77`) — no trim.
 fn starts_with_tag(text: &str, tag: &str) -> bool {
-    text.trim_start().starts_with(&format!("<{tag}"))
+    text.starts_with(&format!("<{tag}"))
 }
 
 fn extract_attr(text: &str, attr: &str) -> Option<String> {

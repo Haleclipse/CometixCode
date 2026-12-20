@@ -65,6 +65,9 @@ pub struct MessageRowProps {
     /// Maps to: CC `MessageRow.tsx:44` `lastThinkingBlockId`, computed by
     /// `Messages.tsx:455-481` and handed to `Message` at `:213`.
     pub last_thinking_block_id: Option<String>,
+    /// Maps to: CC `MessageRow.tsx:45` `latestBashOutputUUID`, computed by
+    /// `Messages.tsx:483-506` and handed to `Message` at `:214`.
+    pub latest_bash_output_uuid: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +86,9 @@ struct MessageRowRenderKey {
     /// CC `MessageRow.tsx:333-341`: compared only for a row with thinking
     /// content (`hasThinkingContent`), so it is `None` for every other row.
     last_thinking_block_id: Option<String>,
+    /// CC `MessageRow.tsx:328-331` and `Message.tsx:513-517`: only whether
+    /// this row is the latest bash output is compared, not the id itself.
+    is_latest_bash_output: bool,
     /// Not an `areMessageRowPropsEqual` term: React re-renders the row's
     /// themed descendants past the memo when the ThemeProvider value changes,
     /// and iocraft reads context only in an update. It also keys the
@@ -193,6 +199,8 @@ impl Component for MessageRow {
                                 tools: Arc::clone(&props.tools),
                                 is_active_collapsed_group: is_active_collapsed_group,
                                 last_thinking_block_id: props.last_thinking_block_id.clone(),
+                                // CC `MessageRow.tsx:214`.
+                                latest_bash_output_uuid: props.latest_bash_output_uuid.clone(),
                             )
                         }
                     }
@@ -237,6 +245,7 @@ fn message_row_static_key(
         &props.in_progress_tool_use_ids,
         &props.streaming_tool_use_ids,
         props.last_thinking_block_id.as_deref(),
+        props.latest_bash_output_uuid.as_deref(),
         theme,
     )
 }
@@ -257,6 +266,7 @@ fn message_row_static_key_from_parts(
     in_progress_tool_use_ids: &HashSet<String>,
     streaming_tool_use_ids: &HashSet<String>,
     last_thinking_block_id: Option<&str>,
+    latest_bash_output_uuid: Option<&str>,
     theme: ThemeName,
 ) -> Option<MessageRowRenderKey> {
     // CC memoizes a row at two levels, and either one skips its re-render:
@@ -299,6 +309,7 @@ fn message_row_static_key_from_parts(
         last_thinking_block_id: crate::components::message::has_thinking_content(message)
             .then(|| last_thinking_block_id.map(str::to_string))
             .flatten(),
+        is_latest_bash_output: latest_bash_output_uuid == Some(message.uuid.as_str()),
         theme,
     })
 }
@@ -319,6 +330,7 @@ pub(crate) fn message_row_static_memo_key(
     in_progress_tool_use_ids: &HashSet<String>,
     streaming_tool_use_ids: &HashSet<String>,
     last_thinking_block_id: Option<&str>,
+    latest_bash_output_uuid: Option<&str>,
     theme: ThemeName,
 ) -> Option<String> {
     message_row_static_key_from_parts(
@@ -336,6 +348,7 @@ pub(crate) fn message_row_static_memo_key(
         in_progress_tool_use_ids,
         streaming_tool_use_ids,
         last_thinking_block_id,
+        latest_bash_output_uuid,
         theme,
     )
     .as_ref()
@@ -741,6 +754,7 @@ mod tests {
                 100,
                 &HashSet::new(),
                 streaming,
+                None,
                 None,
                 ThemeName::Dark,
             )

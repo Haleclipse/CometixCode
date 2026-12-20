@@ -1832,79 +1832,80 @@ fn truncate_error_lines(error: &str) -> String {
     rendered
 }
 
-pub fn extract_tag(content: &str, tag: &str) -> Option<String> {
-    if content.trim().is_empty() || tag.trim().is_empty() {
+/// Maps to: CC `utils/messages.ts:633-686` `extractTag`, on the JS regex
+/// engine (regress): the first opening tag matched lazily to the first
+/// closing tag after it, case-insensitively; a match is taken when the
+/// opening and closing tags since the previous match balance and its content
+/// is non-empty, otherwise the search goes on past it.
+pub fn extract_tag(html: &str, tag_name: &str) -> Option<String> {
+    if html.js_trim().is_empty() || tag_name.js_trim().is_empty() {
         return None;
     }
 
-    let close_tag = format!("</{tag}>");
+    let patterns = extract_tag_patterns(tag_name)?;
+    let [pattern, opening_tag, closing_tag] = patterns.as_ref();
+
+    let mut last_index = 0;
     let mut search_from = 0;
+    while let Some(matched) = pattern.find_from(html, search_from).next() {
+        // Check for nested tags
+        let content = matched
+            .group(1)
+            .map(|range| &html[range])
+            .unwrap_or_default();
+        let before_match = &html[last_index..matched.range.start];
 
-    while let Some(open_start_rel) = content[search_from..].find(&format!("<{tag}")) {
-        let open_start = search_from + open_start_rel;
-        let name_end = open_start + tag.len() + 1;
-        let next = content[name_end..].chars().next();
-        if !is_tag_name_boundary(next) {
-            search_from = name_end;
-            continue;
+        // Count opening tags before this match, then closing tags
+        let depth = opening_tag.find_iter(before_match).count() as i64
+            - closing_tag.find_iter(before_match).count() as i64;
+
+        // Only include content if we're at the correct nesting level
+        if depth == 0 && !content.is_empty() {
+            return Some(content.to_string());
         }
 
-        let Some(open_end_rel) = content[name_end..].find('>') else {
-            return None;
-        };
-        let open_end = name_end + open_end_rel;
-        let content_start = open_end + 1;
-        let mut inner_search = content_start;
-        let mut depth = 0usize;
-
-        loop {
-            let next_close = content[inner_search..]
-                .find(&close_tag)
-                .map(|idx| inner_search + idx);
-            let next_open = find_opening_tag(content, tag, inner_search);
-
-            match (next_open, next_close) {
-                (Some(open), Some(close)) if open < close => {
-                    depth += 1;
-                    let after_name = open + tag.len() + 1;
-                    let Some(end_rel) = content[after_name..].find('>') else {
-                        return None;
-                    };
-                    inner_search = after_name + end_rel + 1;
-                }
-                (_, Some(close)) if depth == 0 => {
-                    let extracted = &content[content_start..close];
-                    return (!extracted.is_empty()).then(|| extracted.to_string());
-                }
-                (_, Some(close)) => {
-                    depth -= 1;
-                    inner_search = close + close_tag.len();
-                }
-                (_, None) => return None,
-            }
-        }
+        last_index = matched.range.end;
+        search_from = matched.range.end;
     }
 
     None
 }
 
-fn is_tag_name_boundary(ch: Option<char>) -> bool {
-    matches!(ch, Some('>')) || ch.is_some_and(char::is_whitespace)
-}
+/// `extractTag`'s three expressions for one tag name, compiled once per name
+/// (CC builds them on every call; the tag names are call-site literals).
+fn extract_tag_patterns(tag_name: &str) -> Option<std::sync::Arc<[regress::Regex; 3]>> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Option<std::sync::Arc<[regress::Regex; 3]>>>,
+        >,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .entry(tag_name.to_string())
+        .or_insert_with(|| {
+            let escaped_tag = crate::utils::string_utils::escape_reg_exp(tag_name);
 
-fn find_opening_tag(content: &str, tag: &str, start: usize) -> Option<usize> {
-    let needle = format!("<{tag}");
-    let mut search_from = start;
-    while let Some(open_rel) = content[search_from..].find(&needle) {
-        let open = search_from + open_rel;
-        let name_end = open + tag.len() + 1;
-        let next = content[name_end..].chars().next();
-        if is_tag_name_boundary(next) {
-            return Some(open);
-        }
-        search_from = name_end;
-    }
-    None
+            // Create regex pattern that handles:
+            // 1. Self-closing tags
+            // 2. Tags with attributes
+            // 3. Nested tags of the same type
+            // 4. Multiline content
+            // Opening tag with optional attributes, content (non-greedy
+            // match), closing tag.
+            let pattern = regress::Regex::with_flags(
+                &format!(r"<{escaped_tag}(?:\s+[^>]*)?>([\s\S]*?)<\/{escaped_tag}>"),
+                "i",
+            )
+            .ok()?;
+            let opening_tag =
+                regress::Regex::with_flags(&format!(r"<{escaped_tag}(?:\s+[^>]*?)?>"), "i").ok()?;
+            let closing_tag =
+                regress::Regex::with_flags(&format!(r"<\/{escaped_tag}>"), "i").ok()?;
+            Some(std::sync::Arc::new([pattern, opening_tag, closing_tag]))
+        })
+        .clone()
 }
 
 fn remove_tag_section(content: &str, tag: &str) -> String {
@@ -4850,9 +4851,11 @@ mod tests {
             .as_deref(),
             Some("line 1\nline 2")
         );
+        // CC's lazy pattern stops at the first closing tag; nothing precedes
+        // the match, so its depth is 0 and the slice is taken as it is.
         assert_eq!(
             extract_tag("<memory><memory>inner</memory> outer</memory>", "memory").as_deref(),
-            Some("<memory>inner</memory> outer")
+            Some("<memory>inner")
         );
         assert!(extract_tag("<memory></memory>", "memory").is_none());
         assert!(extract_tag("<memory-card>nope</memory-card>", "memory").is_none());
