@@ -521,7 +521,7 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                             // here, keep parity with CC: no text edit.
                         }
                         KeyCode::Char(c)
-                            if ctrl_j_inserts_newline(*c, modifiers, options.multiline) =>
+                            if ctrl_j_inserts_newline(*c, modifiers) =>
                         {
                             exit.clear();
                             next = Some(cursor.insert("\n"));
@@ -680,9 +680,15 @@ fn modified_enter_inserts_newline(modifiers: &KeyModifiers) -> bool {
     modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
 }
 
-fn ctrl_j_inserts_newline(c: char, modifiers: &KeyModifiers, multiline: bool) -> bool {
-    multiline
-        && c.to_ascii_lowercase() == 'j'
+/// A bare LF — legacy Ctrl+J, or a terminal sending LF for Ctrl+Enter — is
+/// CC's key name `enter` (not `return`), whose input `"\n"` the default
+/// branch inserts in any text input (`ink/parse-keypress.ts:701-705`,
+/// `useTextInput.ts:380-407`). The crossterm input stream reads LF in raw
+/// mode as Ctrl+J, the same event a Kitty-encoded Ctrl+J gives, so both
+/// insert the newline here; CC does nothing for the Kitty one (`handleCtrl`
+/// has no `j`) — UI-112.
+fn ctrl_j_inserts_newline(c: char, modifiers: &KeyModifiers) -> bool {
+    c.to_ascii_lowercase() == 'j'
         && modifiers.contains(KeyModifiers::CONTROL)
         && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
 }

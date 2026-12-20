@@ -254,8 +254,9 @@ pub fn AgentsList<'a>(
     // CC `:139-195` `handleKeyDown`, the list's raw `onKeyDown` (`:248-250`,
     // `:291-293`): only `return`, `up` and `down` — CC's `e.key` names them
     // under any modifier — and no keybinding actions. Escape is `Dialog`'s
-    // `onCancel` (`:242`, `:281`). iocraft reads a bare LF (Ctrl+J) as Enter
-    // too, which CC names `enter`, not `return`.
+    // `onCancel` (`:242`, `:281`). A bare LF (legacy Ctrl+J) is CC's `enter`,
+    // not `return`; the crossterm input stream delivers it as Ctrl+J, not
+    // Enter, so it does not accept here either.
     hooks.use_propagated_terminal_events({
         let mut pending_action = pending_action;
         move |event| {
