@@ -6,6 +6,7 @@
 //! `AutoUpdaterWrapper`, `MemoryUsageIndicator`) and PromptInput-local
 //! `SandboxPromptFooterHint`. No parallel `*_footer.rs` adapter layer.
 
+use super::footer_layout_wake::FooterLayoutWake;
 use super::prompt_input_footer::PromptFooterIndicator;
 use crate::components::auto_updater_wrapper::{
     AutoUpdaterWrapper, auto_update_hint_row_count_from_app,
@@ -31,9 +32,9 @@ use crate::context::notifications::{NotificationColor, NotificationSegment};
 use crate::hooks::notifs::ide_status_indicator::IdeConnectionStatus;
 use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::services::compact::auto_compact::is_auto_compact_enabled;
-use crate::state::store::AppStore;
-use crate::utils::auth::{get_api_key_helper_elapsed_ms, get_subscription_type};
-use crate::utils::config::load_global_config;
+use crate::utils::auth::{
+    get_api_key_helper_elapsed_ms, get_configured_api_key_helper, get_subscription_type,
+};
 use crate::utils::env_utils::is_env_truthy;
 use crate::utils::format::format_duration;
 use crate::utils::theme::Theme;
@@ -90,10 +91,10 @@ pub fn auth_status_indicator(
     ))
 }
 
-/// Maps to: CC `Notifications.tsx` slow apiKeyHelper warning row (inline).
-pub fn api_key_helper_slow_indicator(elapsed_ms: Option<u64>) -> Option<PromptFooterIndicator> {
-    let elapsed_ms = elapsed_ms.filter(|ms| *ms >= API_KEY_HELPER_SLOW_THRESHOLD_MS)?;
-    let duration = format_duration(elapsed_ms, None);
+/// Maps to: CC `Notifications.tsx:306-315` slow apiKeyHelper warning row
+/// (inline), from `apiKeyHelperSlow`, the formatted duration.
+pub fn api_key_helper_slow_indicator(slow: Option<&str>) -> Option<PromptFooterIndicator> {
+    let duration = slow?;
     Some(PromptFooterIndicator::from_segments(vec![
         NotificationSegment::text("apiKeyHelper is taking a while ")
             .with_color(NotificationColor::Warning),
@@ -101,24 +102,45 @@ pub fn api_key_helper_slow_indicator(elapsed_ms: Option<u64>) -> Option<PromptFo
     ]))
 }
 
-fn configured_api_key_helper_present(store: &AppStore) -> bool {
-    let state = store.get();
-    if state
-        .settings
-        .api_key_helper
-        .as_ref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return true;
+/// CC `NotificationContent`'s `apiKeyHelperSlow` state (`Notifications.tsx:240`).
+/// The footer height is computed before Notifications renders, so the height
+/// and the render read this one value, as the sandbox hint's
+/// `SANDBOX_HINT_RECENT` is read (S9-1).
+static API_KEY_HELPER_SLOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn api_key_helper_slow_snapshot() -> Option<String> {
+    API_KEY_HELPER_SLOW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Maps to: CC `Notifications.tsx:246-247` `setSlow(prev => next === prev ?
+/// prev : next)`. A visibility flip wakes the footer height owner (whose re-render
+/// reaches Notifications); returns whether Notifications must redraw itself:
+/// the shown duration changed without a flip, or a flip had no wake.
+fn set_api_key_helper_slow(next: Option<String>, wake: Option<&FooterLayoutWake>) -> bool {
+    let (changed, flipped) = {
+        let mut slow = API_KEY_HELPER_SLOW
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let flipped = slow.is_some() != next.is_some();
+        let changed = *slow != next;
+        *slow = next;
+        (changed, flipped)
+    };
+    if flipped {
+        if let Some(wake) = wake {
+            wake.bump();
+        }
     }
-    load_global_config()
-        .api_key_helper
-        .as_ref()
-        .is_some_and(|value| !value.trim().is_empty())
+    // With no wake to carry a flip (a mount outside the Footer), redraw here.
+    changed && (!flipped || wake.is_none())
 }
 
 /// Height budget for Notifications rows. Wake-dependent rows (apiKeyHelper /
-/// memory / sandbox) are computed live — no mirrored bag (D9).
+/// memory / sandbox) are read from the module snapshots their rows render
+/// from — no mirrored bag (D9).
 pub fn direct_footer_row_count(
     has_current_notification: bool,
     verbose: bool,
@@ -159,13 +181,6 @@ pub(super) fn use_notifications_main_loop_model(hooks: &mut Hooks) -> String {
     crate::state::app_state::use_app_state(hooks, main_loop_model_of)
 }
 
-fn api_key_helper_slow_now(store: &AppStore) -> bool {
-    if !configured_api_key_helper_present(store) {
-        return false;
-    }
-    get_api_key_helper_elapsed_ms() >= API_KEY_HELPER_SLOW_THRESHOLD_MS
-}
-
 /// Maps to: CC `components/PromptInput/Notifications.tsx:66-190` `Notifications`
 /// and `:199-359` `NotificationContent` row visibility.
 /// L1 (React/Ink → iocraft): projects the same visible branches into retained
@@ -190,21 +205,9 @@ pub fn direct_footer_row_count_from_app(
         crate::utils::sandbox::sandbox_adapter::get_sandbox_enabled_setting(&state.settings);
     let sandbox_hint_visible =
         sandbox_enabled && super::sandbox_prompt_footer_hint::sandbox_hint_recent_count() > 0;
+    // Both read the snapshots their rows render from.
     let memory_visible = crate::components::memory_usage_indicator::memory_hint_visible_now();
-    // apiKeyHelper: prefer live elapsed; store handle optional at height sites
-    // that only have AppState (tests pass false via direct_footer_row_count).
-    let api_key_helper_slow = {
-        let helper_configured = state
-            .settings
-            .api_key_helper
-            .as_ref()
-            .is_some_and(|value| !value.trim().is_empty())
-            || load_global_config()
-                .api_key_helper
-                .as_ref()
-                .is_some_and(|value| !value.trim().is_empty());
-        helper_configured && get_api_key_helper_elapsed_ms() >= API_KEY_HELPER_SLOW_THRESHOLD_MS
-    };
+    let api_key_helper_slow = api_key_helper_slow_snapshot().is_some();
     // The same gated read as the component's (`Notifications.tsx:266-270`).
     let is_brief_only = (crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::Kairos,
@@ -385,42 +388,37 @@ pub fn Notifications(
             Some("team" | "enterprise")
         );
     let theme = hooks.use_context::<Theme>();
-    let store = hooks.try_use_context::<AppStore>().map(|s| s.clone());
 
-    // Maps to: CC NotificationContent local `apiKeyHelperSlow` + 1s poll
-    // (Notifications.tsx:237-250). Local state owns the display ms; the
-    // PromptInput-scoped FooterLayoutWake is bumped on slow-visibility flips
-    // only, so the height budget re-computes without waking AppStore.
+    // Maps to: CC NotificationContent `apiKeyHelperSlow` + 1s poll
+    // (Notifications.tsx:240-253). The value lives in `API_KEY_HELPER_SLOW`;
+    // the PromptInput-scoped FooterLayoutWake is bumped on slow-visibility
+    // flips only, so the height budget re-computes without waking AppStore,
+    // and a new duration while shown redraws only this component.
     let footer_layout_wake = hooks
-        .try_use_context::<super::footer_layout_wake::FooterLayoutWake>()
+        .try_use_context::<FooterLayoutWake>()
         .map(|wake| wake.clone());
-    let api_key_helper_elapsed = hooks.use_state(|| Option::<u64>::None);
+    let mut api_key_helper_redraw = hooks.use_state(|| 0u64);
     hooks.use_future({
-        let mut api_key_helper_elapsed = api_key_helper_elapsed;
-        let store = store.clone();
         let footer_layout_wake = footer_layout_wake.clone();
         async move {
-            let Some(store) = store else {
+            // CC `:242`: no interval unless a helper is configured; then a
+            // value left by an earlier mount is cleared. With one configured,
+            // that value shows until the first tick (up to 1 s) where CC's
+            // state starts null: the snapshot outlives a remount, which this
+            // port does on every submit, where clearing it would flash the
+            // row; CC remounts only around suggestions, help and dialogs.
+            if get_configured_api_key_helper().is_none() {
+                set_api_key_helper_slow(None, footer_layout_wake.as_ref());
                 return;
-            };
-            let mut was_slow = false;
+            }
             loop {
-                let slow = api_key_helper_slow_now(&store);
-                if !configured_api_key_helper_present(&store) {
-                    if api_key_helper_elapsed.read().is_some() {
-                        api_key_helper_elapsed.set(None);
-                    }
-                } else {
-                    let ms = get_api_key_helper_elapsed_ms();
-                    api_key_helper_elapsed.set(Some(ms));
-                }
-                if was_slow != slow {
-                    was_slow = slow;
-                    if let Some(wake) = footer_layout_wake.as_ref() {
-                        wake.bump();
-                    }
-                }
                 futures_timer::Delay::new(Duration::from_secs(1)).await;
+                let ms = get_api_key_helper_elapsed_ms();
+                let next =
+                    (ms >= API_KEY_HELPER_SLOW_THRESHOLD_MS).then(|| format_duration(ms, None));
+                if set_api_key_helper_slow(next, footer_layout_wake.as_ref()) {
+                    api_key_helper_redraw.set(api_key_helper_redraw.get().wrapping_add(1));
+                }
             }
         }
     });
@@ -429,7 +427,7 @@ pub fn Notifications(
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
-    let api_key_elapsed = api_key_helper_elapsed.read().clone();
+    let api_key_helper_slow = api_key_helper_slow_snapshot();
 
     let mut head_rows: Vec<FooterRow> = Vec::new();
     let mut mid_rows: Vec<FooterRow> = Vec::new();
@@ -452,7 +450,7 @@ pub fn Notifications(
         head_rows.push(FooterRow::from_indicator(indicator));
     }
 
-    if let Some(indicator) = api_key_helper_slow_indicator(api_key_elapsed) {
+    if let Some(indicator) = api_key_helper_slow_indicator(api_key_helper_slow.as_deref()) {
         mid_rows.push(FooterRow::from_indicator(indicator));
     }
 

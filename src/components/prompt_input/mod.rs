@@ -3444,8 +3444,8 @@ pub fn PromptInput<'a>(
     });
     // Height computers read the scoped wake epoch: memory/sandbox/apiKeyHelper
     // visibility flips bump it, waking PromptInput to recompute height from
-    // the live sources (both height sites read the same carrier — see
-    // prompt_input_footer.rs Footer).
+    // the module snapshots those rows render from (both height sites read the
+    // same carrier — see prompt_input_footer.rs Footer).
     let _footer_layout_epoch = footer_layout_wake.epoch();
     // Maps to: CC Notifications.tsx:80-83 tokenUsage useMemo ([messages]
     // identity dep); PromptInput's height budget needs the same value.

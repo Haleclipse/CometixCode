@@ -14,9 +14,11 @@
 //! `try_write` silent-drop class the wake carrier's CAUTION ruling
 //! eliminated; a dropped decay `set(0)` left stale hint text with a zero
 //! height budget, unbounded until the next violation. With the atomic as the
-//! only payload, no `State` handle is reachable from the listener/decay
-//! closures (see `schedule_sandbox_hint_decay`'s signature), so the loss
-//! class is impossible by construction. Because the render text now comes
+//! only payload, no `State` handle is reachable from the listener (see
+//! `record_sandbox_hint_violations`'s signature), so the loss class is
+//! impossible by construction. The 5 s reset now runs in this component's
+//! own future on the render thread (see `sandbox_hint_deadline`), not in a
+//! task spawned from the recorder's thread. Because the render text now comes
 //! from the atomic, [`set_sandbox_hint_recent`] bumps the wake on every
 //! count CHANGE (CC's per-violation `setRecentViolationCount` re-render
 //! analog) — still event-driven, never periodic; visibility flips are a
@@ -30,14 +32,22 @@ use crate::utils::sandbox::sandbox_adapter::{
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Live recent-violation count for PromptInput height (D9).
 static SANDBOX_HINT_RECENT: AtomicU32 = AtomicU32::new(0);
 
 pub fn sandbox_hint_recent_count() -> u32 {
+    // A reset deadline that passed while no hint was mounted to wait it out
+    // reads as reset, as CC's count starts at 0 when the hint mounts again.
+    // Read under the deadline's lock, which a new violation's count and
+    // deadline are written under together.
+    let deadline = sandbox_hint_deadline().borrow();
+    if deadline.is_some_and(|at| at <= Instant::now()) {
+        return 0;
+    }
     SANDBOX_HINT_RECENT.load(Ordering::Relaxed)
 }
 
@@ -110,34 +120,49 @@ impl Drop for SandboxListenerGuard {
     }
 }
 
-static SANDBOX_HINT_DECAY: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
+/// Maps to: CC `SandboxPromptFooterHint.tsx:33-37` — the 5 s
+/// `setTimeout(setRecentViolationCount, 5000, 0)`.
+const SANDBOX_HINT_DECAY: Duration = Duration::from_secs(5);
 
-fn sandbox_decay_slot() -> &'static Mutex<Option<tokio::sync::oneshot::Sender<()>>> {
-    SANDBOX_HINT_DECAY.get_or_init(|| Mutex::new(None))
+/// When the shown count resets: CC's `timerRef` timer, as the deadline the
+/// latest violation set. The mounted hint's own future waits it out (CC
+/// clears the timer on unmount, `:40-45`), so the reset runs on the render
+/// thread and wakes the live footer. A task spawned from the violation
+/// recorder's thread would live on that tool call's runtime and die with it
+/// (PORTING.md A3), leaving the hint up.
+///
+/// The count and the deadline change together under this channel's lock, so
+/// an expiry cannot zero a count a new violation has just set.
+fn sandbox_hint_deadline() -> &'static tokio::sync::watch::Sender<Option<Instant>> {
+    static DEADLINE: OnceLock<tokio::sync::watch::Sender<Option<Instant>>> = OnceLock::new();
+    DEADLINE.get_or_init(|| tokio::sync::watch::channel(None).0)
 }
 
-/// S9-1 type surface: no iocraft `State` parameter — the decay task writes
-/// only the atomic (via [`set_sandbox_hint_recent`]) and bumps the lossless
-/// wake, so no cross-thread `State::set` exists on this path.
-fn schedule_sandbox_hint_decay(wake: Option<FooterLayoutWake>) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if let Ok(mut guard) = sandbox_decay_slot().lock() {
-        if let Some(prev) = guard.take() {
-            let _ = prev.send(());
+/// Maps to: CC `:27-37` — show the new violations and restart the timer.
+/// S9-1 type surface: no iocraft `State` parameter, so no cross-thread
+/// `State::set` exists on the recorder's path.
+fn record_sandbox_hint_violations(delta: u32, wake: Option<&FooterLayoutWake>) {
+    sandbox_hint_deadline().send_modify(|deadline| {
+        if deadline.is_some_and(|at| at <= Instant::now()) {
+            // Already read as reset (`sandbox_hint_recent_count`): reset it
+            // here too, so the same count coming back is a change and wakes.
+            SANDBOX_HINT_RECENT.store(0, Ordering::Relaxed);
         }
-        *guard = Some(tx);
-    }
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = futures_timer::Delay::new(Duration::from_secs(5)) => {
-                set_sandbox_hint_recent(0, wake.as_ref());
-            }
-            _ = rx => {}
+        set_sandbox_hint_recent(delta, wake);
+        *deadline = Some(Instant::now() + SANDBOX_HINT_DECAY);
+    });
+}
+
+/// The timer firing: reset the count unless a later violation moved the
+/// deadline.
+fn expire_sandbox_hint(at: Instant, wake: Option<&FooterLayoutWake>) {
+    sandbox_hint_deadline().send_if_modified(|deadline| {
+        if *deadline != Some(at) {
+            return false;
         }
-        if let Ok(mut guard) = sandbox_decay_slot().lock() {
-            *guard = None;
-        }
+        *deadline = None;
+        set_sandbox_hint_recent(0, wake);
+        true
     });
 }
 
@@ -202,10 +227,38 @@ pub fn SandboxPromptFooterHint(
             }
             // Atomic recent + count-change wake; the wake re-renders the
             // PromptInput subtree, which re-reads the atomic below.
-            set_sandbox_hint_recent(delta, wake_for_listener.as_ref());
-            schedule_sandbox_hint_decay(wake_for_listener.clone());
+            record_sandbox_hint_violations(delta, wake_for_listener.as_ref());
         });
         SandboxListenerGuard(Some(id))
+    });
+
+    // CC's reset timer, waited out while this hint is mounted (dropped with
+    // it, as CC clears the timer on unmount). A remount picks up the
+    // deadline already set: the count outlives a remount here, which this
+    // port does on every submit — CC's count starts at 0 on a real remount.
+    hooks.use_future({
+        let footer_layout_wake = footer_layout_wake.clone();
+        async move {
+            let mut deadline = sandbox_hint_deadline().subscribe();
+            loop {
+                let Some(at) = *deadline.borrow_and_update() else {
+                    if deadline.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    _ = futures_timer::Delay::new(at.saturating_duration_since(Instant::now())) => {
+                        expire_sandbox_hint(at, footer_layout_wake.as_ref());
+                    }
+                    changed = deadline.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     });
 
     // S9-1: render text derives from the same atomic the height helpers read
@@ -233,6 +286,7 @@ pub fn SandboxPromptFooterHint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     /// Serializes tests that manipulate the module-global
     /// `SANDBOX_HINT_RECENT` atomic so parallel scheduling cannot interleave
@@ -357,7 +411,7 @@ mod tests {
     /// construction — height budget and render text derive from the same
     /// `SANDBOX_HINT_RECENT` atomic (no iocraft `State` payload exists; the
     /// listener/decay closures capture only the wake handle, see
-    /// `schedule_sandbox_hint_decay`'s State-free signature). Exercises the
+    /// `record_sandbox_hint_violations`'s State-free signature). Exercises the
     /// exact review scenario: decay-to-0 must hide the text in the same step
     /// that zeroes the height budget.
     #[test]

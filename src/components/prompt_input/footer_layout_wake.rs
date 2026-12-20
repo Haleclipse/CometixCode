@@ -2,11 +2,12 @@
 //!
 //! L1: `PromptInput-scoped footer layout wake` (PORTING.md). CC has no such
 //! carrier — Ink auto-layout means each footer row's local `setState`
-//! re-renders that child and the terminal reflows (Notifications.tsx:237-250
+//! re-renders that child and the terminal reflows (Notifications.tsx:237-253
 //! apiKeyHelper 1s poll; :362-363 self-contained `<MemoryUsageIndicator />` /
 //! `<SandboxPromptFooterHint />` children). Cometix PromptInput budgets its
 //! own height retained-style, so a row visibility flip must wake PromptInput
-//! — and only PromptInput — to recompute heights from the live sources.
+//! — and only PromptInput — to recompute heights from the module snapshots
+//! those rows also render from.
 //!
 //! Ownership: PromptInput creates the wake via [`use_footer_layout_wake`] and
 //! injects it through a narrow `ContextProvider` around its Footer subtree
@@ -23,7 +24,8 @@
 //! layout/text wakes no longer invoke AppStore `on_change` or listeners.
 //!
 //! CAUTION ruling (recorded 2026-08-01, this batch): producers bump from
-//! tokio threads. A `State<u64>` carrier would rely on cross-thread
+//! other threads (today the sandbox listener, from the violation
+//! recorder's). A `State<u64>` carrier would rely on cross-thread
 //! `State::set` → `try_write`, which silently drops the bump under borrow
 //! contention — the class Contract C ("iocraft coherent AppState frame
 //! carrier", PORTING.md) flags and resolves with an atomic wake hook. This

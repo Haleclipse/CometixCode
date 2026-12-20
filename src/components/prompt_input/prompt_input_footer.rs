@@ -186,10 +186,12 @@ pub fn footer_height_for(
 pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Maps to: CC `Notifications.tsx:98-110`: CwdChanged/FileChanged hook
     // feedback shows as the `env-hook` notification, the notifier set while
-    // `Notifications` is mounted. CC mounts it with every footer body
-    // (`PromptInputFooter.tsx:205-206`); this port mounts `Notifications`
-    // only while it has a row to show, so the notifier lives here, set on
-    // this footer's mount and cleared on its unmount.
+    // `Notifications` is mounted. It moved here when this port mounted
+    // `Notifications` only while it had a row to show; `Notifications` now
+    // mounts with every footer body as in CC (`PromptInputFooter.tsx:205-206`),
+    // and the notifier and the external-editor hint below are still to move
+    // back into it (UI_DISPLAY_DIFFS UI-117). Set on this footer's mount,
+    // cleared on its unmount.
     let notifications = crate::context::notifications::use_notifications(&mut hooks);
     // The external-editor hint's writer (below); `notifications` moves into
     // the notifier.
@@ -367,9 +369,10 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
         notification_row_count,
         props.status_indicator_count,
     );
-    let has_footer_row = footer_body_height > 0;
-    let show_notifications = footer_shows_notifications() && notification_row_count > 0;
-    let has_right_side = show_notifications || props.status_indicator_count > 0;
+    // CC `:205`: `Notifications` mounts whether or not it has rows — its
+    // polls and subscriptions (apiKeyHelper, memory, sandbox, auto-update)
+    // are what produce them.
+    let show_notifications = footer_shows_notifications();
     // Maps to: CC `PromptInputFooter.tsx:124-132` — the pill un-highlights
     // once the pointer has moved into CoordinatorTaskPanel; a count of 0 is
     // the bash-only case, where the pill is the only selectable item.
@@ -383,115 +386,99 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     // with `x`, which no longer counts as visible.
     let mount_coordinator_panel = crate::utils::build_profile::build_audience().is_internal();
 
-    if !has_footer_row && !mount_coordinator_panel {
-        return element! { View(width: 0u32, height: 0u32) }.into_any();
-    }
-
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
-            #(if has_footer_row {
-                // Maps to: CC `PromptInputFooter.tsx:167-226`.
-                Some(element! {
-                    View(
-                        flex_direction: if is_narrow { FlexDirection::Column } else { FlexDirection::Row },
-                        justify_content: if is_narrow { JustifyContent::FLEX_START } else { JustifyContent::SPACE_BETWEEN },
-                        column_gap: if is_narrow { 0u32 } else { 1u32 },
-                        width: 100pct,
-                        height: footer_body_height as u32,
-                        padding_left: 2u32,
-                        padding_right: 2u32,
-                        overflow: Overflow::Hidden,
-                    ) {
-                        // CC `:173`. Its height is the budget's, so a left
-                        // side that renders no text for a row it was counted
-                        // (the loading hint) still holds that row above the
-                        // narrow layout's notifications.
-                        View(
-                            flex_direction: FlexDirection::Column,
-                            flex_shrink: if is_narrow { 0.0f32 } else { 1.0f32 },
-                            height: (status_line_rows + left_side_rows) as u32,
-                            overflow: Overflow::Hidden,
-                        ) {
-                            #(if has_status_line {
-                                // Maps to: CC `PromptInputFooter.tsx:179-183` —
-                                // the source passes `messagesRef`,
-                                // `lastAssistantMessageId` and `vimMode`;
-                                // StatusLine reads permission mode / model from
-                                // AppState itself.
-                                Some(element! {
-                                    StatusLine(
-                                        text: status_line_text.clone(),
-                                        messages: Some(std::sync::Arc::clone(&props.messages)),
-                                        last_assistant_message_id: crate::components::status_line::get_last_assistant_message_id(&props.messages),
-                                        vim_mode: props.vim_mode.clone(),
-                                    )
-                                })
-                            } else {
-                                None
-                            })
-                            PromptInputFooterLeftSide(
-                                exit_hint: props.exit_hint.clone(),
-                                is_pasting: props.is_pasting,
+            // Maps to: CC `PromptInputFooter.tsx:167-226`. Mounted even with
+            // no rows (height 0): `Notifications` inside it must run.
+            View(
+                flex_direction: if is_narrow { FlexDirection::Column } else { FlexDirection::Row },
+                justify_content: if is_narrow { JustifyContent::FLEX_START } else { JustifyContent::SPACE_BETWEEN },
+                column_gap: if is_narrow { 0u32 } else { 1u32 },
+                width: 100pct,
+                height: footer_body_height as u32,
+                padding_left: 2u32,
+                padding_right: 2u32,
+                overflow: Overflow::Hidden,
+            ) {
+                // CC `:173`. Its height is the budget's, so a left side that
+                // renders no text for a row it was counted (the loading hint)
+                // still holds that row above the narrow layout's
+                // notifications.
+                View(
+                    flex_direction: FlexDirection::Column,
+                    flex_shrink: if is_narrow { 0.0f32 } else { 1.0f32 },
+                    height: (status_line_rows + left_side_rows) as u32,
+                    overflow: Overflow::Hidden,
+                ) {
+                    #(if has_status_line {
+                        // Maps to: CC `PromptInputFooter.tsx:179-183` — the
+                        // source passes `messagesRef`, `lastAssistantMessageId`
+                        // and `vimMode`; StatusLine reads permission mode /
+                        // model from AppState itself.
+                        Some(element! {
+                            StatusLine(
+                                text: status_line_text.clone(),
+                                messages: Some(std::sync::Arc::clone(&props.messages)),
+                                last_assistant_message_id: crate::components::status_line::get_last_assistant_message_id(&props.messages),
                                 vim_mode: props.vim_mode.clone(),
-                                mode: props.mode,
-                                suppress_hint: suppress_hint,
-                                is_searching: props.is_searching,
-                                history_query: props.history_query,
-                                history_failed_match: props.history_failed_match,
-                                is_loading: props.is_loading,
-                                permission_mode: props.permission_mode,
-                                teammate_count: props.teammate_count,
-                                // CC :193 `tasksSelected={pillSelected}`.
-                                tasks_selected: pill_selected,
-                                teams_selected: props.teams_selected,
-                                teammate_footer_index: props.teammate_footer_index,
                             )
-                        }
-                        #(if has_right_side {
-                            // CC `:204`: `Notifications` beside the bridge
-                            // indicator, so the box is as tall as the taller.
-                            // Seam: CC's ant-only `isUndercover()` text between
-                            // them (`:221-223`) — `utils/undercover.ts` is not
-                            // ported yet; neither side counts that row.
-                            Some(element! {
-                                View(flex_direction: FlexDirection::Row, column_gap: 1u32, flex_shrink: 1.0f32, overflow: Overflow::Hidden) {
-                                    #(if show_notifications {
-                                        // Maps to: CC PromptInputFooter.tsx:205-220
-                                        // — forward the auto-updater value/callback
-                                        // props to Notifications.
-                                        Some(element! {
-                                            notifications::Notifications(
-                                                api_key_status: props.api_key_status,
-                                                auto_updater_result: props.auto_updater_result.clone(),
-                                                is_auto_updating: props.is_auto_updating,
-                                                on_auto_updater_result: props.on_auto_updater_result.clone(),
-                                                on_change_is_updating: props.on_change_is_updating.clone(),
-                                                debug: props.debug,
-                                                messages: props.messages.clone(),
-                                                ide_selection: props.ide_selection.clone(),
-                                                suppressed: false,
-                                                inline: true,
-                                                is_narrow: is_narrow,
-                                            )
-                                        })
-                                    } else {
-                                        None
-                                    })
-                                    #(if props.status_indicator_count > 0 {
-                                        Some(element! { BridgeStatusIndicator(bridge_selected: props.bridge_selected) })
-                                    } else {
-                                        None
-                                    })
-                                }
-                            })
-                        } else {
-                            None
                         })
-                    }
-                })
-            } else {
-                None
-            })
+                    } else {
+                        None
+                    })
+                    PromptInputFooterLeftSide(
+                        exit_hint: props.exit_hint.clone(),
+                        is_pasting: props.is_pasting,
+                        vim_mode: props.vim_mode.clone(),
+                        mode: props.mode,
+                        suppress_hint: suppress_hint,
+                        is_searching: props.is_searching,
+                        history_query: props.history_query,
+                        history_failed_match: props.history_failed_match,
+                        is_loading: props.is_loading,
+                        permission_mode: props.permission_mode,
+                        teammate_count: props.teammate_count,
+                        // CC :193 `tasksSelected={pillSelected}`.
+                        tasks_selected: pill_selected,
+                        teams_selected: props.teams_selected,
+                        teammate_footer_index: props.teammate_footer_index,
+                    )
+                }
+                // CC `:204`: `Notifications` beside the bridge indicator, so
+                // the box is as tall as the taller. Seam: CC's ant-only
+                // `isUndercover()` text between them (`:221-223`) —
+                // `utils/undercover.ts` is not ported yet; neither side counts
+                // that row.
+                View(flex_direction: FlexDirection::Row, column_gap: 1u32, flex_shrink: 1.0f32, overflow: Overflow::Hidden) {
+                    #(if show_notifications {
+                        // Maps to: CC PromptInputFooter.tsx:205-220 — forward
+                        // the auto-updater value/callback props to
+                        // Notifications.
+                        Some(element! {
+                            notifications::Notifications(
+                                api_key_status: props.api_key_status,
+                                auto_updater_result: props.auto_updater_result.clone(),
+                                is_auto_updating: props.is_auto_updating,
+                                on_auto_updater_result: props.on_auto_updater_result.clone(),
+                                on_change_is_updating: props.on_change_is_updating.clone(),
+                                debug: props.debug,
+                                messages: props.messages.clone(),
+                                ide_selection: props.ide_selection.clone(),
+                                suppressed: false,
+                                inline: true,
+                                is_narrow: is_narrow,
+                            )
+                        })
+                    } else {
+                        None
+                    })
+                    #(if props.status_indicator_count > 0 {
+                        Some(element! { BridgeStatusIndicator(bridge_selected: props.bridge_selected) })
+                    } else {
+                        None
+                    })
+                }
+            }
             #(mount_coordinator_panel.then(|| element! {
                 crate::components::coordinator_agent_status::CoordinatorTaskPanel
             }))
