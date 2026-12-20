@@ -115,6 +115,7 @@ pub fn VimTextInput<'a>(
             on_change: props.on_change.clone(),
             on_clear_input: props.on_clear_input.clone(),
             on_history_reset: props.on_history_reset.clone(),
+            on_submit: None,
             escape_event_passthrough: false,
             select_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),

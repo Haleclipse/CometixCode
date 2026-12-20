@@ -67,6 +67,13 @@ pub struct UseTextInputOptions {
     pub on_change: Handler<String>,
     pub on_clear_input: Handler<()>,
     pub on_history_reset: Handler<()>,
+    /// Maps to CC `useTextInput`'s `onSubmit`, called with the value at the
+    /// key (`handleEnter`, `useTextInput.ts:247-267`, the call at `:266`);
+    /// the key goes on to later listeners, as Ink's `useInput` does not stop
+    /// them. `None` keeps
+    /// the Enter for `take_pending_submit`, for callers whose submit handler
+    /// is a render-time prop.
+    pub on_submit: Option<Handler<String>>,
     pub cursor_offset: State<usize>,
     /// Maps to CC `useTextInput`'s `inlineGhostText` option. This is a
     /// render-only carrier; accepting it remains owned by useTypeahead.
@@ -401,6 +408,10 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                                     .get(options.cursor_offset.get().saturating_sub(1))
                                     == Some(&b'\\')
                             {
+                                // Track that the user has used backslash+return
+                                // (`useTextInput.ts:253-254`), which turns the
+                                // help's newline hint into `\⏎ for newline`.
+                                let _ = crate::commands::terminal_setup::terminal_setup::mark_backslash_return_used();
                                 next = Some(cursor.backspace().insert("\n"));
                             } else if modified_enter_inserts_newline(modifiers) {
                                 next = Some(cursor.insert("\n"));
@@ -566,6 +577,10 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                     }
 
                     if let Some(text) = submit {
+                        if let Some(on_submit) = options.on_submit.as_ref() {
+                            on_submit(text);
+                            return;
+                        }
                         pending_submit.set(Some(text));
                         event.stop_propagation();
                         return;
@@ -778,6 +793,7 @@ mod tests {
                     cleared.set(values);
                 }),
                 on_history_reset: Handler::default(),
+                on_submit: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,
@@ -868,6 +884,7 @@ mod tests {
                 on_change: Handler::default(),
                 on_clear_input: Handler::default(),
                 on_history_reset: Handler::default(),
+                on_submit: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,
@@ -939,6 +956,7 @@ mod tests {
                 on_change: Handler::default(),
                 on_clear_input: Handler::default(),
                 on_history_reset: Handler::default(),
+                on_submit: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,

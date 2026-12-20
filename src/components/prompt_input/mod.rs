@@ -91,8 +91,6 @@ enum PromptDeferredAction {
     ExternalEditor,
     Newline,
     Undo,
-    Submit,
-    SubmitSuggestion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +590,14 @@ pub struct AgentSubmission {
     pub task: std::sync::Arc<crate::tasks::types::TaskState>,
 }
 
+/// A submission the key-time `onSubmit` body decided, for the render-time
+/// prop handlers it goes to (`HandlerMut`, which a key closure cannot call).
+#[derive(Clone, Debug)]
+enum QueuedSubmission {
+    Prompt(PromptSubmission),
+    Agent(AgentSubmission),
+}
+
 /// Maps to: CC `PromptInput.tsx:1452-1453` `getActiveAgentForInput(store.getState())`:
 /// the task whose transcript is in view, when input goes to an agent rather
 /// than the leader.
@@ -858,7 +864,7 @@ pub fn PromptInput<'a>(
         .unwrap_or_else(utils::is_vim_mode_enabled);
     let mut vim_mode = hooks.use_state(|| VimMode::Insert);
     let mut vim_pending_command = hooks.use_state(|| Option::<VimPendingCommand>::None);
-    let mut submit_count = hooks.use_state(|| 0usize);
+    let submit_count = hooks.use_state(|| 0usize);
     let mut pasted_contents = hooks.use_state(std::collections::BTreeMap::new);
     let mut last_controlled_revision = hooks.use_state(|| Option::<u64>::None);
     let mut last_insert_revision = hooks.use_state(|| Option::<u64>::None);
@@ -920,13 +926,11 @@ pub fn PromptInput<'a>(
     }
     let prev_input = hooks.use_state(|| String::new());
     let mut autocomplete_dismissed_input = hooks.use_state(|| Option::<String>::None);
-    let mut should_submit_suggestion = hooks.use_state(|| false);
     let mut should_cycle_permission_mode = hooks.use_state(|| false);
     let mut should_stash = hooks.use_state(|| false);
     let mut should_open_external_editor = hooks.use_state(|| false);
     let mut should_insert_newline = hooks.use_state(|| false);
     let mut should_undo = hooks.use_state(|| false);
-    let mut should_submit_action = hooks.use_state(|| false);
     let mut help_open = hooks.use_state(|| false);
     let mut show_quick_open = hooks.use_state(|| false);
     let mut show_global_search = hooks.use_state(|| false);
@@ -971,8 +975,6 @@ pub fn PromptInput<'a>(
                 PromptDeferredAction::ExternalEditor => should_open_external_editor.set(true),
                 PromptDeferredAction::Newline => should_insert_newline.set(true),
                 PromptDeferredAction::Undo => should_undo.set(true),
-                PromptDeferredAction::Submit => should_submit_action.set(true),
-                PromptDeferredAction::SubmitSuggestion => should_submit_suggestion.set(true),
             }
         }
     });
@@ -2067,8 +2069,25 @@ pub fn PromptInput<'a>(
     );
     // CC PromptInput.tsx:2142-2146: history is handled by TextInput after cursor movement.
     let mut arrow_history = use_arrow_key_history(&mut hooks);
-    let mut history_search = use_history_search(
+    // CC hands `useHistorySearch` a closure over `onSubmit` (`:496-500`),
+    // declared further down; the closure reads it when called. The submit
+    // body is built below this hook, from values the search state decides,
+    // so this slot carries the one each render builds to the search's Enter.
+    let history_accept_submit: Arc<std::sync::Mutex<Option<Handler<(String, bool)>>>> =
+        hooks.use_const(|| Arc::new(std::sync::Mutex::new(None)));
+    let history_search = use_history_search(
         &mut hooks,
+        // CC `:497-500`. `setPastedContents(entry.pastedContents)` has no
+        // counterpart yet: the search here keeps only an entry's display.
+        Handler::from({
+            let slot = Arc::clone(&history_accept_submit);
+            move |display: String| {
+                let submit_body = slot.lock().expect("history accept slot").clone();
+                if let Some(submit_body) = submit_body {
+                    submit_body((display, false));
+                }
+            }
+        }),
         UseHistorySearchOptions {
             input,
             cursor_offset,
@@ -2156,7 +2175,7 @@ pub fn PromptInput<'a>(
     }
 
     // `useTypeahead` is the sole suggestion-state owner. Reuse its memoized
-    // result for keybindings, terminal events, deferred submit, and rendering
+    // result for keybindings, terminal events, the submit body, and rendering
     // instead of independently rebuilding the fuzzy result in each branch.
     let suggestions_for_accept = Arc::clone(&typeahead_suggestions);
     let file_token_for_accept = typeahead_file_token.clone();
@@ -2265,45 +2284,201 @@ pub fn PromptInput<'a>(
             true
         },
     );
-    let deferred_submit_sender = deferred_action_channel.0.clone();
-    let keybinding_runtime_for_submit = keybinding_runtime.clone();
-    let store_for_submit = app_store.clone();
-    use_keybinding(
+    // Maps to: CC `:1319-1490` `onSubmit(inputParam, isSubmittingSlashCommand)`,
+    // the one body every submit path calls, run at the key as CC's is: the
+    // text input's Enter (`onSubmit`), the typeahead's Enter
+    // (`applyCommandSuggestion`, custom titles, `/cmd` + directory), the
+    // `chat:submit` chord and a history-search match. Its input clears at the
+    // key, so keys after the Enter in the same batch land in the cleared
+    // input. That is what CC shows when they come in a later read: REPL
+    // `onSubmit`'s clear (`REPL.tsx:4513-4521`) is a state update Ink renders
+    // before the next read, while keys within one read see the render-time
+    // value (`useTextInput.ts:105`). The prop handlers are render-time
+    // `HandlerMut`s, so the decided submission is queued for the render.
+    let mut queued_submissions = hooks.use_state(Vec::<QueuedSubmission>::new);
+    let submit_body: Handler<(String, bool)> = Handler::from({
+        let app_store = app_store.clone();
+        let footer_items = footer_items.clone();
+        let prompt_suggestion_state = prompt_suggestion_state.clone();
+        let prompt_suggestion_hook = prompt_suggestion_hook.clone();
+        let arrow_history = arrow_history.clone();
+        let dropdown_suggestions = has_suggestions.then(|| Arc::clone(&typeahead_suggestions));
+        move |(input_param, is_submitting_slash_command): (String, bool)| {
+            // State handles are copied before they are written.
+            let mut typeahead_selected = typeahead_selected;
+            let mut submit_count = submit_count;
+            let mut prev_input = prev_input;
+            let mut edit_cursor_offset = edit_cursor_offset;
+            let mut queued_submissions = queued_submissions;
+            // `:1321`.
+            let mut input_param = input_param.js_trim_end().to_string();
+            // `:1323-1341`, read fresh from the store: nothing is submitted
+            // while a footer pill that is still shown is selected — Ctrl+R is
+            // a Global binding, so a search can start from one — or while an
+            // agent is being selected, where Enter confirms the selection.
+            if app_store.as_ref().is_some_and(|store| {
+                let state = store.get();
+                state
+                    .footer_selection
+                    .is_some_and(|item| footer_items.contains(&item))
+                    || state.view_selection_mode.is_selecting()
+            }) {
+                return;
+            }
+            // `:1344-1346`.
+            let has_images = pasted_contents
+                .read()
+                .values()
+                .any(|content| matches!(content, input_paste::PastedContent::Image { .. }));
+            // `:1348-1387`: an empty input, or the suggestion itself, takes
+            // the suggestion — not with images attached, and only in the
+            // leader's view.
+            let suggestion_text = prompt_suggestion_state.text.clone().truthy();
+            let viewing_agent = app_store.as_ref().is_some_and(|store| {
+                store
+                    .get()
+                    .viewing_agent_task_id
+                    .as_deref()
+                    .truthy()
+                    .is_some()
+            });
+            let input_matches_suggestion = input_param.js_trim().is_empty()
+                || suggestion_text.as_deref() == Some(input_param.as_str());
+            let mut speculation_accept = None;
+            if let Some(suggestion_text) = suggestion_text
+                && input_matches_suggestion
+                && !has_images
+                && !viewing_agent
+            {
+                let active_speculation = app_store.as_ref().and_then(|store| {
+                    let state = store.get();
+                    match &state.speculation {
+                        crate::state::app_state_store::SpeculationState::Active(active) => {
+                            Some(SpeculationAccept {
+                                state: active.clone(),
+                                speculation_session_time_saved_ms: state
+                                    .speculation_session_time_saved_ms,
+                            })
+                        }
+                        crate::state::app_state_store::SpeculationState::Idle => None,
+                    }
+                });
+                if let Some(accept) = active_speculation {
+                    // `:1362-1381`: the suggestion is accepted and its
+                    // speculation injected; `skipReset`, as the reset would
+                    // abort the speculation first.
+                    prompt_suggestion_hook.mark_accepted();
+                    prompt_suggestion_hook.log_outcome_at_submission(&suggestion_text, true);
+                    input_param = suggestion_text;
+                    speculation_accept = Some(accept);
+                } else if prompt_suggestion_state.shown_at > 0 {
+                    // `:1383-1387`.
+                    prompt_suggestion_hook.mark_accepted();
+                    input_param = suggestion_text;
+                }
+            }
+            if speculation_accept.is_none() {
+                // `:1390-1418` (`@name` direct messages under agent swarms):
+                // `utils/directMemberMessage.ts` is not ported.
+
+                // `:1422-1425`.
+                if input_param.js_trim().is_empty() && !has_images {
+                    return;
+                }
+                // `:1427-1442`: no submit while the suggestions dropdown
+                // shows, unless it is all directories (Tab completes those)
+                // or this is the typeahead's own command submit. The
+                // dropdown is this render's: within one batch of keys it does
+                // not see suggestions a later key would bring.
+                if !is_submitting_slash_command
+                    && let Some(suggestions) = dropdown_suggestions.as_ref()
+                    && !suggestions.is_empty()
+                    && !suggestions
+                        .iter()
+                        .all(|suggestion| suggestion.description == "directory")
+                {
+                    return;
+                }
+                // `:1445-1447`.
+                if prompt_suggestion_state.text.as_deref().truthy().is_some()
+                    && prompt_suggestion_state.shown_at > 0
+                {
+                    prompt_suggestion_hook.log_outcome_at_submission(&input_param, false);
+                }
+                // `:1450` `removeNotification('stash-hint')`: the stash hint
+                // notification is not ported.
+
+                // `:1452-1462`: route the input to the agent in view.
+                if let Some(task) = active_agent_task(app_store.as_ref()) {
+                    hand_input_to_agent(input, cursor_offset, input_buffer);
+                    typeahead_selected.set(0);
+                    prev_input.set(String::new());
+                    edit_cursor_offset.set(0);
+                    queued_submissions
+                        .write()
+                        .push(QueuedSubmission::Agent(AgentSubmission {
+                            input: input_param,
+                            task,
+                        }));
+                    return;
+                }
+            }
+            // `:1464-1469` (and `:1367-1380` for an accepted speculation): the
+            // leader's submission. An accepted speculation's text is the
+            // suggestion as it is, whatever the input mode, and its history
+            // entry carries no pasted contents (`REPL.tsx:4477-4482`).
+            let (text, submitted_pasted_contents) = if speculation_accept.is_some() {
+                (input_param, BTreeMap::new())
+            } else {
+                (
+                    input_modes::prepend_mode_character_to_input(&input_param, input_mode.get()),
+                    pasted_contents.read().clone(),
+                )
+            };
+            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
+            let mut history = arrow_history.clone();
+            history.reset();
+            restore_stash_or_clear(
+                input,
+                cursor_offset,
+                pasted_contents,
+                stashed_prompt,
+                input_mode,
+            );
+            // The cleared (or restored) input is the next edit's starting
+            // point, not the submitted text.
+            prev_input.set(input.read().clone());
+            edit_cursor_offset.set(cursor_offset.get());
+            typeahead_selected.set(0);
+            submit_count += 1;
+            queued_submissions
+                .write()
+                .push(QueuedSubmission::Prompt(PromptSubmission {
+                    text,
+                    pasted_contents: submitted_pasted_contents,
+                    from_keybinding: false,
+                    speculation_accept,
+                }));
+        }
+    });
+    *history_accept_submit.lock().expect("history accept slot") = Some(submit_body.clone());
+    // CC `:2123-2139`: `chat:submit` is registered for chord completions only
+    // (`registerHandler`, not `useKeybinding`), so Enter itself stays with the
+    // text input and the typeahead. Active unless a modal overlay is.
+    crate::keybindings::use_keybinding::use_register_handler(
         &mut hooks,
-        keybinding_runtime_for_submit,
+        keybinding_runtime.clone(),
         "chat:submit",
         ContextName::Chat,
-        // Registered while an agent is being selected too: the text input
-        // then leaves Enter alone instead of submitting it itself. Not while
-        // a footer pill is selected: this Enter is the text input's, whose
-        // focus that takes away (`:2902`).
-        move || {
-            prompt_actions_active
-                && footer_item_selected.is_none()
-                && (!has_suggestions
-                    || typeahead_kind == SuggestionKind::Command
-                    || view_selection_mode.is_selecting())
-        },
-        move || {
-            // CC `:1336-1342`: while an agent is being selected, Enter
-            // confirms the selection (`useBackgroundTaskNavigation`) and
-            // submits nothing. Read at the key: the submit lands later, after
-            // the selection has already opened a transcript. A suggestion
-            // that is not a command's keeps its own Enter.
-            if store_for_submit
-                .as_ref()
-                .is_some_and(|store| store.get().view_selection_mode.is_selecting())
-                || (has_suggestions && typeahead_kind != SuggestionKind::Command)
-            {
-                return false;
+        prompt_actions_active,
+        {
+            let submit_body = submit_body.clone();
+            move || {
+                // Taken before the call: a read guard held across it would
+                // block the body's own write of `input`.
+                let text = input.read().clone();
+                submit_body((text, false))
             }
-            let action = if has_suggestions {
-                PromptDeferredAction::SubmitSuggestion
-            } else {
-                PromptDeferredAction::Submit
-            };
-            let _ = deferred_submit_sender.try_send(action);
-            true
         },
     );
 
@@ -2321,6 +2496,7 @@ pub fn PromptInput<'a>(
     // polled in registration order, so stopping propagation here mirrors CC's
     // child autocomplete handlers blocking BaseTextInput.
     let suggestions_for_events = Arc::clone(&typeahead_suggestions);
+    let submit_body_for_suggestion_keys = submit_body.clone();
     let file_token_for_events = typeahead_file_token.clone();
     let typeahead_kind_for_events = typeahead_kind;
     let inline_ghost_text_for_events = typeahead_inline_ghost_text.clone();
@@ -2332,6 +2508,7 @@ pub fn PromptInput<'a>(
     let mut input_mode_for_suggestion_keys = input_mode;
     let mut notifications_for_typeahead = notifications.clone();
     let keybinding_runtime_for_events = keybinding_runtime.clone();
+    let queued_submissions_for_events = queued_submissions;
     hooks.use_propagated_terminal_events({
         move |event| match event.event() {
             TerminalEvent::Key(KeyEvent {
@@ -2344,8 +2521,11 @@ pub fn PromptInput<'a>(
                     return;
                 }
 
-                if help_open.get()
-                    && matches!(code, KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete)
+                if help_open.get() && matches!(code, KeyCode::Enter) {
+                    // CC `:2515-2517`: Enter closes the help and is not
+                    // stopped, so it still reaches the submit.
+                    help_open.set(false);
+                } else if help_open.get() && matches!(code, KeyCode::Backspace | KeyCode::Delete)
                 {
                     help_open.set(false);
                     event.stop_propagation();
@@ -2369,8 +2549,14 @@ pub fn PromptInput<'a>(
                 // `useInput` in the source) followed by the `autocomplete:*`
                 // keybinding fallbacks for hosts without a keybinding runtime.
                 let current_input = input.read().clone();
+                // A submit earlier in this batch cleared the input these
+                // suggestions were computed for. CC renders between reads, so
+                // a second Enter there finds them cleared instead of
+                // submitting the same suggestion again.
+                let suggestions_current =
+                    has_suggestions && queued_submissions_for_events.read().is_empty();
                 let visible_suggestions: &[prompt_input_footer_suggestions::SuggestionItem] =
-                    if has_suggestions {
+                    if suggestions_current {
                         suggestions_for_events.as_slice()
                     } else {
                         &[]
@@ -2447,27 +2633,81 @@ pub fn PromptInput<'a>(
                                 cursor_offset.set(offset);
                                 input.set(value.clone());
                                 if dismiss {
-                                    autocomplete_dismissed_input_for_events.set(Some(value));
-                                }
-                                if submit_action && !selecting {
-                                    should_submit_action.set(true);
+                                    autocomplete_dismissed_input_for_events
+                                        .set(Some(value.clone()));
                                 }
                                 typeahead_selected.set(0);
+                                // A custom title submits its `/resume` at once
+                                // (`useTypeahead.tsx:1544-1551`,
+                                // `onSubmit(newInput, true)`).
+                                if submit_action && !selecting {
+                                    submit_body_for_suggestion_keys((value, true));
+                                }
                             }
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::SubmitSuggestion,
                             ) => {
-                                if !selecting {
-                                    should_submit_suggestion.set(true);
+                                // `applyCommandSuggestion(suggestion, true, …)`
+                                // (`commandSuggestions.ts:503-539`) writes the
+                                // command into the input first (`:526-528`),
+                                // then submits it unless it takes arguments
+                                // (`:536`, `onSubmit(newInput, true)`), and
+                                // `clearSuggestions` follows
+                                // (`useTypeahead.tsx:1537`). A submit the
+                                // `onSubmit` guards turn away — an agent being
+                                // selected among them — leaves the command in
+                                // the input.
+                                let selected_suggestion = suggestions_for_events
+                                    .get(typeahead_selected.get() as usize)
+                                    .cloned();
+                                let command_application =
+                                    selected_suggestion.as_ref().and_then(|item| {
+                                        crate::utils::suggestions::command_suggestions::apply_command_suggestion(
+                                            item,
+                                            true,
+                                            commands_for_events.as_slice(),
+                                        )
+                                    });
+                                let text = command_application
+                                    .as_ref()
+                                    .map(|application| application.input.clone())
+                                    .or_else(|| {
+                                        selected_suggestion
+                                            .as_ref()
+                                            .map(|item| item.command_text.clone())
+                                    })
+                                    .unwrap_or_else(|| current_input.clone());
+                                let requires_arguments = command_application
+                                    .as_ref()
+                                    .is_some_and(|application| !application.should_submit)
+                                    || (command_application.is_none()
+                                        && selected_suggestion.as_ref().is_some_and(|suggestion| {
+                                            crate::utils::suggestions::command_suggestions::command_suggestion_requires_arguments(
+                                                suggestion,
+                                                commands_for_events.as_slice(),
+                                            )
+                                        }));
+                                let text = format!("{} ", text.trim_end());
+                                cursor_offset.set(text.len());
+                                input.set(text.clone());
+                                autocomplete_dismissed_input_for_events.set(Some(text.clone()));
+                                typeahead_selected.set(0);
+                                if !requires_arguments {
+                                    submit_body_for_suggestion_keys((text, true));
                                 }
                             }
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::SubmitAction,
                             ) => {
-                                if !selecting {
-                                    should_submit_action.set(true);
-                                }
+                                // `/cmd` + a directory: the suggestions clear
+                                // and the input submits as it is
+                                // (`useTypeahead.tsx:1642-1646`, then the text
+                                // input's `onSubmit`, which passes the
+                                // all-directory dropdown check).
                                 typeahead_selected.set(0);
+                                if !selecting {
+                                    submit_body_for_suggestion_keys((current_input.clone(), false));
+                                }
                             }
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::ClearSuggestions,
@@ -2529,7 +2769,7 @@ pub fn PromptInput<'a>(
                     // `autocomplete:previous` / `autocomplete:next` fallbacks,
                     // bound to the bare arrows as the matcher compares
                     // modifiers exactly (Shift+arrows select agents).
-                    KeyCode::Up if has_suggestions && modifiers.is_empty() => {
+                    KeyCode::Up if suggestions_current && modifiers.is_empty() => {
                         let sel = typeahead_selected.get();
                         typeahead_selected.set(
                             crate::hooks::use_typeahead::handle_autocomplete_previous(
@@ -2539,7 +2779,7 @@ pub fn PromptInput<'a>(
                         );
                         event.stop_propagation();
                     }
-                    KeyCode::Down if has_suggestions && modifiers.is_empty() => {
+                    KeyCode::Down if suggestions_current && modifiers.is_empty() => {
                         let sel = typeahead_selected.get();
                         typeahead_selected.set(
                             crate::hooks::use_typeahead::handle_autocomplete_next(
@@ -2676,6 +2916,11 @@ pub fn PromptInput<'a>(
                     history.reset();
                 }
             }),
+            // CC `onSubmit={onSubmit}`: the text input's Enter, at the key.
+            on_submit: Some(Handler::from({
+                let submit_body = submit_body.clone();
+                move |text: String| submit_body((text, false))
+            })),
             // CC's text input never consumes Escape; while an agent is being
             // selected or viewed, the REPL's `useBackgroundTaskNavigation`
             // acts on it after this input has.
@@ -2764,65 +3009,6 @@ pub fn PromptInput<'a>(
         cursor_offset.set(offset + 1);
     }
 
-    // Deferred submit/cycle actions — props handlers live outside terminal
-    // event closure lifetimes. Each submit path only collects the input it
-    // calls CC's `onSubmit` with; the one body below runs for each.
-    // (`isSubmittingSlashCommand`, the second argument, feeds only the
-    // dropdown check the body does not port.)
-    let mut submit_requests: Vec<String> = Vec::new();
-    if should_submit_suggestion.get() {
-        should_submit_suggestion.set(false);
-        let selected_suggestion = typeahead_suggestions
-            .get(typeahead_selected.get() as usize)
-            .cloned();
-        let command_application = selected_suggestion.as_ref().and_then(|item| {
-            crate::utils::suggestions::command_suggestions::apply_command_suggestion(
-                item,
-                true,
-                commands.as_slice(),
-            )
-        });
-        let text = command_application
-            .as_ref()
-            .map(|application| application.input.clone())
-            .or_else(|| {
-                selected_suggestion
-                    .as_ref()
-                    .map(|item| item.command_text.clone())
-            })
-            .unwrap_or_else(|| input.to_string());
-        let requires_arguments = command_application
-            .as_ref()
-            .is_some_and(|application| !application.should_submit)
-            || (command_application.is_none()
-                && selected_suggestion
-                    .as_ref()
-                    .is_some_and(|suggestion| {
-                        crate::utils::suggestions::command_suggestions::command_suggestion_requires_arguments(
-                            suggestion,
-                            commands.as_slice(),
-                        )
-                    }));
-        if requires_arguments {
-            let text = format!("{} ", text.trim_end());
-            cursor_offset.set(text.len());
-            input.set(text.clone());
-            autocomplete_dismissed_input.set(Some(text));
-            typeahead_selected.set(0);
-        } else {
-            // `applyCommandSuggestion` (`commandSuggestions.ts:536`):
-            // `onSubmit(newInput, true)`.
-            submit_requests.push(text);
-        }
-    }
-
-    if should_submit_action.get() {
-        should_submit_action.set(false);
-        // CC `:2136`: `chat:submit` calls `onSubmit(input)`. A custom-title
-        // suggestion's Enter also lands here (CC `useTypeahead.tsx:1548`).
-        submit_requests.push(input.read().clone());
-    }
-
     if should_cycle_permission_mode.get() {
         should_cycle_permission_mode.set(false);
         if !cycle_viewed_teammate_permission_mode(app_store.as_ref()) {
@@ -2830,155 +3016,20 @@ pub fn PromptInput<'a>(
         }
     }
 
-    if let Some(text) = history_search.take_pending_submit() {
-        // CC `:498-501`: a history search match is submitted through
-        // `onSubmit(entry.display)`. History search keeps the Enter, so the
-        // store is as it was at the key.
-        submit_requests.push(text);
-    }
-
-    if let Some(text) = text_input.take_pending_submit() {
-        // The text input's own Enter (`onSubmit={onSubmit}`).
-        submit_requests.push(text);
-    }
-
-    // Maps to: CC `:1319-1490` `onSubmit`, the one body every submit path
-    // calls.
-    for input_param in submit_requests {
-        // `:1321`.
-        let mut input_param = input_param.js_trim_end().to_string();
-        // `:1323-1341`, read fresh from the store: nothing is submitted while
-        // a footer pill that is still shown is selected — Ctrl+R is a Global
-        // binding, so a search can start from one — or while an agent is
-        // being selected, where Enter confirms the selection.
-        if app_store.as_ref().is_some_and(|store| {
-            let state = store.get();
-            state
-                .footer_selection
-                .is_some_and(|item| footer_items.contains(&item))
-                || state.view_selection_mode.is_selecting()
-        }) {
-            continue;
+    // What the `onSubmit` body decided at a key goes to the
+    // prop handlers (`onAgentSubmit`, `REPL.tsx:4790-4800`; `onSubmitProp`).
+    // Taken only when non-empty: a write marks the state changed, and an
+    // empty take each render would keep re-rendering.
+    let queued = if queued_submissions.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *queued_submissions.write())
+    };
+    for submission in queued {
+        match submission {
+            QueuedSubmission::Agent(submission) => (props.on_agent_submit)(submission),
+            QueuedSubmission::Prompt(submission) => (props.on_submit)(submission),
         }
-        // `:1344-1346`.
-        let has_images = pasted_contents
-            .read()
-            .values()
-            .any(|content| matches!(content, input_paste::PastedContent::Image { .. }));
-        // `:1348-1387`: an empty input, or the suggestion itself, takes the
-        // suggestion — not with images attached, and only in the leader's
-        // view.
-        let suggestion_text = prompt_suggestion_state.text.clone().truthy();
-        let viewing_agent = app_store.as_ref().is_some_and(|store| {
-            store
-                .get()
-                .viewing_agent_task_id
-                .as_deref()
-                .truthy()
-                .is_some()
-        });
-        let input_matches_suggestion = input_param.js_trim().is_empty()
-            || suggestion_text.as_deref() == Some(input_param.as_str());
-        let mut speculation_accept = None;
-        if let Some(suggestion_text) = suggestion_text
-            && input_matches_suggestion
-            && !has_images
-            && !viewing_agent
-        {
-            let active_speculation = app_store.as_ref().and_then(|store| {
-                let state = store.get();
-                match &state.speculation {
-                    crate::state::app_state_store::SpeculationState::Active(active) => {
-                        Some(SpeculationAccept {
-                            state: active.clone(),
-                            speculation_session_time_saved_ms: state
-                                .speculation_session_time_saved_ms,
-                        })
-                    }
-                    crate::state::app_state_store::SpeculationState::Idle => None,
-                }
-            });
-            if let Some(accept) = active_speculation {
-                // `:1362-1381`: the suggestion is accepted and its
-                // speculation injected; `skipReset`, as the reset would abort
-                // the speculation first.
-                prompt_suggestion_hook.mark_accepted();
-                prompt_suggestion_hook.log_outcome_at_submission(&suggestion_text, true);
-                input_param = suggestion_text;
-                speculation_accept = Some(accept);
-            } else if prompt_suggestion_state.shown_at > 0 {
-                // `:1383-1387`.
-                prompt_suggestion_hook.mark_accepted();
-                input_param = suggestion_text;
-            }
-        }
-        if speculation_accept.is_none() {
-            // `:1390-1418` (`@name` direct messages under agent swarms):
-            // `utils/directMemberMessage.ts` is not ported.
-
-            // `:1422-1425`.
-            if input_param.js_trim().is_empty() && !has_images {
-                continue;
-            }
-            // `:1427-1442` (no early return while the suggestions dropdown
-            // shows) keeps the text input's Enter from submitting beside
-            // `useTypeahead`'s own Enter on the dropdown, which submits the
-            // command itself with `isSubmittingSlashCommand`. The port routes
-            // Enter once, at the key: `chat:submit` takes the typeahead's
-            // submit while command suggestions show and stays inactive while
-            // others do (see its binding above). Checking the dropdown here
-            // again, a render after the key, would drop a submit the key
-            // already routed.
-
-            // `:1445-1447`.
-            if prompt_suggestion_state.text.as_deref().truthy().is_some()
-                && prompt_suggestion_state.shown_at > 0
-            {
-                prompt_suggestion_hook.log_outcome_at_submission(&input_param, false);
-            }
-            // `:1450` `removeNotification('stash-hint')`: the stash hint
-            // notification is not ported.
-
-            // `:1452-1462`: route the input to the agent in view.
-            if let Some(task) = active_agent_task(app_store.as_ref()) {
-                hand_input_to_agent(input, cursor_offset, input_buffer);
-                typeahead_selected.set(0);
-                (props.on_agent_submit)(AgentSubmission {
-                    input: input_param,
-                    task,
-                });
-                continue;
-            }
-        }
-        // `:1464-1469` (and `:1367-1380` for an accepted speculation): the
-        // leader's submission. An accepted speculation's text is the
-        // suggestion as it is, whatever the input mode, and its history entry
-        // carries no pasted contents (`REPL.tsx:4477-4482`).
-        let (text, submitted_pasted_contents) = if speculation_accept.is_some() {
-            (input_param, BTreeMap::new())
-        } else {
-            (
-                input_modes::prepend_mode_character_to_input(&input_param, input_mode.get()),
-                pasted_contents.read().clone(),
-            )
-        };
-        prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-        arrow_history.reset();
-        restore_stash_or_clear(
-            input,
-            cursor_offset,
-            pasted_contents,
-            stashed_prompt,
-            input_mode,
-        );
-        typeahead_selected.set(0);
-        submit_count += 1;
-        (props.on_submit)(PromptSubmission {
-            text,
-            pasted_contents: submitted_pasted_contents,
-            from_keybinding: false,
-            speculation_accept,
-        });
     }
 
     if let Some(direction) = text_input.take_pending_history() {
@@ -3085,9 +3136,9 @@ pub fn PromptInput<'a>(
         }
     }
 
-    // Maps to: CC's controlled `input`/`onInputChange` pair. Emit after all
-    // deferred edits/submits so the parent snapshot reflects this frame's
-    // final value. The parent ignores unchanged values.
+    // Maps to: CC's controlled `input`/`onInputChange` pair. Emit after the
+    // deferred edits and the queued submissions so the parent snapshot
+    // reflects this frame's final value. The parent ignores unchanged values.
     (props.on_input_change)(input.read().clone());
     (props.on_input_state_change)(PromptInputTextUpdate {
         revision: last_controlled_revision.get().unwrap_or_default(),
@@ -4338,7 +4389,7 @@ mod tests {
     }
 
     /// `prompt_with_initial_after_events` with the batches spelled out, for
-    /// an action PromptInput runs after its key's frame: the six deferred
+    /// an action PromptInput runs after its key's frame: the four deferred
     /// actions (`PromptDeferredAction`) wait on a timer, so a batch waits
     /// for what the action shows before the run goes on or exits.
     fn prompt_with_initial_after_batches(
@@ -4622,7 +4673,7 @@ mod tests {
         .into_any();
         // The placeholder draws the suggestion before Tab too; the empty
         // input's shortcuts hint going away shows the input took it. Enter
-        // submits through a deferred action, after its key's frame.
+        // submits at the key; the handler gets it at the next render.
         play_keys(
             app,
             (90, 24),

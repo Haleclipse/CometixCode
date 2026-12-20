@@ -25,6 +25,10 @@ struct HandlerRegistration {
     id: u64,
     context: ContextName,
     handler: ActionHandler,
+    /// Whether the registering hook also listens for the action's keys
+    /// (`useKeybinding`/`useKeybindings`), or only registers it for chords
+    /// (a bare `registerHandler`, e.g. `PromptInput.tsx:2123-2139`).
+    listens_for_keys: bool,
 }
 
 struct KeybindingRuntimeInner {
@@ -152,11 +156,14 @@ impl KeybindingRuntime {
     }
 
     /// Maps to: CC `registerHandler`; the returned id is owned by the hook and
-    /// removed on dependency change or component unmount.
+    /// removed on dependency change or component unmount. `listens_for_keys`
+    /// records whether that hook also listens for the action's keys; a
+    /// registry-only entry is reached by chords alone.
     pub fn register_handler(
         &self,
         action: &str,
         context: ContextName,
+        listens_for_keys: bool,
         handler: impl Fn() + Send + Sync + 'static,
     ) -> u64 {
         let id = self.inner.next_handler_id.fetch_add(1, Ordering::Relaxed);
@@ -170,6 +177,7 @@ impl KeybindingRuntime {
                 id,
                 context,
                 handler: Arc::new(handler),
+                listens_for_keys,
             });
         id
     }
@@ -187,7 +195,10 @@ impl KeybindingRuntime {
     }
 
     /// Whether an action currently has a mounted handler in one of the
-    /// contexts participating in resolution.
+    /// contexts participating in resolution whose hook also listens for its
+    /// keys — the listener that would take the key before a text input. A
+    /// registry-only entry (chords alone) leaves the key to the input, as
+    /// `chat:submit` does in CC (`PromptInput.tsx:2123-2129`).
     pub fn has_registered_handler(&self, action: &str, contexts: &HashSet<ContextName>) -> bool {
         self.inner
             .handlers
@@ -195,9 +206,9 @@ impl KeybindingRuntime {
             .expect("handlers lock")
             .get(action)
             .is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|registration| contexts.contains(&registration.context))
+                entries.iter().any(|registration| {
+                    registration.listens_for_keys && contexts.contains(&registration.context)
+                })
             })
     }
 
@@ -351,7 +362,7 @@ mod tests {
         let runtime = KeybindingRuntime::with_default_bindings();
         let fired = Arc::new(AtomicUsize::new(0));
         let fired_in_handler = fired.clone();
-        let id = runtime.register_handler("chat:killAgents", ContextName::Chat, move || {
+        let id = runtime.register_handler("chat:killAgents", ContextName::Chat, true, move || {
             fired_in_handler.fetch_add(1, Ordering::SeqCst);
         });
         runtime.unregister_handler("chat:killAgents", id);

@@ -92,6 +92,7 @@ pub fn TextInput<'a>(
             on_change: props.on_change.clone(),
             on_clear_input: props.on_clear_input.clone(),
             on_history_reset: props.on_history_reset.clone(),
+            on_submit: None,
             cancel_passthrough: props.select_navigation_passthrough,
             escape_event_passthrough: props.escape_event_passthrough,
             select_navigation_passthrough: props.select_navigation_passthrough,

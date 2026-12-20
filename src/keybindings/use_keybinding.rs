@@ -102,6 +102,7 @@ impl HandlerRegistrationHook {
         action: &str,
         context: ContextName,
         is_active: bool,
+        listens_for_keys: bool,
         handler: impl Fn() + Send + Sync + 'static,
     ) {
         let unchanged = is_active
@@ -119,7 +120,7 @@ impl HandlerRegistrationHook {
         let Some(runtime) = runtime.filter(|_| is_active) else {
             return;
         };
-        let id = runtime.register_handler(action, context.clone(), handler);
+        let id = runtime.register_handler(action, context.clone(), listens_for_keys, handler);
         self.registration = Some(RegisteredHandler {
             runtime,
             action: action.to_string(),
@@ -172,7 +173,7 @@ impl HandlerSetRegistrationHook {
         for action in actions {
             let action_for_callback = action.clone();
             let handlers = Arc::clone(&handlers);
-            let id = runtime.register_handler(&action, context.clone(), move || {
+            let id = runtime.register_handler(&action, context.clone(), true, move || {
                 if let Some(handler) = handlers
                     .lock()
                     .expect("keybinding handlers lock")
@@ -204,6 +205,36 @@ pub fn use_register_keybinding_context(
     hooks
         .use_hook(ActiveContextRegistrationHook::default)
         .update(runtime, context, is_active);
+}
+
+/// Maps to: CC `useEffect(() => keybindingContext.registerHandler({ action,
+/// context, handler }), [...])` without a `useKeybinding` — a registry-only
+/// entry. Chords reach it through the setup interceptor; no key is listened
+/// for, so a single key bound to the action is left to whoever else reads it
+/// (`chat:submit`, `PromptInput.tsx:2123-2139`). The handler is the one this
+/// render passes; the registration itself follows `is_active`.
+pub fn use_register_handler<Handler>(
+    hooks: &mut Hooks,
+    runtime: Option<KeybindingRuntime>,
+    action: &'static str,
+    context: ContextName,
+    is_active: bool,
+    handler: Handler,
+) where
+    Handler: FnMut() + Send + 'static,
+{
+    type SharedHandler = Arc<Mutex<Box<dyn FnMut() + Send>>>;
+    let shared: SharedHandler =
+        hooks.use_const(|| Arc::new(Mutex::new(Box::new(|| {}) as Box<dyn FnMut() + Send>)));
+    *shared.lock().expect("registered handler lock") = Box::new(handler);
+    hooks.use_hook(HandlerRegistrationHook::default).update(
+        runtime,
+        action,
+        context,
+        is_active,
+        false,
+        move || (*shared.lock().expect("registered handler lock"))(),
+    );
 }
 
 /// Maps to: CC `useKeybinding(action, handler, options)`.
@@ -239,6 +270,7 @@ pub fn use_keybinding<IsActive, Handler>(
             action,
             context.clone(),
             active,
+            true,
             move || {
                 let _ = (*shared_for_chord.lock().expect("keybinding handler lock"))();
             },
@@ -480,6 +512,7 @@ mod tests {
             Some(runtime.clone()),
             "chat:killAgents",
             ContextName::Chat,
+            true,
             true,
             move || {
                 fired_in_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

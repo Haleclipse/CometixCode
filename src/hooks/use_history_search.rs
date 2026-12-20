@@ -30,7 +30,6 @@ struct SearchCells {
     original_input: State<String>,
     original_cursor_offset: State<usize>,
     seen: State<Vec<String>>,
-    pending_submit: State<Option<String>>,
     /// CC `historyReader` (`useHistorySearch.ts:45-47`): the reader a search
     /// resumes. The mutex only makes the `Send` stream `Sync`, as a ref
     /// requires; the ref's write access is exclusive already.
@@ -60,25 +59,19 @@ pub struct HistorySearchState {
     pub is_searching: State<bool>,
     pub query: State<String>,
     pub failed_match: State<bool>,
-    pending_submit: State<Option<String>>,
 }
 
 impl HistorySearchState {
     pub fn is_active(&self) -> bool {
         self.is_searching.get()
     }
-
-    pub fn take_pending_submit(&mut self) -> Option<String> {
-        let value = self.pending_submit.read().clone();
-        if value.is_some() {
-            self.pending_submit.set(None);
-        }
-        value
-    }
 }
 
+/// `on_accept_history` is CC's first parameter (`onAcceptHistory`), called at
+/// the Enter that executes the search with the entry's display.
 pub fn use_history_search(
     hooks: &mut Hooks,
+    on_accept_history: Handler<String>,
     options: UseHistorySearchOptions,
 ) -> HistorySearchState {
     let cells = SearchCells {
@@ -89,7 +82,6 @@ pub fn use_history_search(
         original_input: hooks.use_state(String::new),
         original_cursor_offset: hooks.use_state(|| 0usize),
         seen: hooks.use_state(Vec::<String>::new),
-        pending_submit: hooks.use_state(|| Option::<String>::None),
         history_reader: hooks.use_ref(|| std::sync::Mutex::new(None)),
     };
 
@@ -139,7 +131,7 @@ pub fn use_history_search(
         (
             "historySearch:execute".to_string(),
             Box::new(move || {
-                execute(cells, options);
+                execute(cells, &on_accept_history);
                 true
             }),
         ),
@@ -195,7 +187,6 @@ pub fn use_history_search(
         is_searching: cells.is_searching,
         query: cells.query,
         failed_match: cells.failed_match,
-        pending_submit: cells.pending_submit,
     }
 }
 
@@ -229,22 +220,20 @@ fn cancel(cells: SearchCells, options: UseHistorySearchOptions) {
     clear(cells);
 }
 
-fn execute(mut cells: SearchCells, options: UseHistorySearchOptions) {
-    let query = cells.query.read().clone();
-    let text = if query.is_empty() {
+/// Maps to: CC `useHistorySearch.ts:212-232` `handleExecute`: an empty query
+/// submits the input the search started from, otherwise the match, if any;
+/// then the search resets. The submit's `onSubmit` decides about empty text.
+fn execute(cells: SearchCells, on_accept_history: &Handler<String>) {
+    let query_is_empty = cells.query.read().is_empty();
+    let text = if query_is_empty {
         Some(cells.original_input.read().clone())
     } else {
         cells.current_match.read().clone()
     };
-
-    if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-        cells.pending_submit.set(Some(text));
+    if let Some(text) = text {
+        on_accept_history(text);
     }
     clear(cells);
-
-    // PromptInput clears the input once it consumes pending_submit. If no match
-    // was executable, keep the current visual state until the next key.
-    let _ = options;
 }
 
 /// Maps to: CC `useHistorySearch.ts:73-148` `searchHistory(resume)`: a new
