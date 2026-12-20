@@ -3410,9 +3410,9 @@ pub fn PromptInput<'a>(
             });
         }
     }
-    let placeholder = if input_mode.get() == PromptInputMode::Bash {
-        Some("Enter shell command…".to_string())
-    } else if show_prompt_suggestion {
+    // CC `:2599-2602`: the shown prompt suggestion, else the default
+    // placeholder; bash mode has no placeholder of its own.
+    let placeholder = if show_prompt_suggestion {
         prompt_suggestion_hook.suggestion.clone()
     } else {
         prompt_placeholder
