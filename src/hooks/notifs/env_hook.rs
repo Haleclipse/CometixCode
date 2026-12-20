@@ -4,9 +4,8 @@
 //! Official Claude Code lets cwd/file-change hook feedback enqueue an `env-hook`
 //! footer notification. Cometix keeps this as a pure payload constructor over
 //! already-known hook feedback; it does not register file watchers, run hooks, or
-//! write settings/session data.
-
-#![allow(dead_code)]
+//! write settings/session data. `Notifications` registers the notifier that
+//! calls it (`components/prompt_input/notifications.rs`).
 
 use crate::context::notifications::{Notification, NotificationColor, NotificationPriority};
 

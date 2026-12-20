@@ -184,91 +184,15 @@ pub fn footer_height_for(
 
 #[component]
 pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    // Maps to: CC `Notifications.tsx:98-110`: CwdChanged/FileChanged hook
-    // feedback shows as the `env-hook` notification, the notifier set while
-    // `Notifications` is mounted. It moved here when this port mounted
-    // `Notifications` only while it had a row to show; `Notifications` now
-    // mounts with every footer body as in CC (`PromptInputFooter.tsx:205-206`),
-    // and the notifier and the external-editor hint below are still to move
-    // back into it (UI_DISPLAY_DIFFS UI-117). Set on this footer's mount,
-    // cleared on its unmount.
-    let notifications = crate::context::notifications::use_notifications(&mut hooks);
-    // The external-editor hint's writer (below); `notifications` moves into
-    // the notifier.
-    let mut notifications_for_hint = notifications.clone();
-    let _env_hook_notifier = hooks.use_state(move || {
-        crate::utils::hooks::file_changed_watcher::EnvHookNotifierRegistration::register(
-            std::sync::Arc::new(move |text: String, is_error: bool| {
-                let notification = crate::context::notifications::Notification::text(
-                    "env-hook",
-                    text,
-                    if is_error {
-                        crate::context::notifications::NotificationPriority::Medium
-                    } else {
-                        crate::context::notifications::NotificationPriority::Low
-                    },
-                )
-                .with_timeout_ms(if is_error { 8000 } else { 5000 });
-                let notification = if is_error {
-                    notification.with_color(crate::context::notifications::NotificationColor::Error)
-                } else {
-                    notification
-                };
-                notifications.clone().add_notification(notification);
-            }),
-        )
-    });
-    // Maps to: CC `Notifications.tsx:80-92`, `:130-163`: the external-editor
-    // hint, kept here for the notifier's reason above.
-    let hint_main_loop_model = notifications::use_notifications_main_loop_model(&mut hooks);
     // Maps to: CC Notifications.tsx:80-83 tokenUsage useMemo ([messages]
-    // identity dep); the hint and the retained footer height budget below
-    // read the same value.
+    // identity dep); the retained footer height budget below reads the value
+    // Notifications computes for itself.
     let token_usage = hooks.use_memo(
         {
             let messages = std::sync::Arc::clone(&props.messages);
             move || notifications::token_usage_from_messages(&messages)
         },
         std::sync::Arc::as_ptr(&props.messages) as usize,
-    );
-    let external_editor = crate::utils::prompt_editor::get_external_editor();
-    let external_editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
-        &mut hooks,
-        "chat:externalEditor",
-        crate::keybindings::types::ContextName::Chat,
-        "ctrl+g",
-    );
-    // The compact check (a config read) last: the result is the same.
-    let should_show_external_editor_hint = props.is_input_wrapped
-        && external_editor.is_some()
-        && !matches!(
-            props.api_key_status,
-            VerificationStatus::Invalid | VerificationStatus::Missing
-        )
-        && !notifications::is_showing_compact_message(token_usage, &hint_main_loop_model);
-    let external_editor_hint = external_editor
-        .as_deref()
-        .filter(|_| should_show_external_editor_hint)
-        .map(|editor| {
-            crate::hooks::notifs::external_editor_hint::external_editor_hint_notification(
-                editor,
-                &external_editor_shortcut,
-            )
-        });
-    hooks.use_effect(
-        move || match external_editor_hint {
-            Some(notification) => {
-                crate::services::analytics::log_event(
-                    "tengu_external_editor_hint_shown",
-                    serde_json::json!({}),
-                );
-                notifications_for_hint.add_notification(notification);
-            }
-            None => notifications_for_hint.remove_notification(
-                crate::hooks::notifs::external_editor_hint::EXTERNAL_EDITOR_HINT_KEY,
-            ),
-        },
-        (should_show_external_editor_hint, external_editor),
     );
     // Maps to: CC StatusLine.tsx:195 `useAppState(s => s.statusLineText)` +
     // PromptInputFooter.tsx:136 `statusLineShouldDisplay(settings)` — both
@@ -464,8 +388,7 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 debug: props.debug,
                                 messages: props.messages.clone(),
                                 ide_selection: props.ide_selection.clone(),
-                                suppressed: false,
-                                inline: true,
+                                is_input_wrapped: props.is_input_wrapped,
                                 is_narrow: is_narrow,
                             )
                         })

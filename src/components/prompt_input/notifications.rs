@@ -316,11 +316,10 @@ pub struct NotificationsProps {
     /// — REPL-owned state (REPL.tsx:1111), prop-drilled through
     /// PromptInput/Footer; never read from AppState.
     pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
-    /// Hide the visible row while completion suggestions own the footer area.
-    pub suppressed: bool,
-    /// Render as the official footer right-side item instead of as a full-width
-    /// document-flow row. This stays main-screen safe; it only changes layout.
-    pub inline: bool,
+    /// Maps to: CC `NotificationsProps.isInputWrapped` (Notifications.tsx:62,77,
+    /// default false), from PromptInputFooter (PromptInputFooter.tsx:217), for
+    /// the external-editor hint.
+    pub is_input_wrapped: bool,
     /// Maps to: CC `NotificationsProps.isNarrow` (Notifications.tsx:63,78,
     /// default false), from PromptInputFooter's `columns < 80`
     /// (PromptInputFooter.tsx:218).
@@ -332,11 +331,24 @@ pub fn Notifications(
     props: &NotificationsProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let context = use_notifications(&mut hooks);
+    // Maps to: CC `Notifications.tsx:95` `useNotifications()`.
+    let notifications = use_notifications(&mut hooks);
+    // Maps to: CC `Notifications.tsx:98-110`: CwdChanged/FileChanged hook
+    // feedback shows as the `env-hook` notification; the notifier is set on
+    // mount and cleared on unmount.
+    let _env_hook_notifier = hooks.use_state({
+        let notifications = notifications.clone();
+        move || {
+            crate::utils::hooks::file_changed_watcher::EnvHookNotifierRegistration::register(
+                std::sync::Arc::new(move |text: String, is_error: bool| {
+                    notifications.clone().add_notification(
+                        crate::hooks::notifs::env_hook::env_hook_notification(text, is_error),
+                    );
+                }),
+            )
+        }
+    });
     // Maps to: CC `useNotification()` — `useAppState(s => s.notifications.current)`.
-    // Read here, above the `props.suppressed` early return: this is a hook, and
-    // iocraft resolves hooks by call index, so a read placed after the return
-    // would be skipped on suppressed renders and shift every later hook.
     let notification = crate::state::app_state::use_app_state(&mut hooks, |state| {
         state.notifications.current.clone()
     });
@@ -373,6 +385,50 @@ pub fn Notifications(
             move || token_usage_from_messages(&messages)
         },
         std::sync::Arc::as_ptr(&props.messages) as usize,
+    );
+    // Maps to: CC `Notifications.tsx:130-166`: the external-editor hint while
+    // the input is wrapped. The compact check (a config read) last: the
+    // result is the same.
+    let external_editor = crate::utils::prompt_editor::get_external_editor();
+    let external_editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:externalEditor",
+        crate::keybindings::types::ContextName::Chat,
+        "ctrl+g",
+    );
+    let should_show_external_editor_hint = props.is_input_wrapped
+        && external_editor.is_some()
+        && !matches!(
+            api_key_status,
+            VerificationStatus::Invalid | VerificationStatus::Missing
+        )
+        && !is_showing_compact_message(token_usage, &main_loop_model);
+    let external_editor_hint = external_editor
+        .as_deref()
+        .filter(|_| should_show_external_editor_hint)
+        .map(|editor| {
+            crate::hooks::notifs::external_editor_hint::external_editor_hint_notification(
+                editor,
+                &external_editor_shortcut,
+            )
+        });
+    hooks.use_effect(
+        {
+            let mut notifications = notifications.clone();
+            move || match external_editor_hint {
+                Some(notification) => {
+                    crate::services::analytics::log_event(
+                        "tengu_external_editor_hint_shown",
+                        serde_json::json!({}),
+                    );
+                    notifications.add_notification(notification);
+                }
+                None => notifications.remove_notification(
+                    crate::hooks::notifs::external_editor_hint::EXTERNAL_EDITOR_HINT_KEY,
+                ),
+            }
+        },
+        (should_show_external_editor_hint, external_editor),
     );
     let is_remote_mode =
         is_env_truthy(crate::utils::process_env::var("CLAUDE_CODE_REMOTE").as_deref());
@@ -422,10 +478,6 @@ pub fn Notifications(
             }
         }
     });
-
-    if props.suppressed {
-        return element! { View(width: 0u32, height: 0u32) }.into_any();
-    }
 
     let api_key_helper_slow = api_key_helper_slow_snapshot();
 
@@ -485,11 +537,6 @@ pub fn Notifications(
     // Maps to: CC `showSuccessMessage={!isShowingCompactMessage}`.
     let show_success = !is_showing_compact_message(token_usage, &main_loop_model);
 
-    let (col_pl, col_pr) = if props.inline {
-        (0u32, 0u32)
-    } else {
-        (2u32, 1u32)
-    };
     element! {
         // Maps to: CC Notifications.tsx:170-175 — rows right-aligned beside
         // the left column, left-aligned below it when narrow; the column
@@ -498,8 +545,6 @@ pub fn Notifications(
             flex_direction: FlexDirection::Column,
             align_items: if props.is_narrow { AlignItems::FLEX_START } else { AlignItems::FLEX_END },
             flex_shrink: 0.0f32,
-            padding_left: col_pl,
-            padding_right: col_pr,
             overflow_x: Overflow::Hidden,
         ) {
             // CC order: Ide → notif/overage → apiKeyHelper → auth/debug/verbose
@@ -783,8 +828,6 @@ mod tests {
                     children: crate::state::app_state::ProviderChildren::new(|| element! {
                         Notifications(
                             api_key_status: VerificationStatus::Valid,
-                            suppressed: false,
-                            inline: true,
                         )
                     }.into_any()),
                 )

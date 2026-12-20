@@ -1,7 +1,7 @@
 //! Maps to the external-editor hint in
-//! `components/PromptInput/Notifications.tsx:130-163`: the notification it
-//! adds. Its effect (when to add or remove it) lives with the prompt footer,
-//! `components/prompt_input/prompt_input_footer.rs`.
+//! `components/PromptInput/Notifications.tsx:130-166`: the notification it
+//! adds. Its effect (when to add or remove it) lives in `Notifications`,
+//! `components/prompt_input/notifications.rs`, as in CC.
 
 use crate::context::notifications::{Notification, NotificationPriority, NotificationSegment};
 
