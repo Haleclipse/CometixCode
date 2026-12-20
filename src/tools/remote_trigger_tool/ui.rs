@@ -48,7 +48,7 @@ pub(crate) fn render_tool_result_message(
     vec![
         ToolRenderLine::new(text, ToolRenderTone::Normal).with_segments(vec![
             ToolRenderSegment::new(format!("HTTP {} ", output.status)),
-            ToolRenderSegment::new(format!("({lines} lines)")).with_dim(true),
+            ToolRenderSegment::new(format!("({lines} lines)")).with_dim_color(true),
         ]),
     ]
 }

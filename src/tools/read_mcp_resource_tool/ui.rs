@@ -37,6 +37,33 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<Output> {
     Some(Output { contents })
 }
 
+/// The parsed output the renderer stringifies (`UserToolSuccessMessage.tsx:
+/// 80-84` hands it `parsedOutput.data`): Zod builds each parsed object in
+/// schema order — `uri`, `mimeType`, `text`, `blobSavedTo`
+/// (`ReadMcpResourceTool.ts:32-43`) — not in the order `call()` wrote the
+/// result (`super::output_to_value`, `blobSavedTo` before `text`).
+pub(crate) fn parsed_output_value(output: &Output) -> serde_json::Value {
+    let contents = output
+        .contents
+        .iter()
+        .map(|content| {
+            let mut object = serde_json::Map::new();
+            object.insert("uri".to_string(), serde_json::json!(&content.uri));
+            for (key, value) in [
+                ("mimeType", &content.mime_type),
+                ("text", &content.text),
+                ("blobSavedTo", &content.blob_saved_to),
+            ] {
+                if let Some(value) = value {
+                    object.insert(key.to_string(), serde_json::json!(value));
+                }
+            }
+            serde_json::Value::Object(object)
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({ "contents": contents })
+}
+
 /// Maps to: CC `ReadMcpResourceTool/UI.tsx:24-46` `renderToolResultMessage`
 /// — "(No content)" for empty contents, else the pretty-printed JSON body;
 /// missing/rejected raw renders nothing (`UserToolSuccessMessage.tsx:72,81`).
@@ -46,15 +73,14 @@ pub(crate) fn render_tool_result_message(
     let Some(output) = raw_output.and_then(parse_output) else {
         return Vec::new();
     };
+    // CC `UI.tsx:30-36`: a `<MessageResponse height={1}>` (its one-child
+    // `space-between` Box draws nothing).
     if output.contents.is_empty() {
-        return vec![ToolRenderLine::new(
-            "(No content)",
-            ToolRenderTone::Inactive,
-        )];
+        return vec![ToolRenderLine::new("(No content)", ToolRenderTone::Inactive).with_height(1)];
     }
     let formatted =
         crate::components::messages::user_tool_result_message::utils::pretty_json_for_display(
-            &super::output_to_value(&output),
+            &parsed_output_value(&output),
         );
     vec![ToolRenderLine::new(
         formatted.trim(),

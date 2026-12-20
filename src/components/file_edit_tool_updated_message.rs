@@ -73,6 +73,43 @@ pub fn file_edit_updated_summary(
     }
 }
 
+/// Maps to: CC `FileEditToolUpdatedMessage.tsx:38-53` — the summary `<Text>`
+/// with each count in a bold `<Text>`.
+pub fn file_edit_updated_summary_segments(summary: &FileEditUpdatedSummary) -> Vec<StyledSegment> {
+    let bold = |count: usize| {
+        let mut segment = StyledSegment::new(count.to_string());
+        segment.styles.bold = Some(true);
+        segment
+    };
+    let mut segments = Vec::new();
+    if summary.additions > 0 {
+        segments.push(StyledSegment::new("Added "));
+        segments.push(bold(summary.additions));
+        segments.push(StyledSegment::new(if summary.additions > 1 {
+            " lines"
+        } else {
+            " line"
+        }));
+    }
+    if summary.additions > 0 && summary.removals > 0 {
+        segments.push(StyledSegment::new(", "));
+    }
+    if summary.removals > 0 {
+        segments.push(StyledSegment::new(if summary.additions == 0 {
+            "Removed "
+        } else {
+            "removed "
+        }));
+        segments.push(bold(summary.removals));
+        segments.push(StyledSegment::new(if summary.removals > 1 {
+            " lines"
+        } else {
+            " line"
+        }));
+    }
+    segments
+}
+
 fn is_condensed(style: Option<&str>) -> bool {
     style == Some("condensed")
 }
@@ -86,7 +123,8 @@ pub fn FileEditToolUpdatedMessage(
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let (columns, _) = hooks.use_terminal_size();
     let diff_width = columns.saturating_sub(12).max(1) as usize;
-    let summary = file_edit_updated_summary(&props.structured_patch).text;
+    let summary =
+        file_edit_updated_summary_segments(&file_edit_updated_summary(&props.structured_patch));
 
     let body = if let Some(preview_hint) = props.preview_hint.as_ref() {
         if !is_condensed(props.style.as_deref()) && !props.verbose {
@@ -100,7 +138,7 @@ pub fn FileEditToolUpdatedMessage(
             element! {
                 MessageResponse {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: summary, wrap: TextWrap::Wrap)
+                        Text(segments: Some(summary))
                         StructuredDiffList(
                             hunks: props.structured_patch.clone(),
                             dim: false,
@@ -116,14 +154,14 @@ pub fn FileEditToolUpdatedMessage(
         }
     } else if is_condensed(props.style.as_deref()) && !props.verbose {
         element! {
-            Text(content: summary, wrap: TextWrap::Wrap)
+            Text(segments: Some(summary))
         }
         .into_any()
     } else {
         element! {
             MessageResponse {
                 View(flex_direction: FlexDirection::Column) {
-                    Text(content: summary, wrap: TextWrap::Wrap)
+                    Text(segments: Some(summary))
                     StructuredDiffList(
                         hunks: props.structured_patch.clone(),
                         dim: false,

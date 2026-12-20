@@ -53,6 +53,7 @@ pub fn UserToolSuccessMessage(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
     let (terminal_width, _) = hooks.use_terminal_size();
     // Maps to: CC `:54-58`, the compile-time ternary
     // `feature('KAIROS') || feature('KAIROS_BRIEF') ? useAppState(s =>
@@ -95,6 +96,15 @@ pub fn UserToolSuccessMessage(
         ContextName::Global,
         "ctrl+o",
     );
+    // What the per-tool HighlightedCode / StructuredDiff read themselves in
+    // CC: the setting, and a falsy `CLAUDE_CODE_SYNTAX_HIGHLIGHT`
+    // (`StructuredDiff/colorDiff.ts:18-31`).
+    let settings_disabled = use_app_state(&mut hooks, |state| {
+        state.settings.syntax_highlighting_disabled.unwrap_or(false)
+    });
+    let env_disabled =
+        crate::components::structured_diff::color_diff::syntax_highlighting_disabled_by_env();
+    let syntax_highlighting = !settings_disabled && env_disabled.is_none();
     let in_virtual_list = hooks.try_use_context::<InVirtualListContext>().is_some();
     let nested_response = hooks.try_use_context::<MessageResponseContext>().is_some();
 
@@ -165,8 +175,9 @@ pub fn UserToolSuccessMessage(
                 verbose: props.verbose,
                 is_transcript_mode: props.is_transcript_mode,
                 terminal_width: terminal_width as usize,
-                syntax_highlighting: true,
+                syntax_highlighting,
                 syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+                theme_name,
                 transcript_shortcut,
                 ctrl_o_to_expand,
                 in_virtual_list,

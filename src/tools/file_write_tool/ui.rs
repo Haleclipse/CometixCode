@@ -47,10 +47,11 @@ pub(crate) enum RejectionDiffData {
 pub(crate) fn load_rejection_diff(file_path: &str, content: &str) -> RejectionDiffData {
     let load = || -> std::io::Result<RejectionDiffData> {
         let path = std::path::Path::new(file_path);
+        // CC `:235-237` `resolve(getCwd(), filePath)`.
         let full_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            crate::bootstrap::state::get_original_cwd().join(path)
+            crate::utils::cwd::get_cwd().join(path)
         };
         let Some(mut handle) = crate::utils::read_edit_context::open_for_scan(&full_path)? else {
             return Ok(RejectionDiffData::Create);
@@ -128,18 +129,26 @@ pub(crate) fn render_tool_result_message(
             // summary with no MessageResponse wrapper.
             if !(is_plan_file && !verbose) && condensed && !verbose {
                 let num_lines = count_lines(&output.content);
+                // CC `relative(getCwd(), filePath)`: the current cwd, not the
+                // original one.
                 let label = crate::utils::path::node_path_relative(
-                    &crate::bootstrap::state::get_original_cwd(),
+                    &crate::utils::cwd::get_cwd(),
                     std::path::Path::new(&output.file_path),
                 );
+                // CC `:303-306`: one default-wrapping `<Text>` with bold runs.
+                let bold = |text: String| {
+                    let mut segment = StyledSegment::new(text);
+                    segment.styles.bold = Some(true);
+                    segment
+                };
                 return Some(
                     element! {
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: "Wrote ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: num_lines.to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            Text(content: " lines to ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: label, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        }
+                        Text(segments: Some(vec![
+                            StyledSegment::new("Wrote "),
+                            bold(num_lines.to_string()),
+                            StyledSegment::new(" lines to "),
+                            bold(label),
+                        ]))
                     }
                     .into_any(),
                 );
@@ -298,7 +307,7 @@ pub fn render_tool_result_lines(
                 target.to_string()
             } else {
                 crate::utils::path::node_path_relative(
-                    &crate::bootstrap::state::get_original_cwd(),
+                    &crate::utils::cwd::get_cwd(),
                     std::path::Path::new(target),
                 )
             };
@@ -345,7 +354,7 @@ pub fn render_tool_result_lines(
             // deliberately not getDisplayPath (outside-cwd paths become
             // `../..`, not `~/...`).
             crate::utils::path::node_path_relative(
-                &crate::bootstrap::state::get_original_cwd(),
+                &crate::utils::cwd::get_cwd(),
                 std::path::Path::new(target),
             )
         };
@@ -393,6 +402,7 @@ pub fn render_tool_result_lines(
                 if let Some(path) = path {
                     lines.extend(structured_diff::ColorFile::new(preview_text, path).render(
                         options.syntax_theme,
+                        options.theme_name,
                         options.terminal_width.saturating_sub(12).max(1),
                         false,
                     ));
@@ -482,6 +492,7 @@ fn render_structured_diff_lines(
         file_path: path.map(str::to_string),
         first_line: None,
         theme: options.syntax_theme,
+        theme_name: options.theme_name,
         prefix_content: None,
     };
     if !diff_hunks.is_empty() {

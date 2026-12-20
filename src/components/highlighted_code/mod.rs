@@ -13,6 +13,7 @@ use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderSegment, ToolRenderTone,
 };
 use crate::components::structured_diff::{ColorFile, color_diff::SyntaxHighlightTheme};
+use crate::utils::theme::ThemeName;
 use iocraft::prelude::*;
 
 const DEFAULT_WIDTH: usize = 80;
@@ -37,6 +38,7 @@ pub fn highlighted_code_render_lines(
     dim: bool,
     syntax_highlighting_disabled: bool,
     syntax_theme: SyntaxHighlightTheme,
+    theme_name: ThemeName,
 ) -> Vec<ToolRenderLine> {
     if syntax_highlighting_disabled {
         return fallback_render_lines(code, dim);
@@ -44,6 +46,7 @@ pub fn highlighted_code_render_lines(
 
     let rendered = ColorFile::new(code.to_string(), file_path.to_string()).render(
         syntax_theme,
+        theme_name,
         width.unwrap_or(DEFAULT_WIDTH).max(1),
         dim,
     );
@@ -61,6 +64,7 @@ pub fn highlighted_code_lines(
     dim: bool,
     syntax_highlighting_disabled: bool,
     syntax_theme: SyntaxHighlightTheme,
+    theme_name: ThemeName,
 ) -> Vec<String> {
     highlighted_code_render_lines(
         code,
@@ -69,6 +73,7 @@ pub fn highlighted_code_lines(
         dim,
         syntax_highlighting_disabled,
         syntax_theme,
+        theme_name,
     )
     .iter()
     .map(tool_render_line_text)
@@ -104,9 +109,23 @@ fn tool_render_line_text(line: &ToolRenderLine) -> String {
 #[component]
 pub fn HighlightedCode(
     props: &HighlightedCodeProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `HighlightedCode.tsx` `const [theme] = useTheme()` → `render(theme, …)`.
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
+    // CC `:37-52`: the component reads `settings.syntaxHighlightingDisabled`
+    // itself, and `expectColorFile()` is null under a falsy
+    // `CLAUDE_CODE_SYNTAX_HIGHLIGHT`; either mounts the fallback.
+    let settings_disabled =
+        crate::state::app_state::use_app_state_maybe_outside_of_provider(&mut hooks, |state| {
+            state.settings.syntax_highlighting_disabled.unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let syntax_highlighting_disabled = props.syntax_highlighting_disabled
+        || settings_disabled
+        || crate::components::structured_diff::color_diff::syntax_highlighting_disabled_by_env()
+            .is_some();
     let syntax_theme = props
         .syntax_theme
         .unwrap_or_else(|| SyntaxHighlightTheme::from_theme(*theme));
@@ -115,8 +134,9 @@ pub fn HighlightedCode(
         &props.file_path,
         props.width,
         props.dim,
-        props.syntax_highlighting_disabled,
+        syntax_highlighting_disabled,
         syntax_theme,
+        theme_name,
     );
     let props_dim = props.dim;
 

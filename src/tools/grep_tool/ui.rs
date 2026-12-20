@@ -145,15 +145,24 @@ fn render_success_summary(
     }
 
     if !verbose {
+        // CC `:64-71`: a `<MessageResponse height={1}>`.
         // CC `:66-69`: `{count > 0 && <CtrlOToExpand />}`, which itself renders
         // nothing in a sub-agent or virtual list.
         if let Some(hint) = ctrl_o_to_expand.filter(|_| count_value > 0.0) {
             let text = format!("{summary} {hint}");
             segments.push(ToolRenderSegment::new(" "));
-            segments.push(ToolRenderSegment::new(hint).with_dim(true));
-            return vec![ToolRenderLine::new(text, ToolRenderTone::Normal).with_segments(segments)];
+            segments.push(ToolRenderSegment::new(hint).with_dim_color(true));
+            return vec![
+                ToolRenderLine::new(text, ToolRenderTone::Normal)
+                    .with_segments(segments)
+                    .with_height(1),
+            ];
         }
-        return vec![ToolRenderLine::new(summary, ToolRenderTone::Normal).with_segments(segments)];
+        return vec![
+            ToolRenderLine::new(summary, ToolRenderTone::Normal)
+                .with_segments(segments)
+                .with_height(1),
+        ];
     }
 
     let mut lines =

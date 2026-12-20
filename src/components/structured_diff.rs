@@ -11,8 +11,11 @@ pub mod color_diff;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderBackground, ToolRenderLine, ToolRenderSegment, ToolRenderTone,
 };
-use crate::components::structured_diff::color_diff::SyntaxHighlightTheme;
+use crate::components::structured_diff::color_diff::{
+    ColorDiffPalette, ColorMode, DiffColor, SyntaxHighlightTheme, ansi_index_color,
+};
 use crate::types::message::StructuredDiffHunk;
+use crate::utils::theme::ThemeName;
 use bat::assets::HighlightingAssets;
 use iocraft::prelude::*;
 use similar::{Algorithm, ChangeTag, capture_diff_slices};
@@ -34,12 +37,18 @@ pub struct SyntaxHighlightOptions {
     pub file_path: Option<String>,
     pub first_line: Option<String>,
     pub theme: SyntaxHighlightTheme,
+    /// CC `render(themeName, …)` (`native-ts/color-diff/index.ts:860-862`): the
+    /// theme setting name the palette and color mode come from.
+    pub theme_name: ThemeName,
     pub prefix_content: Option<String>,
 }
 
 struct SyntaxHighlighter {
     inner: HighlightLines<'static>,
     syntax_set: &'static SyntaxSet,
+    /// CC `colorToEscape(…, mode)`: token colors are written in the render's
+    /// color mode (`index.ts:129-145`).
+    mode: ColorMode,
 }
 
 impl SyntaxHighlighter {
@@ -53,6 +62,7 @@ impl SyntaxHighlighter {
         let mut highlighter = Self {
             inner: HighlightLines::new(syntax, syntect_theme(options.theme)),
             syntax_set,
+            mode: ColorMode::detect(options.theme_name.setting_value()),
         };
         if let Some(prefix_content) = options
             .prefix_content
@@ -83,7 +93,12 @@ impl SyntaxHighlighter {
             if text.is_empty() {
                 continue;
             }
-            push_segment_with_style(&mut segments, text, None, color_from_syntect_style(style));
+            push_segment_with_style(
+                &mut segments,
+                text,
+                None,
+                color_from_syntect_style(style, self.mode),
+            );
         }
         if segments.is_empty() {
             vec![ToolRenderSegment::new(code.to_string())]
@@ -247,19 +262,15 @@ fn detect_syntax(
     None
 }
 
-fn color_from_syntect_style(style: SyntectStyle) -> Option<Color> {
+fn color_from_syntect_style(style: SyntectStyle, mode: ColorMode) -> Option<Color> {
     let color = style.foreground;
     match color.a {
         // bat / color-diff-napi ANSI themes encode palette indexes as `r` with
         // alpha 0 (including bright 8–15 used by official ANSI_SCOPES).
-        0 => Some(Color::AnsiValue(color.r)),
+        0 => Some(ansi_index_color(color.r)),
         // bat/syntect use alpha 1 as a terminal-default sentinel.
         1 => None,
-        _ => Some(Color::Rgb {
-            r: color.r,
-            g: color.g,
-            b: color.b,
-        }),
+        _ => DiffColor::Rgb(color.r, color.g, color.b).resolve(mode),
     }
 }
 
@@ -323,9 +334,12 @@ impl ColorDiff {
         }
     }
 
+    /// Maps to: CC `index.ts:860-932` `ColorDiff.render(themeName, width,
+    /// dim)`; `theme` is the syntax theme `getSyntaxTheme` resolves for it.
     pub fn render(
         &self,
         theme: SyntaxHighlightTheme,
+        theme_name: ThemeName,
         width: usize,
         dim: bool,
     ) -> Vec<ToolRenderLine> {
@@ -333,6 +347,7 @@ impl ColorDiff {
             file_path: (!self.file_path.is_empty()).then(|| self.file_path.clone()),
             first_line: self.first_line.clone(),
             theme,
+            theme_name,
             prefix_content: self.prefix_content.clone(),
         };
         render_hunk(&self.hunk, dim, width.max(1), Some(&syntax))
@@ -353,9 +368,14 @@ impl ColorFile {
         }
     }
 
+    /// Maps to: CC `index.ts:944-967` `ColorFile.render(themeName, width,
+    /// dim)`: numbered, highlighted rows with no backgrounds
+    /// (`intoLines(…, skipBg = true)`); the line number is in the palette
+    /// foreground, dimmed unless the whole row is (`addLineNumber`, `:726-745`).
     pub fn render(
         &self,
         theme: SyntaxHighlightTheme,
+        theme_name: ThemeName,
         width: usize,
         dim: bool,
     ) -> Vec<ToolRenderLine> {
@@ -367,8 +387,11 @@ impl ColorFile {
             file_path: (!self.file_path.is_empty()).then(|| self.file_path.clone()),
             first_line: lines.first().cloned(),
             theme,
+            theme_name,
             prefix_content: None,
         };
+        let palette = ColorDiffPalette::for_theme_name(theme_name.setting_value());
+        let foreground = palette.color(palette.foreground);
         let mut highlighter = SyntaxHighlighter::new(&syntax);
         let max_digits = lines.len().to_string().len();
         let content_width = width.saturating_sub(max_digits + 2).max(1);
@@ -391,8 +414,15 @@ impl ColorFile {
                         } else {
                             " ".repeat(max_digits + 2)
                         };
-                        let mut all_segments = vec![ToolRenderSegment::new(prefix)];
-                        all_segments.extend(content);
+                        let mut number = ToolRenderSegment::new(prefix).with_dim(!dim);
+                        number.foreground = foreground;
+                        let mut all_segments = vec![number];
+                        // CC `highlightLine`: unscoped text is the palette
+                        // foreground (`defaultStyle`, `scopeColor`).
+                        all_segments.extend(content.into_iter().map(|mut segment| {
+                            segment.foreground = segment.foreground.or(foreground);
+                            segment
+                        }));
                         ToolRenderLine::new(segments_text(&all_segments), ToolRenderTone::Normal)
                             .with_dim(dim)
                             .with_segments(all_segments)
@@ -434,7 +464,7 @@ pub fn render_hunks_with_syntax(
                 syntax.file_path.clone().unwrap_or_default(),
                 syntax.prefix_content.clone(),
             )
-            .render(syntax.theme, safe_width, dim),
+            .render(syntax.theme, syntax.theme_name, safe_width, dim),
         );
     }
     rendered
@@ -532,8 +562,15 @@ fn render_hunk(
     let max_line_number = hunk_max_line_number(hunk, &numbered);
     let max_width = max_line_number.to_string().len() + 1;
 
-    let ansi_delete_content_dim =
-        syntax.is_some_and(|options| options.theme == SyntaxHighlightTheme::Ansi);
+    // CC `render` builds its palette from the theme name (`index.ts:861-862`).
+    // Without highlighting CC mounts `StructuredDiffFallback`, which paints
+    // with the theme's diff keys; the semantic backgrounds below share those
+    // keys, but this path is not that component (dimmed keys, `dimColor`,
+    // `text` color, its numbering and widths differ — UI-118).
+    let palette =
+        syntax.map(|options| ColorDiffPalette::for_theme_name(options.theme_name.setting_value()));
+    // CC `:924-926`: `mode === 'ansi' && marker === '-'` dims the content.
+    let ansi_delete_content_dim = palette.is_some_and(|palette| palette.mode == ColorMode::Ansi);
     let mut highlighter = syntax.and_then(SyntaxHighlighter::new);
     numbered
         .into_iter()
@@ -545,6 +582,7 @@ fn render_hunk(
                 width,
                 &mut highlighter,
                 ansi_delete_content_dim,
+                palette.as_ref(),
             )
         })
         .collect()
@@ -675,6 +713,7 @@ fn render_numbered_line(
     width: usize,
     highlighter: &mut Option<SyntaxHighlighter>,
     ansi_delete_content_dim: bool,
+    palette: Option<&ColorDiffPalette>,
 ) -> Vec<ToolRenderLine> {
     if !dim && line.matched_original_code.is_some() {
         if let Some(lines) = render_word_diff_line(
@@ -683,6 +722,7 @@ fn render_numbered_line(
             width,
             highlighter,
             ansi_delete_content_dim,
+            palette,
         ) {
             return lines;
         }
@@ -695,6 +735,7 @@ fn render_numbered_line(
         width,
         highlighter,
         ansi_delete_content_dim,
+        palette,
     )
 }
 
@@ -704,6 +745,7 @@ fn render_word_diff_line(
     width: usize,
     highlighter: &mut Option<SyntaxHighlighter>,
     ansi_delete_content_dim: bool,
+    palette: Option<&ColorDiffPalette>,
 ) -> Option<Vec<ToolRenderLine>> {
     let matched = line.matched_original_code.as_ref()?;
     let (removed_text, added_text) = match line.kind {
@@ -744,9 +786,20 @@ fn render_word_diff_line(
             .into_iter()
             .enumerate()
             .map(|(idx, segments)| {
-                let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
                 let dim_content =
                     should_dim_ansi_deleted_content(line.kind, ansi_delete_content_dim);
+                if let Some(palette) = palette {
+                    return color_diff_row(
+                        palette,
+                        line.kind,
+                        line_number_prefix(line.line_number, max_width, idx == 0),
+                        segments,
+                        content_width,
+                        false,
+                        dim_content,
+                    );
+                }
+                let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
                 let segments = segments_with_dim(segments, dim_content);
                 let content_width = segments_width(&segments);
                 let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
@@ -771,6 +824,7 @@ fn render_standard_line(
     width: usize,
     highlighter: &mut Option<SyntaxHighlighter>,
     ansi_delete_content_dim: bool,
+    palette: Option<&ColorDiffPalette>,
 ) -> Vec<ToolRenderLine> {
     let content_width = available_content_width(width, max_width, 1);
     let content_segments = if line.kind == DiffLineKind::Remove {
@@ -786,8 +840,19 @@ fn render_standard_line(
         .into_iter()
         .enumerate()
         .map(|(idx, content)| {
-            let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
             let dim_content = should_dim_ansi_deleted_content(line.kind, ansi_delete_content_dim);
+            if let Some(palette) = palette {
+                return color_diff_row(
+                    palette,
+                    line.kind,
+                    line_number_prefix(line.line_number, max_width, idx == 0),
+                    content,
+                    content_width,
+                    dim,
+                    dim_content,
+                );
+            }
+            let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
             let content = segments_with_dim(content, dim_content);
             let content_width = segments_width(&content);
             let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
@@ -1019,18 +1084,102 @@ fn gutter_prefix(
     kind: DiffLineKind,
     show_number: bool,
 ) -> String {
+    let line_num_str = line_number_prefix(line_number, max_width, show_number);
+    format!("{line_num_str}{}", diff_marker(kind))
+}
+
+/// Maps to: CC `index.ts:737-740` — `` ` ${lineNumber.padStart(maxDigits)} ` ``
+/// on a row's first wrapped line, `maxDigits + 2` spaces on the rest
+/// (`max_width` is `maxDigits + 1`).
+fn line_number_prefix(line_number: usize, max_width: usize, show_number: bool) -> String {
     let number = if show_number {
         line_number.to_string()
     } else {
         String::new()
     };
-    let line_num_str = format!("{:>width$} ", number, width = max_width);
-    let sigil = match kind {
+    format!("{:>width$} ", number, width = max_width)
+}
+
+fn diff_marker(kind: DiffLineKind) -> char {
+    match kind {
         DiffLineKind::Add => '+',
         DiffLineKind::Remove => '-',
         DiffLineKind::NoChange => ' ',
+    }
+}
+
+/// One wrapped diff row painted with color-diff's palette. Maps to: CC
+/// `native-ts/color-diff/index.ts` —
+/// - `applyBackground` (`:768-817`): the content on the line background, its
+///   word ranges on the word background;
+/// - `wrapText` (`:713-723`): a changed row padded to the content width on
+///   the line background;
+/// - `dimContent` (`:758-766`): an ANSI-mode deleted row's content dimmed;
+/// - `addMarker` (`:747-756`) and `addLineNumber` (`:726-745`): marker and
+///   number in the decoration color on the line background, a context row's
+///   number dimmed unless the whole row is;
+/// - `intoLines` (`:819-830`): a `dim` render dims the whole row.
+///
+/// Unstyled content takes the palette foreground (`defaultStyle`,
+/// `scopeColor`).
+fn color_diff_row(
+    palette: &ColorDiffPalette,
+    kind: DiffLineKind,
+    number: String,
+    content: Vec<ToolRenderSegment>,
+    content_width: usize,
+    full_dim: bool,
+    dim_content: bool,
+) -> ToolRenderLine {
+    let (line_background, word_background, decoration) = match kind {
+        DiffLineKind::Add => (palette.add_line, palette.add_word, palette.add_decoration),
+        DiffLineKind::Remove => (
+            palette.delete_line,
+            palette.delete_word,
+            palette.delete_decoration,
+        ),
+        DiffLineKind::NoChange => (palette.background, palette.background, palette.foreground),
     };
-    format!("{line_num_str}{sigil}")
+    let foreground = palette.color(palette.foreground);
+    let line_background = palette
+        .color(line_background)
+        .map(ToolRenderBackground::Color);
+    let word_background = palette
+        .color(word_background)
+        .map(ToolRenderBackground::Color);
+    let decoration = palette.color(decoration);
+
+    let mut number =
+        ToolRenderSegment::new(number).with_dim(kind == DiffLineKind::NoChange && !full_dim);
+    number.foreground = decoration;
+    number.background = line_background;
+    let mut marker = ToolRenderSegment::new(diff_marker(kind).to_string());
+    marker.foreground = decoration;
+    marker.background = line_background;
+
+    let used_width = segments_width(&content);
+    let mut segments = vec![number, marker];
+    segments.extend(content.into_iter().map(|mut segment| {
+        segment.background = match segment.background {
+            Some(ToolRenderBackground::DiffAddedWord | ToolRenderBackground::DiffRemovedWord) => {
+                word_background
+            }
+            _ => line_background,
+        };
+        segment.foreground = segment.foreground.or(foreground);
+        segment.dim = segment.dim || dim_content;
+        segment
+    }));
+    if kind != DiffLineKind::NoChange && used_width < content_width {
+        let mut padding =
+            ToolRenderSegment::new(padding_for(content_width, used_width)).with_dim(dim_content);
+        padding.foreground = foreground;
+        padding.background = line_background;
+        segments.push(padding);
+    }
+    ToolRenderLine::new(segments_text(&segments), ToolRenderTone::Normal)
+        .with_dim(full_dim)
+        .with_segments(segments)
 }
 
 fn available_content_width(width: usize, max_width: usize, diff_prefix_width: usize) -> usize {
@@ -1115,12 +1264,7 @@ fn component_background_color(
     theme: crate::utils::theme::Theme,
     background: ToolRenderBackground,
 ) -> Color {
-    match background {
-        ToolRenderBackground::DiffAdded => theme.diff_added,
-        ToolRenderBackground::DiffRemoved => theme.diff_removed,
-        ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
-        ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
-    }
+    background.resolve(&theme)
 }
 
 #[derive(Default, Props)]
@@ -1146,27 +1290,37 @@ pub fn StructuredDiff(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `:127` `const [theme] = useTheme()`, the name `renderColorDiff`
+    // hands to color-diff.
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
     let syntax_highlighting_disabled =
         crate::state::app_state::use_app_state(&mut hooks, |state| {
             state.settings.syntax_highlighting_disabled.unwrap_or(false)
         });
     let safe_width = props.width.max(1);
-    let lines =
-        if props.skip_highlighting || syntax_highlighting_disabled || props.file_path.is_empty() {
-            render_hunks(std::slice::from_ref(&props.patch), props.dim, safe_width)
-        } else {
-            render_hunks_with_syntax(
-                std::slice::from_ref(&props.patch),
-                props.dim,
-                safe_width,
-                SyntaxHighlightOptions {
-                    file_path: Some(props.file_path.clone()),
-                    first_line: props.first_line.clone(),
-                    theme: SyntaxHighlightTheme::from_theme(*theme),
-                    prefix_content: props.file_content.clone(),
-                },
-            )
-        };
+    // CC `:142-153`: color-diff renders unless highlighting is skipped or
+    // disabled — by the setting, or by a falsy `CLAUDE_CODE_SYNTAX_HIGHLIGHT`
+    // (`expectColorDiff`, `StructuredDiff/colorDiff.ts:18-27`); an empty path
+    // only finds no language.
+    let lines = if props.skip_highlighting
+        || syntax_highlighting_disabled
+        || color_diff::syntax_highlighting_disabled_by_env().is_some()
+    {
+        render_hunks(std::slice::from_ref(&props.patch), props.dim, safe_width)
+    } else {
+        render_hunks_with_syntax(
+            std::slice::from_ref(&props.patch),
+            props.dim,
+            safe_width,
+            SyntaxHighlightOptions {
+                file_path: (!props.file_path.is_empty()).then(|| props.file_path.clone()),
+                first_line: props.first_line.clone(),
+                theme: SyntaxHighlightTheme::from_theme(*theme),
+                theme_name,
+                prefix_content: props.file_content.clone(),
+            },
+        )
+    };
 
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
@@ -1274,6 +1428,7 @@ mod tests {
                 file_path: Some("src/main.rs".to_string()),
                 first_line: Some("fn main() {".to_string()),
                 theme: SyntaxHighlightTheme::Dark,
+                theme_name: ThemeName::Dark,
                 prefix_content: None,
             },
         );
@@ -1284,12 +1439,17 @@ mod tests {
                 .iter()
                 .any(|segment| segment.text.contains("fn") && segment.foreground.is_some())
         );
+        // CC `index.ts:913-916`: a deleted line is not highlighted — its code
+        // is one block in the palette foreground (`defaultStyle`).
+        let palette = ColorDiffPalette::for_theme_name("dark");
+        let foreground = palette.color(palette.foreground);
         assert!(
             lines[1]
                 .segments
                 .iter()
+                .skip(2)
                 .filter(|segment| !segment.text.trim().is_empty())
-                .all(|segment| segment.foreground.is_none())
+                .all(|segment| segment.foreground == foreground)
         );
         assert!(
             lines[2]
@@ -1309,14 +1469,16 @@ mod tests {
             lines: vec!["+inside comment */".to_string()],
         };
 
-        let with_prefix =
-            ColorDiff::new(hunk.clone(), None, "src/main.rs", Some("/*\n".to_string())).render(
-                SyntaxHighlightTheme::Dark,
-                80,
-                false,
-            );
+        let with_prefix = ColorDiff::new(
+            hunk.clone(),
+            None,
+            "src/main.rs",
+            Some("/*\n".to_string()),
+        )
+        .render(SyntaxHighlightTheme::Dark, ThemeName::Dark, 80, false);
         let without_prefix = ColorDiff::new(hunk, None, "src/main.rs", None).render(
             SyntaxHighlightTheme::Dark,
+            ThemeName::Dark,
             80,
             false,
         );
@@ -1339,6 +1501,7 @@ mod tests {
     fn color_file_uses_bat_syntect_assets_for_numbered_preview() {
         let lines = ColorFile::new("fn main() {\n    let value = 1;\n}\n", "src/main.rs").render(
             SyntaxHighlightTheme::Dark,
+            ThemeName::Dark,
             80,
             false,
         );
@@ -1378,17 +1541,21 @@ mod tests {
                 file_path: Some("src/main.rs".to_string()),
                 first_line: Some("let old = 1;".to_string()),
                 theme: SyntaxHighlightTheme::Ansi,
+                theme_name: ThemeName::DarkAnsi,
                 prefix_content: None,
             },
         );
 
-        assert!(lines[0].segments[0].text.contains('-'));
+        // Number, then marker: neither is dimmed (`dimContent` runs before
+        // `addMarker`/`addLineNumber`).
+        assert_eq!(lines[0].segments[1].text, "-");
         assert!(!lines[0].segments[0].dim);
+        assert!(!lines[0].segments[1].dim);
         assert!(
             lines[0]
                 .segments
                 .iter()
-                .skip(1)
+                .skip(2)
                 .filter(|segment| !segment.text.trim().is_empty())
                 .all(|segment| segment.dim)
         );
@@ -1400,11 +1567,13 @@ mod tests {
             "fn main() {\n    let value = 1;\n    // c\n    return \"hi\";\n}\n",
             "src/main.rs",
         )
-        .render(SyntaxHighlightTheme::Ansi, 80, false);
+        .render(SyntaxHighlightTheme::Ansi, ThemeName::DarkAnsi, 80, false);
 
+        // Code segments only: each row's first segment is its line number,
+        // painted in the palette foreground.
         let foreground_for = |needle: &str| -> Option<Color> {
             lines.iter().find_map(|line| {
-                line.segments.iter().find_map(|segment| {
+                line.segments.iter().skip(1).find_map(|segment| {
                     (segment.text.contains(needle))
                         .then_some(segment.foreground)
                         .flatten()
@@ -1412,11 +1581,9 @@ mod tests {
             })
         };
 
+        // `colorToEscape` writes indexes below 16 as the basic colors.
         let ansi_index = |color: Color| -> Option<u8> {
-            match color {
-                Color::AnsiValue(index) => Some(index),
-                _ => None,
-            }
+            (0..=255).find(|index| ansi_index_color(*index) == color)
         };
 
         // color-diff-napi ANSI_SCOPES

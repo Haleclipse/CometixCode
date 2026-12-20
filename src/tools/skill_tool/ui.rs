@@ -2,7 +2,7 @@
 
 use super::Output;
 use crate::components::messages::user_tool_result_message::utils::{
-    ToolRenderLine, ToolRenderTone,
+    ToolRenderLine, ToolRenderSegment, ToolRenderTone,
 };
 
 pub fn render_tool_use_message(
@@ -156,8 +156,12 @@ pub(crate) fn render_tool_result_message(
     let Some(output) = raw_output.and_then(parse_output) else {
         return Vec::new();
     };
+    // CC `UI.tsx:27-31`, `:53-57`: both branches are a
+    // `<MessageResponse height={1}>`.
     match output {
-        Output::Forked { .. } => vec![ToolRenderLine::new("Done", ToolRenderTone::Normal)],
+        Output::Forked { .. } => {
+            vec![ToolRenderLine::new("Done", ToolRenderTone::Normal).with_height(1)]
+        }
         Output::Inline {
             allowed_tools,
             model,
@@ -172,10 +176,19 @@ pub(crate) fn render_tool_result_message(
             if let Some(model) = model.filter(|model| !model.is_empty()) {
                 parts.push(model);
             }
-            vec![ToolRenderLine::new(
-                parts.join(" · "),
-                ToolRenderTone::Normal,
-            )]
+            // CC `design-system/Byline.tsx`: a dim ` · ` between the parts.
+            let mut segments = Vec::with_capacity(parts.len() * 2);
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    segments.push(ToolRenderSegment::new(" · ").with_dim_color(true));
+                }
+                segments.push(ToolRenderSegment::new(part.clone()));
+            }
+            vec![
+                ToolRenderLine::new(parts.join(" · "), ToolRenderTone::Normal)
+                    .with_segments(segments)
+                    .with_height(1),
+            ]
         }
     }
 }

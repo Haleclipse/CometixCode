@@ -219,6 +219,7 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
     // (`useTheme`, `<CtrlOToExpand />`, `useShortcutDisplay`); the Rust
     // renderer is a plain function, so this row reads them for it.
     let theme = hooks.use_context::<Theme>();
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
     let (terminal_width, _) = hooks.use_terminal_size();
     let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
     let transcript_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
@@ -233,6 +234,17 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
     let nested_response = hooks
         .try_use_context::<crate::components::message_response::MessageResponseContext>()
         .is_some();
+    // What the renderer's HighlightedCode / StructuredDiff read themselves:
+    // the setting, and a falsy `CLAUDE_CODE_SYNTAX_HIGHLIGHT`
+    // (`StructuredDiff/colorDiff.ts:18-31`).
+    let settings_disabled =
+        crate::state::app_state::use_app_state_maybe_outside_of_provider(&mut hooks, |state| {
+            state.settings.syntax_highlighting_disabled.unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let env_disabled =
+        crate::components::structured_diff::color_diff::syntax_highlighting_disabled_by_env();
+    let syntax_highlighting = !settings_disabled && env_disabled.is_none();
     // CC `:63-69`: a tool not in the pool renders nothing (the REPL primitive
     // fallback has no counterpart; this port has no REPL mode). A tool whose
     // facing name is empty — ToolSearch — still draws its loader row.
@@ -347,8 +359,9 @@ fn VerboseToolUse(props: &VerboseToolUseProps, mut hooks: Hooks) -> impl Into<An
                     verbose: props.verbose,
                     is_transcript_mode: false,
                     terminal_width: terminal_width as usize,
-                    syntax_highlighting: true,
+                    syntax_highlighting,
                     syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+                    theme_name,
                     transcript_shortcut,
                     ctrl_o_to_expand,
                     in_virtual_list,

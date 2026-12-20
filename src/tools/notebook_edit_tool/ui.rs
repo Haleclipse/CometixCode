@@ -228,14 +228,17 @@ pub(crate) fn render_tool_result_message(
     }
     let cell_id = output.cell_id.clone().unwrap_or_default();
     let new_source = output.new_source.clone();
+    // CC `:115-117`: one default-wrapping `<Text>` with a bold cell id.
+    let mut cell_id_segment = StyledSegment::new(cell_id);
+    cell_id_segment.styles.bold = Some(true);
     element! {
         MessageResponse {
             View(flex_direction: FlexDirection::Column) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Updated cell ".to_string(), wrap: TextWrap::NoWrap)
-                    Text(content: cell_id, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: ":".to_string(), wrap: TextWrap::NoWrap)
-                }
+                Text(segments: Some(vec![
+                    StyledSegment::new("Updated cell "),
+                    cell_id_segment,
+                    StyledSegment::new(":"),
+                ]))
                 View(margin_left: 2) {
                     HighlightedCode(code: new_source, file_path: "notebook.py".to_string())
                 }
@@ -306,6 +309,7 @@ pub(crate) fn render_tool_result_lines(
             lines.extend(
                 ColorFile::new(output.new_source.clone(), "notebook.py").render(
                     options.syntax_theme,
+                    options.theme_name,
                     options.terminal_width.saturating_sub(12).max(1),
                     false,
                 ),

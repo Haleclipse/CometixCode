@@ -1332,17 +1332,21 @@ pub(crate) fn render_tool_result_message(
             } else {
                 "Remote agent launched ".to_string()
             };
-            let dim_tail = (!detail.is_empty()).then_some(detail);
+            // One default-wrapping `<Text>` (`:347-352`), clipped to the
+            // response's one row.
+            let mut segments = vec![StyledSegment::new(head)];
+            if !detail.is_empty() {
+                // CC `:349` `<Text dimColor>`.
+                let mut tail = StyledSegment::new(detail);
+                tail.styles.color = Some(theme.inactive);
+                segments.push(tail);
+            }
             Some(
                 element! {
                     View(flex_direction: FlexDirection::Column) {
                         // CC `UI.tsx:346` `<MessageResponse height={1}>`.
                         MessageResponse(height: Some(1u32)) {
-                            Text(content: head, wrap: TextWrap::NoWrap)
-                            // CC `:349` `<Text dimColor>`.
-                            #(dim_tail.map(|tail| element! {
-                                Text(content: tail, color: theme.inactive, wrap: TextWrap::NoWrap)
-                            }))
+                            Text(segments: Some(segments))
                         }
                     }
                 }
@@ -1525,7 +1529,7 @@ pub(crate) fn render_tool_result_lines(
             if !detail.is_empty() {
                 line = line.with_segments(vec![
                     ToolRenderSegment::new("Remote agent launched "),
-                    ToolRenderSegment::new(detail.trim_start().to_string()).with_dim(true),
+                    ToolRenderSegment::new(detail.trim_start().to_string()).with_dim_color(true),
                 ]);
             }
             vec![line]
@@ -1550,7 +1554,7 @@ pub(crate) fn render_tool_result_lines(
             if let Some(hint) = hint {
                 line = line.with_segments(vec![
                     ToolRenderSegment::new("Backgrounded agent"),
-                    ToolRenderSegment::new(hint).with_dim(true),
+                    ToolRenderSegment::new(hint).with_dim_color(true),
                 ]);
             }
             let mut lines = vec![line];

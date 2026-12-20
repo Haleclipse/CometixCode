@@ -112,7 +112,7 @@ pub fn UserToolErrorMessage(
         {
             return element! {
                 MessageResponse {
-                    Text(content: error.to_string(), color: theme.error, wrap: TextWrap::NoWrap)
+                    Text(content: error.to_string(), color: theme.error)
                 }
             }
             .into_any();
@@ -139,7 +139,7 @@ pub fn UserToolErrorMessage(
             };
             return element! {
                 MessageResponse {
-                    Text(content: label.to_string(), color, wrap: TextWrap::NoWrap)
+                    Text(content: label.to_string(), color)
                 }
             }
             .into_any();
@@ -156,11 +156,7 @@ pub fn UserToolErrorMessage(
     {
         return element! {
             MessageResponse {
-                Text(
-                    content: "Error writing file".to_string(),
-                    color: theme.error,
-                    wrap: TextWrap::NoWrap,
-                )
+                Text(content: "Error writing file".to_string(), color: theme.error)
             }
         }
         .into_any();
@@ -174,11 +170,7 @@ pub fn UserToolErrorMessage(
     {
         return element! {
             MessageResponse {
-                Text(
-                    content: "Error editing notebook".to_string(),
-                    color: theme.error,
-                    wrap: TextWrap::NoWrap,
-                )
+                Text(content: "Error editing notebook".to_string(), color: theme.error)
             }
         }
         .into_any();
@@ -192,7 +184,7 @@ pub fn UserToolErrorMessage(
         {
             return element! {
                 MessageResponse {
-                    Text(content: message, color: theme.error, wrap: TextWrap::NoWrap)
+                    Text(content: message, color: theme.error)
                 }
             }
             .into_any();
@@ -224,7 +216,7 @@ pub fn UserToolErrorMessage(
         if let Some(short) = grep_tool::ui::search_tool_use_error_message(&content, props.verbose) {
             return element! {
                 MessageResponse {
-                    Text(content: short.to_string(), color: theme.error, wrap: TextWrap::NoWrap)
+                    Text(content: short.to_string(), color: theme.error)
                 }
             }
             .into_any();

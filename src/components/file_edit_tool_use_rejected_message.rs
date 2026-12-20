@@ -9,7 +9,7 @@ use crate::components::message_response::MessageResponse;
 use crate::components::structured_diff_list::StructuredDiffList;
 use crate::types::message::StructuredDiffHunk;
 use iocraft::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_LINES_TO_RENDER: usize = 10;
 
@@ -38,33 +38,9 @@ pub fn file_edit_rejected_display_path(file_path: &str, verbose: bool) -> String
     if verbose {
         return file_path.to_string();
     }
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    relative_path(&cwd, &PathBuf::from(file_path)).unwrap_or_else(|| file_path.to_string())
-}
-
-fn relative_path(from: &Path, to: &Path) -> Option<String> {
-    let from = from.components().collect::<Vec<_>>();
-    let to = to.components().collect::<Vec<_>>();
-    if from.first() != to.first() {
-        return None;
-    }
-    let common = from
-        .iter()
-        .zip(&to)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut relative = PathBuf::new();
-    for _ in common..from.len() {
-        relative.push("..");
-    }
-    for component in &to[common..] {
-        relative.push(component.as_os_str());
-    }
-    Some(if relative.as_os_str().is_empty() {
-        String::new()
-    } else {
-        relative.display().to_string()
-    })
+    // CC `:41` `relative(getCwd(), file_path)`: Node's `path.relative` from
+    // the current cwd.
+    crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), Path::new(file_path))
 }
 
 /// Maps to: CC new-file preview truncation branch.

@@ -425,7 +425,7 @@ fn mcp_text_output(content: &str, options: &ToolRenderOptions) -> Vec<ToolRender
                 let value = linkify_urls_in_text(&value);
                 ToolRenderLine::new(format!("{padded_key}: {value}"), ToolRenderTone::Normal)
                     .with_segments(vec![
-                        ToolRenderSegment::new(format!("{padded_key}: ")).with_dim(true),
+                        ToolRenderSegment::new(format!("{padded_key}: ")).with_dim_color(true),
                         ToolRenderSegment::new(value),
                     ])
             })

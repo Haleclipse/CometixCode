@@ -21,6 +21,24 @@ pub enum ToolRenderBackground {
     DiffRemoved,
     DiffAddedWord,
     DiffRemovedWord,
+    /// A color the producer resolved itself — color-diff paints with its own
+    /// palette (`native-ts/color-diff/index.ts:282-362`), not the theme's
+    /// diff keys.
+    Color(Color),
+}
+
+impl ToolRenderBackground {
+    /// The theme's diff keys for the semantic backgrounds (the colors
+    /// `StructuredDiffFallback` paints with); a resolved color as it is.
+    pub fn resolve(self, theme: &crate::utils::theme::Theme) -> Color {
+        match self {
+            Self::DiffAdded => theme.diff_added,
+            Self::DiffRemoved => theme.diff_removed,
+            Self::DiffAddedWord => theme.diff_added_word,
+            Self::DiffRemovedWord => theme.diff_removed_word,
+            Self::Color(color) => color,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +46,11 @@ pub struct ToolRenderSegment {
     pub text: String,
     pub foreground: Option<Color>,
     pub background: Option<ToolRenderBackground>,
+    /// SGR dim (`\x1b[2m`), as color-diff writes it.
     pub dim: bool,
+    /// CC `<Text dimColor>`: ThemedText resolves it to the theme's `inactive`
+    /// color (`ThemedText.tsx:106-112`), not to SGR dim.
+    pub dim_color: bool,
     pub bold: bool,
 }
 
@@ -39,8 +61,14 @@ impl ToolRenderSegment {
             foreground: None,
             background: None,
             dim: false,
+            dim_color: false,
             bold: false,
         }
+    }
+
+    pub fn with_dim_color(mut self, dim_color: bool) -> Self {
+        self.dim_color = dim_color;
+        self
     }
 
     pub fn with_background(mut self, background: ToolRenderBackground) -> Self {
@@ -66,6 +94,12 @@ pub struct ToolRenderLine {
     pub background: Option<ToolRenderBackground>,
     pub dim: bool,
     pub segments: Vec<ToolRenderSegment>,
+    /// Maps to: CC `<MessageResponse height={n}>` (`MessageResponse.tsx:8`,
+    /// `:18`) around this line — the row box is `n` rows tall with
+    /// `overflowY="hidden"`, so a line that wraps past it shows its first
+    /// rows only. `None` is a response without `height`: the line wraps in
+    /// full.
+    pub height: Option<u32>,
 }
 
 impl ToolRenderLine {
@@ -76,7 +110,13 @@ impl ToolRenderLine {
             background: None,
             dim: false,
             segments: Vec::new(),
+            height: None,
         }
+    }
+
+    pub fn with_height(mut self, height: u32) -> Self {
+        self.height = Some(height);
+        self
     }
 
     pub fn with_background(mut self, background: ToolRenderBackground) -> Self {
@@ -102,6 +142,9 @@ pub struct ToolRenderOptions {
     pub terminal_width: usize,
     pub syntax_highlighting: bool,
     pub syntax_theme: SyntaxHighlightTheme,
+    /// CC `useTheme()`'s theme name as the drawing component read it — what
+    /// color-diff's `render(themeName, …)` builds its palette from.
+    pub theme_name: crate::utils::theme::ThemeName,
     /// CC `useShortcutDisplay('app:toggleTranscript', 'Global', 'ctrl+o')` as
     /// the drawing component reads it — the shortcut the tool components that
     /// call the hook themselves show (TaskOutput, the fallback error).
@@ -122,6 +165,7 @@ impl Default for ToolRenderOptions {
             terminal_width: 80,
             syntax_highlighting: true,
             syntax_theme: SyntaxHighlightTheme::Dark,
+            theme_name: crate::utils::theme::ThemeName::Dark,
             transcript_shortcut: "ctrl+o".to_string(),
             ctrl_o_to_expand: Some("(ctrl+o to expand)".to_string()),
             in_virtual_list: false,

@@ -18,6 +18,7 @@ use self::user_tool_error_message::UserToolErrorMessage;
 use self::user_tool_reject_message::UserToolRejectMessage;
 use self::user_tool_success_message::UserToolSuccessMessage;
 use self::utils::{ToolRenderLine, ToolRenderOptions, ToolRenderTone};
+use crate::components::shell::output_line::OutputLine;
 use crate::tools::{
     ask_user_question_tool, bash_tool, config_tool, enter_plan_mode_tool, enter_worktree_tool,
     exit_plan_mode_tool, exit_worktree_tool, file_edit_tool, file_read_tool, file_write_tool,
@@ -164,7 +165,6 @@ pub(crate) fn render_tool_result_message(
     options: ToolRenderOptions,
     theme: &crate::utils::theme::Theme,
 ) -> Option<AnyElement<'static>> {
-    use self::utils::ToolRenderBackground;
     use crate::tools::brief_tool::ui::BriefToolResultMessage;
     // CC ToolSearch/TodoWrite have no `renderToolResultMessage`: the `?.()`
     // call is undefined on both mount paths.
@@ -231,19 +231,13 @@ pub(crate) fn render_tool_result_message(
     ) {
         return Some(element);
     }
-    // Grep and Glob no longer carry display variants, so the
-    // SearchResultSummary wrap behavior keys on the tool name, as CC's
-    // per-tool render does (Glob reuses Grep's renderer, GlobTool/UI.tsx:56).
-    // LSP's verbose summary paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter and
-    // `marginLeft={5}` body (`LSPTool/UI.tsx:71-87`); its non-verbose one is a
-    // `MessageResponse`, whose CC gutter is the same five columns (UI-002).
-    let search_result_gutter = tool_name.eq_ignore_ascii_case("Grep")
-        || tool_name.eq_ignore_ascii_case("Glob")
-        || tool_name.eq_ignore_ascii_case("LSP");
     // The verbose summaries that paint their gutter as text and so keep it
-    // when nested: Grep/Glob (`GrepTool/UI.tsx:53`) and LSP's counted path
-    // only — its count-less fallback is a `MessageResponse` (`LSPTool/UI.tsx:
-    // 194-202`), which renders bare when nested.
+    // when nested: Grep/Glob (`GrepTool/UI.tsx:53`; Glob reuses Grep's
+    // renderer, `GlobTool/UI.tsx:56`) and LSP's counted path only, which
+    // paints the same `&nbsp;&nbsp;⎿ &nbsp;` gutter over a `marginLeft={5}`
+    // body (`LSPTool/UI.tsx:71-87`) — its count-less fallback is a
+    // `MessageResponse` (`LSPTool/UI.tsx:194-202`), which renders bare when
+    // nested.
     let painted_search_gutter = tool_name.eq_ignore_ascii_case("Grep")
         || tool_name.eq_ignore_ascii_case("Glob")
         || (tool_name.eq_ignore_ascii_case("LSP")
@@ -275,22 +269,24 @@ pub(crate) fn render_tool_result_message(
                     ToolRenderTone::Error => Some(theme.error),
                     ToolRenderTone::Inactive => Some(theme.inactive),
                 };
-                let background_color = line.background.map(|background| match background {
-                    ToolRenderBackground::DiffAdded => theme.diff_added,
-                    ToolRenderBackground::DiffRemoved => theme.diff_removed,
-                    ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
-                    ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
-                });
+                let background_color = line.background.map(|background| background.resolve(theme));
                 let has_ansi = contains_ansi_escape(&line.text);
-                let line_wrap = if search_result_gutter && verbose && idx > 0 {
-                    TextWrap::Wrap
-                } else {
-                    TextWrap::NoWrap
-                };
                 let dim_text = line.dim;
                 let dim_ansi = matches!(line.tone, ToolRenderTone::Inactive) || line.dim;
+                // CC `MessageResponse.tsx:18`: `height` and the vertical clip
+                // sit on the gutter row's Box, which a nested response skips
+                // (`:12-15`), so a nested line is never clamped.
+                let line_height = line.height.filter(|_| !nested_response);
+                // Every tool result line is a default-wrapping Ink `<Text>`
+                // (no CC tool result passes `wrap="truncate…"`): it wraps in
+                // the width left of the gutter, and a `height` response shows
+                // its first rows only (UI-056).
                 element! {
-                    View(flex_direction: FlexDirection::Row) {
+                    View(
+                        flex_direction: FlexDirection::Row,
+                        height: line_height.map_or(Size::Auto, Size::Length),
+                        overflow_y: if line_height.is_some() { Overflow::Hidden } else { Overflow::Visible },
+                    ) {
                         // The projected rows stand for a tool's
                         // `MessageResponse`; inside another one (an Agent
                         // transcript row) CC's nested `MessageResponse`
@@ -318,33 +314,40 @@ pub(crate) fn render_tool_result_message(
                                 wrap: TextWrap::NoWrap,
                             )
                         }))
-                        #(if has_ansi {
-                            Some(element! {
-                                Ansi(content: line.text, color: line_color, dim_color: dim_ansi, wrap: line_wrap)
-                            }.into_any())
-                        } else if !line.segments.is_empty() {
-                            Some(element! {
-                                View(flex_direction: FlexDirection::Row) {
-                                    #(line.segments.into_iter().map(|segment| {
-                                        let segment_background = segment.background.map(|background| match background {
-                                            ToolRenderBackground::DiffAdded => theme.diff_added,
-                                            ToolRenderBackground::DiffRemoved => theme.diff_removed,
-                                            ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
-                                            ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
-                                        }).or(background_color);
-                                        let segment_color = segment.foreground.or(line_color);
-                                        let segment_dim = dim_text || segment.dim;
-                                        element! {
-                                            Text(content: segment.text, color: segment_color, background_color: segment_background, dim: segment_dim, bold: segment.bold, wrap: TextWrap::NoWrap)
-                                        }
-                                    }))
-                                }
-                            }.into_any())
-                        } else {
-                            Some(element! {
-                                Text(content: line.text, color: line_color, background_color: background_color, dim: dim_text, wrap: line_wrap)
-                            }.into_any())
-                        })
+                        // CC `MessageResponse.tsx:22-24` `<Box flexShrink={1}
+                        // flexGrow={1}>`: the width left of the gutter.
+                        View(flex_shrink: 1.0f32, flex_grow: 1.0f32) {
+                            #(if has_ansi {
+                                Some(element! {
+                                    Ansi(content: line.text, color: line_color, dim_color: dim_ansi)
+                                }.into_any())
+                            } else if !line.segments.is_empty() {
+                                // CC's nested `<Text>` runs are one paragraph,
+                                // so the styled segments wrap as one Text.
+                                let segments = line.segments.into_iter().map(|segment| {
+                                    let mut styled = StyledSegment::new(segment.text);
+                                    styled.styles.background_color = segment
+                                        .background
+                                        .map(|background| background.resolve(theme))
+                                        .or(background_color);
+                                    styled.styles.color = if segment.dim_color {
+                                        Some(theme.inactive)
+                                    } else {
+                                        segment.foreground.or(line_color)
+                                    };
+                                    styled.styles.dim = Some(dim_text || segment.dim);
+                                    styled.styles.bold = Some(segment.bold);
+                                    styled
+                                }).collect::<Vec<_>>();
+                                Some(element! {
+                                    Text(segments: Some(segments))
+                                }.into_any())
+                            } else {
+                                Some(element! {
+                                    Text(content: line.text, color: line_color, background_color: background_color, dim: dim_text)
+                                }.into_any())
+                            })
+                        }
                     }
                 }
             }))
@@ -396,8 +399,10 @@ fn is_task_output_tool(tool_name: &str) -> bool {
 /// return their own `Box` rather than a `MessageResponse` — EnterPlanMode,
 /// ExitPlanMode's success, EnterWorktree, ExitWorktree, AskUserQuestion,
 /// Read's empty notebook, four TaskOutput branches — WebFetch, whose verbose
-/// body sits outside its `MessageResponse`, and Bash/PowerShell and MCP,
-/// whose parts are each their own `MessageResponse`. Their line forms now serve only text
+/// body sits outside its `MessageResponse`, Bash/PowerShell and MCP,
+/// whose parts are each their own `MessageResponse`, and the MCP resource
+/// tools' non-empty `OutputLine`, which folds its body unless verbose. Their
+/// line forms now serve only text
 /// consumers (the skill progress text). CC passes those renderers a theme
 /// name they ignore; their ThemedText reads the palette from context, which
 /// `theme` stands in for. SyntheticOutput's renderer returns a bare string
@@ -518,6 +523,34 @@ fn official_tool_result_element(
                     None => nothing(),
                 },
             );
+        }
+        // CC `ListMcpResourcesTool/UI.tsx:31-34` and `ReadMcpResourceTool/
+        // UI.tsx:39-44`: a non-empty result is `jsonStringify(output, null,
+        // 2)` in an `OutputLine`, which folds it unless verbose; the empty
+        // state is a one-row response and stays on the line pipeline.
+        if tool_name.eq_ignore_ascii_case("ListMcpResources")
+            || tool_name.eq_ignore_ascii_case("ListMcpResourcesTool")
+        {
+            if let Some(output) =
+                tool_use_result.and_then(list_mcp_resources_tool::ui::parse_output)
+                && !output.is_empty()
+            {
+                let content = crate::utils::slow_operations::json_stringify(
+                    &list_mcp_resources_tool::output_to_value(&output),
+                    2,
+                );
+                return Some(element! { OutputLine(content, verbose) }.into_any());
+            }
+        } else if (tool_name.eq_ignore_ascii_case("ReadMcpResource")
+            || tool_name.eq_ignore_ascii_case("ReadMcpResourceTool"))
+            && let Some(output) = tool_use_result.and_then(read_mcp_resource_tool::ui::parse_output)
+            && !output.contents.is_empty()
+        {
+            let content = crate::utils::slow_operations::json_stringify(
+                &read_mcp_resource_tool::ui::parsed_output_value(&output),
+                2,
+            );
+            return Some(element! { OutputLine(content, verbose) }.into_any());
         }
         // CC `FileReadTool/UI.tsx:100-102`: an empty notebook is a bare error
         // `<Text>`, not a `MessageResponse`; every other Read branch has one

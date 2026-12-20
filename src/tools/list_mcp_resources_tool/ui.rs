@@ -45,11 +45,11 @@ pub(crate) fn render_tool_result_message(
     let Some(output) = raw_output.and_then(parse_output) else {
         return Vec::new();
     };
+    // CC `UI.tsx:24-28`: a `<MessageResponse height={1}>`.
     if output.is_empty() {
-        return vec![ToolRenderLine::new(
-            "(No resources found)",
-            ToolRenderTone::Inactive,
-        )];
+        return vec![
+            ToolRenderLine::new("(No resources found)", ToolRenderTone::Inactive).with_height(1),
+        ];
     }
     let formatted =
         crate::components::messages::user_tool_result_message::utils::pretty_json_for_display(

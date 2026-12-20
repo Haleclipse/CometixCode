@@ -245,6 +245,11 @@ pub fn render_tool_result_lines(
                 if let Some(segments) = segments {
                     line = line.with_segments(segments);
                 }
+                // CC `UI.tsx:93-147`: every branch but the empty notebook's
+                // bare `<Text>` is a `<MessageResponse height={1}>`.
+                if !matches!(output, Output::Notebook { cells, .. } if cells.is_empty()) {
+                    line = line.with_height(1);
+                }
                 return vec![line];
             }
             let mut tone = ToolRenderTone::Normal;

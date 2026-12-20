@@ -158,9 +158,14 @@ pub(crate) fn render_tool_result_message(
         .filter(|_| result_count > 0)
     {
         summary.push_str(hint);
-        segments.push(ToolRenderSegment::new(hint).with_dim(true));
+        segments.push(ToolRenderSegment::new(hint).with_dim_color(true));
     }
-    vec![ToolRenderLine::new(summary, ToolRenderTone::Normal).with_segments(segments)]
+    // CC `:89-94`: a `<MessageResponse height={1}>`.
+    vec![
+        ToolRenderLine::new(summary, ToolRenderTone::Normal)
+            .with_segments(segments)
+            .with_height(1),
+    ]
 }
 
 /// Maps to: CC `tools/LSPTool/UI.tsx:102-158` `renderToolUseMessage`.

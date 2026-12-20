@@ -111,17 +111,22 @@ pub(crate) fn render_tool_result_message(
         .filter(|item| matches!(item, WebSearchResultItem::SearchResult(_)))
         .count();
     let time_display = web_search_time_display(output.duration_seconds);
-    vec![ToolRenderLine::new(
-        format!(
-            "Did {search_count} {} in {time_display}",
-            if search_count == 1 {
-                "search"
-            } else {
-                "searches"
-            }
-        ),
-        ToolRenderTone::Normal,
-    )]
+    // CC `UI.tsx:109-116`: a `<MessageResponse height={1}>` (the outer
+    // `space-between` Box has one child and draws nothing).
+    vec![
+        ToolRenderLine::new(
+            format!(
+                "Did {search_count} {} in {time_display}",
+                if search_count == 1 {
+                    "search"
+                } else {
+                    "searches"
+                }
+            ),
+            ToolRenderTone::Normal,
+        )
+        .with_height(1),
+    ]
 }
 
 /// CC `UI.tsx:103-106` timeDisplay.

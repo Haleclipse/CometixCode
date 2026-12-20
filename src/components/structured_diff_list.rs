@@ -32,18 +32,22 @@ pub fn structured_diff_list_lines(
     file_content: Option<&str>,
     skip_highlighting: bool,
     syntax_theme: SyntaxHighlightTheme,
+    theme_name: crate::utils::theme::ThemeName,
 ) -> Vec<ToolRenderLine> {
-    if skip_highlighting || file_path.is_empty() {
+    if skip_highlighting {
         return structured_diff::render_hunks(hunks, dim, width.max(1));
     }
+    // CC `StructuredDiff.tsx:142-153`: color-diff renders whatever the path;
+    // an empty one only finds no language.
     structured_diff::render_hunks_with_syntax(
         hunks,
         dim,
         width.max(1),
         structured_diff::SyntaxHighlightOptions {
-            file_path: Some(file_path.to_string()),
+            file_path: (!file_path.is_empty()).then(|| file_path.to_string()),
             first_line: first_line.map(ToString::to_string),
             theme: syntax_theme,
+            theme_name,
             prefix_content: file_content.map(ToString::to_string),
         },
     )

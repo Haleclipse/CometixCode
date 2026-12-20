@@ -367,6 +367,7 @@ fn render_structured_diff_lines(
         file_path: path.map(str::to_string),
         first_line: None,
         theme: options.syntax_theme,
+        theme_name: options.theme_name,
         prefix_content: None,
     };
     if !diff_hunks.is_empty() {

@@ -129,6 +129,7 @@ fn theme_picker_demo_diff_lines(
                 file_path: Some("demo.js".to_string()),
                 first_line: None,
                 theme: get_syntax_theme(theme_name.setting_value()).highlight_theme(),
+                theme_name,
                 prefix_content: None,
             },
         )
@@ -138,12 +139,7 @@ fn theme_picker_demo_diff_lines(
 }
 
 fn tool_background_color(theme: Theme, background: ToolRenderBackground) -> Color {
-    match background {
-        ToolRenderBackground::DiffAdded => theme.diff_added,
-        ToolRenderBackground::DiffRemoved => theme.diff_removed,
-        ToolRenderBackground::DiffAddedWord => theme.diff_added_word,
-        ToolRenderBackground::DiffRemovedWord => theme.diff_removed_word,
-    }
+    background.resolve(&theme)
 }
 
 fn tool_tone_color(theme: Theme, tone: ToolRenderTone) -> Option<Color> {
