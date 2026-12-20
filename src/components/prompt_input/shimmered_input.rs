@@ -237,14 +237,12 @@ fn visible_utf16_len(text: &str) -> usize {
         .sum()
 }
 
-fn segment_text_by_highlights(text: &str, highlights: &[TextHighlight]) -> Vec<Segment> {
-    if highlights.is_empty() {
-        return vec![Segment {
-            text: text.to_string(),
-            start: 0,
-            highlight: None,
-        }];
-    }
+/// Maps to: CC `utils/textHighlighting.ts:35-57`, the overlap resolution
+/// `segmentTextByHighlights` runs before it segments: by start, then by
+/// priority, an empty highlight or one overlapping an accepted one is
+/// dropped. `BaseTextInput` resolves over the whole rendered value before it
+/// splits the highlights around the cursor cell.
+pub(crate) fn resolve_highlights(highlights: &[TextHighlight]) -> Vec<TextHighlight> {
     let mut sorted = highlights.to_vec();
     sorted.sort_by(|a, b| {
         a.start
@@ -263,6 +261,18 @@ fn segment_text_by_highlights(text: &str, highlights: &[TextHighlight]) -> Vec<S
         accepted.push(highlight);
     }
     accepted.sort_by_key(|highlight| highlight.start);
+    accepted
+}
+
+fn segment_text_by_highlights(text: &str, highlights: &[TextHighlight]) -> Vec<Segment> {
+    if highlights.is_empty() {
+        return vec![Segment {
+            text: text.to_string(),
+            start: 0,
+            highlight: None,
+        }];
+    }
+    let accepted = resolve_highlights(highlights);
 
     let mut segmenter = AnsiHighlightSegmenter::new(text);
     let mut out = Vec::new();
@@ -364,11 +374,17 @@ pub fn HighlightedInput(
                         element! { Text(content: ch.to_string(), color: theme.color(key)) }.into_any()
                     }).collect::<Vec<_>>();
                 }
+                // CC `:107-114` `<Text color dimColor inverse>` is ThemedText:
+                // `dimColor` is the `inactive` foreground in place of the
+                // color (`ThemedText.tsx:107-113`), not SGR dim.
                 return vec![element! {
                     Ansi(
                         content: text,
-                        color: highlight.color.map(|key| theme.color(key)),
-                        dim_color: highlight.dim_color,
+                        color: if highlight.dim_color {
+                            Some(theme.inactive)
+                        } else {
+                            highlight.color.map(|key| theme.color(key))
+                        },
                         invert: highlight.inverse,
                         wrap: TextWrap::NoWrap,
                     )

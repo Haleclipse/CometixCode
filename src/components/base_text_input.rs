@@ -6,7 +6,9 @@
 //! placeholder rendering via `hooks/renderPlaceholder.ts`, and appends command
 //! argument hints using the official gate.
 
-use crate::components::prompt_input::shimmered_input::{HighlightedInput, TextHighlight};
+use crate::components::prompt_input::shimmered_input::{
+    HighlightedInput, TextHighlight, resolve_highlights,
+};
 use crate::hooks::render_placeholder::{PlaceholderRenderOptions, render_placeholder};
 use crate::hooks::use_text_input::TextInputState;
 use crate::utils::cursor::RenderedLine;
@@ -94,16 +96,18 @@ pub fn BaseTextInput(
     // CC `BaseTextInput.tsx:144` `<Text dimColor={props.dimColor}>` is
     // ThemedText (`ink.ts:37`), whose dimColor is the `inactive` foreground,
     // not SGR dim (PORTING.md dimColor contract).
-    let dim_color = hooks
+    let theme = hooks
         .try_use_context::<crate::utils::theme::Theme>()
-        .map(|theme| theme.inactive)
-        .unwrap_or_else(|| crate::utils::theme::current().inactive);
+        .map(|theme| *theme)
+        .unwrap_or_else(|| *crate::utils::theme::current());
+    let dim_color = theme.inactive;
     let text_color = props.dim_color.then_some(dim_color);
     // Maps to CC `useDeclaredCursor({ line, column, active })`: park the
     // physical terminal cursor for IME/accessibility coordinates, but keep it
     // hidden in the normal synthetic-cursor path. CC hides the native cursor at
     // the App boundary; the visible caret is the inverted cell rendered below,
-    // whose background is the terminal foreground color.
+    // whose background is the cell's foreground: the terminal's, or the
+    // `inactive` of a dim input.
     hooks.use_declared_cursor_with_visibility(
         props.input_state.cursor_line as isize,
         props.input_state.cursor_column as isize,
@@ -143,52 +147,151 @@ pub fn BaseTextInput(
             before: String::new(),
             cursor: String::new(),
             after: String::new(),
+            start: 0,
+            is_preceded_by_newline: true,
         }]
     } else {
         props.input_state.rendered_lines.clone()
     };
     let last_idx = lines.len().saturating_sub(1);
     let argument_hint_for_render = argument_hint.clone();
-    let mut visible_offset = props.input_state.viewport_char_offset;
+
+    // Highlight offsets are UTF-16 units; the cursor and viewport offsets here
+    // are UTF-8 byte offsets into the value.
+    let utf16_offset = |offset: usize| {
+        props.value[..crate::utils::cursor::clamp_cursor(&props.value, offset)]
+            .encode_utf16()
+            .count()
+    };
+    // CC `:97-105`: while the cursor shows, a highlight containing it is
+    // dropped unless it only dims.
+    let cursor_utf16 = utf16_offset(props.cursor_offset);
+    let cursor_filtered = props
+        .highlights
+        .iter()
+        .filter(|highlight| {
+            !props.show_cursor
+                || highlight.dim_color
+                || cursor_utf16 < highlight.start
+                || cursor_utf16 >= highlight.end
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    // CC `:107-119`: with the viewport scrolled, the highlights reaching into
+    // it, clipped at its start. Positions stay text offsets here (CC moves
+    // them to the windowed value's); the first visible line starts at its
+    // own offset below. Any highlight puts the whole value through
+    // `HighlightedInput`, none through one `<Text dimColor>` (`:121-144`).
+    let viewport_char_offset = utf16_offset(props.input_state.viewport_char_offset);
+    let viewport_char_end = utf16_offset(props.input_state.viewport_char_end);
+    let filtered_highlights = cursor_filtered
+        .iter()
+        .filter(|highlight| {
+            viewport_char_offset == 0
+                || (highlight.end > viewport_char_offset && highlight.start < viewport_char_end)
+        })
+        .map(|highlight| TextHighlight {
+            start: highlight.start.max(viewport_char_offset),
+            ..highlight.clone()
+        })
+        .collect::<Vec<_>>();
+    let plain_color = if filtered_highlights.is_empty() {
+        text_color
+    } else {
+        None
+    };
+    // `HighlightedInput` resolves overlaps once over the whole value
+    // (`textHighlighting.ts:35-57`); the parts below are split from that, so a
+    // highlight dropped there cannot win inside one part.
+    let highlights = resolve_highlights(&filtered_highlights);
+    // Placement. CC finds a highlight's characters in `renderedValue`, the
+    // lines `Cursor.render` joins with '\n' (`Cursor.ts:219-298`). After a
+    // newline the lines are the same here, so such a line starts where CC's
+    // does: one past the previous rendered line. CC's word wrap
+    // (`MeasuredText`, `wrapAnsi` with trimmed line ends) makes a soft break
+    // at a space cost nothing; this port wraps by character (UI-106), where
+    // counting that join would move the line's highlights one cell left, so a
+    // soft-wrapped line advances by the text it follows instead — CC's result
+    // for a break at a space.
+    let mut previous_line: Option<(usize, usize, usize)> = None;
     let rendered_lines = lines
         .into_iter()
         .map(|line| {
             let before_len = line.before.encode_utf16().count();
             let cursor_len = line.cursor.encode_utf16().count();
             let after_len = line.after.encode_utf16().count();
-            let before_highlights = local_highlights(
-                &props.highlights,
-                visible_offset,
-                visible_offset + before_len,
-            );
-            let after_start = visible_offset + before_len + cursor_len;
+            let line_position = match previous_line {
+                None => line.start,
+                Some((position, _, rendered_len)) if line.is_preceded_by_newline => {
+                    position + rendered_len + 1
+                }
+                Some((position, start, _)) => position + (line.start - start),
+            };
+            previous_line = Some((
+                line_position,
+                line.start,
+                before_len + cursor_len + after_len,
+            ));
+            let cursor_start = line_position + before_len;
+            let after_start = cursor_start + cursor_len;
+            let before_highlights = local_highlights(&highlights, line_position, cursor_start);
+            let cursor_highlight = local_highlights(&highlights, cursor_start, after_start)
+                .into_iter()
+                .next();
             let after_highlights =
-                local_highlights(&props.highlights, after_start, after_start + after_len);
-            visible_offset += before_len + cursor_len + after_len;
-            (line, before_highlights, after_highlights)
+                local_highlights(&highlights, after_start, after_start + after_len);
+            (line, before_highlights, cursor_highlight, after_highlights)
         })
         .collect::<Vec<_>>();
 
     element! {
         View(flex_direction: FlexDirection::Column, overflow: Overflow::Hidden) {
-            #(rendered_lines.into_iter().enumerate().map(|(idx, (line, before_highlights, after_highlights))| {
+            #(rendered_lines.into_iter().enumerate().map(|(idx, (line, before_highlights, cursor_highlight, after_highlights))| {
                 let show_hint_here = idx == last_idx;
                 let hint = argument_hint_for_render.clone();
+                // CC TextInput hands `useTextInput` an identity `invert` when
+                // the terminal is blurred (or accessibility is on), so the
+                // cursor cell keeps its width but loses its inversion;
+                // `terminal_focus` is that gate here (TextInput folds
+                // accessibility into it; PromptInput and VimTextInput pass the
+                // terminal's focus alone).
+                let cursor_invert =
+                    props.show_cursor && props.terminal_focus && !line.cursor.is_empty();
+                // CC lays the highlight over the inverted cursor text like any
+                // other (`HighlightedInput`'s `Text` around `chalk.inverse`),
+                // so a highlight covering the cell keeps its color there. A
+                // shimmer highlight's sweep does not pass over this cell. A
+                // `dimColor` highlight is ThemedText's: the `inactive`
+                // foreground in place of its color (`ThemedText.tsx:107-113`).
+                let cursor_cell = match cursor_highlight {
+                    Some(highlight) => element! {
+                        Ansi(
+                            content: line.cursor.clone(),
+                            color: if highlight.dim_color {
+                                Some(theme.inactive)
+                            } else {
+                                highlight.color.map(|key| theme.color(key))
+                            },
+                            invert: cursor_invert || highlight.inverse,
+                            wrap: TextWrap::NoWrap,
+                        )
+                    }
+                    .into_any(),
+                    None => element! {
+                        Text(content: line.cursor.clone(), color: plain_color, invert: cursor_invert, wrap: TextWrap::NoWrap)
+                    }
+                    .into_any(),
+                };
                 element! {
                     View(flex_direction: FlexDirection::Row, height: 1u32, overflow: Overflow::Hidden) {
                         #(if before_highlights.is_empty() {
-                            element! { Text(content: line.before, color: text_color, wrap: TextWrap::NoWrap) }.into_any()
+                            element! { Text(content: line.before, color: plain_color, wrap: TextWrap::NoWrap) }.into_any()
                         } else {
                             element! { HighlightedInput(text: line.before, highlights: before_highlights) }.into_any()
                         })
-                        // CC TextInput hands `useTextInput` an identity
-                        // `invert` when the terminal is blurred (or
-                        // accessibility is on), so the cursor cell keeps its
-                        // width but loses its inversion; `terminal_focus` is
-                        // that gate here.
-                        Text(content: line.cursor.clone(), invert: props.show_cursor && props.terminal_focus && !line.cursor.is_empty(), wrap: TextWrap::NoWrap)
+                        #(cursor_cell)
                         #(if after_highlights.is_empty() {
-                            element! { Text(content: line.after, color: text_color, wrap: TextWrap::NoWrap) }.into_any()
+                            element! { Text(content: line.after, color: plain_color, wrap: TextWrap::NoWrap) }.into_any()
                         } else {
                             element! { HighlightedInput(text: line.after, highlights: after_highlights) }.into_any()
                         })
@@ -234,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn base_text_input_cursor_uses_hidden_declared_cursor_and_terminal_fg_cell() {
+    fn base_text_input_cursor_uses_hidden_declared_cursor_and_inverted_cell() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 BaseTextInput(
@@ -242,6 +345,8 @@ mod tests {
                         before: "abc".to_string(),
                         cursor: "d".to_string(),
                         after: "ef".to_string(),
+                        start: 0,
+                        is_preceded_by_newline: true,
                     }]),
                     value: "abcdef".to_string(),
                     focus: true,
@@ -256,18 +361,22 @@ mod tests {
         let declaration = canvas.cursor_declaration().expect("cursor declaration");
         assert!(
             !declaration.visible,
-            "normal text input should park but hide the physical cursor so the visible caret is the synthetic terminal-fg inverted cell"
+            "normal text input should park but hide the physical cursor so the visible caret is the synthetic inverted cell"
         );
         let cursor_style = canvas.resolved_text_style(3, 0).expect("cursor style");
         assert!(cursor_style.invert, "cursor cell should be inverted");
+        // CC `:144` wraps the whole rendered value, `chalk.inverse` cursor
+        // included, in `<Text dimColor>`: the inverted cell takes the
+        // `inactive` foreground too.
         assert_eq!(
-            cursor_style.color, None,
-            "cursor cell must not force a theme foreground; inversion should use the terminal foreground color"
+            cursor_style.color,
+            Some(crate::utils::theme::current().inactive),
+            "a dim input's cursor cell inverts over the inactive foreground"
         );
         assert_eq!(
             cursor_style.weight,
             Weight::Normal,
-            "cursor cell should not inherit dim input text styling"
+            "cursor cell is not SGR-dimmed"
         );
         // CC `BaseTextInput.tsx:144` `<Text dimColor>` is ThemedText: the
         // `inactive` foreground, not SGR dim.

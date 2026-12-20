@@ -78,6 +78,9 @@ pub struct UseTextInputOptions {
     /// Maps to CC `useTextInput`'s `mask` option (`mask = ''`), handed to
     /// `Cursor.render`; empty renders the text as is.
     pub mask: String,
+    /// Maps to CC `useTextInput`'s `cursorChar` option, handed to
+    /// `Cursor.render`: `' '` while the input shows its cursor, `''` otherwise.
+    pub cursor_char: String,
     pub disable_cursor_movement_for_up_down_keys: bool,
     pub disable_escape_double_press: bool,
     /// Maps to: CC event-order parity for `useCancelRequest`. Ink delivers
@@ -587,7 +590,11 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
     let cursor = cursor_from_options(options.clone(), retained_cursor);
     let pos = cursor.get_position();
     let viewport_start_line = cursor.get_viewport_start_line(options.max_visible_lines);
-    let rendered_lines = cursor.render_lines(options.max_visible_lines, &options.mask);
+    let rendered_lines = cursor.render_lines(
+        &options.cursor_char,
+        options.max_visible_lines,
+        &options.mask,
+    );
     let viewport_char_offset = cursor.get_viewport_char_offset(options.max_visible_lines);
     let viewport_char_end = cursor.get_viewport_char_end(options.max_visible_lines);
 
@@ -779,6 +786,7 @@ mod tests {
                 columns: 80,
                 max_visible_lines: None,
                 mask: String::new(),
+                cursor_char: " ".to_string(),
                 disable_cursor_movement_for_up_down_keys: false,
                 disable_escape_double_press: props.disabled,
                 cancel_passthrough: false,
@@ -868,6 +876,7 @@ mod tests {
                 columns: 80,
                 max_visible_lines: None,
                 mask: String::new(),
+                cursor_char: " ".to_string(),
                 disable_cursor_movement_for_up_down_keys: false,
                 disable_escape_double_press: false,
                 cancel_passthrough: props.cancel_passthrough,
@@ -938,6 +947,7 @@ mod tests {
                 columns: 80,
                 max_visible_lines: None,
                 mask: String::new(),
+                cursor_char: " ".to_string(),
                 disable_cursor_movement_for_up_down_keys: false,
                 disable_escape_double_press: false,
                 cancel_passthrough: false,

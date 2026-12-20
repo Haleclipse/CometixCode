@@ -105,6 +105,8 @@ pub fn TextInput<'a>(
             columns: props.columns.max(1),
             max_visible_lines: props.max_visible_lines,
             mask: props.mask.clone(),
+            // CC `TextInput.tsx:119`.
+            cursor_char: if props.show_cursor { " " } else { "" }.to_string(),
             disable_cursor_movement_for_up_down_keys: props
                 .disable_cursor_movement_for_up_down_keys,
             disable_escape_double_press: props.disable_escape_double_press,

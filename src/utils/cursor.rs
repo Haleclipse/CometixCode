@@ -149,6 +149,12 @@ pub struct RenderedLine {
     pub before: String,
     pub cursor: String,
     pub after: String,
+    /// The UTF-16 offset in the cursor's text where the line begins.
+    /// `BaseTextInput` places highlights from it (see the note there).
+    pub start: usize,
+    /// CC `WrappedLine.isPrecededByNewline` (`Cursor.ts:1371-1374`): the line
+    /// follows a `'\n'` in the text rather than a soft wrap.
+    pub is_preceded_by_newline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -571,10 +577,28 @@ impl Cursor {
     /// terminal does not leak the start of a token; other lines are trimmed
     /// (`:242`) and the cursor falls on the masked text by display width
     /// (`:250-269`).
-    pub fn render_lines(&self, max_visible_lines: Option<usize>, mask: &str) -> Vec<RenderedLine> {
+    ///
+    /// `cursor_char` is CC's `cursorChar` (`' '` while the cursor shows, `''`
+    /// otherwise — `TextInput.tsx:119`, `VimTextInput.tsx:34`): the cell a
+    /// cursor past the line's last grapheme falls on.
+    pub fn render_lines(
+        &self,
+        cursor_char: &str,
+        max_visible_lines: Option<usize>,
+        mask: &str,
+    ) -> Vec<RenderedLine> {
         let lines = self.wrapped_lines();
         let (cursor_line, cursor_column) = self.line_col_with_lines(&lines);
         let (start_line, end_line) = viewport_range(lines.len(), cursor_line, max_visible_lines);
+        // Each visible line's UTF-16 start, counted in one pass, and CC's
+        // `isPrecededByNewline` (`Cursor.ts:1306-1307`).
+        let mut counted = (0, 0);
+        let mut line_start = |line_idx: usize, line: &WrappedLine| {
+            counted.1 += self.text[counted.0..line.start].encode_utf16().count();
+            counted.0 = line.start;
+            let is_preceded_by_newline = line_idx == 0 || self.text[..line.start].ends_with('\n');
+            (counted.1, is_preceded_by_newline)
+        };
         if !mask.is_empty() {
             return lines[start_line..end_line]
                 .iter()
@@ -582,14 +606,21 @@ impl Cursor {
                 .map(|(idx, line)| {
                     let line_idx = start_line + idx;
                     let raw = &self.text[line.start..line.end];
+                    let (start, is_preceded_by_newline) = line_start(line_idx, line);
                     let display = masked_line(raw, mask, line_idx + 1 == lines.len());
                     if line_idx == cursor_line {
-                        split_at_column(&display, cursor_column)
+                        RenderedLine {
+                            start,
+                            is_preceded_by_newline,
+                            ..split_at_column(&display, cursor_column, cursor_char)
+                        }
                     } else {
                         RenderedLine {
                             before: display.js_trim_end().to_string(),
                             cursor: String::new(),
                             after: String::new(),
+                            start,
+                            is_preceded_by_newline,
                         }
                     }
                 })
@@ -602,11 +633,14 @@ impl Cursor {
             .map(|(idx, line)| {
                 let line_idx = start_line + idx;
                 let raw = &self.text[line.start..line.end];
+                let (start, is_preceded_by_newline) = line_start(line_idx, line);
                 if line_idx != cursor_line {
                     return RenderedLine {
                         before: raw.js_trim_end().to_string(),
                         cursor: String::new(),
                         after: String::new(),
+                        start,
+                        is_preceded_by_newline,
                     };
                 }
 
@@ -618,12 +652,16 @@ impl Cursor {
                         before,
                         cursor: self.text[cursor..next].to_string(),
                         after: self.text[next..line.end].js_trim_end().to_string(),
+                        start,
+                        is_preceded_by_newline,
                     }
                 } else {
                     RenderedLine {
                         before,
-                        cursor: " ".to_string(),
+                        cursor: cursor_char.to_string(),
                         after: String::new(),
+                        start,
+                        is_preceded_by_newline,
                     }
                 }
             })
@@ -825,8 +863,9 @@ fn masked_line(text: &str, mask: &str, is_last_line: bool) -> String {
 /// Maps to: CC `utils/Cursor.ts:250-269` — the cursor line split in one pass
 /// over its graphemes, the cursor falling on the first one that reaches past
 /// the cursor's display column, or on the cursor character when none does;
-/// what follows the cursor is trimmed (`:295`).
-fn split_at_column(display: &str, column: usize) -> RenderedLine {
+/// what follows the cursor is trimmed (`:295`). The caller sets `start` and
+/// `is_preceded_by_newline`.
+fn split_at_column(display: &str, column: usize, cursor_char: &str) -> RenderedLine {
     let mut before = String::new();
     let mut at_cursor = None;
     let mut after = String::new();
@@ -846,8 +885,10 @@ fn split_at_column(display: &str, column: usize) -> RenderedLine {
     }
     RenderedLine {
         before,
-        cursor: at_cursor.unwrap_or_else(|| " ".to_string()),
+        cursor: at_cursor.unwrap_or_else(|| cursor_char.to_string()),
         after: after.js_trim_end().to_string(),
+        start: 0,
+        is_preceded_by_newline: false,
     }
 }
 

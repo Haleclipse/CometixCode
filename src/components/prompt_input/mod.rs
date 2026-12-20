@@ -2566,12 +2566,21 @@ pub fn PromptInput<'a>(
         && !local_command_ui_active
         && !prompt_dialog_active
         && footer_item_selected.is_none();
-    // CC `:2903-2904` `showCursor`: no caret while a footer pill is selected
-    // or history is searched. Its `cursorAtImageChip` term (`:851-853`) is
-    // not taken: CC then draws the whole chip from its highlight, cursor
-    // cell included, while `BaseTextInput` here lays no highlight on the
-    // cursor cell — the chip's first cell is inverted by the caret instead.
-    let text_input_show_cursor = footer_item_selected.is_none() && !history_search_active;
+    // CC `:2903-2904` `showCursor`: no caret while a footer pill is selected,
+    // history is searched, or the cursor sits on an image chip's start
+    // (`cursorAtImageChip`, `:851-853`) — the chip's inverted highlight, cursor
+    // cell included, is the cursor then.
+    // Clamped like the chip's inverted highlight (`combined_highlights`), so
+    // the two agree on which chip the cursor is at.
+    let cursor_at_image_chip = {
+        let value = input.read();
+        let cursor = crate::utils::cursor::clamp_cursor(&value, cursor_offset.get());
+        image_ref_positions(&value)
+            .iter()
+            .any(|&(start, _)| start == cursor)
+    };
+    let text_input_show_cursor =
+        footer_item_selected.is_none() && !history_search_active && !cursor_at_image_chip;
     // CC PromptInput.tsx:1663,2510-2511 owns a separate double-press timer
     // from useTextInput's clear-input timer. Decide eligibility from this
     // render's input, not the final text after an entire input batch edits it.
@@ -2683,6 +2692,9 @@ pub fn PromptInput<'a>(
             max_visible_lines,
             // CC PromptInput passes no mask to its text input.
             mask: String::new(),
+            // CC `TextInput.tsx:119` / `VimTextInput.tsx:34` over the
+            // `showCursor` PromptInput hands them (`:2903-2904`).
+            cursor_char: if text_input_show_cursor { " " } else { "" }.to_string(),
             disable_cursor_movement_for_up_down_keys: has_suggestions,
             disable_escape_double_press: has_suggestions,
             // While a query is running, Escape belongs to the Repl-level
