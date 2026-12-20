@@ -462,7 +462,8 @@ pub fn MCPListPanel<'a>(
                     })
                     View(flex_direction: FlexDirection::Column) {
                         #(if has_failed_clients {
-                            Some(element! { Text(content: if debug_mode { "※ Error logs shown inline with --debug".to_string() } else { "※ Run claude --debug to see error logs".to_string() }, color: theme.inactive, wrap: TextWrap::NoWrap) })
+                            // CC `:328-332`: a wrapping `<Text dimColor>`.
+                            Some(element! { Text(content: if debug_mode { "※ Error logs shown inline with --debug".to_string() } else { "※ Run claude --debug to see error logs".to_string() }, color: theme.inactive, wrap: TextWrap::Wrap) })
                         } else { None })
                         // CC `:334-339`: the Link inside `<Text dimColor>`
                         // takes its `inactive` foreground.

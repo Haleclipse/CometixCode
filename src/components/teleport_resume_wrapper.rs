@@ -97,10 +97,17 @@ pub fn TeleportResumeWrapper(
                     // `<Text dimColor>` takes its `inactive` foreground.
                     Text(content: "Failed to resume session".to_string(), weight: Weight::Bold, color: theme.error, wrap: TextWrap::NoWrap)
                     Text(content: error.message.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                        Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                        Text(content: "Esc".to_string(), weight: Weight::Bold, color: theme.inactive, wrap: TextWrap::NoWrap)
-                        Text(content: " to cancel".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    // One `<Text dimColor>` flow with the bold key inside it.
+                    View(margin_top: 1u32) {
+                        Text(
+                            segments: Some({
+                                let mut key = StyledSegment::new("Esc");
+                                key.styles.bold = Some(true);
+                                vec![StyledSegment::new("Press "), key, StyledSegment::new(" to cancel")]
+                            }),
+                            color: theme.inactive,
+                            wrap: TextWrap::Wrap,
+                        )
                     }
                 }
             }
