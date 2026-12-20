@@ -1,10 +1,11 @@
 //! Maps to: CC `components/PromptInput/PromptInputFooter.tsx`.
 //!
 //! Cometix keeps this footer in normal document flow for the main-screen /
-//! native-scrollback path. It mirrors the official row ordering (optional
-//! status line, then left-side mode/hints plus right-side notifications) while
-//! keeping status-line command execution as the only command-hook special case,
-//! with no fullscreen/overlay behavior.
+//! native-scrollback path. It mirrors the official layout (a left column of
+//! the optional status line over the left-side mode/hints, beside — or, under
+//! 80 columns, above — the notifications) while keeping status-line command
+//! execution as the only command-hook special case, with no fullscreen/overlay
+//! behavior.
 
 use super::{
     input_modes::PromptInputMode, notifications,
@@ -17,7 +18,6 @@ use crate::context::notifications::{NotificationColor, NotificationSegment};
 use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::state::app_state::use_app_state;
 use crate::types::permissions::PermissionMode;
-use crate::utils::permissions::permission_mode::is_default_mode;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -115,116 +115,71 @@ pub struct FooterProps {
     pub is_pasting: bool,
 }
 
-/// Single source for "the left side renders a body row for footer pills"
-/// (bash banner, vim indicator, tasks pill, teammate pill). The HEIGHT BUDGET
-/// and the component's own render gate MUST share this predicate: the
-/// 2026-08-07 prompt-box collapse ("2 tasks" under a status line squeezing
-/// the input row out) was exactly this condition living in the component but
-/// not in the budget — the same divergence class as the status-line-loading
-/// collapse documented on `footer_height_for`.
-pub fn footer_has_items(
-    mode: PromptInputMode,
-    vim_mode_active: bool,
-    tasks_state: &super::prompt_input_footer_left_side::TasksFooterState,
-    teammate_count: usize,
-) -> bool {
-    mode == PromptInputMode::Bash
-        || vim_mode_active
-        || tasks_state.shows_tasks_pill()
-        || tasks_state.has_teammate_pills()
-        || tasks_state.is_viewing_completed_teammate
-        || teammate_count > 0
+/// CC's footer has fullscreen-only branches for its `flexShrink:0` bottom
+/// slot: the status line dropped on a short terminal
+/// (`PromptInputFooter.tsx:118-122`), `Notifications` left out of the footer
+/// (`:205`), and an empty mode indicator holding its row
+/// (`PromptInputFooterLeftSide.tsx:609-611`). Cometix renders inline even
+/// when the fullscreen env is on (the internal audience's default), so each
+/// keeps its call behind this stub. The suggestions overlay (`:137-157`) is
+/// PromptInput's own branch.
+pub(super) const FULLSCREEN_FOOTER: bool = false;
+
+/// Maps to: CC `PromptInputFooter.tsx:117` `isNarrow`.
+pub fn footer_is_narrow(columns: u16) -> bool {
+    columns < 80
 }
 
-pub fn footer_row_should_render(
-    exit_hint_visible: bool,
-    is_searching: bool,
-    suppress_hint: bool,
-    _is_loading: bool,
-    permission_mode: PermissionMode,
-    notification_row_count: usize,
-    status_indicator_count: usize,
-    has_footer_items: bool,
-) -> bool {
-    exit_hint_visible
-        || is_searching
-        || notification_row_count > 0
-        || status_indicator_count > 0
-        || !is_default_mode(permission_mode)
-        || !suppress_hint
-        || has_footer_items
+/// Maps to: CC `PromptInputFooter.tsx:121-122` `isShort`.
+pub fn footer_is_short(rows: u16) -> bool {
+    FULLSCREEN_FOOTER && crate::utils::fullscreen::is_fullscreen_env_enabled() && rows < 24
 }
 
-/// `left_side_rows` is what the left side takes
-/// (`prompt_input_footer_left_side::left_side_row_count`): two when the
-/// teammate pills sit above the mode.
-#[allow(clippy::too_many_arguments)]
-fn footer_body_height_for(
-    exit_hint_visible: bool,
-    is_searching: bool,
-    suppress_hint: bool,
-    is_loading: bool,
-    permission_mode: PermissionMode,
-    notification_row_count: usize,
-    status_indicator_count: usize,
-    has_footer_items: bool,
+/// Maps to: CC `PromptInputFooter.tsx:205` `isFullscreen ? null :
+/// <Notifications …/>`.
+fn footer_shows_notifications() -> bool {
+    !(FULLSCREEN_FOOTER && crate::utils::fullscreen::is_fullscreen_env_enabled())
+}
+
+/// The footer's fixed height, from CC's layout (`PromptInputFooter.tsx:167-226`):
+/// a left column of the status line over the left side, and a right box of
+/// `Notifications` beside the bridge indicator. Wide, the two sit side by
+/// side; narrow (`isNarrow`), the right box goes below the left column.
+///
+/// The height budget in `prompt_input/mod.rs` MUST call this with the same
+/// arguments: a row the component renders that the budget does not count
+/// squeezes the input out (the 2026-08-07 collapse, "2 tasks" under a status
+/// line).
+///
+/// `status_line_rows` follows the MOUNT (`status_line_should_render`), not the
+/// text: Cometix's `StatusLine` reserves its row while the command has not
+/// produced text yet, as CC does only in fullscreen (`StatusLine.tsx:393-406`,
+/// "a 0→1 row change when the command finishes steals a row"; inline CC
+/// renders nothing then — a deviation, see `StatusLine`). The hint is
+/// suppressed on SETTINGS (`PromptInputFooter.tsx:135-136`), so counting the
+/// text instead collapsed the prompt box while a configured status line was
+/// loading.
+///
+/// `left_side_rows` is `prompt_input_footer_left_side::left_side_row_count`.
+pub fn footer_height_for(
+    is_narrow: bool,
+    status_line_rows: usize,
     left_side_rows: usize,
+    notification_row_count: usize,
+    status_indicator_count: usize,
 ) -> usize {
-    if footer_row_should_render(
-        exit_hint_visible,
-        is_searching,
-        suppress_hint,
-        is_loading,
-        permission_mode,
-        notification_row_count,
-        status_indicator_count,
-        has_footer_items,
-    ) {
-        (notification_row_count + status_indicator_count)
-            .max(left_side_rows)
-            .max(1)
+    let left = status_line_rows + left_side_rows;
+    let notification_row_count = if footer_shows_notifications() {
+        notification_row_count
     } else {
         0
+    };
+    let right = notification_row_count.max(status_indicator_count);
+    if is_narrow {
+        left + right
+    } else {
+        left.max(right)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn footer_height_for(
-    status_line_configured: bool,
-    exit_hint_visible: bool,
-    is_searching: bool,
-    suppress_hint: bool,
-    is_loading: bool,
-    permission_mode: PermissionMode,
-    notification_row_count: usize,
-    status_indicator_count: usize,
-    has_footer_items: bool,
-    left_side_rows: usize,
-) -> usize {
-    // Height MUST track the same condition as the mount
-    // (`status_line_should_render`), not the text. They used to differ, on the
-    // theory that CC renders nothing while `statusLineText` is undefined — but
-    // CC reserves the row (`StatusLine.tsx:397-406`, and says why at `:393`:
-    // "a 0→1 row change when the command finishes steals a row"). Tracking the
-    // text here meant that while a configured status line was still loading,
-    // the hint row was already suppressed on its account
-    // (`PromptInputFooter.tsx:136` suppresses on SETTINGS) while its own row
-    // was not yet counted — so the footer budget went to zero and the prompt
-    // box collapsed.
-    usize::from(status_line_should_render(
-        status_line_configured,
-        exit_hint_visible,
-    )) + footer_body_height_for(
-        exit_hint_visible,
-        is_searching,
-        suppress_hint,
-        is_loading,
-        permission_mode,
-        notification_row_count,
-        status_indicator_count,
-        has_footer_items,
-        left_side_rows,
-    )
 }
 
 #[component]
@@ -362,9 +317,21 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
             )
         })
     };
+    // Maps to: CC `PromptInputFooter.tsx:110-122`.
+    let (columns, rows) = hooks.use_terminal_size();
+    let is_narrow = footer_is_narrow(columns);
+    let is_short = footer_is_short(rows);
+    // CC `:135-136`.
     let suppress_hint = props.suppress_hint || status_line_configured || props.is_searching;
     let exit_hint_visible = props.exit_hint.is_some();
-    let has_status_line = status_line_should_render(status_line_configured, exit_hint_visible);
+    // CC `:174-178`.
+    let has_status_line = status_line_should_render(
+        props.mode,
+        is_short,
+        exit_hint_visible,
+        props.is_pasting,
+        status_line_configured,
+    );
     // The left side's tasks part and hints, read as `ModeIndicator` reads
     // them.
     let tasks_state = use_app_state(
@@ -373,36 +340,32 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     );
     let has_task_items =
         crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
-    let has_footer_items = footer_has_items(
-        props.mode,
-        props.vim_mode.is_some(),
+    // The left side's own flags (`PromptInputFooterLeftSide.tsx:162`, `:181`).
+    let show_vim = props.vim_mode.as_deref() == Some("INSERT") && !props.is_searching;
+    let status_line_rows = usize::from(has_status_line);
+    let left_side_rows = super::prompt_input_footer_left_side::left_side_row_count(
         &tasks_state,
-        props.teammate_count,
-    );
-    let footer_body_height = footer_body_height_for(
         exit_hint_visible,
+        props.is_pasting,
         props.is_searching,
-        suppress_hint,
-        props.is_loading,
+        show_vim,
+        props.mode,
         props.permission_mode,
+        props.teammate_count,
+        !suppress_hint && !show_vim,
+        props.is_loading,
+        has_task_items,
+    );
+    let footer_body_height = footer_height_for(
+        is_narrow,
+        status_line_rows,
+        left_side_rows,
         notification_row_count,
         props.status_indicator_count,
-        has_footer_items,
-        super::prompt_input_footer_left_side::left_side_row_count(
-            &tasks_state,
-            exit_hint_visible,
-            props.is_pasting,
-            props.mode,
-            props.permission_mode,
-            props.teammate_count,
-            // The left side's own hint flag: no INSERT indicator either.
-            !suppress_hint && !(props.vim_mode.as_deref() == Some("INSERT") && !props.is_searching),
-            props.is_loading,
-            has_task_items,
-        ),
     );
     let has_footer_row = footer_body_height > 0;
-    let has_right_side = notification_row_count > 0 || props.status_indicator_count > 0;
+    let show_notifications = footer_shows_notifications() && notification_row_count > 0;
+    let has_right_side = show_notifications || props.status_indicator_count > 0;
     // Maps to: CC `PromptInputFooter.tsx:124-132` — the pill un-highlights
     // once the pointer has moved into CoordinatorTaskPanel; a count of 0 is
     // the bash-only case, where the pill is the only selectable item.
@@ -416,40 +379,52 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     // with `x`, which no longer counts as visible.
     let mount_coordinator_panel = crate::utils::build_profile::build_audience().is_internal();
 
-    if !has_status_line && !has_footer_row && !mount_coordinator_panel {
+    if !has_footer_row && !mount_coordinator_panel {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
-            #(if has_status_line {
-                // Maps to: CC `PromptInputFooter.tsx:179-183` — the source
-                // passes `messagesRef`, `lastAssistantMessageId` and `vimMode`;
-                // StatusLine reads permission mode / model from AppState itself.
-                Some(element! {
-                    StatusLine(
-                        text: status_line_text.clone(),
-                        messages: Some(std::sync::Arc::clone(&props.messages)),
-                        last_assistant_message_id: crate::components::status_line::get_last_assistant_message_id(&props.messages),
-                        vim_mode: props.vim_mode.clone(),
-                    )
-                })
-            } else {
-                None
-            })
             #(if has_footer_row {
+                // Maps to: CC `PromptInputFooter.tsx:167-226`.
                 Some(element! {
                     View(
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SPACE_BETWEEN,
-                        column_gap: 1u32,
+                        flex_direction: if is_narrow { FlexDirection::Column } else { FlexDirection::Row },
+                        justify_content: if is_narrow { JustifyContent::FLEX_START } else { JustifyContent::SPACE_BETWEEN },
+                        column_gap: if is_narrow { 0u32 } else { 1u32 },
                         width: 100pct,
                         height: footer_body_height as u32,
                         padding_left: 2u32,
                         padding_right: 2u32,
                         overflow: Overflow::Hidden,
                     ) {
-                        View(flex_direction: FlexDirection::Row, flex_shrink: 1.0f32, overflow: Overflow::Hidden) {
+                        // CC `:173`. Its height is the budget's, so a left
+                        // side that renders no text for a row it was counted
+                        // (the loading hint) still holds that row above the
+                        // narrow layout's notifications.
+                        View(
+                            flex_direction: FlexDirection::Column,
+                            flex_shrink: if is_narrow { 0.0f32 } else { 1.0f32 },
+                            height: (status_line_rows + left_side_rows) as u32,
+                            overflow: Overflow::Hidden,
+                        ) {
+                            #(if has_status_line {
+                                // Maps to: CC `PromptInputFooter.tsx:179-183` —
+                                // the source passes `messagesRef`,
+                                // `lastAssistantMessageId` and `vimMode`;
+                                // StatusLine reads permission mode / model from
+                                // AppState itself.
+                                Some(element! {
+                                    StatusLine(
+                                        text: status_line_text.clone(),
+                                        messages: Some(std::sync::Arc::clone(&props.messages)),
+                                        last_assistant_message_id: crate::components::status_line::get_last_assistant_message_id(&props.messages),
+                                        vim_mode: props.vim_mode.clone(),
+                                    )
+                                })
+                            } else {
+                                None
+                            })
                             PromptInputFooterLeftSide(
                                 exit_hint: props.exit_hint.clone(),
                                 is_pasting: props.is_pasting,
@@ -469,10 +444,15 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                             )
                         }
                         #(if has_right_side {
+                            // CC `:204`: `Notifications` beside the bridge
+                            // indicator, so the box is as tall as the taller.
+                            // Seam: CC's ant-only `isUndercover()` text between
+                            // them (`:221-223`) — `utils/undercover.ts` is not
+                            // ported yet; neither side counts that row.
                             Some(element! {
-                                View(flex_direction: FlexDirection::Column, flex_shrink: 1.0f32, overflow: Overflow::Hidden) {
-                                    #(if notification_row_count > 0 {
-                                        // Maps to: CC PromptInputFooter.tsx:206-214
+                                View(flex_direction: FlexDirection::Row, column_gap: 1u32, flex_shrink: 1.0f32, overflow: Overflow::Hidden) {
+                                    #(if show_notifications {
+                                        // Maps to: CC PromptInputFooter.tsx:205-220
                                         // — forward the auto-updater value/callback
                                         // props to Notifications.
                                         Some(element! {
@@ -690,71 +670,71 @@ mod tests {
     use crate::utils::settings::types::{SettingsJson, StatusLineSettings};
     use crate::utils::theme;
 
+    /// The left side's rows with no exit/paste notice, search or vim INSERT.
+    fn left_rows(
+        tasks: &super::super::prompt_input_footer_left_side::TasksFooterState,
+        mode: PromptInputMode,
+        permission_mode: PermissionMode,
+        show_hint: bool,
+        is_loading: bool,
+    ) -> usize {
+        super::super::prompt_input_footer_left_side::left_side_row_count(
+            tasks,
+            false,
+            false,
+            false,
+            false,
+            mode,
+            permission_mode,
+            0,
+            show_hint,
+            is_loading,
+            false,
+        )
+    }
+
+    /// CC `PromptInputFooter.tsx:167-226`: the status line sits in the left
+    /// column, the notifications in the right box from the top, so wide they
+    /// share the status line's row; under 80 columns they go below it.
     #[test]
     fn footer_height_matches_statusline_hint_and_notification_rows() {
+        use super::super::prompt_input_footer_left_side::TasksFooterState;
+        let none = TasksFooterState::default();
+        let (prompt, default) = (PromptInputMode::Prompt, PermissionMode::Default);
+        // A configured status line suppresses the hint; with nothing else the
+        // left side shows nothing (`PromptInputFooterLeftSide.tsx:609-611`).
+        assert_eq!(left_rows(&none, prompt, default, false, false), 0);
         assert_eq!(
-            footer_height_for(
-                true,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Default,
-                0,
-                0,
-                false,
-                1,
-            ),
+            footer_height_for(false, 1, 0, 0, 0),
             1,
-            "configured status line with text suppresses shortcut hint and owns one row"
+            "configured status line owns one row"
         );
         assert_eq!(
-            footer_height_for(
-                false,
-                false,
-                false,
-                false,
-                true,
-                PermissionMode::Default,
-                1,
-                0,
-                false,
-                1,
-            ),
+            footer_height_for(false, 1, 0, 1, 0),
+            1,
+            "a notification shares the status line's row"
+        );
+        assert_eq!(
+            footer_height_for(true, 1, 0, 1, 0),
+            2,
+            "narrow: the notification goes below the status line"
+        );
+        // The hint keeps its row while loading (CC's "esc to interrupt").
+        assert_eq!(left_rows(&none, prompt, default, true, true), 1);
+        assert_eq!(
+            footer_height_for(false, 0, 1, 1, 0),
             1,
             "loading hint and notification share the official footer row"
         );
         assert_eq!(
-            footer_height_for(
-                false,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Plan,
-                0,
-                0,
-                false,
-                1,
-            ),
+            left_rows(&none, prompt, PermissionMode::Plan, false, false),
             1,
             "active permission mode renders even when shortcut hints are suppressed"
         );
         assert_eq!(
-            footer_height_for(
-                false,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Default,
-                0,
-                2,
-                false,
-                1,
-            ),
-            2,
-            "right-side status indicators keep their official stacked footer rows"
+            footer_height_for(false, 0, 0, 1, 1),
+            1,
+            "CC `:204`: the bridge indicator sits beside the notifications"
         );
     }
 
@@ -762,65 +742,57 @@ mod tests {
     fn footer_height_budgets_the_pill_row_alongside_a_status_line() {
         // Regression: the 2026-08-07 prompt-box collapse. A configured status
         // line suppresses hints (budget row 1 = status line), and the tasks
-        // pill renders a body row the old budget did not count — the input
-        // row got squeezed out. The pill predicate must add the body row.
-        assert_eq!(
-            footer_height_for(
-                true,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Default,
-                0,
-                0,
-                true,
-                1,
-            ),
-            2,
-            "status line row + footer-pill body row must both be budgeted"
-        );
-        assert_eq!(
-            footer_height_for(
-                false,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Default,
-                0,
-                0,
-                true,
-                1,
-            ),
-            1,
-            "footer pills alone own one body row"
-        );
-        assert_eq!(
-            footer_height_for(
-                false,
-                false,
-                false,
-                true,
-                false,
-                PermissionMode::Plan,
-                0,
-                0,
-                true,
-                2,
-            ),
-            2,
-            "teammate pills above the mode take two body rows"
-        );
+        // pill renders a row the old budget did not count — the input row got
+        // squeezed out. The pill must add its row under the status line.
         use super::super::prompt_input_footer_left_side::TasksFooterState;
         let tasks = TasksFooterState {
             running_task_count: 2,
             ..Default::default()
         };
-        assert!(footer_has_items(PromptInputMode::Prompt, false, &tasks, 0));
+        let (prompt, default) = (PromptInputMode::Prompt, PermissionMode::Default);
+        let pill_rows = left_rows(&tasks, prompt, default, false, false);
+        assert_eq!(pill_rows, 1);
+        assert_eq!(
+            footer_height_for(false, 1, pill_rows, 0, 0),
+            2,
+            "status line row + footer-pill row must both be budgeted"
+        );
+        assert_eq!(
+            footer_height_for(false, 0, pill_rows, 0, 0),
+            1,
+            "footer pills alone own one row"
+        );
+        assert_eq!(
+            footer_height_for(false, 0, 2, 0, 0),
+            2,
+            "teammate pills above the mode take two rows"
+        );
         let none = TasksFooterState::default();
-        assert!(footer_has_items(PromptInputMode::Bash, false, &none, 0));
-        assert!(!footer_has_items(PromptInputMode::Prompt, false, &none, 0));
+        assert_eq!(
+            left_rows(&none, PromptInputMode::Bash, default, false, false),
+            1
+        );
+        // CC `PromptInputFooterLeftSide.tsx:165-189`: history search and vim
+        // INSERT share the mode indicator's row.
+        for (is_searching, show_vim) in [(true, false), (false, true)] {
+            assert_eq!(
+                super::super::prompt_input_footer_left_side::left_side_row_count(
+                    &none,
+                    false,
+                    false,
+                    is_searching,
+                    show_vim,
+                    prompt,
+                    default,
+                    0,
+                    false,
+                    false,
+                    false,
+                ),
+                1,
+                "{is_searching} {show_vim}"
+            );
+        }
     }
 
     #[component]
@@ -828,8 +800,9 @@ mod tests {
         let status_line_store = hooks.use_state(|| {
             let mut initial = crate::state::app_state_store::AppState::default();
             initial.status_line_text = Some("plain \u{1b}[32mgreen\u{1b}[0m".to_string());
-            // Configured status line with no padding (CC StatusLine.tsx:391
-            // `?? 0` default keeps column 0 assertions valid).
+            // Configured status line with no padding of its own (CC
+            // StatusLine.tsx:391 `?? 0`), so the text starts at the footer's
+            // column 2.
             initial.settings = std::sync::Arc::new(SettingsJson {
                 status_line: Some(StatusLineSettings {
                     kind: Some("command".to_string()),
@@ -861,12 +834,14 @@ mod tests {
         let canvas = element!(FooterWithMixedStatusLine).render(Some(80));
         let text = canvas.to_string();
 
-        assert!(text.starts_with("plain green"), "canvas=\n{text}");
-        let plain_style = canvas.resolved_text_style(0, 0).expect("plain style");
+        // CC `PromptInputFooter.tsx:167-173`: the status line sits inside the
+        // footer's `paddingX={2}`.
+        assert!(text.starts_with("  plain green"), "canvas=\n{text}");
+        let plain_style = canvas.resolved_text_style(2, 0).expect("plain style");
         assert_eq!(plain_style.color, Some(theme.inactive));
         assert_eq!(plain_style.weight, Weight::Normal);
 
-        let green_style = canvas.resolved_text_style(6, 0).expect("green style");
+        let green_style = canvas.resolved_text_style(8, 0).expect("green style");
         assert_eq!(green_style.color, Some(Color::DarkGreen));
         assert_eq!(green_style.weight, Weight::Normal);
     }

@@ -260,17 +260,25 @@ fn has_mode_part(permission_mode: PermissionMode) -> bool {
 }
 
 /// The rows the left side takes, for the footer's fixed height. The exit and
-/// paste notices (CC `:147-160`) and bash mode (`:330-332`) take one; the
-/// teammate pills take a row of their own above the mode and the other
-/// parts (`:474-498`); everything else is one row.
+/// paste notices (CC `:147-160`) take one. Otherwise the history search, the
+/// vim INSERT indicator and `ModeIndicator` share one row (`:165-189`), and
+/// the side is as tall as the tallest: bash mode is one row (`:330-332`), the
+/// teammate pills take a row of their own above the mode and the other parts
+/// (`:474-498`), and the remaining indicator is one row unless it has nothing
+/// to show and the footer is not fullscreen (`:609-611`, kept behind
+/// `FULLSCREEN_FOOTER`).
 ///
-/// `show_hint` is the side's own: no suppressed hint and no vim INSERT
-/// indicator (`:162-163`).
+/// `show_vim` is CC's `showVim` (`:162`); `show_hint` is the side's own: no
+/// suppressed hint and no vim INSERT indicator (`:181`). A shown hint keeps
+/// its row while loading: CC's hints then hold "esc to interrupt"
+/// (`:672-678`), which Cometix does not render (see `spinner_hint_parts`).
 #[allow(clippy::too_many_arguments)]
 pub fn left_side_row_count(
     state: &TasksFooterState,
     exit_hint_visible: bool,
     is_pasting: bool,
+    is_searching: bool,
+    show_vim: bool,
     mode: PromptInputMode,
     permission_mode: PermissionMode,
     teammate_count: usize,
@@ -278,21 +286,34 @@ pub fn left_side_row_count(
     is_loading: bool,
     has_task_items: bool,
 ) -> usize {
-    if exit_hint_visible
-        || is_pasting
-        || mode == PromptInputMode::Bash
-        || !state.has_teammate_pills()
-    {
+    if exit_hint_visible || is_pasting {
         return 1;
     }
-    let has_hints = show_hint
-        && !state.is_viewing_completed_teammate
-        && !spinner_hint_parts(state, is_loading, has_task_items).is_empty();
-    let other_parts = has_mode_part(permission_mode)
-        || teammate_count > 0
-        || state.is_viewing_completed_teammate
-        || has_hints;
-    1 + usize::from(other_parts)
+    let mode_indicator_rows = if mode == PromptInputMode::Bash {
+        1
+    } else if state.has_teammate_pills() {
+        let has_hints = show_hint
+            && !state.is_viewing_completed_teammate
+            && (is_loading || !spinner_hint_parts(state, is_loading, has_task_items).is_empty());
+        let other_parts = has_mode_part(permission_mode)
+            || teammate_count > 0
+            || state.is_viewing_completed_teammate
+            || has_hints;
+        1 + usize::from(other_parts)
+    } else {
+        usize::from(
+            show_hint
+                || has_mode_part(permission_mode)
+                || state.shows_tasks_pill()
+                || teammate_count > 0
+                || state.is_viewing_completed_teammate
+                || (super::prompt_input_footer::FULLSCREEN_FOOTER
+                    && crate::utils::fullscreen::is_fullscreen_env_enabled()),
+        )
+    };
+    mode_indicator_rows
+        .max(usize::from(is_searching))
+        .max(usize::from(show_vim))
 }
 
 #[derive(Default, Props)]
@@ -650,6 +671,8 @@ mod tests {
             let rows = left_side_row_count(
                 &tasks_state,
                 exit_hint_visible,
+                false,
+                false,
                 false,
                 mode,
                 permission_mode,

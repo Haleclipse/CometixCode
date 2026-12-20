@@ -34,11 +34,9 @@ pub fn status_line_should_display(settings: &SettingsJson) -> bool {
     settings.status_line.is_some()
 }
 
-/// Maps to the `statusLineText ? ... : fullscreen ? ' ' : null` render gate in
-/// CC `components/StatusLine.tsx#StatusLineInner`. Cometix currently uses the
-/// normal main-screen/native-scrollback branch, so only non-empty text renders.
-/// Maps to: CC `PromptInputFooter.tsx:176-178` — the mount condition is
-/// `!exitMessage.show && !isPasting && statusLineShouldDisplay(settings)`.
+/// Maps to: CC `PromptInputFooter.tsx:174-178` — the mount condition is
+/// `mode === 'prompt' && !isShort && !exitMessage.show && !isPasting &&
+/// statusLineShouldDisplay(settings)`: bash mode hides the status line.
 ///
 /// It deliberately does NOT look at the text. The component owns the update
 /// loop, so gating its mount on the text it produces is a deadlock: no mount
@@ -47,14 +45,21 @@ pub fn status_line_should_display(settings: &SettingsJson) -> bool {
 /// it had run outside the tree and could seed the text before the footer
 /// mounted.
 ///
-/// An empty text renders a zero-height view (see `StatusLine`), which is what
-/// CC gets from rendering a `StatusLineInner` whose `statusLineText` is still
-/// undefined.
-///
-/// Seam: CC also gates on `isPasting`; Cometix's footer does not track that
-/// yet.
-pub fn status_line_should_render(configured: bool, exit_hint_visible: bool) -> bool {
-    !exit_hint_visible && configured
+/// While its text is still empty the status line reserves its row (see
+/// `StatusLine`). `is_pasting` is always false from PromptInput, which does
+/// not track an active paste yet.
+pub fn status_line_should_render(
+    mode: crate::components::prompt_input::input_modes::PromptInputMode,
+    is_short: bool,
+    exit_hint_visible: bool,
+    is_pasting: bool,
+    configured: bool,
+) -> bool {
+    mode == crate::components::prompt_input::input_modes::PromptInputMode::Prompt
+        && !is_short
+        && !exit_hint_visible
+        && !is_pasting
+        && configured
 }
 
 /// Maps to: CC `components/StatusLine.tsx#getLastAssistantMessageId`.
@@ -509,12 +514,17 @@ pub fn StatusLine(props: &StatusLineProps, mut hooks: Hooks) -> impl Into<AnyEle
     // 0→1 change there is a visible reflow — so the placeholder is
     // unconditional here, and `footer_height_for` counts the row on the same
     // condition that mounts it.
+    //
+    // No explicit width: CC's `<Box paddingX gap={2}>` sits in the footer's
+    // left column and is sized by it. That column has the budget's fixed
+    // height, where CC's is natural; not shrinking keeps this row whole if
+    // the left side ever renders more rows than were counted.
     let text = props.text.as_deref().unwrap_or(" ");
 
     element! {
         View(
             flex_direction: FlexDirection::Row,
-            width: 100pct,
+            flex_shrink: 0.0f32,
             height: 1u32,
             padding_x: padding_x as u32,
             overflow: Overflow::Hidden,
@@ -530,22 +540,34 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    /// Maps to: CC `PromptInputFooter.tsx:176-178` — the mount is gated on the
+    /// Maps to: CC `PromptInputFooter.tsx:174-178` — the mount is gated on the
     /// SETTINGS, never on the text.
     ///
     /// This assertion is the inverse of what it used to be, and the change is
     /// the point: the component owns the update loop, so requiring text to
-    /// mount it deadlocks (no mount, no loop, no text). The text still controls
-    /// the ROW HEIGHT — see `footer_height_for`.
+    /// mount it deadlocks (no mount, no loop, no text).
     #[test]
     fn status_line_mount_gate_follows_settings_not_text() {
+        use crate::components::prompt_input::input_modes::PromptInputMode;
+        let prompt = PromptInputMode::Prompt;
         assert!(
-            status_line_should_render(true, false),
+            status_line_should_render(prompt, false, false, false, true),
             "configured status line must mount even before its first text, or \
              the loop that produces that text never runs"
         );
-        assert!(!status_line_should_render(false, false));
-        assert!(!status_line_should_render(true, true));
+        assert!(!status_line_should_render(
+            prompt, false, false, false, false
+        ));
+        assert!(!status_line_should_render(prompt, false, true, false, true));
+        assert!(!status_line_should_render(prompt, false, false, true, true));
+        // CC `PromptInputFooter.tsx:174`: bash mode hides it.
+        assert!(!status_line_should_render(
+            PromptInputMode::Bash,
+            false,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]

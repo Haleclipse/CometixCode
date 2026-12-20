@@ -3910,31 +3910,27 @@ pub fn PromptInput<'a>(
         prompt_input_help_menu_height(usize::from(columns))
     } else {
         let suppress_hint = !input_is_empty || status_line_configured || history_search_active;
-        // The pill predicate MUST be the same one the Footer component uses
-        // to render its body row (footer_has_items, fed by the exact prop
-        // expressions at the Footer mount below) — the old local `.max(1)`
-        // band-aid diverged (no bash mode, its own vim condition) and, with a
-        // status line occupying the budget's first row, left the tasks-pill
-        // row unbudgeted: the prompt input row collapsed.
+        // MUST be the Footer component's own computation, fed by the exact
+        // prop expressions at the Footer mount below (the Footer's INSERT
+        // flag, from `vim_mode` and `is_searching`, is `show_vim_insert_footer`,
+        // and `is_pasting` is false) — the old local `.max(1)` band-aid diverged
+        // and, with a status line occupying the budget's first row, left the
+        // tasks-pill row unbudgeted: the prompt input row collapsed.
         prompt_input_footer::footer_height_for(
-            status_line_configured,
-            exit_hint.is_some(),
-            history_search_active,
-            suppress_hint,
-            props.is_loading,
-            footer_permission_mode,
-            notification_row_count,
-            status_indicator_count,
-            prompt_input_footer::footer_has_items(
+            prompt_input_footer::footer_is_narrow(columns),
+            usize::from(crate::components::status_line::status_line_should_render(
                 input_mode.get(),
-                show_vim_insert_footer,
-                &footer_tasks_state,
-                team_member_count,
-            ),
+                prompt_input_footer::footer_is_short(terminal_rows),
+                exit_hint.is_some(),
+                false,
+                status_line_configured,
+            )),
             prompt_input_footer_left_side::left_side_row_count(
                 &footer_tasks_state,
                 exit_hint.is_some(),
                 false,
+                history_search_active,
+                show_vim_insert_footer,
                 input_mode.get(),
                 footer_permission_mode,
                 team_member_count,
@@ -3942,6 +3938,8 @@ pub fn PromptInput<'a>(
                 props.is_loading,
                 footer_has_task_items,
             ),
+            notification_row_count,
+            status_indicator_count,
         ) + crate::components::coordinator_agent_status::coordinator_task_panel_height(
             &tasks,
             &agent_name_registry,
@@ -4221,7 +4219,10 @@ pub fn PromptInput<'a>(
                             teams_selected: teams_selected,
                             bridge_selected: bridge_selected,
                             teammate_footer_index: teammate_footer_index.get(),
-                            vim_mode: show_vim_insert_footer.then(|| "INSERT".to_string()),
+                            // CC `:3050` `isVimModeEnabled() ? vimMode :
+                            // undefined`: the status line reports NORMAL too;
+                            // the left side derives its INSERT indicator.
+                            vim_mode: vim_enabled.then(|| vim_mode.get().as_official_str().to_string()),
                             mode: input_mode.get(),
                             is_pasting: false,
                         )
