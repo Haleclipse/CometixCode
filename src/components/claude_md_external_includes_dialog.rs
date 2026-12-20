@@ -135,12 +135,26 @@ pub fn ClaudeMdExternalIncludesDialog<'a>(
                 })
             })
 
+            // CC `:78-82`: one `<Text dimColor>` flow — JSX folds the source
+            // line break into a space — with the Link inline, taking the
+            // `inactive` foreground, and a trailing `{' '}`.
             Text(
-                content: "Important: Only use Claude Code with files you trust. Accessing\nuntrusted files may pose security risks".to_string(),
-                color: theme.inactive,
+                segments: Some({
+                    let mut text = StyledSegment::new("Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks ");
+                    text.styles.color = Some(theme.inactive);
+                    let mut link = link_segment(
+                        "https://code.claude.com/docs/en/security".to_string(),
+                        None,
+                        None,
+                        None,
+                    );
+                    link.styles.color = Some(theme.inactive);
+                    let mut trailing = StyledSegment::new(" ");
+                    trailing.styles.color = Some(theme.inactive);
+                    vec![text, link, trailing]
+                }),
                 wrap: TextWrap::Wrap,
             )
-            Link(url: "https://code.claude.com/docs/en/security".to_string())
 
             Select(
                 options: options,

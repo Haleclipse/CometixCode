@@ -130,9 +130,24 @@ pub fn MemoryCommand<'a>(
                     on_select: move |path| pending_selection_for_selector.set(Some(path)),
                     on_cancel: move |_| pending_close_for_selector.set(true),
                 )
+                // CC `:86-90`: the Link inside `<Text dimColor>` takes its
+                // `inactive` foreground.
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "Learn more: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Link(url: "https://code.claude.com/docs/en/memory".to_string())
+                    Text(
+                        segments: Some({
+                            let mut text = StyledSegment::new("Learn more: ");
+                            text.styles.color = Some(theme.inactive);
+                            let mut link = link_segment(
+                                "https://code.claude.com/docs/en/memory".to_string(),
+                                None,
+                                None,
+                                None,
+                            );
+                            link.styles.color = Some(theme.inactive);
+                            vec![text, link]
+                        }),
+                        wrap: TextWrap::Wrap,
+                    )
                 }
             }
         }

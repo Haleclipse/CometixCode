@@ -464,10 +464,23 @@ pub fn MCPListPanel<'a>(
                         #(if has_failed_clients {
                             Some(element! { Text(content: if debug_mode { "※ Error logs shown inline with --debug".to_string() } else { "※ Run claude --debug to see error logs".to_string() }, color: theme.inactive, wrap: TextWrap::NoWrap) })
                         } else { None })
-                        View(flex_direction: FlexDirection::Row) {
-                            Link(url: "https://code.claude.com/docs/en/mcp".to_string())
-                            Text(content: " for help".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                        }
+                        // CC `:334-339`: the Link inside `<Text dimColor>`
+                        // takes its `inactive` foreground.
+                        Text(
+                            segments: Some({
+                                let mut link = link_segment(
+                                    "https://code.claude.com/docs/en/mcp".to_string(),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                link.styles.color = Some(theme.inactive);
+                                let mut text = StyledSegment::new(" for help");
+                                text.styles.color = Some(theme.inactive);
+                                vec![link, text]
+                            }),
+                            wrap: TextWrap::Wrap,
+                        )
                     }
                 }
             }

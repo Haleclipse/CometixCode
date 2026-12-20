@@ -285,7 +285,8 @@ pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyEle
             let guidance = render_error_guidance(*error_type, theme.inactive);
             element! {
                 View(flex_direction: FlexDirection::Column, padding: 1u32) {
-                    Text(content: "Error loading Claude Code sessions".to_string(), weight: Weight::Bold, color: Color::Red, wrap: TextWrap::NoWrap)
+                    // CC `:151` `color="error"`.
+                    Text(content: "Error loading Claude Code sessions".to_string(), weight: Weight::Bold, color: theme.error, wrap: TextWrap::NoWrap)
                     #(Some(guidance))
                     View(flex_direction: FlexDirection::Row) {
                         // CC's `<Text bold>` keys sit inside the `<Text dimColor>`

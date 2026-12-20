@@ -121,15 +121,23 @@ pub fn SelectEventMode<'a>(
                     })
                 } else { None })
                 View(flex_direction: FlexDirection::Column) {
+                    // CC `:55-59`: the Link sits inside the `<Text dimColor>`
+                    // flow and takes its `inactive` foreground.
                     View(flex_direction: FlexDirection::Row) {
                         Text(
-                            content: format!("{info} This menu is read-only. To add or modify hooks, edit settings.json directly or ask Claude. "),
-                            color: theme.inactive,
+                            segments: Some({
+                                let mut text = StyledSegment::new(format!("{info} This menu is read-only. To add or modify hooks, edit settings.json directly or ask Claude. "));
+                                text.styles.color = Some(theme.inactive);
+                                let mut link = link_segment(
+                                    "https://code.claude.com/docs/en/hooks".to_string(),
+                                    Some("Learn more".to_string()),
+                                    None,
+                                    None,
+                                );
+                                link.styles.color = Some(theme.inactive);
+                                vec![text, link]
+                            }),
                             wrap: TextWrap::Wrap,
-                        )
-                        Link(
-                            url: "https://code.claude.com/docs/en/hooks".to_string(),
-                            label: Some("Learn more".to_string()),
                         )
                     }
                 }

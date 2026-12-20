@@ -125,9 +125,19 @@ pub fn WorkflowMultiselectDialog<'a>(
             hide_input_guide: true,
             on_cancel: move |_| dialog_cancel_pending.set(Some(WorkflowAction::ShowError)),
         ) {
-            View(flex_direction: FlexDirection::Column) {
-                Text(content: "More workflow examples (issue triage, CI fixes, etc.) at:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
-                Link(url: WORKFLOW_EXAMPLES_URL.to_string())
+            // CC `:85-92`: one `<Text dimColor>` flow, the Link after
+            // `at:{' '}` taking its `inactive` foreground.
+            View {
+                Text(
+                    segments: Some({
+                        let mut text = StyledSegment::new("More workflow examples (issue triage, CI fixes, etc.) at: ");
+                        text.styles.color = Some(theme.inactive);
+                        let mut link = link_segment(WORKFLOW_EXAMPLES_URL.to_string(), None, None, None);
+                        link.styles.color = Some(theme.inactive);
+                        vec![text, link]
+                    }),
+                    wrap: TextWrap::Wrap,
+                )
             }
             SelectMulti(
                 options: workflow_options(),

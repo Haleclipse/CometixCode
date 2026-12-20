@@ -135,9 +135,24 @@ pub fn McpParsingWarnings(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32, margin_bottom: 1u32) {
             Text(content: "MCP Config Diagnostics".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+            // CC `:115-122`: the Link inside `<Text dimColor>` takes its
+            // `inactive` foreground.
             View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                Text(content: "For help configuring MCP servers, see: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Link(url: "https://code.claude.com/docs/en/mcp".to_string())
+                Text(
+                    segments: Some({
+                        let mut text = StyledSegment::new("For help configuring MCP servers, see: ");
+                        text.styles.color = Some(theme.inactive);
+                        let mut link = link_segment(
+                            "https://code.claude.com/docs/en/mcp".to_string(),
+                            None,
+                            None,
+                            None,
+                        );
+                        link.styles.color = Some(theme.inactive);
+                        vec![text, link]
+                    }),
+                    wrap: TextWrap::Wrap,
+                )
             }
             #(sections.into_iter().filter_map(|section| render_section(section, theme)))
         }

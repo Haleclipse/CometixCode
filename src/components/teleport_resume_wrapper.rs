@@ -93,11 +93,13 @@ pub fn TeleportResumeWrapper(
             }
             element! {
                 View(flex_direction: FlexDirection::Column, padding: 1u32) {
-                    Text(content: "Failed to resume session".to_string(), weight: Weight::Bold, color: Color::Red, wrap: TextWrap::NoWrap)
+                    // CC `:88-95`: `color="error"`; the `<Text bold>Esc` inside
+                    // `<Text dimColor>` takes its `inactive` foreground.
+                    Text(content: "Failed to resume session".to_string(), weight: Weight::Bold, color: theme.error, wrap: TextWrap::NoWrap)
                     Text(content: error.message.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                     View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
                         Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                        Text(content: "Esc".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                        Text(content: "Esc".to_string(), weight: Weight::Bold, color: theme.inactive, wrap: TextWrap::NoWrap)
                         Text(content: " to cancel".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }
                 }

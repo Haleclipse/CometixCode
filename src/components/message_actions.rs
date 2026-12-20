@@ -427,7 +427,9 @@ pub fn MessageActionsBar(
 
     element! {
         View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32, padding_top: 1u32, padding_bottom: 1u32) {
-            View(border_style: BorderStyle::Single, border_top: true, border_bottom: false, border_left: false, border_right: false, border_color: Color::Grey) {}
+            // CC `messageActions.tsx:298-305` `borderDimColor`: Ink dims the
+            // border (SGR dim), with no color of its own.
+            View(border_style: BorderStyle::Single, border_top: true, border_bottom: false, border_left: false, border_right: false, border_dim_color: true) {}
             View(flex_direction: FlexDirection::Row, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
                 #(actions.into_iter().enumerate().flat_map(|(index, action)| {
                     let mut row = Vec::<AnyElement<'static>>::new();

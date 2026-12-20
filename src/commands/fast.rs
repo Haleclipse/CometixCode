@@ -248,10 +248,23 @@ pub fn FastModePicker<'a>(
                     }
                 }.into_any()
             })
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: "Learn more: ".to_string(), color: theme.inactive)
-                Link(url: "https://code.claude.com/docs/en/fast-mode".to_string())
-            }
+            // CC `:187-192`: the Link inside `<Text dimColor>` takes its
+            // `inactive` foreground.
+            Text(
+                segments: Some({
+                    let mut text = StyledSegment::new("Learn more: ");
+                    text.styles.color = Some(theme.inactive);
+                    let mut link = link_segment(
+                        "https://code.claude.com/docs/en/fast-mode".to_string(),
+                        None,
+                        None,
+                        None,
+                    );
+                    link.styles.color = Some(theme.inactive);
+                    vec![text, link]
+                }),
+                wrap: TextWrap::Wrap,
+            )
         }
     }
 }
