@@ -537,12 +537,26 @@ fn render_preformatted_lines_inner(
     rendered
 }
 
+/// A hunk around lines that came without a header: its ranges count the
+/// lines each side's numbering advances over, so the gutter width taken from
+/// the header (`maxLineNumber`) fits them.
 fn preformatted_hunk(lines: &[String]) -> StructuredDiffHunk {
+    let (mut old_lines, mut new_lines) = (0, 0);
+    for line in lines {
+        match split_diff_line(line).0 {
+            DiffLineKind::Add => new_lines += 1,
+            DiffLineKind::Remove => old_lines += 1,
+            DiffLineKind::NoChange => {
+                old_lines += 1;
+                new_lines += 1;
+            }
+        }
+    }
     StructuredDiffHunk {
         old_start: 1,
-        old_lines: 0,
+        old_lines,
         new_start: 1,
-        new_lines: 0,
+        new_lines,
         lines: lines.to_vec(),
     }
 }
@@ -554,8 +568,9 @@ fn render_hunk(
     syntax: Option<&SyntaxHighlightOptions>,
 ) -> Vec<ToolRenderLine> {
     let objects = process_adjacent_lines(transform_lines_to_objects(&hunk.lines));
-    let numbered = number_diff_lines(objects, hunk.old_start.max(1), hunk.new_start.max(1));
-    let max_line_number = hunk_max_line_number(hunk, &numbered);
+    // CC `index.ts:871-892`: the counters start at the header's starts.
+    let numbered = number_diff_lines(objects, hunk.old_start, hunk.new_start);
+    let max_line_number = hunk_max_line_number(hunk);
     let max_width = max_line_number.to_string().len() + 1;
 
     // CC `render` builds its palette from the theme name (`index.ts:861-862`).
@@ -635,28 +650,13 @@ fn process_adjacent_lines(mut lines: Vec<LineObject>) -> Vec<LineObject> {
     lines
 }
 
-fn hunk_max_line_number(hunk: &StructuredDiffHunk, numbered: &[NumberedDiffLine]) -> usize {
-    let old_end = if hunk.old_lines == 0 {
-        0
-    } else {
-        hunk.old_start
-            .max(1)
-            .saturating_add(hunk.old_lines.saturating_sub(1))
-    };
-    let new_end = if hunk.new_lines == 0 {
-        0
-    } else {
-        hunk.new_start
-            .max(1)
-            .saturating_add(hunk.new_lines.saturating_sub(1))
-    };
-    let rendered_max = numbered
-        .iter()
-        .map(|line| line.line_number)
-        .max()
-        .unwrap_or(0);
-
-    old_end.max(new_end).max(rendered_max)
+/// Maps to: CC `native-ts/color-diff/index.ts:832-836` `maxLineNumber`: the
+/// header's ends alone, so a number past them (a `\ No newline` row counts on)
+/// overflows the gutter as it does in CC.
+fn hunk_max_line_number(hunk: &StructuredDiffHunk) -> usize {
+    let old_end = hunk.old_start.saturating_add(hunk.old_lines).saturating_sub(1);
+    let new_end = hunk.new_start.saturating_add(hunk.new_lines).saturating_sub(1);
+    old_end.max(new_end)
 }
 
 fn number_diff_lines(
@@ -749,14 +749,16 @@ fn render_word_diff_line(
     };
 
     let word_diffs = calculate_word_diffs(removed_text, added_text);
-    let total_len = removed_text.len() + added_text.len();
+    // CC `index.ts:608-632` measures with JS `.length`, in UTF-16 units.
+    let total_len =
+        removed_text.encode_utf16().count() + added_text.encode_utf16().count();
     if total_len == 0 {
         return None;
     }
     let changed_len: usize = word_diffs
         .iter()
         .filter(|part| matches!(part.kind, WordDiffKind::Added | WordDiffKind::Removed))
-        .map(|part| part.value.len())
+        .map(|part| part.value.encode_utf16().count())
         .sum();
     if (changed_len as f64 / total_len as f64) > CHANGE_THRESHOLD {
         return None;
@@ -1091,7 +1093,9 @@ fn line_number_prefix(line_number: usize, max_width: usize, show_number: bool) -
     } else {
         String::new()
     };
-    format!("{:>width$} ", number, width = max_width)
+    // The leading space is fixed: a number wider than `maxDigits` pushes the
+    // row right rather than eating it.
+    format!(" {:>digits$} ", number, digits = max_width.saturating_sub(1))
 }
 
 fn diff_marker(kind: DiffLineKind) -> char {
@@ -1218,12 +1222,18 @@ fn dimmed_background(background: ToolRenderBackground) -> ToolRenderBackground {
     }
 }
 
+/// Maps to: CC `index.ts:838-840`, `:878-879`: the marker is a leading `+` or
+/// `-`, anything else is context, and every row drops its first character —
+/// `\ No newline at end of file` shows as ` No newline at end of file`.
 fn split_diff_line(line: &str) -> (DiffLineKind, &str) {
+    let rest = line
+        .chars()
+        .next()
+        .map_or("", |first| &line[first.len_utf8()..]);
     match line.chars().next() {
-        Some('+') => (DiffLineKind::Add, &line[1..]),
-        Some('-') => (DiffLineKind::Remove, &line[1..]),
-        Some(' ') => (DiffLineKind::NoChange, &line[1..]),
-        _ => (DiffLineKind::NoChange, line),
+        Some('+') => (DiffLineKind::Add, rest),
+        Some('-') => (DiffLineKind::Remove, rest),
+        _ => (DiffLineKind::NoChange, rest),
     }
 }
 
