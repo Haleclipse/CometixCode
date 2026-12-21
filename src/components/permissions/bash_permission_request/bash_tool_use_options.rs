@@ -7,7 +7,10 @@
 //! flags and the dialog's input state are supplied as explicit inputs.
 
 use crate::components::custom_select::SelectOptionData;
-use crate::components::permissions::shell_permission_helpers::generate_shell_suggestions_label;
+use crate::components::custom_select::select::SelectOptionLabel;
+use crate::components::permissions::shell_permission_helpers::{
+    generate_shell_suggestions_label, label_text,
+};
 use crate::tools::bash_tool::tool_name::BASH_TOOL_NAME;
 use crate::types::permissions::PermissionUpdate;
 
@@ -57,6 +60,10 @@ pub enum BashPermissionOptionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BashPermissionOption {
     pub label: String,
+    /// The label as a styled text flow when CC's is a ReactNode with bold
+    /// spans (`generateShellSuggestionsLabel`); handed to Select's
+    /// `option_labels`.
+    pub label_segments: Option<SelectOptionLabel>,
     pub value: BashToolUseOptionValue,
     pub kind: BashPermissionOptionKind,
     pub disabled: bool,
@@ -66,6 +73,17 @@ impl BashPermissionOption {
     fn select(label: impl Into<String>, value: BashToolUseOptionValue) -> Self {
         Self {
             label: label.into(),
+            label_segments: None,
+            value,
+            kind: BashPermissionOptionKind::Select,
+            disabled: false,
+        }
+    }
+
+    fn select_styled(label: SelectOptionLabel, value: BashToolUseOptionValue) -> Self {
+        Self {
+            label: label_text(&label),
+            label_segments: Some(label),
             value,
             kind: BashPermissionOptionKind::Select,
             disabled: false,
@@ -83,6 +101,7 @@ impl BashPermissionOption {
     ) -> Self {
         Self {
             label: label.into(),
+            label_segments: None,
             value,
             kind: BashPermissionOptionKind::Input {
                 placeholder: placeholder.into(),
@@ -224,7 +243,7 @@ pub fn bash_tool_use_options(input: BashToolUseOptionsInput) -> Vec<BashPermissi
                 &input.current_cwd,
                 Some(strip_bash_redirections),
             ) {
-                options.push(BashPermissionOption::select(
+                options.push(BashPermissionOption::select_styled(
                     label,
                     BashToolUseOptionValue::YesApplySuggestions,
                 ));

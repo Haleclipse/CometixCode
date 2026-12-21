@@ -6,9 +6,27 @@
 //! Directory permission suggestions (`addDirectories`) are parsed and rendered;
 //! applying them remains the permission response owner's responsibility.
 
+use crate::components::custom_select::select::SelectOptionLabel;
 use crate::types::permissions::PermissionUpdate;
 use crate::utils::permissions::shell_rule_matching::permission_rule_extract_prefix;
+use iocraft::prelude::StyledSegment;
 use std::collections::BTreeSet;
+
+fn plain(text: impl Into<String>) -> StyledSegment {
+    StyledSegment::new(text.into())
+}
+
+/// CC `<Text bold>{…}</Text>` inside the label's `<Text>` flow.
+fn bold(text: impl Into<String>) -> StyledSegment {
+    let mut segment = StyledSegment::new(text.into());
+    segment.styles.bold = Some(true);
+    segment
+}
+
+/// The label's plain text: what the option's string `label` holds.
+pub fn label_text(label: &SelectOptionLabel) -> String {
+    label.iter().map(|segment| segment.text.as_str()).collect()
+}
 
 fn basename_or_path(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -20,28 +38,38 @@ fn basename_or_path(path: &str) -> String {
         .to_string()
 }
 
-/// Maps to: CC `commandListDisplay(...)` plus
-/// `commandListDisplayTruncated(...)`.
-pub fn command_list_display_truncated(commands: &[String]) -> String {
-    if commands.join(", ").chars().count() > 50 {
-        return "similar".to_string();
-    }
-
+/// Maps to: CC `commandListDisplay(...)` (`shellPermissionHelpers.tsx:8-27`):
+/// the commands bold, the joining words plain.
+fn command_list_display(commands: &[String]) -> SelectOptionLabel {
     match commands.len() {
-        0 => String::new(),
-        1 => commands[0].clone(),
-        2 => format!("{} and {}", commands[0], commands[1]),
-        _ => {
-            let head = commands[..commands.len() - 1].join(", ");
-            format!("{head}, and {}", commands[commands.len() - 1])
-        }
+        0 => Vec::new(),
+        1 => vec![bold(commands[0].clone())],
+        2 => vec![
+            bold(commands[0].clone()),
+            plain(" and "),
+            bold(commands[1].clone()),
+        ],
+        _ => vec![
+            bold(commands[..commands.len() - 1].join(", ")),
+            plain(", and "),
+            bold(commands[commands.len() - 1].clone()),
+        ],
     }
 }
 
-/// Maps to: CC `formatPathList(...)`.
-pub fn format_path_list(paths: &[String]) -> String {
+/// Maps to: CC `commandListDisplayTruncated(...)` (`:29-36`).
+pub fn command_list_display_truncated(commands: &[String]) -> SelectOptionLabel {
+    if commands.join(", ").chars().count() > 50 {
+        return vec![plain("similar")];
+    }
+    command_list_display(commands)
+}
+
+/// Maps to: CC `formatPathList(...)` (`:38-71`): the directory names bold,
+/// each followed by the platform separator.
+pub fn format_path_list(paths: &[String]) -> SelectOptionLabel {
     if paths.is_empty() {
-        return String::new();
+        return Vec::new();
     }
 
     let sep = std::path::MAIN_SEPARATOR;
@@ -50,14 +78,19 @@ pub fn format_path_list(paths: &[String]) -> String {
         .map(|path| basename_or_path(path))
         .collect::<Vec<_>>();
     match names.len() {
-        1 => format!("{}{sep}", names[0]),
-        2 => format!("{}{sep} and {}{sep}", names[0], names[1]),
-        _ => format!(
-            "{}{sep}, {}{sep} and {} more",
-            names[0],
-            names[1],
-            names.len().saturating_sub(2)
-        ),
+        1 => vec![bold(names[0].clone()), plain(sep.to_string())],
+        2 => vec![
+            bold(names[0].clone()),
+            plain(format!("{sep} and ")),
+            bold(names[1].clone()),
+            plain(sep.to_string()),
+        ],
+        _ => vec![
+            bold(names[0].clone()),
+            plain(format!("{sep}, ")),
+            bold(names[1].clone()),
+            plain(format!("{sep} and {} more", names.len().saturating_sub(2))),
+        ],
     }
 }
 
@@ -83,13 +116,15 @@ fn add_directory_entries(suggestions: &[PermissionUpdate]) -> Vec<String> {
         .collect()
 }
 
-/// Maps to: CC `generateShellSuggestionsLabel(...)`.
+/// Maps to: CC `generateShellSuggestionsLabel(...)` (`:79-213`). The label is
+/// a ReactNode with bold directory names, commands and cwd; it comes back as
+/// the segments of one text flow ([`label_text`] gives the plain string).
 pub fn generate_shell_suggestions_label(
     suggestions: &[PermissionUpdate],
     shell_tool_name: &str,
     current_cwd: &str,
     command_transform: Option<fn(&str) -> String>,
-) -> Option<String> {
+) -> Option<SelectOptionLabel> {
     let all_rules = add_rule_entries(suggestions);
     let read_rules = all_rules
         .iter()
@@ -128,41 +163,49 @@ pub fn generate_shell_suggestions_label(
     let has_read_paths = !read_paths.is_empty();
     let has_commands = !shell_commands.is_empty();
 
+    let sep = std::path::MAIN_SEPARATOR;
+    let flow = |parts: Vec<Vec<StyledSegment>>| -> SelectOptionLabel {
+        parts.into_iter().flatten().collect()
+    };
+
     if has_read_paths && !has_directories && !has_commands {
         if read_paths.len() == 1 {
             let dir_name = basename_or_path(&read_paths[0]);
-            return Some(format!(
-                "Yes, allow reading from {}{} from this project",
-                dir_name,
-                std::path::MAIN_SEPARATOR
-            ));
+            return Some(vec![
+                plain("Yes, allow reading from "),
+                bold(dir_name),
+                plain(format!("{sep} from this project")),
+            ]);
         }
-        return Some(format!(
-            "Yes, allow reading from {} from this project",
-            format_path_list(&read_paths)
-        ));
+        return Some(flow(vec![
+            vec![plain("Yes, allow reading from ")],
+            format_path_list(&read_paths),
+            vec![plain(" from this project")],
+        ]));
     }
 
     if has_directories && !has_read_paths && !has_commands {
         if directories.len() == 1 {
             let dir_name = basename_or_path(&directories[0]);
-            return Some(format!(
-                "Yes, and always allow access to {}{} from this project",
-                dir_name,
-                std::path::MAIN_SEPARATOR
-            ));
+            return Some(vec![
+                plain("Yes, and always allow access to "),
+                bold(dir_name),
+                plain(format!("{sep} from this project")),
+            ]);
         }
-        return Some(format!(
-            "Yes, and always allow access to {} from this project",
-            format_path_list(&directories)
-        ));
+        return Some(flow(vec![
+            vec![plain("Yes, and always allow access to ")],
+            format_path_list(&directories),
+            vec![plain(" from this project")],
+        ]));
     }
 
     if has_commands && !has_directories && !has_read_paths {
-        return Some(format!(
-            "Yes, and don't ask again for {} commands in {current_cwd}",
-            command_list_display_truncated(&shell_commands)
-        ));
+        return Some(flow(vec![
+            vec![plain("Yes, and don't ask again for ")],
+            command_list_display_truncated(&shell_commands),
+            vec![plain(" commands in "), bold(current_cwd)],
+        ]));
     }
 
     if (has_directories || has_read_paths) && !has_commands {
@@ -172,10 +215,11 @@ pub fn generate_shell_suggestions_label(
             .cloned()
             .collect::<Vec<_>>();
         if has_directories && has_read_paths {
-            return Some(format!(
-                "Yes, and always allow access to {} from this project",
-                format_path_list(&all_paths)
-            ));
+            return Some(flow(vec![
+                vec![plain("Yes, and always allow access to ")],
+                format_path_list(&all_paths),
+                vec![plain(" from this project")],
+            ]));
         }
     }
 
@@ -186,17 +230,21 @@ pub fn generate_shell_suggestions_label(
             .cloned()
             .collect::<Vec<_>>();
         if all_paths.len() == 1 && shell_commands.len() == 1 {
-            return Some(format!(
-                "Yes, and allow access to {} and {} commands",
+            return Some(flow(vec![
+                vec![plain("Yes, and allow access to ")],
                 format_path_list(&all_paths),
-                command_list_display_truncated(&shell_commands)
-            ));
+                vec![plain(" and ")],
+                command_list_display_truncated(&shell_commands),
+                vec![plain(" commands")],
+            ]));
         }
-        return Some(format!(
-            "Yes, and allow {} access and {} commands",
+        return Some(flow(vec![
+            vec![plain("Yes, and allow ")],
             format_path_list(&all_paths),
-            command_list_display_truncated(&shell_commands)
-        ));
+            vec![plain(" access and ")],
+            command_list_display_truncated(&shell_commands),
+            vec![plain(" commands")],
+        ]));
     }
 
     None

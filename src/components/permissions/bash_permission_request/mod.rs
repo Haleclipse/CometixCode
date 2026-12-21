@@ -555,6 +555,17 @@ pub fn BashPermissionRequestInner(
         .iter()
         .map(BashPermissionOption::to_select_option)
         .collect::<Vec<_>>();
+    // The suggestion option's label is a ReactNode with bold spans in CC
+    // (`shellPermissionHelpers.tsx`); Select draws it from these segments.
+    let option_labels = options
+        .iter()
+        .filter_map(|option| {
+            option
+                .label_segments
+                .clone()
+                .map(|segments| (option.value.as_str().to_string(), segments))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     // CC mounts the Select only outside the debug view (`:533-545`): there its
     // keys and its `select` overlay are gone, and Esc is the REPL's.
     let debug_shown = show_permission_debug.get();
@@ -732,7 +743,8 @@ pub fn BashPermissionRequestInner(
                 worker_badge: props.worker_badge.clone(),
             ) {
                 View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
-                    Text(content: command_display.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
+                    // CC `:519`: dimmed only while the explainer shows.
+                    Text(content: command_display.clone(), color: props.explainer_visible.then_some(theme.inactive), wrap: TextWrap::Wrap)
                     #(description_to_show.clone().map(|description| element! {
                         Text(content: description, color: theme.inactive, wrap: TextWrap::Wrap)
                     }))
@@ -763,7 +775,9 @@ pub fn BashPermissionRequestInner(
             worker_badge: props.worker_badge.clone(),
         ) {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
-                Text(content: command_display, color: if props.explainer_visible { theme.inactive } else { theme.inactive }, wrap: TextWrap::Wrap)
+                // CC `:519` `<Text dimColor={explainerState.visible}>`: the
+                // command is dimmed only while the explainer shows.
+                Text(content: command_display, color: props.explainer_visible.then_some(theme.inactive), wrap: TextWrap::Wrap)
                 #(description_to_show.map(|description| element! {
                     Text(content: description, color: theme.inactive, wrap: TextWrap::Wrap)
                 }))
@@ -789,6 +803,7 @@ pub fn BashPermissionRequestInner(
                 Text(content: "Do you want to proceed?".to_string(), dim: classifier_auto_approved, wrap: TextWrap::Wrap)
                 Select(
                     options: select_options,
+                    option_labels: option_labels,
                     inline_descriptions: true,
                     focused_index: focused,
                     visible_from_index: navigation.visible_from_index,

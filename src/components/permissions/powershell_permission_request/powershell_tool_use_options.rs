@@ -7,7 +7,10 @@
 //! supplied by the caller.
 
 use crate::components::custom_select::SelectOptionData;
-use crate::components::permissions::shell_permission_helpers::generate_shell_suggestions_label;
+use crate::components::custom_select::select::SelectOptionLabel;
+use crate::components::permissions::shell_permission_helpers::{
+    generate_shell_suggestions_label, label_text,
+};
 use crate::types::permissions::PermissionUpdate;
 
 pub const POWERSHELL_TOOL_NAME: &str = "PowerShell";
@@ -55,6 +58,10 @@ pub enum PowerShellPermissionOptionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PowerShellPermissionOption {
     pub label: String,
+    /// The label as a styled text flow when CC's is a ReactNode with bold
+    /// spans (`generateShellSuggestionsLabel`); handed to Select's
+    /// `option_labels`.
+    pub label_segments: Option<SelectOptionLabel>,
     pub value: PowerShellToolUseOptionValue,
     pub kind: PowerShellPermissionOptionKind,
 }
@@ -63,6 +70,16 @@ impl PowerShellPermissionOption {
     fn select(label: impl Into<String>, value: PowerShellToolUseOptionValue) -> Self {
         Self {
             label: label.into(),
+            label_segments: None,
+            value,
+            kind: PowerShellPermissionOptionKind::Select,
+        }
+    }
+
+    fn select_styled(label: SelectOptionLabel, value: PowerShellToolUseOptionValue) -> Self {
+        Self {
+            label: label_text(&label),
+            label_segments: Some(label),
             value,
             kind: PowerShellPermissionOptionKind::Select,
         }
@@ -79,6 +96,7 @@ impl PowerShellPermissionOption {
     ) -> Self {
         Self {
             label: label.into(),
+            label_segments: None,
             value,
             kind: PowerShellPermissionOptionKind::Input {
                 placeholder: placeholder.into(),
@@ -188,7 +206,7 @@ pub fn powershell_tool_use_options(
             &input.current_cwd,
             None,
         ) {
-            options.push(PowerShellPermissionOption::select(
+            options.push(PowerShellPermissionOption::select_styled(
                 label,
                 PowerShellToolUseOptionValue::YesApplySuggestions,
             ));
