@@ -137,21 +137,31 @@ pub fn ManagedSettingsSecurityDialog<'a>(
             title: "Managed settings require approval".to_string(),
         ) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32, padding_top: 1u32) {
+                // CC `:46-50`, `:64-67`: JSX folds the source line breaks
+                // into spaces, so each paragraph is one line that wraps.
                 Text(
-                    content: "Your organization has configured managed settings that could allow\nexecution of arbitrary code or interception of your prompts and\nresponses.".to_string(),
+                    content: "Your organization has configured managed settings that could allow execution of arbitrary code or interception of your prompts and responses.".to_string(),
                     wrap: TextWrap::Wrap,
                 )
+                // CC `:52-62`: default-`wrap` Texts; each item is one
+                // `<Text>` flow with the dimmed `· ` nested inside it.
                 View(flex_direction: FlexDirection::Column) {
-                    Text(content: "Settings requiring approval:".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: "Settings requiring approval:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                     #(settings_list.into_iter().map(|item| element! {
                         View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
-                            Text(content: "· ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                            Text(content: item, wrap: TextWrap::NoWrap)
+                            Text(
+                                segments: Some({
+                                    let mut bullet = StyledSegment::new("· ");
+                                    bullet.styles.color = Some(theme.inactive);
+                                    vec![bullet, StyledSegment::new(item)]
+                                }),
+                                wrap: TextWrap::Wrap,
+                            )
                         }
                     }))
                 }
                 Text(
-                    content: "Only accept if you trust your organization's IT administration\nand expect these settings to be configured.".to_string(),
+                    content: "Only accept if you trust your organization's IT administration and expect these settings to be configured.".to_string(),
                     wrap: TextWrap::Wrap,
                 )
                 Select(
@@ -161,7 +171,8 @@ pub fn ManagedSettingsSecurityDialog<'a>(
                     layout: SelectLayout::CompactVertical,
                     hide_indexes: true,
                 )
-                Text(content: footer, color: theme.inactive, wrap: TextWrap::NoWrap)
+                // CC `:78-84`: `<Text dimColor>`, default `wrap`.
+                Text(content: footer, color: theme.inactive, wrap: TextWrap::Wrap)
             }
         }
     }

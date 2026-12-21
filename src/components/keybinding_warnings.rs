@@ -56,12 +56,17 @@ pub fn KeybindingWarnings(
         theme.error
     };
 
+    // CC `:33-39`: every Text takes Ink's default `wrap`. In the location row
+    // only the path shrinks (PORTING `Ink row box holding wrapping text`);
+    // the label keeps its width.
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32, margin_bottom: 1u32) {
-            Text(content: "Keybinding Configuration Issues".to_string(), bold: true, color: title_color, wrap: TextWrap::NoWrap)
+            Text(content: "Keybinding Configuration Issues".to_string(), bold: true, color: title_color, wrap: TextWrap::Wrap)
             View(flex_direction: FlexDirection::Row) {
-                Text(content: "Location: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: props.keybindings_path.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                View(flex_shrink: 0.0f32) {
+                    Text(content: "Location: ".to_string(), color: theme.inactive)
+                }
+                Text(content: props.keybindings_path.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
             }
             View(margin_left: 1u32, margin_top: 1u32, flex_direction: FlexDirection::Column) {
                 #(errors.into_iter().map(|warning| element! {
@@ -92,16 +97,23 @@ fn KeybindingWarningRow(
     };
     let suggestion = props.warning.suggestion.clone();
 
+    // CC `:41-66`: three default-`wrap` Texts in a row. Only the message
+    // shrinks (PORTING `Ink row box holding wrapping text`); `└ ` and the tag
+    // keep their width.
     element! {
         View(flex_direction: FlexDirection::Column) {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: "└ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: label.to_string(), color: color, wrap: TextWrap::NoWrap)
-                Text(content: format!(" {}", props.warning.message), color: theme.inactive, wrap: TextWrap::NoWrap)
+                View(flex_shrink: 0.0f32) {
+                    Text(content: "└ ".to_string(), color: theme.inactive)
+                }
+                View(flex_shrink: 0.0f32) {
+                    Text(content: label.to_string(), color: color)
+                }
+                Text(content: format!(" {}", props.warning.message), color: theme.inactive, wrap: TextWrap::Wrap)
             }
             #(suggestion.map(|suggestion| element! {
                 View(margin_left: 3u32) {
-                    Text(content: format!("→ {suggestion}"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: format!("→ {suggestion}"), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
             }))
         }

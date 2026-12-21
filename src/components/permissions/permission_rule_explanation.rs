@@ -230,8 +230,9 @@ pub fn PermissionRuleExplanation(
                 color: theme_color.map(|key| theme.color(key)),
                 wrap: TextWrap::Wrap,
             )
+            // CC `:115`: `<Text dimColor>` with Ink's default `wrap`.
             #(strings.config_string.map(|config_string| element! {
-                Text(content: config_string, color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: config_string, color: theme.inactive, wrap: TextWrap::Wrap)
             }))
         }
     }

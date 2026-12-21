@@ -334,13 +334,18 @@ fn ElicitationFormDialog(
                 .or_else(|| get_format_hint(&field.schema))
                 .unwrap_or_else(|| "not set".to_string());
             let pointer = if index == 0 { figures::get().pointer } else { " " };
+            // CC `:1179-1196`: the label, value and description Texts take
+            // Ink's default `wrap`. Only the value shrinks in the row (PORTING
+            // `Ink row box holding wrapping text`); the label keeps its width.
             let mut out = vec![
                 element! {
                     View(gap: 1u32) {
                         Text(content: pointer.to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
                         Text(content: marker, color: if has_value { theme.success } else if field.is_required { theme.error } else { theme.text }, wrap: TextWrap::NoWrap)
-                        Text(content: format!("{}: ", field.title), weight: if index == 0 { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        Text(content: value, color: field.value.is_none().then_some(theme.inactive), italic: field.value.is_none(), wrap: TextWrap::NoWrap)
+                        View(flex_shrink: 0.0f32) {
+                            Text(content: format!("{}: ", field.title), weight: if index == 0 { Weight::Bold } else { Weight::Normal })
+                        }
+                        Text(content: value, color: field.value.is_none().then_some(theme.inactive), italic: field.value.is_none(), wrap: TextWrap::Wrap)
                     }
                 }
                 .into_any(),
@@ -349,7 +354,7 @@ fn ElicitationFormDialog(
                 out.push(
                     element! {
                         View(margin_left: 6u32) {
-                            Text(content: description.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: description.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                         }
                     }
                     .into_any(),
@@ -519,12 +524,24 @@ fn ElicitationURLDialog(
                 input_guide: Some("Esc to cancel · ←→ switch".to_string()),
             ) {
                 View(flex_direction: FlexDirection::Column) {
+                    // CC `:1437-1441`: one `<Text>` flow with the bold domain
+                    // nested inside it, wrapping as Ink's default `wrap` does.
                     View {
-                        Text(content: url_parts.before_domain.clone(), wrap: TextWrap::NoWrap)
-                        Text(content: url_parts.domain.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: url_parts.after_domain.clone(), wrap: TextWrap::NoWrap)
+                        Text(
+                            segments: Some({
+                                let mut domain = StyledSegment::new(url_parts.domain.clone());
+                                domain.styles.bold = Some(true);
+                                vec![
+                                    StyledSegment::new(url_parts.before_domain.clone()),
+                                    domain,
+                                    StyledSegment::new(url_parts.after_domain.clone()),
+                                ]
+                            }),
+                            wrap: TextWrap::Wrap,
+                        )
                     }
-                    Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
+                    // CC `:1444-1446`: `<Text dimColor italic>`, default `wrap`.
+                    Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::Wrap)
                     View(gap: 1u32) {
                         Text(content: if open_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
                         Text(content: " Reopen URL  ".to_string(), color: if open_focused { theme.success } else { theme.inactive }, weight: if open_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
@@ -555,10 +572,21 @@ fn ElicitationURLDialog(
             input_guide: Some("Esc to cancel · ←→ switch".to_string()),
         ) {
             View(flex_direction: FlexDirection::Column) {
+                // CC `:1515-1519`: one `<Text>` flow with the bold domain
+                // nested inside it, wrapping as Ink's default `wrap` does.
                 View {
-                    Text(content: url_parts.before_domain, wrap: TextWrap::NoWrap)
-                    Text(content: url_parts.domain, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: url_parts.after_domain, wrap: TextWrap::NoWrap)
+                    Text(
+                        segments: Some({
+                            let mut domain = StyledSegment::new(url_parts.domain);
+                            domain.styles.bold = Some(true);
+                            vec![
+                                StyledSegment::new(url_parts.before_domain),
+                                domain,
+                                StyledSegment::new(url_parts.after_domain),
+                            ]
+                        }),
+                        wrap: TextWrap::Wrap,
+                    )
                 }
                 View(gap: 1u32) {
                     Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)

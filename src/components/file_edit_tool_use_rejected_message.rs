@@ -113,12 +113,13 @@ pub fn FileEditToolUseRejectedMessage(
                             width: Some(width),
                             dim: true,
                         )
+                        // CC `:70-72`: `<Text dimColor>`, default `wrap`.
                         #(if preview.hidden_lines > 0 {
                             Some(element! {
                                 Text(
                                     content: format!("… +{} lines", preview.hidden_lines),
                                     color: theme.inactive,
-                                    wrap: TextWrap::NoWrap,
+                                    wrap: TextWrap::Wrap,
                                 )
                             })
                         } else {

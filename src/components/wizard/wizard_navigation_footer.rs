@@ -32,13 +32,15 @@ pub fn WizardNavigationFooter(
         .map(|theme| theme.inactive)
         .unwrap_or_else(|| crate::utils::theme::current().inactive);
 
+    // CC `:30-34`: the `<Text dimColor>` takes Ink's default `wrap`, so the
+    // exit hint and string instructions fold at the footer's width.
     let body: AnyElement<'static> = if let Some(hint) = exit_state.hint() {
-        element! { Text(content: hint.to_string(), color: inactive, wrap: TextWrap::NoWrap) }
+        element! { Text(content: hint.to_string(), color: inactive, wrap: TextWrap::Wrap) }
             .into_any()
     } else if !custom.is_empty() {
         element! { View(flex_direction: FlexDirection::Row) { #(custom) } }.into_any()
     } else if let Some(text) = instruction_text {
-        element! { Text(content: text, color: inactive, wrap: TextWrap::NoWrap) }.into_any()
+        element! { Text(content: text, color: inactive, wrap: TextWrap::Wrap) }.into_any()
     } else {
         element! {
             Byline {

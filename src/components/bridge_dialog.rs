@@ -249,7 +249,14 @@ pub fn BridgeDialog<'a>(
     let environment_id = verbose.then(|| truthy(environment_id)).flatten();
     let session_id = verbose.then(|| truthy(session_id)).flatten();
 
-    // `:130-159`.
+    // `:134-139`: the status line is one `<Text>` flow with the colored status
+    // and the dimmed repo/branch suffix nested inside it.
+    let mut status_segment = StyledSegment::new(status_text);
+    status_segment.styles.color = Some(status_color);
+    let mut context_segment = StyledSegment::new(context_suffix);
+    context_segment.styles.color = Some(theme.inactive);
+
+    // `:130-159`: every Text takes Ink's default `wrap`.
     element! {
         Dialog(
             title: "Remote Control".to_string(),
@@ -258,25 +265,22 @@ pub fn BridgeDialog<'a>(
         ) {
             View(flex_direction: FlexDirection::Column, gap: 1u32) {
                 View(flex_direction: FlexDirection::Column) {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: status_text, color: status_color, wrap: TextWrap::NoWrap)
-                        Text(content: context_suffix, color: theme.inactive, wrap: TextWrap::NoWrap)
-                    }
+                    Text(segments: Some(vec![status_segment, context_segment]), wrap: TextWrap::Wrap)
                     #(truthy(error).map(|error| element! {
-                        Text(content: error, color: theme.error, wrap: TextWrap::NoWrap)
+                        Text(content: error, color: theme.error, wrap: TextWrap::Wrap)
                     }))
                     #(environment_id.map(|environment_id| element! {
-                        Text(content: format!("Environment: {environment_id}"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: format!("Environment: {environment_id}"), color: theme.inactive, wrap: TextWrap::Wrap)
                     }))
                     #(session_id.map(|session_id| element! {
-                        Text(content: format!("Session: {session_id}"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: format!("Session: {session_id}"), color: theme.inactive, wrap: TextWrap::Wrap)
                     }))
                 }
                 #(if !qr_lines.is_empty() {
                     Some(element! {
                         View(flex_direction: FlexDirection::Column) {
                             #(qr_lines.into_iter().map(|line| element! {
-                                Text(content: line, wrap: TextWrap::NoWrap)
+                                Text(content: line, wrap: TextWrap::Wrap)
                             }).collect::<Vec<_>>())
                         }
                     })
@@ -284,12 +288,12 @@ pub fn BridgeDialog<'a>(
                     None
                 })
                 #(footer_text.map(|footer_text| element! {
-                    Text(content: footer_text, color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: footer_text, color: theme.inactive, wrap: TextWrap::Wrap)
                 }))
                 Text(
                     content: "d to disconnect · space for QR code · Enter/Esc to close".to_string(),
                     color: theme.inactive,
-                    wrap: TextWrap::NoWrap,
+                    wrap: TextWrap::Wrap,
                 )
             }
         }

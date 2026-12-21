@@ -123,9 +123,10 @@ pub fn TeleportError(props: &TeleportErrorProps, hooks: Hooks) -> impl Into<AnyE
             let options = teleport_login_options();
             element! {
                 Dialog(title: "Log in to Claude".to_string()) {
+                    // CC `:118-123`: two `<Text dimColor>` lines, default `wrap`.
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: "Teleport requires a Claude.ai account.".to_string(), color: inactive, wrap: TextWrap::NoWrap)
-                        Text(content: "Your Claude Pro/Max subscription will be used by Claude Code.".to_string(), color: inactive, wrap: TextWrap::NoWrap)
+                        Text(content: "Teleport requires a Claude.ai account.".to_string(), color: inactive, wrap: TextWrap::Wrap)
+                        Text(content: "Your Claude Pro/Max subscription will be used by Claude Code.".to_string(), color: inactive, wrap: TextWrap::Wrap)
                     }
                     Select(
                         options: options,

@@ -139,6 +139,14 @@ pub fn TabsHeader(props: &TabsHeaderProps, mut hooks: Hooks) -> impl Into<AnyEle
     // children, outside each Text's style and its highlighted padding.
     // Native empty layout cells do not reset all SGR attributes. Materialize
     // only these gap cells through existing neutral Text; no renderer changes.
+    //
+    // CC `:238-256`: the title and every tab label take Ink's default `wrap`
+    // and shrink together; Yoga's measure keeps an over-wide row's title and
+    // labels whole (the Bun oracle at 28 columns adds one blank row). Here the
+    // texts stay unwrapped and an over-long row clips at the right edge:
+    // letting them shrink would share fractional widths that iocraft
+    // measures floored and draws rounded (UI-047), and a lone shrinking
+    // title breaks mid-word, then one column wide.
     let mut children = Vec::new();
     if let Some(title) = &props.title {
         children.push(

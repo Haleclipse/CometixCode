@@ -110,6 +110,34 @@ pub fn IdeOnboardingDialog<'a>(
         star,
         StyledSegment::new(format!("Welcome to Claude Code for {ide_name}")),
     ];
+    // CC `:63-80`: each bullet is one default-`wrap` `<Text>` flow with its
+    // colored or dimmed spans nested inside it.
+    let tinted = |text: &str, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    let context_bullet = vec![
+        StyledSegment::new("• Claude has context of "),
+        tinted("⧉ open files", theme.suggestion),
+        StyledSegment::new(" and "),
+        tinted("⧉ selected lines", theme.suggestion),
+    ];
+    let review_bullet = vec![
+        StyledSegment::new("• Review Claude Code's changes "),
+        tinted("+11", theme.diff_added_word),
+        StyledSegment::new(" "),
+        tinted("-22", theme.diff_removed_word),
+        StyledSegment::new(" in the comfort of your IDE"),
+    ];
+    let quick_launch_bullet = vec![
+        StyledSegment::new("• Cmd+Esc"),
+        tinted(" for Quick Launch", theme.inactive),
+    ];
+    let mention_bullet = vec![
+        StyledSegment::new(format!("• {mention_shortcut}")),
+        tinted(" to reference files or lines in your input", theme.inactive),
+    ];
 
     element! {
         Fragment {
@@ -121,35 +149,19 @@ pub fn IdeOnboardingDialog<'a>(
                 on_cancel: move |_| pending_done.set(true),
             ) {
                 View(flex_direction: FlexDirection::Column, gap: 1u32) {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: "• Claude has context of ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: "⧉ open files".to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                        Text(content: " and ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: "⧉ selected lines".to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                    }
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: "• Review Claude Code's changes ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: "+11".to_string(), color: theme.diff_added_word, wrap: TextWrap::NoWrap)
-                        Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: "-22".to_string(), color: theme.diff_removed_word, wrap: TextWrap::NoWrap)
-                        Text(content: " in the comfort of your IDE".to_string(), wrap: TextWrap::NoWrap)
-                    }
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: "• Cmd+Esc".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: " for Quick Launch".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    }
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: format!("• {mention_shortcut}"), wrap: TextWrap::NoWrap)
-                        Text(content: " to reference files or lines in your input".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    }
+                    Text(segments: Some(context_bullet), wrap: TextWrap::Wrap)
+                    Text(segments: Some(review_bullet), wrap: TextWrap::Wrap)
+                    Text(segments: Some(quick_launch_bullet), wrap: TextWrap::Wrap)
+                    Text(segments: Some(mention_bullet), wrap: TextWrap::Wrap)
                 }
             }
+            // CC `:81-85`: `<Text dimColor italic>`, default `wrap`.
             View(padding_left: 1u32, padding_right: 1u32) {
                 Text(
                     content: "Press Enter to continue".to_string(),
                     color: theme.inactive,
                     italic: true,
-                    wrap: TextWrap::NoWrap,
+                    wrap: TextWrap::Wrap,
                 )
             }
         }

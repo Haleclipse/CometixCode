@@ -173,10 +173,12 @@ pub fn IdeCommand<'a>(
             on_cancel: move |_| pending.set(Some(cancelled_for_dialog.clone())),
         ) {
             Text(content: summary, wrap: TextWrap::Wrap)
+            // No 2.1.88 counterpart for this page; the hint wraps like an
+            // Ink `<Text>` with its default `wrap`.
             Text(
                 content: "Press Enter to continue · Esc to cancel".to_string(),
                 dim: true,
-                wrap: TextWrap::NoWrap,
+                wrap: TextWrap::Wrap,
             )
         }
     }

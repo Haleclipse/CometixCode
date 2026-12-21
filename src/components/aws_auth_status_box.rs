@@ -71,17 +71,25 @@ pub fn AwsAuthStatusBox(
             #(if !output_lines.is_empty() {
                 Some(element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                        // CC `:43-62`: each line is one default-`wrap`
+                        // `<Text dimColor>`; a URL line nests a `<Link>` in
+                        // that flow, and `link_segment` takes Link's
+                        // hyperlink-support branch (`Link.tsx:20-30`).
                         #(output_lines.into_iter().map(|line| {
                             if let Some((before, url, after)) = split_url_line(&line) {
                                 element! {
-                                    View(flex_direction: FlexDirection::Row) {
-                                        Text(content: before.to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                        Text(content: url.to_string(), color: theme.inactive, href: Some(url.to_string()), wrap: TextWrap::NoWrap)
-                                        Text(content: after.to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                    }
+                                    Text(
+                                        segments: Some(vec![
+                                            StyledSegment::new(before),
+                                            link_segment(url.to_string(), None, None, None),
+                                            StyledSegment::new(after),
+                                        ]),
+                                        color: theme.inactive,
+                                        wrap: TextWrap::Wrap,
+                                    )
                                 }.into_any()
                             } else {
-                                element! { Text(content: line, color: theme.inactive, wrap: TextWrap::NoWrap) }.into_any()
+                                element! { Text(content: line, color: theme.inactive, wrap: TextWrap::Wrap) }.into_any()
                             }
                         }).collect::<Vec<_>>())
                     }
@@ -116,6 +124,15 @@ mod tests {
 
     #[test]
     fn aws_auth_status_box_renders_title_last_five_lines_links_and_error() {
+        // CC Link.tsx only attaches OSC-8 metadata on supported terminals;
+        // iocraft reads the terminal from the OS environment.
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "aws_auth_status_box_renders_title_last_five_lines_links_and_error",
+            &[("TERM_PROGRAM", Some("kitty"))],
+        ) {
+            return;
+        }
         // Authenticating, so the box renders (it hides with no error and no
         // authentication in progress).
         let canvas = render(AwsAuthStatus {

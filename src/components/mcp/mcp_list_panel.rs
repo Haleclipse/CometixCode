@@ -404,11 +404,17 @@ pub fn MCPListPanel<'a>(
                         let (label, path) = get_scope_heading(scope);
                         let start_index = flat_index;
                         flat_index += servers_for_scope.len();
+                        // CC `:270-274`: the bold label and the dimmed path take
+                        // Ink's default `wrap`. Only the path shrinks (PORTING
+                        // `Ink row box holding wrapping text`); the label keeps
+                        // its width.
                         Some(element! {
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
                                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
-                                    Text(content: label, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    #(path.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::NoWrap) }))
+                                    View(flex_shrink: 0.0f32) {
+                                        Text(content: label, weight: Weight::Bold)
+                                    }
+                                    #(path.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::Wrap) }))
                                 }
                                 #(servers_for_scope.into_iter().enumerate().map(|(offset, server)| {
                                     render_server_item(server, start_index + offset, selected_index.get(), theme)
@@ -421,7 +427,7 @@ pub fn MCPListPanel<'a>(
                         flat_index += claude_ai_servers.len();
                         Some(element! {
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
-                                View(padding_left: 2u32) { Text(content: "claude.ai".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap) }
+                                View(padding_left: 2u32) { Text(content: "claude.ai".to_string(), weight: Weight::Bold, wrap: TextWrap::Wrap) }
                                 #(claude_ai_servers.into_iter().enumerate().map(|(offset, server)| render_server_item(server, start_index + offset, selected_index.get(), theme)))
                             }
                         })
@@ -432,14 +438,14 @@ pub fn MCPListPanel<'a>(
                         let source_agents = agent_source_order(&agent_servers);
                         Some(element! {
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
-                                View(padding_left: 2u32) { Text(content: "Agent MCPs".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap) }
+                                View(padding_left: 2u32) { Text(content: "Agent MCPs".to_string(), weight: Weight::Bold, wrap: TextWrap::Wrap) }
                                 #(source_agents.into_iter().map(|agent_name| {
                                     let rows = agent_servers.iter().enumerate().filter_map(|(offset, agent_server)| {
                                         agent_server.source_agents.contains(&agent_name).then(|| (offset, agent_server.clone()))
                                     }).collect::<Vec<_>>();
                                     element! {
                                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                                            View(padding_left: 2u32) { Text(content: format!("@{agent_name}"), color: theme.inactive, wrap: TextWrap::NoWrap) }
+                                            View(padding_left: 2u32) { Text(content: format!("@{agent_name}"), color: theme.inactive, wrap: TextWrap::Wrap) }
                                             #(rows.into_iter().map(|(offset, agent_server)| render_agent_server_item(agent_server, start_index + offset, selected_index.get(), theme)))
                                         }
                                     }
@@ -450,11 +456,14 @@ pub fn MCPListPanel<'a>(
                     #(if dynamic_servers.is_empty() { None } else {
                         let start_index = flat_index;
                         let heading = get_scope_heading(ConfigScope::Dynamic);
+                        // CC `:313-319`: same heading shape as the scope groups.
                         Some(element! {
                             View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
                                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
-                                    Text(content: heading.0, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    #(heading.1.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::NoWrap) }))
+                                    View(flex_shrink: 0.0f32) {
+                                        Text(content: heading.0, weight: Weight::Bold)
+                                    }
+                                    #(heading.1.map(|path| element! { Text(content: format!(" ({path})"), color: theme.inactive, wrap: TextWrap::Wrap) }))
                                 }
                                 #(dynamic_servers.into_iter().enumerate().map(|(offset, server)| render_server_item(server, start_index + offset, selected_index.get(), theme)))
                             }

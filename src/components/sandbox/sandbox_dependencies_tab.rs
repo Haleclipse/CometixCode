@@ -55,47 +55,84 @@ pub fn SandboxDependenciesTab(
     } else {
         "apt install ripgrep"
     };
+    // CC `:36-97`: each status line is one default-`wrap` `<Text>` flow: an
+    // uncolored label with the colored status (and seccomp's dimmed note)
+    // nested inside it.
+    let tinted = |text: &str, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    let seatbelt_line = vec![
+        StyledSegment::new("seatbelt: "),
+        tinted("built-in (macOS)", theme.success),
+    ];
+    let rg_line = vec![
+        StyledSegment::new("ripgrep (rg): "),
+        if rg_missing {
+            tinted("not found", theme.error)
+        } else {
+            tinted("found", theme.success)
+        },
+    ];
+    let bwrap_line = vec![
+        StyledSegment::new("bubblewrap (bwrap): "),
+        if bwrap_missing {
+            tinted("not installed", theme.error)
+        } else {
+            tinted("installed", theme.success)
+        },
+    ];
+    let socat_line = vec![
+        StyledSegment::new("socat: "),
+        if socat_missing {
+            tinted("not installed", theme.error)
+        } else {
+            tinted("installed", theme.success)
+        },
+    ];
+    let mut seccomp_line = vec![
+        StyledSegment::new("seccomp filter: "),
+        if seccomp_missing {
+            tinted("not installed", theme.warning)
+        } else {
+            tinted("installed", theme.success)
+        },
+    ];
+    if seccomp_missing {
+        seccomp_line.push(tinted(
+            " (required to block unix domain sockets)",
+            theme.inactive,
+        ));
+    }
 
     element! {
         View(flex_direction: FlexDirection::Column, padding_top: 1u32, padding_bottom: 1u32) {
             #(if is_mac {
                 Some(element! {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: "seatbelt: built-in (macOS)".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
+                        Text(segments: Some(seatbelt_line), wrap: TextWrap::Wrap)
                     }
                 })
             } else { None })
             View(flex_direction: FlexDirection::Column) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "ripgrep (rg): ".to_string(), wrap: TextWrap::NoWrap)
-                    Text(content: if rg_missing { "not found".to_string() } else { "found".to_string() }, color: if rg_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
-                }
-                #(if rg_missing { Some(element! { Text(content: format!("  · {rg_install_hint}"), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
+                Text(segments: Some(rg_line), wrap: TextWrap::Wrap)
+                #(if rg_missing { Some(element! { Text(content: format!("  · {rg_install_hint}"), color: theme.inactive, wrap: TextWrap::Wrap) }) } else { None })
             }
             #(if !is_mac {
                 Some(element! {
                     View(flex_direction: FlexDirection::Column) {
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: "bubblewrap (bwrap): ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: if bwrap_missing { "not installed".to_string() } else { "installed".to_string() }, color: if bwrap_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
-                        }
-                        #(if bwrap_missing { Some(element! { Text(content: "  · apt install bubblewrap".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: "socat: ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: if socat_missing { "not installed".to_string() } else { "installed".to_string() }, color: if socat_missing { theme.error } else { theme.success }, wrap: TextWrap::NoWrap)
-                        }
-                        #(if socat_missing { Some(element! { Text(content: "  · apt install socat".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: "seccomp filter: ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: if seccomp_missing { "not installed".to_string() } else { "installed".to_string() }, color: if seccomp_missing { theme.warning } else { theme.success }, wrap: TextWrap::NoWrap)
-                            #(if seccomp_missing { Some(element! { Text(content: " (required to block unix domain sockets)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) }) } else { None })
-                        }
+                        Text(segments: Some(bwrap_line), wrap: TextWrap::Wrap)
+                        #(if bwrap_missing { Some(element! { Text(content: "  · apt install bubblewrap".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }) } else { None })
+                        Text(segments: Some(socat_line), wrap: TextWrap::Wrap)
+                        #(if socat_missing { Some(element! { Text(content: "  · apt install socat".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }) } else { None })
+                        Text(segments: Some(seccomp_line), wrap: TextWrap::Wrap)
                         #(if seccomp_missing {
                             Some(element! {
                                 View(flex_direction: FlexDirection::Column) {
-                                    Text(content: "  · npm install -g @anthropic-ai/sandbox-runtime".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                    Text(content: "  · or copy vendor/seccomp/* from sandbox-runtime and set".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                    Text(content: "    sandbox.seccomp.bpfPath and applyPath in settings.json".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                    Text(content: "  · npm install -g @anthropic-ai/sandbox-runtime".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                                    Text(content: "  · or copy vendor/seccomp/* from sandbox-runtime and set".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                                    Text(content: "    sandbox.seccomp.bpfPath and applyPath in settings.json".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                                 }
                             })
                         } else { None })

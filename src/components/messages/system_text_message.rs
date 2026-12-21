@@ -434,19 +434,21 @@ pub fn StopHookSummaryMessage(
         .collect::<Vec<_>>();
 
     // Non-stop hooks (e.g. PreToolUse) render as a child line without bullet.
+    // CC `SystemTextMessage.tsx:220-242`: a full-width column of
+    // `<Text dimColor>` lines with Ink's default `wrap`.
     if let Some(hook_label) = props.hook_label.as_deref() {
         return element! {
-            View(flex_direction: FlexDirection::Column) {
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
                 Text(
                     content: format!("  ⎿  Ran {} {hook_label} {noun}{total_str}", props.hook_count),
                     color: theme.inactive,
-                    wrap: TextWrap::NoWrap,
+                    wrap: TextWrap::Wrap,
                 )
                 #(if props.is_transcript_mode && !info_lines.is_empty() {
                     Some(element! {
                         View(flex_direction: FlexDirection::Column) {
                             #(info_lines.iter().map(|line| element! {
-                                Text(content: format!("     ⎿ {}", line), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                Text(content: format!("     ⎿ {}", line), color: theme.inactive, wrap: TextWrap::Wrap)
                             }))
                         }
                     })

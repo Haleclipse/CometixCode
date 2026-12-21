@@ -88,12 +88,24 @@ pub fn SkillImprovementSurvey(
         .map(|theme| theme.inactive)
         .unwrap_or_else(|| crate::utils::theme::current().inactive);
     let updates = props.updates.clone();
+    // CC `:98-109`: each choice is one `<Text>` flow with the cyan key
+    // nested inside it.
+    let choice = |key: &str, label: &str| {
+        let mut key = StyledSegment::new(key);
+        key.styles.color = Some(Color::Cyan);
+        vec![key, StyledSegment::new(label)]
+    };
 
+    // CC `:83-88`: two default-`wrap` Texts in a row. Only the title shrinks
+    // (PORTING `Ink row box holding wrapping text`); the circle keeps its
+    // width.
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
             View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{BLACK_CIRCLE} "), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                Text(content: format!("Skill improvement suggested for \"{}\"", props.skill_name), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                View(flex_shrink: 0.0f32) {
+                    Text(content: format!("{BLACK_CIRCLE} "), color: Color::Cyan)
+                }
+                Text(content: format!("Skill improvement suggested for \"{}\"", props.skill_name), weight: Weight::Bold, wrap: TextWrap::Wrap)
             }
             View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
                 #(updates.into_iter().map(|update| element! {
@@ -102,12 +114,10 @@ pub fn SkillImprovementSurvey(
             }
             View(flex_direction: FlexDirection::Row, margin_left: 2u32, margin_top: 1u32) {
                 View(width: 12u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "1".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Apply".to_string(), wrap: TextWrap::NoWrap)
+                    Text(segments: Some(choice("1", ": Apply")), wrap: TextWrap::Wrap)
                 }
                 View(width: 14u32, flex_direction: FlexDirection::Row) {
-                    Text(content: "0".to_string(), color: Color::Cyan, wrap: TextWrap::NoWrap)
-                    Text(content: ": Dismiss".to_string(), wrap: TextWrap::NoWrap)
+                    Text(segments: Some(choice("0", ": Dismiss")), wrap: TextWrap::Wrap)
                 }
             }
         }

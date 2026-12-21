@@ -409,7 +409,9 @@ pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'st
 
     element! {
         View(flex_direction: FlexDirection::Column, border_style: BorderStyle::Round, border_color: Color::Cyan, padding_left: 1u32, padding_right: 1u32) {
-            Text(content: "Submit Feedback / Bug Report", weight: Weight::Bold, color: Color::Cyan, wrap: TextWrap::NoWrap)
+            // CC `Dialog.tsx:76-90`: the title and the input guide take the
+            // default `wrap`.
+            Text(content: "Submit Feedback / Bug Report", weight: Weight::Bold, color: Color::Cyan, wrap: TextWrap::Wrap)
             #(match data.step {
                 FeedbackStep::UserInput => element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
@@ -418,7 +420,8 @@ pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'st
                         #(data.error.as_ref().map(|error| element! {
                             View(flex_direction: FlexDirection::Column) {
                                 Text(content: error.clone(), color: Color::Red, wrap: TextWrap::Wrap)
-                                Text(content: "Edit and press Enter to retry, or Esc to cancel", color: inactive, wrap: TextWrap::NoWrap)
+                                // CC `:409-411`: `<Text dimColor>`, default `wrap`.
+                                Text(content: "Edit and press Enter to retry, or Esc to cancel", color: inactive, wrap: TextWrap::Wrap)
                             }
                         }))
                     }
@@ -427,10 +430,34 @@ pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'st
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                         Text(content: "This report will include:")
                         View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
-                            Text(content: format!("- Your feedback / bug description: {}", data.description), wrap: TextWrap::Wrap)
-                            Text(content: format!("- Environment info: {}, {}, v{}", data.platform, data.terminal, version), wrap: TextWrap::NoWrap)
+                            // CC `:420-446`: each line one default-`wrap`
+                            // `<Text>` flow with its value a nested
+                            // `<Text dimColor>`.
+                            Text(
+                                segments: Some({
+                                    let mut value = StyledSegment::new(data.description.clone());
+                                    value.styles.color = Some(inactive);
+                                    vec![StyledSegment::new("- Your feedback / bug description: "), value]
+                                }),
+                                wrap: TextWrap::Wrap,
+                            )
+                            Text(
+                                segments: Some({
+                                    let mut values = StyledSegment::new(format!("{}, {}, v{}", data.platform, data.terminal, version));
+                                    values.styles.color = Some(inactive);
+                                    vec![StyledSegment::new("- Environment info: "), values]
+                                }),
+                                wrap: TextWrap::Wrap,
+                            )
                             #(data.git_state.as_ref().map(|git_state| element! {
-                                Text(content: format!("- Git repo metadata: {}", feedback_git_state_summary(git_state)), wrap: TextWrap::Wrap)
+                                Text(
+                                    segments: Some({
+                                        let mut value = StyledSegment::new(feedback_git_state_summary(git_state));
+                                        value.styles.color = Some(inactive);
+                                        vec![StyledSegment::new("- Git repo metadata: "), value]
+                                    }),
+                                    wrap: TextWrap::Wrap,
+                                )
                             }))
                             Text(content: "- Current session transcript")
                         }
@@ -448,17 +475,18 @@ pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'st
                         #(if let Some(error) = data.error.as_ref() {
                             element! { Text(content: error.clone(), color: Color::Red, wrap: TextWrap::Wrap) }
                         } else {
-                            element! { Text(content: "Thank you for your report!", color: Color::Green, wrap: TextWrap::NoWrap) }
+                            element! { Text(content: "Thank you for your report!", color: Color::Green, wrap: TextWrap::Wrap) }
                         })
+                        // CC `:478`: `<Text dimColor>`, default `wrap`.
                         #(data.feedback_id.as_ref().map(|feedback_id| element! {
-                            Text(content: format!("Feedback ID: {feedback_id}"), color: inactive, wrap: TextWrap::NoWrap)
+                            Text(content: format!("Feedback ID: {feedback_id}"), color: inactive, wrap: TextWrap::Wrap)
                         }))
                         Text(content: "Press Enter to open your browser and draft a GitHub issue, or any other key to close.", wrap: TextWrap::Wrap)
                     }
                 }.into_any(),
             })
             #(guide.map(|guide| element! {
-                Text(content: guide, color: inactive, italic: true, wrap: TextWrap::NoWrap)
+                Text(content: guide, color: inactive, italic: true, wrap: TextWrap::Wrap)
             }))
         }
     }

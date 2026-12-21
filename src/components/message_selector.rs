@@ -565,14 +565,24 @@ fn restore_code_confirmation_element(
     let file_label = restore_code_file_label(diff_stats);
     let insertions = diff_stats.insertions;
     let deletions = diff_stats.deletions;
+    // CC `:705-708`: one default-`wrap` `<Text dimColor>` flow with
+    // DiffStatsText's colored counts (`:721-725`) nested inside it.
+    let mut added = StyledSegment::new(format!("+{insertions} "));
+    added.styles.color = Some(theme.diff_added_word);
+    let mut removed = StyledSegment::new(format!("-{deletions}"));
+    removed.styles.color = Some(theme.diff_removed_word);
     Some(
         element! {
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: "The code will be restored ", color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: format!("+{insertions} "), color: theme.diff_added_word, wrap: TextWrap::NoWrap)
-                Text(content: format!("-{deletions}"), color: theme.diff_removed_word, wrap: TextWrap::NoWrap)
-                Text(content: format!(" in {file_label}."), color: theme.inactive, wrap: TextWrap::NoWrap)
-            }
+            Text(
+                segments: Some(vec![
+                    StyledSegment::new("The code will be restored "),
+                    added,
+                    removed,
+                    StyledSegment::new(format!(" in {file_label}.")),
+                ]),
+                color: theme.inactive,
+                wrap: TextWrap::Wrap,
+            )
         }
         .into_any(),
     )

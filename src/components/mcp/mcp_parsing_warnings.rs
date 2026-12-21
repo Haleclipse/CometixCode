@@ -84,33 +84,63 @@ fn render_section(
         theme.warning
     };
     let scope = section.scope;
+    let inactive = |text: String| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(theme.inactive);
+        segment
+    };
+    let tinted = |text: &str, color: Color| {
+        let mut segment = StyledSegment::new(text);
+        segment.styles.color = Some(color);
+        segment
+    };
+    // CC `:28-40`: the heading and location rows hold two default-`wrap`
+    // Texts each. Only the second one shrinks (PORTING `Ink row box holding
+    // wrapping text`); the leading label keeps its width.
     Some(
         element! {
             View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                 View(flex_direction: FlexDirection::Row) {
-                    Text(content: heading.to_string(), color: heading_color, wrap: TextWrap::NoWrap)
-                    Text(content: get_scope_label(scope).to_string(), wrap: TextWrap::NoWrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: heading.to_string(), color: heading_color)
+                    }
+                    Text(content: get_scope_label(scope).to_string(), wrap: TextWrap::Wrap)
                 }
                 View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Location: ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: describe_mcp_config_file_path(scope), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: "Location: ".to_string(), color: theme.inactive)
+                    }
+                    Text(content: describe_mcp_config_file_path(scope), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
+                // CC `:41-79`: each diagnostic row is one `<Text>` flow with
+                // the `└ `, the tag and the dimmed detail nested inside it, so
+                // a long detail folds back to the row's start.
                 View(flex_direction: FlexDirection::Column, margin_left: 1u32) {
                     #(section.parsing_errors.into_iter().map(|error| {
                         element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "└ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                Text(content: "[Error]".to_string(), color: theme.error, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {}", format_error_detail(&error)), color: theme.inactive, wrap: TextWrap::Wrap)
+                                Text(
+                                    segments: Some(vec![
+                                        inactive("└ ".to_string()),
+                                        tinted("[Error]", theme.error),
+                                        inactive(format!(" {}", format_error_detail(&error))),
+                                    ]),
+                                    wrap: TextWrap::Wrap,
+                                )
                             }
                         }
                     }))
                     #(section.warnings.into_iter().map(|warning| {
                         element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "└ ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                Text(content: "[Warning]".to_string(), color: theme.warning, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {}", format_error_detail(&warning)), color: theme.inactive, wrap: TextWrap::Wrap)
+                                Text(
+                                    segments: Some(vec![
+                                        inactive("└ ".to_string()),
+                                        tinted("[Warning]", theme.warning),
+                                        inactive(format!(" {}", format_error_detail(&warning))),
+                                    ]),
+                                    wrap: TextWrap::Wrap,
+                                )
                             }
                         }
                     }))
@@ -134,7 +164,7 @@ pub fn McpParsingWarnings(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32, margin_bottom: 1u32) {
-            Text(content: "MCP Config Diagnostics".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+            Text(content: "MCP Config Diagnostics".to_string(), weight: Weight::Bold, wrap: TextWrap::Wrap)
             // CC `:115-122`: the Link inside `<Text dimColor>` takes its
             // `inactive` foreground.
             View(margin_top: 1u32, flex_direction: FlexDirection::Row) {

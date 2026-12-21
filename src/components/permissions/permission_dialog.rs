@@ -59,8 +59,12 @@ pub fn PermissionDialog(
                         color: title_color,
                         worker_badge: props.worker_badge.clone(),
                     )
+                    // CC `:46` places the caller's node as a sibling of the
+                    // title column; PromptDialog's `<Text dimColor>`
+                    // (`PromptDialog.tsx:35-37`) takes Ink's default `wrap`
+                    // and shrinks alongside the title column, as here.
                     #(props.title_right.as_ref().map(|title_right| element! {
-                        Text(content: title_right.clone(), color: props.title_right_dim.then_some(theme.inactive), wrap: TextWrap::NoWrap)
+                        Text(content: title_right.clone(), color: props.title_right_dim.then_some(theme.inactive))
                     }))
                 }
             }

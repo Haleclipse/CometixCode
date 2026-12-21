@@ -60,13 +60,20 @@ pub fn NotebookEditToolUseRejectedMessage(
     let cell_id = props.cell_id.as_deref().unwrap_or("");
     let show_preview = props.edit_mode.as_deref().unwrap_or("replace") != "delete";
 
+    // CC `:30-36`: three default-`wrap` Texts in a row. Only the path shrinks
+    // (PORTING `Ink row box holding wrapping text`); the prefix and the cell
+    // suffix keep their width.
     element! {
         MessageResponse {
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("User rejected {operation} "), color: theme.subtle, wrap: TextWrap::NoWrap)
-                    Text(content: path, color: theme.subtle, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: format!(" at cell {cell_id}"), color: theme.subtle, wrap: TextWrap::NoWrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: format!("User rejected {operation} "), color: theme.subtle)
+                    }
+                    Text(content: path, color: theme.subtle, weight: Weight::Bold, wrap: TextWrap::Wrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: format!(" at cell {cell_id}"), color: theme.subtle)
+                    }
                 }
                 #(if show_preview {
                     Some(element! {

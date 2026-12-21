@@ -97,26 +97,37 @@ pub fn MCPReconnect(props: &MCPReconnectProps, mut hooks: Hooks) -> impl Into<An
     }
 
     if is_reconnecting.get() {
+        // CC `:81-87`: one `<Text color="text">` flow with the bold server
+        // name nested inside it; the Spinner row's Text is the row's only
+        // shrinking child. Both take Ink's default `wrap`.
+        let mut server_name = StyledSegment::new(props.server_name.clone());
+        server_name.styles.bold = Some(true);
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Reconnecting to ".to_string(), color: theme.text, wrap: TextWrap::NoWrap)
-                    Text(content: props.server_name.clone(), color: theme.text, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                }
+                Text(
+                    segments: Some(vec![StyledSegment::new("Reconnecting to "), server_name]),
+                    color: theme.text,
+                    wrap: TextWrap::Wrap,
+                )
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: " Establishing connection to MCP server".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " Establishing connection to MCP server".to_string(), wrap: TextWrap::Wrap)
                 }
             }
         }.into_any();
     }
 
     if let Some(error_message) = error.read().clone() {
+        // CC `:95-98`: two default-`wrap` Texts in a row. Only the message
+        // shrinks (PORTING `Ink row box holding wrapping text`); the cross
+        // keeps its width.
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
                 View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("{} ", figures::get().cross), color: theme.error, wrap: TextWrap::NoWrap)
-                    Text(content: format!("Failed to reconnect to {}", props.server_name), color: theme.error, wrap: TextWrap::NoWrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: format!("{} ", figures::get().cross), color: theme.error)
+                    }
+                    Text(content: format!("Failed to reconnect to {}", props.server_name), color: theme.error, wrap: TextWrap::Wrap)
                 }
                 Text(content: format!("Error: {error_message}"), color: theme.inactive, wrap: TextWrap::Wrap)
             }

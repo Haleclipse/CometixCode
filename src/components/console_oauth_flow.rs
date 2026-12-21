@@ -642,10 +642,17 @@ fn render_url_to_copy(url: &str, url_copied: bool, theme: Theme) -> AnyElement<'
     link.styles.color = Some(theme.inactive);
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32, padding_bottom: 1u32) {
+            // CC `:329-339`: both Texts take Ink's default `wrap`. Only the
+            // hint shrinks (PORTING `Ink row box holding wrapping text`); the
+            // copy hint or `(Copied!)` keeps its width.
             View(padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Row) {
-                Text(content: "Browser didn't open? Use the url below to sign in ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: "Browser didn't open? Use the url below to sign in ".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                 #(if url_copied {
-                    element! { Text(content: "(Copied!)".to_string(), color: theme.success, wrap: TextWrap::NoWrap) }.into_any()
+                    element! {
+                        View(flex_shrink: 0.0f32) {
+                            Text(content: "(Copied!)".to_string(), color: theme.success)
+                        }
+                    }.into_any()
                 } else {
                     // CC `:336-338`: the hint inside `<Text dimColor>` takes
                     // its inactive color.
@@ -908,12 +915,22 @@ fn render_platform_setup(theme: Theme) -> AnyElement<'static> {
                         )
                     }))
                 }
+                // CC `:537-541`: one `<Text dimColor>` flow with the bold
+                // `Enter` nested inside it, default `wrap`.
                 View(margin_top: 1u32) {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: "Press ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                        Text(content: "Enter".to_string(), color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: " to go back to login options.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    }
+                    Text(
+                        segments: Some({
+                            let mut key = StyledSegment::new("Enter");
+                            key.styles.bold = Some(true);
+                            vec![
+                                StyledSegment::new("Press "),
+                                key,
+                                StyledSegment::new(" to go back to login options."),
+                            ]
+                        }),
+                        color: theme.inactive,
+                        wrap: TextWrap::Wrap,
+                    )
                 }
             }
         }
@@ -947,6 +964,10 @@ fn render_waiting_for_login(
             }))
             #(show_paste_prompt.then(|| element! {
                 View(flex_direction: FlexDirection::Row) {
+                    // CC `:561-575` lets this text and the TextInput both
+                    // shrink; the input's columns already leave the prompt
+                    // its width (`:87`), so only the input gives way here
+                    // (PORTING `Ink row box holding wrapping text`).
                     Text(content: PASTE_HERE_MSG.to_string(), wrap: TextWrap::NoWrap)
                     TextInput(
                         value: pasted_code,
@@ -988,20 +1009,29 @@ fn render_success(
     let email = crate::utils::auth::get_oauth_account_info()
         .and_then(|account| account.email_address)
         .filter(|email| !email.is_empty());
+    // CC `:603-611`: each line is one default-`wrap` `<Text>` flow; the
+    // email's nested Text inherits the dimColor, and the bold `Enter` the
+    // success color.
+    let mut key = StyledSegment::new("Enter");
+    key.styles.bold = Some(true);
     element! {
         View(flex_direction: FlexDirection::Column) {
             #(email.map(|email| element! {
-                View(flex_direction: FlexDirection::Row) {
-                    // CC :604-607: the email's Text inherits the dimColor.
-                    Text(content: "Logged in as ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: email, color: theme.inactive, wrap: TextWrap::NoWrap)
-                }
+                Text(
+                    segments: Some(vec![StyledSegment::new("Logged in as "), StyledSegment::new(email)]),
+                    color: theme.inactive,
+                    wrap: TextWrap::Wrap,
+                )
             }))
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: "Login successful. Press ".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
-                Text(content: "Enter".to_string(), color: theme.success, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                Text(content: " to continue…".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
-            }
+            Text(
+                segments: Some(vec![
+                    StyledSegment::new("Login successful. Press "),
+                    key,
+                    StyledSegment::new(" to continue…"),
+                ]),
+                color: theme.success,
+                wrap: TextWrap::Wrap,
+            )
         }
     }
     .into_any()
@@ -1012,12 +1042,20 @@ fn render_error(message: &str, can_retry: bool, theme: Theme) -> AnyElement<'sta
     element! {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: format!("OAuth error: {message}"), color: theme.error)
+            // CC `:623-627`: one `<Text color="permission">` flow with the
+            // bold `Enter` nested inside it, default `wrap`.
             #(if can_retry {
                 Some(element! {
                     View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
-                        Text(content: "Press ".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
-                        Text(content: "Enter".to_string(), color: theme.permission, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: " to retry.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
+                        Text(
+                            segments: Some({
+                                let mut key = StyledSegment::new("Enter");
+                                key.styles.bold = Some(true);
+                                vec![StyledSegment::new("Press "), key, StyledSegment::new(" to retry.")]
+                            }),
+                            color: theme.permission,
+                            wrap: TextWrap::Wrap,
+                        )
                     }
                 })
             } else {
