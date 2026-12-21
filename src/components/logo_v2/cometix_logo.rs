@@ -42,30 +42,39 @@
 //! checks), one that also clears native scrollback (`CSI 2J CSI 3J`) when
 //! either frame fills the terminal. Three pieces keep it from writing such a
 //! row:
-//! - the mark goes still for the rest of its mount once its top row is
-//!   within `REST_MARGIN_ROWS` of the edge of reach, read from its own
-//!   viewport. Growth that pushes it out a few rows a frame, as streaming
-//!   text does, so leaves the still mark in scrollback, where the prototype
-//!   always comes to rest (`draw({})` after any interruption);
+//! - the mark goes still for the rest of its mount once its own viewport,
+//!   read with `REST_MARGIN_ROWS` fewer rows, says the canvas could not
+//!   grow that many more rows with its top row still in reach. Growth that
+//!   pushes it out a few rows a frame, as streaming text does, so leaves the
+//!   still mark in scrollback, where the prototype always comes to rest
+//!   (`draw({})` after any interruption);
 //! - an `OffscreenFreeze` around the cells alone, counting `rows - 2`
 //!   terminal rows: for a box three rows tall its intersection test then
 //!   reads "the top row is reachable" (see `FREEZE_ROW_ALLOWANCE`), so a
-//!   jump past the margin in one frame freezes it, the cells update no more,
-//!   and its draw puts the last reachable picture back over the frame
-//!   rendered just before it froze. That picture may be one mid-sweep;
+//!   jump past the margin in one frame freezes it and its draw puts the last
+//!   reachable picture back over the frame rendered just before it froze
+//!   (that picture may be one mid-sweep). Frozen once, it never thaws: from
+//!   then on it counts one terminal row, which no row of the canvas is
+//!   inside, and stops polling the cells. A thaw would draw the cells as
+//!   last rendered, which need not match what the terminal shows — and the
+//!   thaw itself may be a misjudgment (below);
 //! - the timeline arms its next tick only once the frame it wrote has been
 //!   rendered and drawn, so beneath a freeze that withholds either (this
 //!   one, or the logo's own) it stops after the one render that finds it
-//!   frozen: no timer wakes, no renders. A frame that waited longer than
-//!   `HELD_AFTER_MS` was held by a freeze, and the mark stays as that frame
-//!   shows it.
+//!   frozen: no timer wakes, no renders.
 //!
 //! What neither viewport test sees: blank rows a shrinking frame left below
 //! the canvas (the backend's bottom gap), and a frame that shrinks in the
 //! same frame the mark changes (the backend measures reach on the previous
-//! frame). A sweep running inside the margin's blind spot, or a freeze
-//! thawed by one, costs one rewrite, after which the two agree again. Exact
-//! reach needs iocraft to hand the backend's count to the draw.
+//! frame). The viewports are also only read on frames that draw the mark,
+//! none during a rest or while blurred: a permission dialog that pushed the
+//! mark out while the terminal was blurred and closed before the next
+//! sweep, or a slash-command menu opened and closed within a rest, leaves
+//! the next sweep judged on the shrunk canvas while its rows sit in
+//! scrollback. A sweep in such a blind spot costs one rewrite, after which
+//! the backend and the viewports agree again; a margin of three rows covers
+//! a gap of up to three. Exact reach needs iocraft to hand the backend's
+//! count to the draw.
 //!
 //! iocraft has no React bailout: every frame the mark writes re-runs the
 //! components on its path from the root — the REPL, PromptInput and the
@@ -416,13 +425,10 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 /// changes.
 const SILENT_GLOW_STEPS: u8 = 2;
 
-/// Rows of reach kept between the mark's top row and the edge of reach
-/// while it sweeps; nearer than that it goes still for good.
+/// Rows the canvas must be able to grow by with the mark's top row still in
+/// reach for it to sweep; at `S >= R` the rows between that row and the
+/// edge of reach. Short of that it goes still for good.
 const REST_MARGIN_ROWS: u16 = 3;
-
-/// A written frame that took longer than this to reach the screen was held
-/// by a freeze.
-const HELD_AFTER_MS: u128 = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MarkFrame {
@@ -527,14 +533,13 @@ struct MarkTimeline {
     frame: Option<State<MarkFrame>>,
     enabled: bool,
     delay: Option<Delay>,
-    /// The frame last written and when, until a draw follows its render.
-    awaiting: Option<(MarkFrame, u128)>,
+    /// The frame last written, until a draw follows its render.
+    awaiting: Option<MarkFrame>,
     /// The frame the component last rendered.
     rendered: MarkFrame,
-    /// Set for good once the mark should move no more, with the frame it
-    /// keeps showing: the still mark when its viewport neared the edge of
-    /// reach, the frame on screen when a freeze held one.
-    still: Option<MarkFrame>,
+    /// Set for good once the mark's viewport neared the edge of reach: it
+    /// shows the still mark from then on.
+    still: bool,
     /// The component's wake proxy, from the last poll: a draw has no
     /// `Context` to arm the next tick with.
     waker: Option<Waker>,
@@ -544,7 +549,7 @@ impl Hook for MarkTimeline {
     fn poll_change(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
         let this = self.as_mut().get_mut();
         this.waker = Some(cx.waker().clone());
-        let (true, None, Some(clock), Some(mut frame)) =
+        let (true, false, Some(clock), Some(mut frame)) =
             (this.enabled, this.still, this.clock.clone(), this.frame)
         else {
             this.delay = None;
@@ -552,8 +557,7 @@ impl Hook for MarkTimeline {
         };
         while this.awaiting.is_none() {
             if this.delay.is_none() {
-                let now_ms = clock.now_ms();
-                let elapsed_ms = now_ms.saturating_sub(this.started_ms);
+                let elapsed_ms = clock.now_ms().saturating_sub(this.started_ms);
                 // `ClockProvider`'s focus policy sets the base tick.
                 let focused = clock.tick_interval() <= tick_interval_for_focus(true);
                 let shown = frame.get();
@@ -562,7 +566,7 @@ impl Hook for MarkTimeline {
                     // The state cell reports the change; this hook stays
                     // pending.
                     frame.set(next);
-                    this.awaiting = Some((next, now_ms));
+                    this.awaiting = Some(next);
                     break;
                 }
                 this.delay = Some(Delay::new(if next == MarkFrame::Rest {
@@ -582,23 +586,11 @@ impl Hook for MarkTimeline {
     }
 
     fn pre_component_draw(&mut self, _drawer: &mut ComponentDrawer) {
-        let Some((frame, written_ms)) = self.awaiting else {
-            return;
-        };
-        if frame != self.rendered {
-            return;
-        }
-        self.awaiting = None;
-        let waited_ms = self
-            .clock
-            .as_ref()
-            .map_or(0, |clock| clock.now_ms().saturating_sub(written_ms));
-        if waited_ms > HELD_AFTER_MS {
-            // A thawed freeze let it through; what the mark would draw next
-            // may land in rows the freeze misjudged, so it stays as it is.
-            self.still = Some(frame);
-        } else if let Some(waker) = &self.waker {
-            waker.wake_by_ref();
+        if self.awaiting == Some(self.rendered) {
+            self.awaiting = None;
+            if let Some(waker) = &self.waker {
+                waker.wake_by_ref();
+            }
         }
     }
 }
@@ -640,28 +632,26 @@ fn MarkCells(props: &MarkCellsProps, mut hooks: Hooks) -> impl Into<AnyElement<'
         delay: None,
         awaiting: None,
         rendered: MarkFrame::default(),
-        still: None,
+        still: false,
         waker: None,
     });
     let enabled = props.animate && !reduced_motion;
-    if enabled && !inside_margin && timeline.still.is_none() {
-        timeline.still = Some(MarkFrame::Rest);
+    if enabled && !inside_margin {
+        timeline.still = true;
     }
     timeline.clock = clock;
     timeline.frame = Some(frame);
     timeline.enabled = enabled;
     timeline.rendered = frame.get();
-    let shown = match timeline.still {
-        Some(still) => still,
-        None if enabled => frame.get(),
-        None => MarkFrame::Rest,
+    let shown = if enabled && !timeline.still {
+        frame.get()
+    } else {
+        MarkFrame::Rest
     };
     // A render that starts the timer must be followed by one poll to arm it
     // (`Hooks::request_poll`).
-    let needs_arming = enabled
-        && timeline.still.is_none()
-        && timeline.delay.is_none()
-        && timeline.awaiting.is_none();
+    let needs_arming =
+        enabled && !timeline.still && timeline.delay.is_none() && timeline.awaiting.is_none();
     if needs_arming {
         hooks.request_poll();
     }
@@ -693,13 +683,36 @@ const ANIMATES: bool = !cfg!(test);
 pub fn CometixLogo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (_, rows) = hooks.use_terminal_size();
     let freeze_rows = rows.saturating_sub(FREEZE_ROW_ALLOWANCE);
+    // The freeze's own test, read on the box below: a component's hooks see
+    // its first child's layout, and with the transparent freeze wrapper as
+    // that child they would see no size. Once it fails, the freeze has
+    // frozen in that draw, and this render, which any later draw of the
+    // freeze follows, keeps it so.
+    let reachable = hooks
+        .use_terminal_viewport_with_rows(freeze_rows)
+        .is_visible;
+    let mut left_reach = hooks.use_ref(|| false);
+    if !reachable {
+        left_reach.set(true);
+    }
+    let left_reach = left_reach.get();
     // A terminal too short to hold the mark and its margin above anything
     // stays still: the viewport tests could not tell its rows apart from
     // scrollback.
     let animate = ANIMATES && freeze_rows > REST_MARGIN_ROWS;
     element! {
-        OffscreenFreeze(terminal_rows: Some(freeze_rows)) {
-            MarkCells(animate: animate, margin_rows: freeze_rows.saturating_sub(REST_MARGIN_ROWS))
+        View(
+            flex_shrink: 0.0f32,
+            width: u32::from(MARK_WIDTH),
+            height: u32::from(MARK_HEIGHT),
+        ) {
+            OffscreenFreeze(
+                // One row: the viewport's top is the canvas's bottom.
+                terminal_rows: Some(if left_reach { 1 } else { freeze_rows }),
+                skip_poll: left_reach,
+            ) {
+                MarkCells(animate: animate, margin_rows: freeze_rows.saturating_sub(REST_MARGIN_ROWS))
+            }
         }
     }
 }
