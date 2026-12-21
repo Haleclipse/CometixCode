@@ -1093,6 +1093,7 @@ pub fn ExitPlanModePermissionRequest(
         input_cancelled.set(true);
     });
     let on_image_paste = Handler::from(move |image: PastedImage| {
+        use crate::utils::process_env::JsTruthy;
         let mut next_paste_id = next_paste_id;
         let mut pasted_contents = pasted_contents;
         let id = next_paste_id.get();
@@ -1101,11 +1102,11 @@ pub fn ExitPlanModePermissionRequest(
         // image'`; `_sourcePath` is not kept.
         let media_type = image
             .media_type
-            .filter(|media_type| !media_type.is_empty())
+            .truthy()
             .unwrap_or_else(|| "image/png".to_string());
         let filename = image
             .filename
-            .filter(|filename| !filename.is_empty())
+            .truthy()
             .unwrap_or_else(|| "Pasted image".to_string());
         cache_and_store_permission_image(id, &media_type, &image.base64);
         let mut next = pasted_contents.read().clone();

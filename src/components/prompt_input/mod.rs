@@ -1140,7 +1140,16 @@ pub fn PromptInput<'a>(
         let mut pasted_contents = pasted_contents;
         input_mode.set(PromptInputMode::Prompt);
         let id = take_next_paste_id();
-        let media_type = image.media_type.unwrap_or_else(|| "image/png".to_string());
+        // CC `:1562-1563`: `mediaType || 'image/png'`, `filename || 'Pasted
+        // image'` — an empty string takes the default too.
+        let media_type = image
+            .media_type
+            .truthy()
+            .unwrap_or_else(|| "image/png".to_string());
+        let filename = image
+            .filename
+            .truthy()
+            .unwrap_or_else(|| "Pasted image".to_string());
         // CC `:1567-1571`: the path cached at once, the bytes stored in the
         // background.
         let stored = crate::utils::image_store::PastedImageContent {
@@ -1159,7 +1168,7 @@ pub fn PromptInput<'a>(
                 id,
                 media_type: Some(media_type),
                 data: Some(image.base64),
-                filename: Some(image.filename.unwrap_or_else(|| "Pasted image".to_string())),
+                filename: Some(filename),
                 dimensions: image.dimensions,
                 source_path: image.source_path,
             },

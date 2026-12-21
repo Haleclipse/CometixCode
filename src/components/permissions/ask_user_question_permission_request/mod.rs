@@ -38,6 +38,7 @@ use crate::types::permissions::{
     PermissionContentBlock, PermissionMode, PermissionPromptChoice, PermissionPromptResponse,
     PermissionRequest as PermissionRequestData, PermissionRuleValue,
 };
+use crate::utils::process_env::JsTruthy as _;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
 
@@ -468,11 +469,11 @@ pub fn AskUserQuestionPermissionRequest(
                 // 'Pasted image'`; `_sourcePath` is not kept.
                 let media_type = image
                     .media_type
-                    .filter(|media_type| !media_type.is_empty())
+                    .truthy()
                     .unwrap_or_else(|| "image/png".to_string());
                 let filename = image
                     .filename
-                    .filter(|filename| !filename.is_empty())
+                    .truthy()
                     .unwrap_or_else(|| "Pasted image".to_string());
                 cache_and_store_permission_image(id, &media_type, &image.base64);
                 let mut all = pasted_contents_by_question.read().clone();

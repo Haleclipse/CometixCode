@@ -7,6 +7,7 @@
 
 use crate::types::message::StructuredDiffHunk;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::JS_WHITESPACE_CLASS;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,12 +50,17 @@ const MAX_LINES_PER_FILE: usize = 400;
 const MAX_FILES_FOR_DETAILS: usize = 500;
 
 static HUNK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid git hunk regex")
+    // JS `\d` is ASCII; the regex crate's is Unicode.
+    Regex::new(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+        .expect("valid git hunk regex")
 });
+/// Maps to: CC `utils/gitDiff.ts:373-375`, with JS's ASCII `\d` and its
+/// `\s` (`JS_WHITESPACE_CLASS`: no NEL, BOM included).
 static SHORTSTAT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(\d+)\s+files?\s+changed(?:,\s+(\d+)\s+insertions?\(\+\))?(?:,\s+(\d+)\s+deletions?\(-\))?",
-    )
+    let s = format!("[{JS_WHITESPACE_CLASS}]");
+    Regex::new(&format!(
+        r"([0-9]+){s}+files?{s}+changed(?:,{s}+([0-9]+){s}+insertions?\(\+\))?(?:,{s}+([0-9]+){s}+deletions?\(-\))?"
+    ))
     .expect("valid git shortstat regex")
 });
 
@@ -303,6 +309,22 @@ fn split_at_line_starts<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
     parts
 }
 
+/// Maps to: CC `utils/gitDiff.ts:221-223`,
+/// `lines[0]?.match(/^a\/(.+?) b\/(.+)$/)` and its second group. `.` matches
+/// no line terminator and `$` only the end, so a header holding `\n`, `\r`,
+/// U+2028 or U+2029 does not match; the lazy first group takes at least one
+/// character, up to the first ` b/` that leaves a non-empty path.
+fn header_file_path(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("a/")?;
+    if rest.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    rest.match_indices(" b/")
+        .filter(|(at, _)| *at > 0)
+        .map(|(at, marker)| &rest[at + marker.len()..])
+        .find(|path| !path.is_empty())
+}
+
 /// Maps to: CC `utils/gitDiff.ts:200-298` `parseGitDiff`.
 pub fn parse_git_diff(stdout: &str) -> BTreeMap<String, Vec<StructuredDiffHunk>> {
     let mut result = BTreeMap::new();
@@ -329,10 +351,7 @@ pub fn parse_git_diff(stdout: &str) -> BTreeMap<String, Vec<StructuredDiffHunk>>
         let Some(header) = lines.first().copied() else {
             continue;
         };
-        let Some((_, file_path)) = header
-            .strip_prefix("a/")
-            .and_then(|header| header.split_once(" b/"))
-        else {
+        let Some(file_path) = header_file_path(header) else {
             continue;
         };
 
