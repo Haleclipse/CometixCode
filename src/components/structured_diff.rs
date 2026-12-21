@@ -3,8 +3,9 @@
 //! path where it is safe for terminal scrollback: recorded hunks are formatted
 //! in memory, syntax-highlighted with `syntect` using `bat`'s bundled syntax
 //! and theme assets (dark/light), plus an ANSI palette matching official
-//! `color-diff-napi` `ANSI_SCOPES`, and word-diffed with `similar`. It does
-//! not read files, execute tools, or enter RawAnsi/fullscreen/NoSelect branches.
+//! `color-diff-napi` `ANSI_SCOPES`, and word-diffed as the TS port does
+//! (jsdiff `diffArrays` over its tokenizer). It does not read files, execute
+//! tools, or enter RawAnsi/fullscreen/NoSelect branches.
 
 pub mod color_diff;
 
@@ -18,7 +19,6 @@ use crate::types::message::StructuredDiffHunk;
 use crate::utils::theme::ThemeName;
 use bat::assets::HighlightingAssets;
 use iocraft::prelude::*;
-use similar::{Algorithm, ChangeTag, capture_diff_slices};
 use std::{collections::HashMap, path::Path, str::FromStr, sync::OnceLock};
 use syntect::{
     easy::HighlightLines,
@@ -678,8 +678,14 @@ fn process_adjacent_lines(mut lines: Vec<LineObject>) -> Vec<LineObject> {
 /// header's ends alone, so a number past them (a `\ No newline` row counts on)
 /// overflows the gutter as it does in CC.
 fn hunk_max_line_number(hunk: &StructuredDiffHunk) -> usize {
-    let old_end = hunk.old_start.saturating_add(hunk.old_lines).saturating_sub(1);
-    let new_end = hunk.new_start.saturating_add(hunk.new_lines).saturating_sub(1);
+    let old_end = hunk
+        .old_start
+        .saturating_add(hunk.old_lines)
+        .saturating_sub(1);
+    let new_end = hunk
+        .new_start
+        .saturating_add(hunk.new_lines)
+        .saturating_sub(1);
     old_end.max(new_end)
 }
 
@@ -772,10 +778,9 @@ fn render_word_diff_line(
         DiffLineKind::NoChange => return None,
     };
 
-    let word_diffs = calculate_word_diffs(removed_text, added_text);
-    // CC `index.ts:608-632` measures with JS `.length`, in UTF-16 units.
-    let total_len =
-        removed_text.encode_utf16().count() + added_text.encode_utf16().count();
+    let word_diffs = word_diff_strings(removed_text, added_text);
+    // CC `index.ts:609-634` measures with JS `.length`, in UTF-16 units.
+    let total_len = removed_text.encode_utf16().count() + added_text.encode_utf16().count();
     if total_len == 0 {
         return None;
     }
@@ -927,22 +932,37 @@ fn segment_for_line_kind(part: WordDiffPart, line_kind: DiffLineKind) -> Option<
     }
 }
 
-fn calculate_word_diffs(old_text: &str, new_text: &str) -> Vec<WordDiffPart> {
-    let old_tokens = tokenize_words_with_space(old_text);
-    let new_tokens = tokenize_words_with_space(new_text);
-    let ops = capture_diff_slices(Algorithm::Myers, &old_tokens, &new_tokens);
+/// Maps to: CC `native-ts/color-diff/index.ts:604-636` `wordDiffStrings`,
+/// its diff (`:605-607`) and its walk over the ops (`:616-630`): jsdiff
+/// `diffArrays` over `tokenize`'s tokens, each op's tokens as one part
+/// (common ops carry the new side's tokens, as `buildValues` does). The
+/// change threshold (`:609`, `:632-634`) is applied by the caller,
+/// `render_word_diff_line`.
+fn word_diff_strings(old_text: &str, new_text: &str) -> Vec<WordDiffPart> {
+    let old_tokens = tokenize(old_text);
+    let new_tokens = tokenize(new_text);
+    // CC passes no options, so no timeout: the Myers loop always finishes.
+    let components =
+        crate::utils::jsdiff::diff_tokens(&old_tokens, &new_tokens, None).unwrap_or_default();
 
     let mut parts = Vec::new();
-    for op in &ops {
-        for (tag, tokens) in op.iter_slices(&old_tokens[..], &new_tokens[..]) {
-            let value = tokens.concat();
-            let kind = match tag {
-                ChangeTag::Equal => WordDiffKind::Common,
-                ChangeTag::Delete => WordDiffKind::Removed,
-                ChangeTag::Insert => WordDiffKind::Added,
-            };
-            push_word_part(&mut parts, kind, &value);
-        }
+    let (mut old_pos, mut new_pos) = (0, 0);
+    for component in components {
+        let (kind, value) = if component.removed {
+            let value = old_tokens[old_pos..old_pos + component.count].concat();
+            old_pos += component.count;
+            (WordDiffKind::Removed, value)
+        } else {
+            let value = new_tokens[new_pos..new_pos + component.count].concat();
+            new_pos += component.count;
+            if component.added {
+                (WordDiffKind::Added, value)
+            } else {
+                old_pos += component.count;
+                (WordDiffKind::Common, value)
+            }
+        };
+        push_word_part(&mut parts, kind, &value);
     }
 
     parts
@@ -964,41 +984,34 @@ fn push_word_part(parts: &mut Vec<WordDiffPart>, kind: WordDiffKind, value: &str
     });
 }
 
-fn tokenize_words_with_space(text: &str) -> Vec<String> {
+/// Maps to: CC `index.ts:550-574` `tokenize`: runs of `[\p{L}\p{N}_]`, runs
+/// of `\s`, else one code point. CC tests one UTF-16 unit at a time, so a
+/// character beyond the BMP (a surrogate pair) is never a word or space
+/// character and stands alone.
+fn tokenize(text: &str) -> Vec<&str> {
+    let is_word =
+        |ch: char| ch <= '\u{FFFF}' && word_char_regex().is_match(ch.encode_utf8(&mut [0; 4]));
+    let is_space = |ch: char| ch <= '\u{FFFF}' && crate::utils::string_utils::is_js_whitespace(ch);
     let mut tokens = Vec::new();
-    let mut iter = text.char_indices().peekable();
-
-    while let Some((start, ch)) = iter.next() {
-        if is_word_token_char(ch) {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(idx, next)) = iter.peek() {
-                if !is_word_token_char(next) {
-                    break;
-                }
-                iter.next();
-                end = idx + next.len_utf8();
-            }
-            tokens.push(text[start..end].to_string());
-        } else if ch.is_whitespace() {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(idx, next)) = iter.peek() {
-                if !next.is_whitespace() {
-                    break;
-                }
-                iter.next();
-                end = idx + next.len_utf8();
-            }
-            tokens.push(text[start..end].to_string());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let end = if is_word(first) {
+            rest.find(|ch: char| !is_word(ch)).unwrap_or(rest.len())
+        } else if is_space(first) {
+            rest.find(|ch: char| !is_space(ch)).unwrap_or(rest.len())
         } else {
-            tokens.push(ch.to_string());
-        }
+            first.len_utf8()
+        };
+        tokens.push(&rest[..end]);
+        rest = &rest[end..];
     }
-
     tokens
 }
 
-fn is_word_token_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+/// `/[\p{L}\p{N}_]/u` on one character.
+fn word_char_regex() -> &'static regex::Regex {
+    static WORD_CHAR: OnceLock<regex::Regex> = OnceLock::new();
+    WORD_CHAR.get_or_init(|| regex::Regex::new(r"^[\p{L}\p{N}_]$").expect("valid word-char regex"))
 }
 
 fn wrap_segments(segments: &[ToolRenderSegment], width: usize) -> Vec<Vec<ToolRenderSegment>> {
@@ -1119,7 +1132,11 @@ fn line_number_prefix(line_number: usize, max_width: usize, show_number: bool) -
     };
     // The leading space is fixed: a number wider than `maxDigits` pushes the
     // row right rather than eating it.
-    format!(" {:>digits$} ", number, digits = max_width.saturating_sub(1))
+    format!(
+        " {:>digits$} ",
+        number,
+        digits = max_width.saturating_sub(1)
+    )
 }
 
 fn diff_marker(kind: DiffLineKind) -> char {

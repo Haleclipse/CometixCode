@@ -6,7 +6,10 @@
 //! - `diff_tokens` is the Myers core every tokenizer shares:
 //!   `libesm/diff/base.js` `diff`/`diffWithOptionsObj` (`:2-138`),
 //!   `addToPath` (`:139-153`), `extractCommon` (`:154-170`) and the ordering
-//!   half of `buildValues` (`:212-224`).
+//!   half of `buildValues` (`:212-224`). `utils/diff.rs`'s line diff and
+//!   the color-diff word diff, `components/structured_diff.rs`
+//!   `word_diff_strings` (`diffArrays`, `libesm/diff/array.js`: tokens as
+//!   given), run on it.
 //! - `diff_words_with_space` is `libesm/diff/word.js:282-296`, as
 //!   `components/StructuredDiff/Fallback.tsx:209-218` calls it.
 //!
@@ -170,7 +173,9 @@ pub(crate) fn diff_tokens(
 
             // `:91-96`: branch from the path farthest along the old tokens.
             let mut base_path = match (&remove_path, &add_path) {
-                (Some(remove), Some(add)) if can_remove && can_add && remove.old_pos < add.old_pos => {
+                (Some(remove), Some(add))
+                    if can_remove && can_add && remove.old_pos < add.old_pos =>
+                {
                     add_to_path(add, true, false, 0)
                 }
                 (Some(remove), _) if can_remove => add_to_path(remove, false, true, 1),
@@ -228,9 +233,8 @@ fn is_extended_word_char(ch: char) -> bool {
 /// other code point (a lone `\r` among them). The alternatives match at every
 /// position, so the tokens rebuild the input and none is empty.
 fn tokenize_words_with_space(value: &str) -> Vec<&str> {
-    let is_inline_space = |ch: char| {
-        ch != '\n' && ch != '\r' && crate::utils::string_utils::is_js_whitespace(ch)
-    };
+    let is_inline_space =
+        |ch: char| ch != '\n' && ch != '\r' && crate::utils::string_utils::is_js_whitespace(ch);
     let mut tokens = Vec::new();
     let mut rest = value;
     while let Some(first) = rest.chars().next() {
