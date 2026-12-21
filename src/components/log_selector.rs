@@ -571,10 +571,10 @@ fn extract_deep_search_snippet(text: &str, query_lower: &str) -> Option<String> 
 /// `EPSILON`. A long transcript's hit therefore counts for less than the same
 /// hit in a short one, which is what orders matches inside the one-minute
 /// window (`:439-447`). The query goes in as typed, as CC hands
-/// `debouncedDeepSearchQuery` to `fuseIndex.search` (`:435`). The Fuse
-/// stand-in itself lives in `utils/fuse.rs`, shared with the other two sites
-/// that import Fuse in CC.
-fn fuse_like_score(text: &str, query_lower: &str) -> Option<f64> {
+/// `debouncedDeepSearchQuery` to `fuseIndex.search` (`:435`). Fuse itself is
+/// ported in `utils/fuse.rs`, shared with the other two sites that import it
+/// in CC.
+fn fuse_score(text: &str, query_lower: &str) -> Option<f64> {
     BitapSearch::new(
         query_lower,
         FuseOptions {
@@ -590,10 +590,16 @@ fn fuse_like_score(text: &str, query_lower: &str) -> Option<f64> {
 }
 
 fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
+    // `fuseIndex.search` hands its results over already sorted by Fuse's
+    // default `sortFn` (`fuse.mjs:236-237`, :1587-1588): ascending score, then
+    // ascending index. The matches are collected in index order, so a stable
+    // sort by score is that order.
+    matches.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal));
     // CC `LogSelector.tsx:439-447` — the `> DATE_TIE_THRESHOLD_MS` gate is not
     // a total order (a≈b, b≈c but a̸≈c across the window). Kept verbatim, so
     // the sort goes through the non-validating JS-sort primitive; `sort_by`
     // panics on comparators like this (see `utils/js_sort.rs`; mirror PR #7).
+    // Equal scores inside the window compare as 0 and keep Fuse's order.
     crate::utils::js_sort::sort_by(matches, |a, b| {
         let date_diff_ms = if a.modified >= b.modified {
             a.modified
@@ -611,10 +617,7 @@ fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
             return b.modified.cmp(&a.modified);
         }
 
-        a.score
-            .partial_cmp(&b.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.modified.cmp(&a.modified))
+        a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal)
     });
 }
 
@@ -629,7 +632,7 @@ fn deep_search_matches_for_logs(logs: &[LogOption], query_lower: &str) -> Vec<De
         .filter_map(|log| {
             let log_key = log_deep_search_key(log)?;
             let text = build_deep_search_text(log);
-            let score = fuse_like_score(&text, query_lower)?;
+            let score = fuse_score(&text, query_lower)?;
             Some(DeepSearchMatch {
                 log_key,
                 score,

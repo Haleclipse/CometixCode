@@ -2,8 +2,8 @@
 //!
 //! Official Claude Code uses Fuse.js at this site. Cometix keeps the same
 //! command fields, weights, hidden-exact behavior, alias display rule, and
-//! post-Fuse sorting policy, while using `nucleo-matcher` as the Rust-native
-//! fuzzy engine for the actual query match.
+//! post-Fuse sorting policy, and matches the query with the Fuse port in
+//! `utils/fuse.rs`.
 
 use crate::commands::{
     Command, CommandKind, CommandSource, format_description_with_source, get_command_name,
@@ -151,8 +151,11 @@ impl CommandSuggestionIndex {
                         .iter()
                         .map(|alias| alias.to_lowercase())
                         .collect(),
+                    // CC `.split(' ')` (:42-45): a tab or newline stays
+                    // inside its word and `cleanWord` drops it, so `a\nb`
+                    // is the one word `ab`, not two.
                     description_words: crate::commands::command_description(command)
-                        .split_whitespace()
+                        .split(' ')
                         .map(clean_word)
                         .filter(|word| !word.is_empty())
                         .collect(),
@@ -325,13 +328,13 @@ fn command_matches_for_query<'a>(
     commands: &'a [Command],
     index: &'a CommandSuggestionIndex,
 ) -> Vec<CommandSuggestionMatch<'a>> {
-    let mut fuse = command_fuse(query);
+    let fuse = command_fuse(query);
     let mut matches = index
         .entries
         .iter()
         .filter_map(|entry| {
             let command = &commands[entry.command_index];
-            command_nucleo_score(entry, &mut fuse).map(|score| CommandSuggestionMatch {
+            command_fuse_score(entry, &fuse).map(|score| CommandSuggestionMatch {
                 command,
                 entry,
                 matched_alias: find_matched_indexed_alias(command, entry, query),
@@ -523,7 +526,7 @@ fn command_id(command: &Command) -> String {
 ///
 /// The `keys` table is the four the source declares (:57-75): commandName 3,
 /// partKey 2, aliasKey 2, descriptionKey 0.5, each element of an array-valued
-/// key scoring with its key's weight (see [`command_nucleo_score`]), so a
+/// key scoring with its key's weight (see [`command_fuse_score`]), so a
 /// command with a ten-word description weighs its own name exactly as a
 /// one-word command does.
 ///
@@ -541,14 +544,15 @@ fn command_fuse(query: &str) -> BitapSearch {
     )
 }
 
-fn command_nucleo_score(entry: &CommandSearchEntry, fuse: &mut BitapSearch) -> Option<f64> {
+fn command_fuse_score(entry: &CommandSearchEntry, fuse: &BitapSearch) -> Option<f64> {
     // Maps to official Fuse keys/weights (`commandSuggestions.ts:57-75`):
     // commandName=3, partKey=2, aliasKey=2, descriptionKey=0.5.
     //
     // Three of those four are arrays in the source (:41-49), and Fuse pushes
     // every matching array element into `result.matches` on its own before
-    // `_computeScore` multiplies over them — so they expand into individual
-    // keys here rather than being joined into one string.
+    // `computeScore` multiplies over them — so they expand into individual
+    // keys here rather than being joined into one string, last element first
+    // as Fuse's index stores them (see `BitapSearch::compute_score`).
     //
     // All searchable fields are normalized once in CommandSuggestionIndex,
     // not per keystroke.
@@ -556,12 +560,19 @@ fn command_nucleo_score(entry: &CommandSearchEntry, fuse: &mut BitapSearch) -> O
         1 + entry.parts.len() + entry.aliases.len() + entry.description_words.len(),
     );
     keys.push(FuseKey::new(&entry.command_name, 3.0));
-    keys.extend(entry.parts.iter().map(|part| FuseKey::new(part, 2.0)));
-    keys.extend(entry.aliases.iter().map(|alias| FuseKey::new(alias, 2.0)));
+    keys.extend(entry.parts.iter().rev().map(|part| FuseKey::new(part, 2.0)));
+    keys.extend(
+        entry
+            .aliases
+            .iter()
+            .rev()
+            .map(|alias| FuseKey::new(alias, 2.0)),
+    );
     keys.extend(
         entry
             .description_words
             .iter()
+            .rev()
             .map(|word| FuseKey::new(word, 0.5)),
     );
     fuse.compute_score(&keys)
@@ -760,15 +771,24 @@ mod tests {
         }
     }
 
+    /// Fuse's bitap under `threshold: 0.3` (:55): a three-letter query must
+    /// occur as typed (one error is already 1/3), so `/cfg` reaches nothing —
+    /// no name, part, alias or description word holds "cfg" — while a swapped
+    /// pair in `/comapct` costs 2/7 and still finds `/compact`. Both as CC
+    /// 2.1.88 shows them side by side in Kitty.
     #[test]
-    fn command_suggestions_use_nucleo_at_official_command_suggestions_site() {
-        let suggestions = generate_command_suggestions("/cfg", &commands());
+    fn command_suggestions_score_with_fuse_bitap_like_official() {
+        assert_eq!(
+            generate_command_suggestions("/cfg", &commands()),
+            Vec::new()
+        );
 
+        let suggestions = generate_command_suggestions("/comapct", &commands());
         assert_eq!(
             suggestions
                 .first()
                 .map(|suggestion| suggestion.command_text.as_str()),
-            Some("/config")
+            Some("/compact")
         );
     }
 
@@ -777,7 +797,7 @@ mod tests {
         let commands = commands();
         let index = CommandSuggestionIndex::new(&commands);
 
-        for input in ["/", "/cfg", "/allowed", "/resume ", "/not-a-command"] {
+        for input in ["/", "/conf", "/allowed", "/resume ", "/not-a-command"] {
             assert_eq!(
                 generate_command_suggestions_with_index(input, &commands, &index),
                 generate_command_suggestions(input, &commands),

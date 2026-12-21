@@ -143,7 +143,7 @@ pub async fn generate_unified_suggestions(
 
     // Maps to CC `generateUnifiedSuggestions` (`unifiedSuggestions.ts:151-155`).
     // The empty-query branch concatenates sources in producer order and takes
-    // the first 15 rows. It deliberately bypasses Fuse/nucleo scoring.
+    // the first 15 rows. It deliberately bypasses Fuse scoring.
     if query.is_empty() {
         let mut items = file_suggestions;
         let mut order = items.len();
@@ -186,8 +186,12 @@ pub async fn generate_unified_suggestions(
     }
 
     // One searcher per query, scoring every non-file row — the source builds
-    // one `new Fuse(nonFileSources, ...)` the same way (:174).
-    let mut fuse = BitapSearch::new(query, fuse_options());
+    // one `new Fuse(nonFileSources, ...)` the same way (:174). CC keeps only
+    // Fuse's best 15 (`limit: MAX_UNIFIED_SUGGESTIONS`, :186); scoring them all
+    // gives the same final rows, since a 16th non-file row sorts behind 15
+    // others under the merge's ascending score with ties in source order —
+    // Fuse's own score-then-index order — and the merge also keeps 15.
+    let fuse = BitapSearch::new(query, fuse_options());
 
     let resources = mcp_resources.values().flat_map(|items| items.iter());
     for resource in resources {
@@ -324,7 +328,7 @@ mod tests {
 
     /// The scale is the contract. `:196` sorts files, MCP resources and agents
     /// through one ascending comparator, so every source has to land on the
-    /// same 0..1 where lower wins — the shared Fuse stand-in for the non-file
+    /// same 0..1 where lower wins — the shared Fuse port for the non-file
     /// rows, the `FileIndex.search` rank for the file rows. When these two
     /// drifted apart, any literal MCP/agent hit scored 0-2 against file scores
     /// in the billions and displaced every file row unconditionally.
@@ -335,7 +339,7 @@ mod tests {
     /// the five keys) and an agent row (three), whatever the row's other keys.
     #[test]
     fn key_weights_come_from_the_configured_table_not_the_row_shape() {
-        let mut fuse = BitapSearch::new("alpha", fuse_options());
+        let fuse = BitapSearch::new("alpha", fuse_options());
         // MCP row: displayText 2, name 3, server 1, description 1.
         let on_mcp_name = fuse
             .compute_score(&[
