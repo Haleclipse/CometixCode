@@ -205,7 +205,11 @@ pub struct McpState {
     pub clients: Vec<McpServerConnection>,
     pub tools: Vec<crate::types::tools::Tool>,
     pub commands: Vec<crate::commands::Command>,
-    pub resources: std::collections::BTreeMap<String, Vec<ServerResource>>,
+    /// CC `Record<string, ServerResource[]>`: spreading a server back in keeps
+    /// its place, a new one goes last, `omit`/`delete` keep the rest in order.
+    /// Readers that walk it as `Object.values` project it through
+    /// `ecmascript_object_entries` (integer-index names first).
+    pub resources: indexmap::IndexMap<String, Vec<ServerResource>>,
 }
 
 /// Maps to: CC AppStateStore.ts:185-217 inline plugins state.

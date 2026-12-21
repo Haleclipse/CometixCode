@@ -395,7 +395,7 @@ rl.on('line', line => {
 
                 let state = crate::state::app_state_store::McpState {
                     clients: vec![discovery.server.clone()],
-                    resources: std::collections::BTreeMap::from([(
+                    resources: indexmap::IndexMap::from([(
                         SERVER.to_string(),
                         vec![crate::services::mcp::types::ServerResource {
                             server: SERVER.to_string(),

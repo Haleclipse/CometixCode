@@ -12,7 +12,7 @@ use crate::tools::agent_tool::agent_color_manager::get_agent_color;
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions};
 use crate::utils::truncate::truncate_to_width;
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 
 const MAX_UNIFIED_SUGGESTIONS: usize = 15;
 const DESCRIPTION_MAX_WIDTH: usize = 60;
@@ -130,7 +130,7 @@ fn agent_matches_query(agent: &AgentDefinition, query: &str) -> bool {
 /// producer before ranking the merged rows.
 pub async fn generate_unified_suggestions(
     query: &str,
-    mcp_resources: &BTreeMap<String, Vec<ServerResource>>,
+    mcp_resources: &IndexMap<String, Vec<ServerResource>>,
     agents: &[AgentDefinition],
     show_on_empty: bool,
 ) -> Vec<SuggestionItem> {
@@ -141,16 +141,21 @@ pub async fn generate_unified_suggestions(
     let file_suggestions =
         crate::hooks::file_suggestions::generate_file_suggestions(query, show_on_empty).await;
 
+    // CC `Object.values(mcpResources).flat()` (:137-138): servers in own-key
+    // order, which is what breaks ties between equally scored resources.
+    let mcp_sources: Vec<&ServerResource> =
+        crate::utils::process_env::ecmascript_object_entries(mcp_resources)
+            .into_iter()
+            .flat_map(|(_, resources)| resources.iter())
+            .collect();
+
     // Maps to CC `generateUnifiedSuggestions` (`unifiedSuggestions.ts:151-155`).
     // The empty-query branch concatenates sources in producer order and takes
     // the first 15 rows. It deliberately bypasses Fuse scoring.
     if query.is_empty() {
         let mut items = file_suggestions;
         let mut order = items.len();
-        for resource in mcp_resources
-            .values()
-            .flat_map(|resources| resources.iter())
-        {
+        for &resource in &mcp_sources {
             items.push(mcp_item(resource, order));
             order += 1;
             if items.len() >= MAX_UNIFIED_SUGGESTIONS {
@@ -193,8 +198,7 @@ pub async fn generate_unified_suggestions(
     // Fuse's own score-then-index order — and the merge also keeps 15.
     let fuse = BitapSearch::new(query, fuse_options());
 
-    let resources = mcp_resources.values().flat_map(|items| items.iter());
-    for resource in resources {
+    for &resource in &mcp_sources {
         let item = mcp_item(resource, order);
         // CC keys (:178-182) for an MCP row: displayText 2, name 3, server 1,
         // description 1. `uri` is deliberately absent from `keys` — it reaches
@@ -263,8 +267,10 @@ pub async fn generate_unified_suggestions(
 
 /// Stable source key used by the typeahead request cache.  A source update
 /// must re-run the same query even when the user's input did not change.
+/// It walks the map in its own order, so the same entries in another order
+/// give another key.
 pub fn source_key(
-    mcp_resources: &BTreeMap<String, Vec<ServerResource>>,
+    mcp_resources: &IndexMap<String, Vec<ServerResource>>,
     agents: &[AgentDefinition],
 ) -> String {
     let mut key = String::new();
@@ -299,9 +305,9 @@ mod tests {
 
     #[test]
     fn source_key_changes_when_mcp_or_agent_inputs_change() {
-        let empty = BTreeMap::new();
+        let empty = IndexMap::new();
         assert_ne!(source_key(&empty, &[]), source_key(&empty, &[test_agent()]));
-        let mut resources = BTreeMap::new();
+        let mut resources = IndexMap::new();
         resources.insert(
             "docs".to_string(),
             vec![ServerResource {

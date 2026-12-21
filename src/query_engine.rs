@@ -1378,7 +1378,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // (`sdkClients`) and the dynamic ones (`dynamicMcpState.clients`); this
     // port has neither of those two sources, so the app state's are all.
     context.mcp_clients = initial_state.mcp.clients.clone();
-    context.mcp_resources = std::collections::BTreeMap::new();
+    context.mcp_resources = indexmap::IndexMap::new();
     context.agent_definitions = initial_state.agent_definitions.clone();
     context.is_non_interactive_session = true;
     // `QueryEngine.ts:353` `verbose`: print's (`print.ts:2157`), the launch's

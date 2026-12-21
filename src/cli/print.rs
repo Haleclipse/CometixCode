@@ -4887,7 +4887,7 @@ fn set_app_state_mcp_server(
                 .insert(server_name.to_owned(), resources.clone());
         }
         None => {
-            mcp.resources.remove(server_name);
+            mcp.resources.shift_remove(server_name);
         }
     }
     state.mcp = std::sync::Arc::new(mcp);
@@ -5877,7 +5877,7 @@ mod mcp_server_status_tests {
             ],
             tools: vec![tool("docs", "authenticate"), tool("other", "lookup")],
             commands: Vec::new(),
-            resources: std::collections::BTreeMap::from([
+            resources: indexmap::IndexMap::from([
                 ("docs".to_string(), vec![resource("docs")]),
                 ("other".to_string(), vec![resource("other")]),
             ]),

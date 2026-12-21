@@ -212,11 +212,11 @@ pub fn exclude_commands_by_server(commands: &[Command], server_name: &str) -> Ve
 
 /// Maps to: CC `services/mcp/utils.ts#excludeResourcesByServer`.
 pub fn exclude_resources_by_server(
-    resources: &BTreeMap<String, Vec<ServerResource>>,
+    resources: &indexmap::IndexMap<String, Vec<ServerResource>>,
     server_name: &str,
-) -> BTreeMap<String, Vec<ServerResource>> {
+) -> indexmap::IndexMap<String, Vec<ServerResource>> {
     let mut result = resources.clone();
-    result.remove(server_name);
+    result.shift_remove(server_name);
     result
 }
 
@@ -417,8 +417,10 @@ pub fn exclude_stale_plugin_clients(
             .iter()
             .any(|server| command_belongs_to_server(command.name.as_ref(), server.name()))
     });
+    // CC `excludeResourcesByServer` per stale client (`utils.ts:213`):
+    // `delete` keeps the remaining servers in order.
     for name in &stale_names {
-        next.resources.remove(*name);
+        next.resources.shift_remove(*name);
     }
     next.clients
         .retain(|server| !stale_names.contains(server.name()));
@@ -659,7 +661,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["file://a"]
         );
-        let resource_map = BTreeMap::from([
+        let resource_map = indexmap::IndexMap::from([
             ("docs".to_string(), vec![resources[0].clone()]),
             ("memory".to_string(), vec![resources[1].clone()]),
         ]);

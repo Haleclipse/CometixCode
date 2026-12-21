@@ -160,7 +160,10 @@ fn server_infos_from_capability_arrays(
     runtime_servers: &[McpServerConnection],
     runtime_tools: &[crate::types::tools::Tool],
     runtime_commands: &[crate::commands::Command],
-    runtime_resources: &BTreeMap<String, Vec<crate::services::mcp::types::ServerResource>>,
+    runtime_resources: &indexmap::IndexMap<
+        String,
+        Vec<crate::services::mcp::types::ServerResource>,
+    >,
     authentication: &BTreeMap<String, Option<bool>>,
 ) -> Vec<ServerInfo> {
     let mut servers = runtime_servers
