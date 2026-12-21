@@ -54,7 +54,8 @@ pub fn tool_option_for_server(
         label: display_name,
         value: index.to_string(),
         description: (!annotations.is_empty()).then(|| annotations.join(", ")),
-        dim_description: false,
+        // CC passes no `dimDescription`: Select's default dims it.
+        dim_description: true,
         disabled: false,
         input: None,
     }
@@ -128,6 +129,19 @@ pub fn MCPToolListView<'a>(
                         }
                         event.stop_propagation();
                     }
+                    // CC `use-select-input.ts:255-281`: a number picks its row
+                    // (`onChange` only: the focus stays, the key goes on).
+                    KeyCode::Char(character) => {
+                        let index =
+                            crate::components::custom_select::use_select_input::normalize_digit(
+                                *character,
+                            )
+                            .and_then(|digit| (digit as usize).checked_sub(1))
+                            .filter(|index| *index < tools.len());
+                        if let Some(index) = index {
+                            pending_select.set(Some(index));
+                        }
+                    }
                     KeyCode::Esc => {
                         pending_back.set(true);
                         event.stop_propagation();
@@ -189,8 +203,8 @@ pub fn MCPToolListView<'a>(
                         options: options,
                         focused_index: focused_index.get().min(tool_count.saturating_sub(1)),
                         visible_option_count: 5usize,
+                        // CC `MCPToolListView.tsx` sets no `hideIndexes`.
                         layout: SelectLayout::Compact,
-                        hide_indexes: true,
                     )
                 }.into_any())
             })

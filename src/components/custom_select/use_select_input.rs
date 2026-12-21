@@ -200,7 +200,7 @@ fn focused_meta(
 }
 
 /// Maps to: CC digit normalization (`normalizeFullWidthDigits`).
-fn normalize_digit(character: char) -> Option<u32> {
+pub(crate) fn normalize_digit(character: char) -> Option<u32> {
     match character {
         '0'..='9' => character.to_digit(10),
         '０'..='９' => Some(character as u32 - '０' as u32),

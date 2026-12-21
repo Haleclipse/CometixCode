@@ -193,7 +193,8 @@ pub fn ShowInIDEPrompt<'a>(
         .map(|option| SelectOptionData {
             label: option.label.clone(),
             description: option.description.clone(),
-            dim_description: false,
+            // CC passes no `dimDescription`: Select's default dims it.
+            dim_description: true,
             value: option.value.clone(),
             disabled: false,
             input: None,

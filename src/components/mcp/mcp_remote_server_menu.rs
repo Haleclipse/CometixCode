@@ -137,7 +137,8 @@ fn option_for_action(action: RemoteServerMenuAction) -> SelectOptionData {
         label: label.to_string(),
         value: format!("{:?}", action),
         description: None,
-        dim_description: false,
+        // CC passes no `dimDescription`: Select's default dims it.
+        dim_description: true,
         disabled: false,
         input: None,
     }
@@ -755,6 +756,18 @@ pub fn MCPRemoteServerMenu<'a>(
                         }
                         event.stop_propagation();
                     }
+                    // CC `use-select-input.ts:255-281`: a number picks its row
+                    // (`onChange` only: the focus stays, the key goes on).
+                    KeyCode::Char(character) => {
+                        let index =
+                            crate::components::custom_select::use_select_input::normalize_digit(
+                                *character,
+                            )
+                            .and_then(|digit| (digit as usize).checked_sub(1));
+                        if let Some(action) = index.and_then(|index| actions.get(index).copied()) {
+                            pending_action.set(Some(action));
+                        }
+                    }
                     KeyCode::Esc => {
                         pending_cancel.set(true);
                         event.stop_propagation();
@@ -1032,8 +1045,9 @@ pub fn MCPRemoteServerMenu<'a>(
                             options: options,
                             focused_index: focused_index.get().min(action_count - 1),
                             visible_option_count: 5usize,
+                            // CC `MCPRemoteServerMenu.tsx` sets no
+                            // `hideIndexes`: rows are numbered.
                             layout: SelectLayout::Compact,
-                            hide_indexes: true,
                         )
                     }
                 }
