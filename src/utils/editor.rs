@@ -127,9 +127,7 @@ fn detach_gui(command: &mut Command) {
         // Node's `detached` makes the child a session leader (`setsid`).
         unsafe {
             command.pre_exec(|| {
-                // The outer `unsafe` only covers `pre_exec`; a closure is its
-                // own body, so the call needs its own unsafe block.
-                if unsafe { libc::setsid() } == -1 {
+                if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
