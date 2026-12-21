@@ -475,25 +475,29 @@ pub fn AttachmentMessage(
             } => {
                 // CC :374-382: show stderr so the user can see why the hook
                 // blocked (`attachment.blockingError.blockingError.trim()`).
+                // `<Line color="error">`: `Line` defaults `dimColor` to true
+                // (`:549-562`) and no caller passes false, and ThemedText's
+                // `dimColor` beats `color` — the row is `inactive`, not red.
                 let stderr = blocking_error.blocking_error.trim().to_string();
                 return element! {
                     View(flex_direction: FlexDirection::Column) {
                         MessageResponse(
                             content: format!("{hook_name} hook returned blocking error"),
-                            color: Some(theme.error),
+                            color: Some(theme.inactive),
                         )
                         #((!stderr.is_empty()).then(|| element! {
-                            MessageResponse(content: stderr.clone(), color: Some(theme.error))
+                            MessageResponse(content: stderr.clone(), color: Some(theme.inactive))
                         }))
                     }
                 }
                 .into_any();
             }
             Attachment::HookNonBlockingError { hook_name, .. } => {
+                // CC `:393` `<Line color="error">`: `inactive`, as above.
                 return element! {
                     MessageResponse(
                         content: format!("{hook_name} hook error"),
-                        color: Some(theme.error),
+                        color: Some(theme.inactive),
                     )
                 }
                 .into_any();
@@ -510,10 +514,12 @@ pub fn AttachmentMessage(
             Attachment::HookStoppedContinuation {
                 hook_name, message, ..
             } => {
+                // CC `:417` `<Line color="warning">`: `Line`'s default
+                // `dimColor` makes it `inactive`, as for the error rows.
                 return element! {
                     MessageResponse(
                         content: format!("{hook_name} hook stopped continuation: {message}"),
-                        color: Some(theme.warning),
+                        color: Some(theme.inactive),
                     )
                 }
                 .into_any();

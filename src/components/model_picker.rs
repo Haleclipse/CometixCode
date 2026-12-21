@@ -40,31 +40,13 @@ pub(crate) use crate::utils::fast_mode::FAST_MODE_MODEL_DISPLAY;
 // from `utils/effort.js`.
 pub(crate) use crate::utils::effort::ModelEffortLevel;
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars <= 1 {
-        return "…".to_string();
-    }
-    let mut out = text
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    out.push('…');
-    out
-}
-
-fn model_option(
-    label: &str,
-    value: &str,
-    description: &str,
-    max_description_chars: usize,
-) -> SelectOptionData {
+fn model_option(label: &str, value: &str, description: &str) -> SelectOptionData {
     SelectOptionData {
         label: label.to_string(),
         value: value.to_string(),
-        description: Some(truncate_chars(description, max_description_chars)),
+        // CC hands the description to Select as is; its two-column row wraps
+        // it (`select.tsx:722-740`).
+        description: Some(description.to_string()),
         dim_description: true,
         disabled: false,
         input: None,
@@ -77,7 +59,6 @@ fn model_option(
 pub(crate) fn model_picker_options(
     initial: Option<&str>,
     is_fast_mode: bool,
-    max_description_chars: usize,
 ) -> Vec<SelectOptionData> {
     let mut options = crate::utils::model::model_options::get_model_options(is_fast_mode);
     if let Some(initial) = initial
@@ -99,7 +80,6 @@ pub(crate) fn model_picker_options(
                 &option.label,
                 option.value.as_deref().unwrap_or(MODEL_NO_PREFERENCE),
                 &option.description,
-                max_description_chars,
             )
         })
         .collect()
@@ -543,16 +523,13 @@ pub(crate) fn ModelPicker<'a>(
         use_app_state_maybe_outside_of_provider(&mut hooks, |state| state.effort_value.clone())
             .flatten();
 
-    // CC `:97-134`.
-    let (columns, _) = hooks.use_terminal_size();
-    let max_description_chars = usize::from(columns).saturating_sub(10).max(1);
-    // CC memoizes the list on `[isFastMode]` and `[modelOptions, initial]`
-    // (`:97-118`), so it stays fixed while the picker is open; the width is
-    // the port's description truncation.
+    // CC `:97-134`. CC memoizes the list on `[isFastMode]` and
+    // `[modelOptions, initial]` (`:97-118`), so it stays fixed while the
+    // picker is open.
     let initial = props.initial.clone();
     let options = hooks.use_memo(
-        move || model_picker_options(initial.as_deref(), is_fast_mode, max_description_chars),
-        (props.initial.clone(), is_fast_mode, max_description_chars),
+        move || model_picker_options(initial.as_deref(), is_fast_mode),
+        (props.initial.clone(), is_fast_mode),
     );
     let initial_value = props
         .initial

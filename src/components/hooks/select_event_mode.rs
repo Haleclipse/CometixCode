@@ -1,6 +1,7 @@
 //! Maps to: CC `components/hooks/SelectEventMode.tsx`.
 
 use super::{use_select_bindings, visible_from_index};
+use crate::components::custom_select::select::SelectOptionLabel;
 use crate::components::custom_select::{Select, SelectOptionData};
 use crate::components::design_system::dialog::Dialog;
 use crate::constants::figures;
@@ -9,7 +10,7 @@ use crate::utils::hooks::hooks_config_manager::{HOOK_MENU_EVENTS, HookEventMetad
 use crate::utils::string_utils::plural;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Props)]
 pub struct SelectEventModeProps<'a> {
@@ -79,16 +80,33 @@ pub fn SelectEventMode<'a>(
                 } else {
                     name.to_string()
                 },
+                // CC passes no `dimDescription`, so Select dims the summary.
                 description: props
                     .hook_event_metadata
                     .get(event)
                     .map(|metadata| metadata.summary.to_string()),
-                dim_description: false,
                 value: name.to_string(),
                 ..SelectOptionData::default()
             }
         })
         .collect::<Vec<_>>();
+    // CC `:72-76`: a counted label is `<Text>{name} <Text color="suggestion">
+    // ({count})</Text></Text>`.
+    let option_labels = events
+        .iter()
+        .filter_map(|event| {
+            let count = props.hooks_by_event.get(event).copied().unwrap_or(0);
+            (count > 0).then(|| {
+                let name = event.as_str();
+                let mut counter = StyledSegment::new(format!("({count})"));
+                counter.styles.color = Some(theme.suggestion);
+                (
+                    name.to_string(),
+                    vec![StyledSegment::new(format!("{name} ")), counter],
+                )
+            })
+        })
+        .collect::<BTreeMap<String, SelectOptionLabel>>();
     let subtitle = format!(
         "{} {} configured",
         props.total_hooks_count,
@@ -144,6 +162,7 @@ pub fn SelectEventMode<'a>(
                 View(flex_direction: FlexDirection::Column) {
                     Select(
                         options: options,
+                        option_labels: option_labels,
                         focused_index: focused_index.get(),
                         visible_option_count: 5usize,
                         visible_from_index: visible_from_index(focused_index.get(), events.len()),

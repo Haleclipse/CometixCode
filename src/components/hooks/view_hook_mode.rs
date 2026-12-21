@@ -81,7 +81,9 @@ pub fn ViewHookMode<'a>(
                     Text(content: format!("{}:", selected_hook.config.content_label()), color: theme.inactive, wrap: TextWrap::NoWrap)
                     View(
                         border_style: BorderStyle::Round,
-                        border_color: theme.inactive,
+                        // CC `:59-64` `borderDimColor` with no
+                        // `borderColor`: the default foreground dimmed.
+                        border_dim_color: true,
                         padding_left: 1u32,
                         padding_right: 1u32,
                     ) {

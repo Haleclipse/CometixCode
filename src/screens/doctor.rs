@@ -255,8 +255,11 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 Text(content: format!("└ Invoked: {}", diagnostic.invoked_binary))
                 Text(content: format!("└ Config install method: {}", diagnostic.config_install_method))
                 Text(content: format!("└ Search: {search_status}"))
+                // CC `:281`, `:292`, `:305` put a `<Text></Text>` before these
+                // three blocks; an Ink Text without children renders null
+                // (`ink/components/Text.tsx:123-125`), so no row comes of it.
                 #(diagnostic.recommendation.as_ref().map(|recommendation| element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: format!("Recommendation: {}", recommendation.lines().next().unwrap_or(recommendation)), color: theme.warning)
                         #(recommendation.lines().nth(1).map(|line| element! {
                             Text(content: line.to_string(), color: theme.inactive)
@@ -265,7 +268,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 }))
                 #(if diagnostic.multiple_installations.len() > 1 {
                     Some(element! {
-                        View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                        View(flex_direction: FlexDirection::Column) {
                             Text(content: "Warning: Multiple installations found".to_string(), color: theme.warning)
                             #(diagnostic.multiple_installations.iter().map(|installation| element! {
                                 Text(content: format!("└ {} at {}", installation.install_type, installation.path))
@@ -279,7 +282,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                     None
                 } else {
                     Some(element! {
-                        View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                        View(flex_direction: FlexDirection::Column) {
                             #(diagnostic.warnings.iter().map(|warning| element! {
                                 View(flex_direction: FlexDirection::Column) {
                                     Text(content: format!("Warning: {}", warning.issue), color: theme.warning)
@@ -302,7 +305,10 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 })
             })
 
-            View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+            // CC `:324-342` and the sections after it are plain column
+            // Boxes: no row between sections (only Invalid Settings'
+            // `marginY`; the Diagnostics block's `<Text></Text>` render null).
+            View(flex_direction: FlexDirection::Column) {
                 Text(content: "Updates".to_string(), weight: Weight::Bold)
                 Text(content: format!("└ Auto-updates: {}", if diagnostic.package_manager.is_some() { "Managed by package manager" } else { diagnostic.auto_updates.as_str() }))
                 #(diagnostic.has_update_permissions.map(|has_permissions| element! {
@@ -326,7 +332,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 None
             } else {
                 Some(element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Environment Variables".to_string(), weight: Weight::Bold)
                         #(env_warnings.into_iter().map(|warning| {
                             let color = if warning.result.status == EnvVarValidationStatus::Capped { Some(theme.warning) } else { Some(theme.error) };
@@ -351,7 +357,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
 
             #(if version_lock_info.enabled {
                 Some(element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Version Locks".to_string(), weight: Weight::Bold)
                         #(if version_lock_info.stale_locks_cleaned > 0 {
                             Some(element! {
@@ -396,7 +402,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 None
             } else {
                 Some(element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Agent Parse Errors".to_string(), weight: Weight::Bold, color: theme.error)
                         Text(content: format!("└ Failed to parse {} agent file(s):", agent_parse_errors.len()), color: theme.error)
                         #(agent_parse_errors.into_iter().map(|file| element! {
@@ -410,7 +416,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 None
             } else {
                 Some(element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Plugin Errors".to_string(), weight: Weight::Bold, color: theme.error)
                         Text(content: format!("└ {} plugin error(s) detected:", plugin_errors.len()), color: theme.error)
                         #(plugin_errors.into_iter().map(|error| {
@@ -432,7 +438,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 message_segment.styles.color = Some(theme.warning);
                 let segments = vec![StyledSegment::new("└ "), message_segment];
                 element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Unreachable Permission Rules".to_string(), weight: Weight::Bold, color: theme.warning)
                         Text(segments: Some(segments))
                         #(warning.details.into_iter().map(|detail| element! {
@@ -444,7 +450,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
 
             #(if has_context_usage_warnings {
                 Some(element! {
-                    View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "Context Usage Warnings".to_string(), weight: Weight::Bold)
                         #(claude_md_warning.clone().map(|warning| {
                             let symbol = warning_symbol.clone();
@@ -497,7 +503,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                 None
             })
 
-            View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
+            View(flex_direction: FlexDirection::Row) {
                 PressEnterToContinue()
             }
         }

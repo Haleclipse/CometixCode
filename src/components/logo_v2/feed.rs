@@ -115,7 +115,10 @@ pub fn Feed(props: &FeedProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     element! {
         View(flex_direction: FlexDirection::Column, width: actual_width as u32) {
-            Text(content: props.config.title.clone(), weight: Weight::Bold, color: theme.claude, wrap: TextWrap::NoWrap)
+            // CC `Feed.tsx:66-68` leaves the title on the default wrap: a
+            // narrow feed column folds "Tips for getting started" rather than
+            // running it over the panel border.
+            Text(content: props.config.title.clone(), weight: Weight::Bold, color: theme.claude, wrap: TextWrap::Wrap)
             #(if let Some(custom) = props.config.custom_content.clone() {
                 let line_tones = custom.line_tones.clone();
                 let margin_y_first_line = custom.margin_y_first_line;

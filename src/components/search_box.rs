@@ -58,7 +58,11 @@ pub fn SearchBox(props: &SearchBoxProps, hooks: Hooks) -> impl Into<AnyElement<'
         View(
             flex_shrink: 0.0f32,
             border_style: if props.borderless { BorderStyle::None } else { BorderStyle::Round },
-            border_color: if props.is_focused { theme.suggestion } else { theme.subtle },
+            // CC `:31-32` `borderColor={isFocused ? 'suggestion' : undefined}`
+            // `borderDimColor={!isFocused}`: unfocused, the border is the
+            // default foreground dimmed (SGR 2), not a theme colour.
+            border_color: props.is_focused.then_some(theme.suggestion),
+            border_dim_color: !props.is_focused,
             padding_left: if props.borderless { 0u32 } else { 1u32 },
             padding_right: if props.borderless { 0u32 } else { 1u32 },
             width: props.width.map(Size::Length).unwrap_or(Size::Auto),

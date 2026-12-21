@@ -149,7 +149,7 @@ fn DirectoryInput(props: &DirectoryInputProps, hooks: Hooks) -> impl Into<AnyEle
     element! {
         View(flex_direction: FlexDirection::Column) {
             Text(content: "Enter the path to the directory:")
-            View(border_style: BorderStyle::Round, margin_top: 1u32, margin_bottom: 1u32, padding_left: 1u32) {
+            View(border_dim_color: true, border_style: BorderStyle::Round, margin_top: 1u32, margin_bottom: 1u32, padding_left: 1u32) {
                 TextInput(
                     value: props.value, cursor_offset: props.cursor_offset,
                     show_cursor: true, columns: 80usize,
@@ -385,6 +385,15 @@ pub fn AddWorkspaceDirectory<'a>(
     let input_context = props.permission_context.clone();
     let navigation = select_state.navigation.snapshot();
     let focused_index = navigation.focused_index().unwrap_or(0);
+    // CC `:247-264` inputGuide: `KeyboardShortcutHint`s read "<key> to
+    // <action>", and the cancel key is the `confirm:no` (Settings) binding.
+    let cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Settings,
+        "Esc",
+    );
+    let input_guide = format!("Tab to complete · Enter to add · {cancel_shortcut} to cancel");
     // CC :236-241 focused Box: iocraft requires a local FocusContext for
     // auto_focus/on_key_down. Disable scope defaults so Tab/Esc stay source-owned.
     element! {
@@ -417,7 +426,7 @@ pub fn AddWorkspaceDirectory<'a>(
             title: "Add directory to workspace".to_string(),
             color: Some(theme.permission),
             is_cancel_active: Some(false),
-            input_guide: (!in_remember_state).then(|| "Tab complete · Enter add · Esc cancel".to_string()),
+            input_guide: (!in_remember_state).then_some(input_guide),
             on_cancel: move |_| pending_cancel.set(true),
         ) {
             #(match state {
