@@ -3,11 +3,19 @@
 //! are computed by the parent animation row.
 
 use super::SpinnerMode;
-use super::utils::interpolate_terminal_color;
+use super::utils::{
+    RgbColor, color_to_rgb, interpolate_color, interpolate_terminal_color, to_rgb_color,
+};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+const ERROR_RED: RgbColor = RgbColor {
+    r: 171,
+    g: 43,
+    b: 63,
+};
 
 #[derive(Default, Props)]
 pub struct GlimmerMessageProps {
@@ -61,8 +69,16 @@ pub fn GlimmerMessage(props: &GlimmerMessageProps, hooks: Hooks) -> impl Into<An
         return element! { View }.into_any();
     }
 
+    // CC `GlimmerMessage.tsx:46-76`: an RGB base fades toward the fixed
+    // `ERROR_RED`; an ANSI base switches to `error` past half.
     if stalled_intensity > 0.0 {
-        let color = interpolate_terminal_color(message_color, theme.error, stalled_intensity);
+        let color = match color_to_rgb(message_color) {
+            Some(base_rgb) => {
+                to_rgb_color(interpolate_color(base_rgb, ERROR_RED, stalled_intensity))
+            }
+            None if stalled_intensity > 0.5 => theme.error,
+            None => message_color,
+        };
         return element! {
             View(flex_direction: FlexDirection::Row) {
                 Text(content: props.message.clone(), color: color, wrap: TextWrap::NoWrap)

@@ -1,9 +1,9 @@
 //! Maps to: CC `components/ToolUseLoader.tsx`.
 //!
-//! Fixed-width status dot. Unresolved rows use dim default foreground (not
-//! `theme.inactive`) and may blink via `use_blink` / `use_terminal_focus`.
-//! The dim/bold split from the following tool name is intentional — same
-//! chalk/ANSI reset hazard documented upstream.
+//! Fixed-width status dot. An unresolved dot is `dimColor`, which ThemedText
+//! resolves to `theme.inactive` over `color` (`ThemedText.tsx:108-113`), and
+//! may blink via `use_blink` / `use_terminal_focus`. The dot stays its own
+//! Text, apart from the following tool name (`ToolUseLoader.tsx:21-27`).
 
 use crate::constants::figures::BLACK_CIRCLE;
 use crate::hooks::use_blink::use_blink;
@@ -26,9 +26,10 @@ pub fn ToolUseLoader(
     // CC: `const [ref, isBlinking] = useBlink(shouldAnimate)`
     let is_blinking = use_blink(&mut hooks, props.should_animate);
 
-    // CC: `isUnresolved ? undefined : isError ? 'error' : 'success'`
+    // CC: `isUnresolved ? undefined : isError ? 'error' : 'success'`, and
+    // `dimColor={isUnresolved}` → inactive.
     let color = if props.is_unresolved {
-        None
+        Some(theme.inactive)
     } else if props.is_error {
         Some(theme.error)
     } else {
@@ -52,7 +53,6 @@ pub fn ToolUseLoader(
             Text(
                 content: glyph.to_string(),
                 color: color,
-                dim: props.is_unresolved,
                 wrap: TextWrap::NoWrap,
             )
         }
@@ -75,9 +75,10 @@ mod tests {
     use crate::hooks::use_blink::BLINK_INTERVAL_MS;
 
     #[test]
-    fn tool_use_loader_keeps_fixed_two_column_status_cell_with_dim_unresolved() {
+    fn tool_use_loader_keeps_fixed_two_column_status_cell_with_inactive_unresolved() {
+        let theme = *crate::utils::theme::current();
         let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+            ContextProvider(value: Context::owned(theme)) {
                 View(flex_direction: FlexDirection::Row) {
                     ToolUseLoader(is_error: false, is_unresolved: true, should_animate: false)
                     Text(content: "Bash".to_string(), weight: Weight::Bold)
@@ -91,17 +92,12 @@ mod tests {
             format!("{} Bash", BLACK_CIRCLE)
         );
         let dot_style = canvas.resolved_text_style(0, 0).expect("dot style");
-        // Official: color undefined + dimColor=true (not theme.inactive).
-        assert_eq!(dot_style.color, None);
-        assert!(dot_style.dim);
-        assert_eq!(dot_style.weight, Weight::Light);
+        // Official: dimColor=true resolves to theme.inactive, no SGR 2.
+        assert_eq!(dot_style.color, Some(theme.inactive));
+        assert!(!dot_style.dim);
         let title_style = canvas.resolved_text_style(2, 0).expect("title style");
         assert_eq!(title_style.color, None);
         assert_eq!(title_style.weight, Weight::Bold);
-        // The tool name sits immediately after the dim dot. CC warns in
-        // `ToolUseLoader.tsx:21-27` that this pairing renders the name dimmed
-        // when the intensity is not cleared between them — which is what a
-        // tool awaiting permission looked like.
         assert!(!title_style.dim);
         let _ = BLINK_INTERVAL_MS;
     }

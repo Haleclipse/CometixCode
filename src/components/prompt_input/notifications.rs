@@ -604,8 +604,14 @@ fn footer_row_view(row: FooterRow, theme: &Theme) -> AnyElement<'static> {
             overflow: Overflow::Hidden,
         ) {
             #(segments.into_iter().map(|segment| {
-                let segment_color =
-                    notification_color(segment.color.or(default_color), theme);
+                // A segment's `dim` is a `<Text dimColor>` span: ThemedText
+                // resolves it to `inactive` over any `color`
+                // (`ThemedText.tsx:108-113`), not SGR 2.
+                let segment_color = if segment.dim {
+                    theme.inactive
+                } else {
+                    notification_color(segment.color.or(default_color), theme)
+                };
                 // CC renders the text in an Ink `<Text>`, which passes ANSI
                 // through: a result like the fast-mode toggle's colored bolt
                 // or `/model`'s `chalk.bold` keeps its styling.
@@ -613,7 +619,6 @@ fn footer_row_view(row: FooterRow, theme: &Theme) -> AnyElement<'static> {
                     Ansi(
                         content: segment.text.clone(),
                         color: Some(segment_color),
-                        dim_color: segment.dim,
                         invert: inverse,
                         wrap: TextWrap::NoWrap,
                     )

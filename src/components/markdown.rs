@@ -940,12 +940,13 @@ pub fn Markdown(props: &MarkdownProps, mut hooks: Hooks) -> impl Into<AnyElement
                     )
                 }
                 .into_any(),
+                // CC `Markdown.tsx:124-131`: `dimColor` reaches only the
+                // non-table `<Ansi>`; `MarkdownTable` takes no dimColor.
                 MarkdownRenderBlock::Table(lines) => element! {
                     View(flex_direction: FlexDirection::Column) {
                         #(lines.into_iter().map(|line| element! {
                             Ansi(
                                 content: markdown_line_ansi_content(&line, props.color, theme.permission),
-                                dim_color: props.dim_color,
                             )
                         }))
                     }

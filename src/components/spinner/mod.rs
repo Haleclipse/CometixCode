@@ -31,6 +31,16 @@ use unicode_width::UnicodeWidthStr;
 
 const THINKING_DELAY_MS: u64 = 3_000;
 const THINKING_GLOW_PERIOD_MS: u64 = 2_000;
+const THINKING_INACTIVE: utils::RgbColor = utils::RgbColor {
+    r: 153,
+    g: 153,
+    b: 153,
+};
+const THINKING_INACTIVE_SHIMMER: utils::RgbColor = utils::RgbColor {
+    r: 185,
+    g: 185,
+    b: 185,
+};
 const PLAIN_SPINNER_FRAME_MS: u64 = 120;
 
 /// Maps to: CC `components/Spinner.tsx:578` `Spinner()` — the plain inline
@@ -824,13 +834,17 @@ pub fn SpinnerWithVerbInner(
     });
     // The turn clock above restarts with each turn and stands still in a
     // pause, so it only drives the timer and the tips (`elapsedSnapshot`,
-    // `Spinner.tsx:251-259`). Thinking status (`Date.now()`, `:159-195`),
-    // stall detection (`useStalledAnimation`'s `time`) and the thinking
-    // glimmer delay (`SpinnerAnimationRow.tsx:251-256`) run on monotonic
+    // `Spinner.tsx:251-259`). Thinking status (`Date.now()`, `:159-195`) and
+    // stall detection (`useStalledAnimation`'s `time`) run on monotonic
     // clocks; this mount clock is the port's.
     let mount_elapsed_ms = props
         .time_ms_override
         .unwrap_or_else(|| loading_start.elapsed().as_millis() as u64);
+    // CC `SpinnerAnimationRow.tsx:97`: `useAnimationFrame`'s `time`, the
+    // shared clock's (`ClockContext.tsx:55-66`, started once per process),
+    // frozen while reduced motion pauses it; the thinking glow's delay
+    // (`:251-256`) and SpinnerGlyph's reduced-motion blink read it.
+    let animation_clock_ms = props.time_ms_override.unwrap_or(frame.time_ms as u64);
     // CC `SpinnerAnimationRow.tsx:107-117`: while teammates run, the leader's
     // clock can jump back (a new turn restarts it, a pause holds it), so the
     // timer anchors to the earliest start seen; otherwise the anchor just
@@ -1103,19 +1117,25 @@ pub fn SpinnerWithVerbInner(
     }
 
     // Only a thinking part glows; without one (and so without
-    // `thinking_only`) the color goes unused.
-    let thinking_color = if effective_thinking_text.is_none()
-        || reduced_motion
-        || mount_elapsed_ms < THINKING_DELAY_MS
-    {
-        theme.inactive
-    } else {
-        utils::interpolate_terminal_color(
-            theme.inactive,
-            theme.inactive_shimmer,
-            utils::sine_opacity(anim_ms, THINKING_DELAY_MS, THINKING_GLOW_PERIOD_MS),
-        )
-    };
+    // `thinking_only`) the color goes unused. CC `SpinnerAnimationRow.tsx:
+    // 250-263`, `:290-300`: the 'thinking' status glows between two fixed
+    // greys (opacity 0 before the delay), whatever the theme; any other
+    // status, and reduced motion, is `dimColor` (inactive).
+    let thinking_color =
+        if effective_thinking_text.is_none() || reduced_motion || !active_thinking_status {
+            theme.inactive
+        } else {
+            let opacity = utils::sine_opacity(
+                animation_clock_ms,
+                THINKING_DELAY_MS,
+                THINKING_GLOW_PERIOD_MS,
+            );
+            utils::to_rgb_color(utils::interpolate_color(
+                THINKING_INACTIVE,
+                THINKING_INACTIVE_SHIMMER,
+                opacity,
+            ))
+        };
     let has_status = !status_parts.is_empty();
     let first_row = element! {
         View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
@@ -1123,7 +1143,7 @@ pub fn SpinnerWithVerbInner(
                 frame: (anim_ms / 120) as usize,
                 color: Some(message_color),
                 reduced_motion: reduced_motion,
-                time_ms: anim_ms,
+                time_ms: animation_clock_ms,
                 stalled_intensity: stalled_intensity,
             )
             GlimmerMessage(

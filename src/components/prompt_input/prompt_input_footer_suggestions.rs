@@ -70,14 +70,14 @@ pub fn generate_suggestions(input: &str, commands: &[Command]) -> Vec<Suggestion
 }
 
 /// Maps to: CC `SuggestionItemRow` (:127-174), non-unified branch — the row
-/// text and the widths behind it.
-///
-/// Returned as one string because all three of CC's `<Text>` segments render
-/// identically while `tag` is unreachable: name and description both take
-/// `suggestion` when selected and `dimColor` otherwise, and the tag segment
-/// (the only permanently-dim one) is never emitted. Wiring `tag` up means
-/// splitting this into a row of three `Text`s.
-fn suggestion_row_text(item: &SuggestionItem, columns: usize, max_column_width: usize) -> String {
+/// text and the widths behind it: the row's three `<Text>` children
+/// (:162-173), the padded name, the tag and the description, each coloured
+/// on its own.
+fn suggestion_row_parts(
+    item: &SuggestionItem,
+    columns: usize,
+    max_column_width: usize,
+) -> (String, String, String) {
     // CC :129-133 — cap the name column at 40% of the terminal.
     let max_name_width = (columns * 40) / 100;
     let display_text_width = max_column_width.min(max_name_width);
@@ -111,7 +111,7 @@ fn suggestion_row_text(item: &SuggestionItem, columns: usize, max_column_width: 
     let description = collapse_whitespace(&item.description);
     let truncated_description = truncate_to_width(&description, description_width);
 
-    format!("{padded_display_text}{tag_text}{truncated_description}")
+    (padded_display_text, tag_text, truncated_description)
 }
 
 /// Maps to: CC `getIcon` (:34-39).
@@ -171,6 +171,12 @@ fn unified_suggestion_row_text(item: &SuggestionItem, columns: usize) -> String 
             truncate_to_width(&collapse_whitespace(&item.description), available)
         )
     }
+}
+
+fn colored_segment(text: String, color: Color) -> StyledSegment {
+    let mut segment = StyledSegment::new(text);
+    segment.styles.color = Some(color);
+    segment
 }
 
 /// Maps to: CC `.replace(/\s+/g, ' ')` — every run of whitespace becomes a
@@ -270,24 +276,38 @@ pub fn SuggestionList(
             #((start..end).map(|idx| {
                 let item = &props.items[idx];
                 let is_selected = selected_id.as_deref() == Some(item.id.as_str());
-                let content = if is_unified_suggestion(&item.id) {
-                    unified_suggestion_row_text(item, width as usize)
+                // `dimColor` resolves to `inactive` and beats `color`
+                // (ThemedText); CC applies no bold here.
+                let row_color = if is_selected { theme.suggestion } else { theme.inactive };
+                if is_unified_suggestion(&item.id) {
+                    // CC :64-123: one `<Text wrap="truncate">`, `suggestion`
+                    // when selected and `dimColor` otherwise; `item.color`
+                    // is not read.
+                    return element! {
+                        Text(
+                            content: unified_suggestion_row_text(item, width as usize),
+                            color: row_color,
+                            wrap: TextWrap::Truncate,
+                        )
+                    };
+                }
+                // CC :135-173: the name takes `item.color || suggestion` when
+                // selected, the tag is always `dimColor`, the description is
+                // `suggestion` when selected.
+                let (name, tag, description) =
+                    suggestion_row_parts(item, width as usize, max_column_width);
+                let name_color = if is_selected {
+                    item.color.map(|key| theme.color(key)).unwrap_or(theme.suggestion)
                 } else {
-                    suggestion_row_text(item, width as usize, max_column_width)
+                    theme.inactive
                 };
+                let mut segments = vec![colored_segment(name, name_color)];
+                if !tag.is_empty() {
+                    segments.push(colored_segment(tag, theme.inactive));
+                }
+                segments.push(colored_segment(description, row_color));
                 element! {
-                    // CC :162 — `<Text wrap="truncate">`, and :135-136: the
-                    // selected row takes `suggestion`, the rest are dimmed.
-                    // CC applies no bold here.
-                    Text(
-                        content,
-                        color: item
-                            .color
-                            .map(|key| theme.color(key))
-                            .or_else(|| is_selected.then_some(theme.suggestion)),
-                        dim: !is_selected,
-                        wrap: TextWrap::Truncate,
-                    )
+                    Text(segments: Some(segments), wrap: TextWrap::Truncate)
                 }
             }))
         }
@@ -320,7 +340,8 @@ mod tests {
             "/compact",
             &"压缩当前会话历史记录以节省上下文".repeat(4),
         );
-        let row = suggestion_row_text(&it, 60, 20);
+        let (name, tag, description) = suggestion_row_parts(&it, 60, 20);
+        let row = format!("{name}{tag}{description}");
         assert!(UnicodeWidthStr::width(row.as_str()) <= 60);
         assert!(row.ends_with('…'), "long descriptions are elided: {row}");
     }

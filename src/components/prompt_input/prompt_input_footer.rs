@@ -558,8 +558,11 @@ pub fn BridgeStatusIndicator(
                 // Maps to: CC PromptInputFooter.tsx:270-277 — the selected
                 // pill renders `color={bridgeSelected ? 'background' :
                 // status.color}` with `inverse`; the nested dim suffix sits
-                // inside the same background-keyed inverse Text.
-                let segment_color = if indicator.inverse {
+                // inside the same background-keyed inverse Text. That suffix
+                // is its own `<Text dimColor>`: `inactive`, still inverse.
+                let segment_color = if segment.dim {
+                    theme.inactive
+                } else if indicator.inverse {
                     theme.background
                 } else {
                     indicator_color(segment.color, &theme)
@@ -568,7 +571,6 @@ pub fn BridgeStatusIndicator(
                     Text(
                         content: segment.text.clone(),
                         color: segment_color,
-                        dim: segment.dim,
                         invert: indicator.inverse,
                         wrap: TextWrap::NoWrap,
                     )
