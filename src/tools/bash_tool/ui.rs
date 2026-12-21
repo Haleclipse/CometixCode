@@ -34,10 +34,9 @@ pub fn user_facing_name(input: Option<&serde_json::Value>) -> String {
         return "Bash".to_string();
     };
     // CC's `userFacingName` receives the schema-parsed input, where
-    // `semanticBoolean` (BashTool.tsx:360) has already turned the string
-    // literals "true"/"false" of `dangerouslyDisableSandbox` into booleans —
-    // and CC's own field read (`if (input.dangerouslyDisableSandbox && …)`).
-    // Normalize raw tool-use JSON the same way.
+    // `semanticBoolean` (`BashTool.tsx:360`) has already turned the strings
+    // "true"/"false" of `dangerouslyDisableSandbox` into booleans. Callers here
+    // pass the raw tool-use JSON, so do that step first.
     let mut normalized = input.clone();
     crate::utils::semantic_boolean::preprocess_object_field(
         &mut normalized,

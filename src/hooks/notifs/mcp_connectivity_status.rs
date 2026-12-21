@@ -1,8 +1,9 @@
 //! Maps to: CC `hooks/notifs/useMcpConnectivityStatus.tsx`.
 //!
-//! Cometix keeps this as a pure producer seam. It consumes an already-known MCP
-//! connection snapshot and emits main-screen runtime notifications; it never
-//! starts MCP clients, performs auth, contacts claude.ai, or writes settings.
+//! `mcp_connectivity_notifications` is the effect's body as a pure function of
+//! the connection list; `use_mcp_connectivity_status` is the hook the REPL
+//! mounts. Neither starts MCP clients, performs auth, contacts claude.ai, or
+//! writes settings.
 
 use crate::context::notifications::{
     Notification, NotificationColor, NotificationPriority, NotificationSegment,
@@ -14,14 +15,14 @@ pub const MCP_CLAUDEAI_FAILED_KEY: &str = "mcp-claudeai-failed";
 pub const MCP_NEEDS_AUTH_KEY: &str = "mcp-needs-auth";
 pub const MCP_CLAUDEAI_NEEDS_AUTH_KEY: &str = "mcp-claudeai-needs-auth";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpConnectionStatus {
     Connected,
     Failed,
     NeedsAuth,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpConfigType {
     Local,
     SseIde,
@@ -29,7 +30,7 @@ pub enum McpConfigType {
     ClaudeAiProxy,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpConnectivityClient {
     pub name: String,
     pub status: McpConnectionStatus,
@@ -172,53 +173,70 @@ fn mcp_segment_notification(
 /// `mcp_clients` is the REPL's `mcpClients` — CC's `useMergedClients` over
 /// `AppState.mcp.clients` (the merged list equals `mcp.clients` here; see
 /// `tool.rs`'s note that `initialMcpClients` is always empty and names are
-/// unique). The effect re-runs when that list's connectivity signature
-/// changes and adds each failed / needs-auth notification. Nothing in remote
-/// mode.
+/// unique). The effect re-runs when that list changes and adds each failed /
+/// needs-auth notification. Nothing in remote mode.
 pub fn use_mcp_connectivity_status(
     hooks: &mut Hooks,
     mcp_clients: &[crate::services::mcp::types::McpServerConnection],
 ) {
-    // Pure field projection: the effect deps are hashed on every render, and
-    // nothing here may touch the global config.
+    // Pure field projection: nothing here may touch the global config.
     let clients = mcp_clients
         .iter()
         .map(connectivity_client)
         .collect::<Vec<McpConnectivityClient>>();
+    // CC's dep is the `mcpClients` array itself (`:125`): any server's
+    // transition re-runs the effect, so a notice that has already expired
+    // shows again when another server connects. `clients` reads pending,
+    // disabled and connected as one status; the deps keep them apart, and a
+    // pending server's reconnect attempts too.
+    let transitions = mcp_clients
+        .iter()
+        .map(|server| {
+            let reconnect_attempt = match server {
+                crate::services::mcp::types::McpServerConnection::Pending(pending) => {
+                    pending.reconnect_attempt
+                }
+                _ => None,
+            };
+            (
+                server.name().to_string(),
+                server.connection_type().as_str(),
+                server.config().transport.as_str(),
+                reconnect_attempt,
+            )
+        })
+        .collect::<Vec<_>>();
     let notifications = crate::context::notifications::use_notifications(hooks);
     hooks.use_effect(
-        {
-            let clients = clients.clone();
-            move || {
-                // CC `:27` `getIsRemoteMode()`.
-                if crate::bootstrap::state::get_is_remote_mode() {
-                    return;
-                }
-                // CC `:39-49`: `hasClaudeAiMcpEverConnected` is asked only for
-                // failed / needs-auth claude.ai connectors (the `&&` chains
-                // short-circuit). It reads the global config, so — as in CC's
-                // effect — it runs here, not while rendering.
-                let clients = clients
-                    .into_iter()
-                    .map(|client| {
-                        let candidate = matches!(
-                            client.status,
-                            McpConnectionStatus::Failed | McpConnectionStatus::NeedsAuth
-                        ) && client.config_type == McpConfigType::ClaudeAiProxy;
-                        let ever_connected = candidate
-                            && crate::services::mcp::claudeai::has_claude_ai_mcp_ever_connected(
-                                &client.name,
-                            );
-                        client.with_claude_ai_ever_connected(ever_connected)
-                    })
-                    .collect::<Vec<_>>();
-                let mut notifications = notifications;
-                for notification in mcp_connectivity_notifications(&clients, false) {
-                    notifications.add_notification(notification);
-                }
+        move || {
+            // CC `:20`.
+            if crate::bootstrap::state::get_is_remote_mode() {
+                return;
+            }
+            // CC `:34-49`: `hasClaudeAiMcpEverConnected` is asked only for
+            // failed / needs-auth claude.ai connectors (the `&&` chains
+            // short-circuit). It reads the global config, so — as in CC's
+            // effect — it runs here, not while rendering.
+            let clients = clients
+                .into_iter()
+                .map(|client| {
+                    let candidate = matches!(
+                        client.status,
+                        McpConnectionStatus::Failed | McpConnectionStatus::NeedsAuth
+                    ) && client.config_type == McpConfigType::ClaudeAiProxy;
+                    let ever_connected = candidate
+                        && crate::services::mcp::claudeai::has_claude_ai_mcp_ever_connected(
+                            &client.name,
+                        );
+                    client.with_claude_ai_ever_connected(ever_connected)
+                })
+                .collect::<Vec<_>>();
+            let mut notifications = notifications;
+            for notification in mcp_connectivity_notifications(&clients, false) {
+                notifications.add_notification(notification);
             }
         },
-        clients,
+        transitions,
     );
 }
 
