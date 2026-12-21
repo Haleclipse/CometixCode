@@ -74,11 +74,34 @@ fn is_condensed(style: Option<&str>) -> bool {
     style == Some("condensed")
 }
 
-fn rejected_text(file_path: &str, operation: &str, verbose: bool) -> String {
-    format!(
-        "User rejected {operation} to {}",
-        file_edit_rejected_display_path(file_path, verbose)
-    )
+/// Maps to: CC `:37-44` — a row of `<Text color="subtle">User rejected
+/// {operation} to </Text>` and the path in `<Text bold color="subtle">`.
+/// Both shrink in CC, so a long path folds the prefix too; here only the
+/// path shrinks and wraps (PORTING `Ink row box holding wrapping text`).
+fn rejected_heading(
+    file_path: &str,
+    operation: &str,
+    verbose: bool,
+    theme: crate::utils::theme::Theme,
+) -> AnyElement<'static> {
+    element! {
+        View(flex_direction: FlexDirection::Row) {
+            View(flex_shrink: 0.0) {
+                Text(
+                    content: format!("User rejected {operation} to "),
+                    color: theme.subtle,
+                    wrap: TextWrap::NoWrap,
+                )
+            }
+            Text(
+                content: file_edit_rejected_display_path(file_path, verbose),
+                color: theme.subtle,
+                weight: Weight::Bold,
+                wrap: TextWrap::Wrap,
+            )
+        }
+    }
+    .into_any()
 }
 
 /// Maps to: CC `components/FileEditToolUseRejectedMessage.tsx#FileEditToolUseRejectedMessage`.
@@ -90,12 +113,12 @@ pub fn FileEditToolUseRejectedMessage(
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let (columns, _) = hooks.use_terminal_size();
     let width = columns.saturating_sub(12).max(1) as usize;
-    let heading = rejected_text(&props.file_path, &props.operation, props.verbose);
+    let heading = rejected_heading(&props.file_path, &props.operation, props.verbose, *theme);
 
     if is_condensed(props.style.as_deref()) && !props.verbose {
         return element! {
             MessageResponse {
-                Text(content: heading, color: theme.subtle, wrap: TextWrap::Wrap)
+                #(Some(heading))
             }
         };
     }
@@ -106,7 +129,7 @@ pub fn FileEditToolUseRejectedMessage(
             return element! {
                 MessageResponse {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: heading, color: theme.subtle, wrap: TextWrap::Wrap)
+                        #(Some(heading))
                         HighlightedCode(
                             code: preview.truncated_content,
                             file_path: props.file_path.clone(),
@@ -135,7 +158,7 @@ pub fn FileEditToolUseRejectedMessage(
     if patch.is_empty() {
         return element! {
             MessageResponse {
-                Text(content: heading, color: theme.subtle, wrap: TextWrap::Wrap)
+                #(Some(heading))
             }
         };
     }
@@ -143,7 +166,7 @@ pub fn FileEditToolUseRejectedMessage(
     element! {
         MessageResponse {
             View(flex_direction: FlexDirection::Column) {
-                Text(content: heading, color: theme.subtle, wrap: TextWrap::Wrap)
+                #(Some(heading))
                 StructuredDiffList(
                     hunks: patch,
                     dim: true,

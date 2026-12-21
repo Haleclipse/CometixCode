@@ -80,13 +80,14 @@ pub fn highlighted_code_lines(
     .collect()
 }
 
+/// Maps to: CC `HighlightedCode/Fallback.tsx:50-62` `<Text dimColor={dim}>`:
+/// the theme's inactive colour, not SGR dim.
 fn fallback_render_lines(code: &str, dim: bool) -> Vec<ToolRenderLine> {
     highlighted_code_fallback_text(code)
         .lines()
         .map(|line| {
             ToolRenderLine::new(line.to_string(), ToolRenderTone::Normal)
-                .with_dim(dim)
-                .with_segments(vec![ToolRenderSegment::new(line.to_string())])
+                .with_segments(vec![ToolRenderSegment::new(line.to_string()).with_dim_color(dim)])
         })
         .collect()
 }
@@ -138,12 +139,14 @@ pub fn HighlightedCode(
         syntax_theme,
         theme_name,
     );
-    let props_dim = props.dim;
+    // CC dims through `colorFile.render(theme, width, dim)` or the fallback's
+    // `dimColor` (`HighlightedCode.tsx:65`, `:95-99`); the rows carry it.
+    let inactive = theme.inactive;
 
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
             #(lines.into_iter().map(|line| {
-                let line_dim = line.dim || props_dim;
+                let line_dim = line.dim;
                 if line.segments.is_empty() {
                     element! {
                         Text(
@@ -160,7 +163,11 @@ pub fn HighlightedCode(
                                 element! {
                                     Text(
                                         content: segment.text,
-                                        color: segment.foreground,
+                                        color: if segment.dim_color {
+                                            Some(inactive)
+                                        } else {
+                                            segment.foreground
+                                        },
                                         dim: line_dim || segment.dim,
                                         wrap: TextWrap::NoWrap,
                                     )

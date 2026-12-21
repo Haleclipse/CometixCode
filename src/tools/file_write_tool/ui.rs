@@ -384,20 +384,19 @@ pub fn render_tool_result_lines(
         } else {
             content
         };
-        let preview_lines = preview.lines().collect::<Vec<_>>();
-        // CC UI.tsx:64-71 truncates on plain `verbose` only.
-        let take_count = if options.verbose {
-            preview_lines.len()
-        } else {
-            preview_lines.len().min(MAX_LINES_TO_RENDER)
-        };
-        if take_count > 0 {
-            let preview_text = preview_lines
-                .iter()
-                .take(take_count)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
+        // CC UI.tsx:64-71 truncates on plain `verbose` only:
+        // `content.split('\n').slice(0, MAX_LINES_TO_RENDER).join('\n')`,
+        // which keeps a `\r` and a trailing empty line.
+        if !preview.is_empty() {
+            let preview_text = if options.verbose {
+                preview.to_string()
+            } else {
+                preview
+                    .split('\n')
+                    .take(MAX_LINES_TO_RENDER)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             if options.syntax_highlighting {
                 if let Some(path) = path {
                     lines.extend(structured_diff::ColorFile::new(preview_text, path).render(
@@ -407,10 +406,12 @@ pub fn render_tool_result_lines(
                         false,
                     ));
                 } else {
-                    lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Inactive));
+                    lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Normal));
                 }
             } else {
-                lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Inactive));
+                // CC `:62-72` passes HighlightedCode no `dim`: its fallback
+                // text keeps the default colour.
+                lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Normal));
             }
         }
         // CC UI.tsx:74-81: the "+N lines" marker keys on plain `verbose`;

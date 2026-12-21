@@ -1,7 +1,7 @@
 //! UI-only port of official `ScheduleCronTool/UI.tsx`.
 
 use crate::components::messages::user_tool_result_message::utils::{
-    ToolRenderLine, ToolRenderTone,
+    ToolRenderLine, ToolRenderSegment, ToolRenderTone,
 };
 
 use super::{CreateOutput, DeleteOutput, ListJob, ListOutput};
@@ -118,37 +118,52 @@ pub(crate) fn list_output_to_value(output: &ListOutput) -> serde_json::Value {
 
 // ─── renderToolResultMessage raw entries (dispatch) ──────────────────────
 
-/// Maps to: CC `ScheduleCronTool/UI.tsx` `renderCreateResultMessage` —
-/// "Scheduled {id} ({humanSchedule})"; missing/rejected raw renders nothing
-/// (`UserToolSuccessMessage.tsx:72,81`).
+/// One line of one `<Text>` holding these runs.
+fn text_line(segments: Vec<ToolRenderSegment>) -> ToolRenderLine {
+    let text = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<String>();
+    ToolRenderLine::new(text, ToolRenderTone::Normal).with_segments(segments)
+}
+
+/// Maps to: CC `ScheduleCronTool/UI.tsx:17-28` `renderCreateResultMessage` —
+/// `Scheduled <Text bold>{id}</Text> <Text dimColor>({humanSchedule})</Text>`;
+/// missing/rejected raw renders nothing (`UserToolSuccessMessage.tsx:72,81`).
 pub(crate) fn render_create_result_message(
     raw_output: Option<&serde_json::Value>,
 ) -> Vec<ToolRenderLine> {
     let Some(output) = raw_output.and_then(parse_create_output) else {
         return Vec::new();
     };
-    vec![ToolRenderLine::new(
-        format!("Scheduled {} ({})", output.id, output.human_schedule),
-        ToolRenderTone::Normal,
-    )]
+    vec![text_line(vec![
+        ToolRenderSegment::new("Scheduled "),
+        ToolRenderSegment::new(output.id).with_bold(true),
+        ToolRenderSegment::new(" "),
+        ToolRenderSegment::new(format!("({})", output.human_schedule)).with_dim_color(true),
+    ])]
 }
 
-/// Maps to: CC `ScheduleCronTool/UI.tsx` `renderDeleteResultMessage` —
-/// "Cancelled {id}".
+/// Maps to: CC `ScheduleCronTool/UI.tsx:38-48` `renderDeleteResultMessage` —
+/// `Cancelled <Text bold>{id}</Text>`.
 pub(crate) fn render_delete_result_message(
     raw_output: Option<&serde_json::Value>,
 ) -> Vec<ToolRenderLine> {
     let Some(output) = raw_output.and_then(parse_delete_output) else {
         return Vec::new();
     };
-    vec![ToolRenderLine::new(
-        format!("Cancelled {}", output.id),
-        ToolRenderTone::Normal,
-    )]
+    vec![text_line(vec![
+        ToolRenderSegment::new("Cancelled "),
+        ToolRenderSegment::new(output.id).with_bold(true),
+    ])]
 }
 
-/// Maps to: CC `ScheduleCronTool/UI.tsx` `renderListResultMessage` — "No
-/// scheduled jobs" when empty, else one "{id} {humanSchedule}" line per job.
+/// Maps to: CC `ScheduleCronTool/UI.tsx:56-72` `renderListResultMessage` —
+/// "No scheduled jobs" dimmed when empty, else per job
+/// `<Text bold>{id}</Text> <Text dimColor>{humanSchedule}</Text>`. Each job
+/// is a line here. CC's job `Text`s sit side by side in MessageResponse's row
+/// box with nothing between them (`MessageResponse.tsx:22-24`); whether to
+/// reproduce that is open (UI-121).
 pub(crate) fn render_list_result_message(
     raw_output: Option<&serde_json::Value>,
 ) -> Vec<ToolRenderLine> {
@@ -165,10 +180,11 @@ pub(crate) fn render_list_result_message(
         .jobs
         .iter()
         .map(|job| {
-            ToolRenderLine::new(
-                format!("{} {}", job.id, job.human_schedule),
-                ToolRenderTone::Normal,
-            )
+            text_line(vec![
+                ToolRenderSegment::new(job.id.clone()).with_bold(true),
+                ToolRenderSegment::new(" "),
+                ToolRenderSegment::new(job.human_schedule.clone()).with_dim_color(true),
+            ])
         })
         .collect()
 }

@@ -38,13 +38,15 @@ pub fn highlighted_code_fallback_text(code: &str) -> String {
 #[component]
 pub fn HighlightedCodeFallback(
     props: &HighlightedCodeFallbackProps,
-    _hooks: Hooks,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let _ = (&props.file_path, props.skip_coloring);
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `:50-62` `<Text dimColor={dim}>`: the inactive colour, not SGR dim.
     element! {
         Text(
             content: highlighted_code_fallback_text(&props.code),
-            dim: props.dim,
+            color: props.dim.then_some(theme.inactive),
             wrap: TextWrap::Wrap,
         )
     }

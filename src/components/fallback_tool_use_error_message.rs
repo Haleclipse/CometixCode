@@ -165,20 +165,29 @@ pub fn FallbackToolUseErrorMessage(
                 // so Ansi is the transport adapter for the same behavior.
                 Ansi(content: render.visible_error, color: Some(theme.error), wrap: TextWrap::Wrap)
                 #(if render.hidden_lines > 0 {
+                    // CC `:63-74`: a row of four wrapping `Text`s. Only the
+                    // last one shrinks and wraps here; the others hold their
+                    // width (PORTING `Ink row box holding wrapping text`).
                     Some(element! {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(
-                                content: format!(
-                                    "… +{} {} (",
-                                    render.hidden_lines,
-                                    if render.hidden_lines == 1 { "line" } else { "lines" },
-                                ),
-                                color: theme.inactive,
-                                wrap: TextWrap::NoWrap,
-                            )
-                            Text(content: shortcut, color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                            Text(content: "to see all)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            View(flex_shrink: 0.0) {
+                                Text(
+                                    content: format!(
+                                        "… +{} {} (",
+                                        render.hidden_lines,
+                                        if render.hidden_lines == 1 { "line" } else { "lines" },
+                                    ),
+                                    color: theme.inactive,
+                                    wrap: TextWrap::NoWrap,
+                                )
+                            }
+                            View(flex_shrink: 0.0) {
+                                Text(content: shortcut, color: theme.inactive, weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                            }
+                            View(flex_shrink: 0.0) {
+                                Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
+                            }
+                            Text(content: "to see all)".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                         }
                     })
                 } else {
