@@ -8,7 +8,7 @@
 use crate::commands::{
     Command, CommandKind, CommandSource, format_description_with_source, get_command_name,
 };
-use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions, KeyStore};
+use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions};
 use crate::utils::string_utils::JS_WHITESPACE_CLASS;
 use crate::utils::suggestions::skill_usage_tracking::get_skill_usage_score;
 use std::cmp::Ordering;
@@ -522,10 +522,10 @@ fn command_id(command: &Command) -> String {
 /// some way into a description and still clear the strict threshold.
 ///
 /// The `keys` table is the four the source declares (:57-75): commandName 3,
-/// partKey 2, aliasKey 2, descriptionKey 0.5, totalling 7.5. That total is
-/// fixed by configuration, so expanding the three array-valued keys into one
-/// entry per element cannot dilute `commandName` — a command with a ten-word
-/// description weighs its own name exactly as a one-word command does.
+/// partKey 2, aliasKey 2, descriptionKey 0.5, each element of an array-valued
+/// key scoring with its key's weight (see [`command_nucleo_score`]), so a
+/// command with a ten-word description weighs its own name exactly as a
+/// one-word command does.
 ///
 /// The engine is shared with the other two sites where CC imports Fuse; see
 /// `utils/fuse.rs`.
@@ -537,7 +537,6 @@ fn command_fuse(query: &str) -> BitapSearch {
             location: 0,
             distance: 100.0,
             ignore_location: false,
-            keys: KeyStore::new(&[3.0, 2.0, 2.0, 0.5]),
         },
     )
 }

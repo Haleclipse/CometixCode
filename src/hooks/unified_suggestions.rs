@@ -10,7 +10,7 @@ use crate::components::prompt_input::prompt_input_footer_suggestions::Suggestion
 use crate::services::mcp::types::ServerResource;
 use crate::tools::agent_tool::agent_color_manager::get_agent_color;
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
-use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions, KeyStore};
+use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions};
 use crate::utils::truncate::truncate_to_width;
 use std::collections::BTreeMap;
 
@@ -34,15 +34,13 @@ struct ScoredSuggestion {
 /// `ignoreLocation`, so `location: 0` / `distance: 100` stay at their defaults.
 ///
 /// The `keys` table is all five the source declares (:177-183) — displayText 2,
-/// name 3, server 1, description 1, agentType 3, totalling 10. Fuse normalizes
-/// that table once, so `name` is `3/10` on an MCP row (which carries four of
-/// the five) and `agentType` is `3/10` on an agent row (three of the five).
-/// Handing `KeyStore` only the keys a given row populates would make them
-/// `3/7` and `3/6` instead, ranking the two shapes against different scales.
+/// name 3, server 1, description 1, agentType 3 — each key scoring with its
+/// configured weight (a string search's index keys, `utils/fuse.rs`), so
+/// `name` on an MCP row (four of the five keys) and `agentType` on an agent
+/// row (three) weigh 3 alike.
 fn fuse_options() -> FuseOptions {
     FuseOptions {
         threshold: 0.6,
-        keys: KeyStore::new(&[2.0, 3.0, 1.0, 1.0, 3.0]),
         ..FuseOptions::default()
     }
 }
@@ -332,12 +330,9 @@ mod tests {
     /// in the billions and displaced every file row unconditionally.
     ///
     /// The engine's own behaviour is covered in `utils/fuse.rs`. What this
-    /// pins is call-site specific: the `keys` **table** handed to `KeyStore`.
-    /// The source configures five keys totalling 10 and Fuse normalizes that
-    /// once, so a weight-3 hit scores identically on an MCP row (which carries
-    /// four of the five) and an agent row (three). Passing only the keys a row
-    /// populates would divide by 7 and by 6 instead — the same key ranked on
-    /// two different scales depending on which source it came from.
+    /// pins is call-site specific: the configured weights the rows hand over.
+    /// A weight-3 hit scores identically on an MCP row (which carries four of
+    /// the five keys) and an agent row (three), whatever the row's other keys.
     #[test]
     fn key_weights_come_from_the_configured_table_not_the_row_shape() {
         let mut fuse = BitapSearch::new("alpha", fuse_options());

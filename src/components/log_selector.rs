@@ -13,7 +13,7 @@ use crate::hooks::use_double_press::use_double_press;
 use crate::hooks::use_search_input::use_search_input;
 use crate::types::logs::LogOption;
 use crate::utils::format::format_log_metadata;
-use crate::utils::fuse::{BitapSearch, FuseOptions, KeyStore};
+use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions};
 use crate::utils::log::get_log_display_title;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::session_storage::get_session_id_from_log;
@@ -447,13 +447,26 @@ fn searchable_text_from_jsonl(raw: &str) -> String {
         .join(" ")
 }
 
+/// Maps to: CC `LogSelector.tsx:1377-1406` `buildSearchableText`. The
+/// transcript is read from the session file (bounded by `read_bounded_text`)
+/// where CC crops `log.messages`; the rest is built as CC builds it: `PR #<n>`
+/// sits between the tag and the repository, the whole is trimmed but its
+/// whitespace is not collapsed — Fuse's field norm counts runs split on `' '`
+/// alone — and it is cut with `slice(0, DEEP_SEARCH_MAX_TEXT_LENGTH)`, in
+/// UTF-16 units.
 fn build_deep_search_text(log: &LogOption) -> String {
+    // CC `log.prNumber ? \`PR #${log.prNumber}\` : undefined`.
+    let pr_number = log
+        .pr_number
+        .filter(|number| *number != 0)
+        .map(|number| format!("PR #{number}"));
     let metadata = [
         log.custom_title.as_deref(),
         log.summary.as_deref(),
         Some(log.first_prompt.as_str()),
         log.git_branch.as_deref(),
         log.tag.as_deref(),
+        pr_number.as_deref(),
         log.pr_repository.as_deref(),
     ]
     .into_iter()
@@ -467,8 +480,16 @@ fn build_deep_search_text(log: &LogOption) -> String {
         .and_then(read_bounded_text)
         .map(|raw| searchable_text_from_jsonl(&raw))
         .unwrap_or_default();
-    let normalized = normalize_search_text(&format!("{metadata} {transcript}"));
-    truncate_to_width(&normalized, DEEP_SEARCH_MAX_TEXT_LENGTH)
+    let full_text = format!("{metadata} {transcript}");
+    let full_text = full_text.js_trim();
+    if full_text.encode_utf16().count() <= DEEP_SEARCH_MAX_TEXT_LENGTH {
+        return full_text.to_string();
+    }
+    let units = full_text
+        .encode_utf16()
+        .take(DEEP_SEARCH_MAX_TEXT_LENGTH)
+        .collect::<Vec<_>>();
+    String::from_utf16_lossy(&units)
 }
 
 fn slice_chars(text: &str, start: usize, end: usize) -> String {
@@ -544,31 +565,28 @@ fn extract_deep_search_snippet(text: &str, query_lower: &str) -> Option<String> 
 /// `new Fuse(logsWithText, { keys: ['searchableText'], threshold,
 /// ignoreLocation: true, includeScore: true })`.
 ///
-/// One `searchableText` key, so there are no weights to apply here — the
-/// single-field `score` is the whole result. The Fuse stand-in itself lives in
-/// `utils/fuse.rs`, shared with the other two sites that import Fuse in CC.
+/// One `searchableText` key, but the result still goes through Fuse's
+/// `computeScore`: `createKey` gives the bare name weight 1, so the field
+/// score is raised to its field-length norm and a whole-field 0 becomes
+/// `EPSILON`. A long transcript's hit therefore counts for less than the same
+/// hit in a short one, which is what orders matches inside the one-minute
+/// window (`:439-447`). The query goes in as typed, as CC hands
+/// `debouncedDeepSearchQuery` to `fuseIndex.search` (`:435`). The Fuse
+/// stand-in itself lives in `utils/fuse.rs`, shared with the other two sites
+/// that import Fuse in CC.
 fn fuse_like_score(text: &str, query_lower: &str) -> Option<f64> {
-    let query = normalize_search_text(query_lower).to_lowercase();
-    // An empty query is not a match-everything here: the caller already
-    // rejects blank input, and Fuse would have nothing to search for.
-    if query.is_empty() {
-        return None;
-    }
     BitapSearch::new(
-        &query,
+        query_lower,
         FuseOptions {
             threshold: FUSE_LIKE_THRESHOLD,
             // `ignoreLocation: true` here, unlike the other two sites: a hit
             // anywhere in a transcript counts, so `location` / `distance` drop
             // out of the score entirely.
             ignore_location: true,
-            // A single `searchableText` key, so there is nothing to weigh
-            // against.
-            keys: KeyStore::new(&[1.0]),
             ..FuseOptions::default()
         },
     )
-    .search_in(text)
+    .compute_score(&[FuseKey::new(text, 1.0)])
 }
 
 fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
@@ -1798,11 +1816,14 @@ pub fn LogSelector<'a>(
                 }.into_any())
             })
 
+            // CC `:1240-1333` `<Box paddingLeft={2}><Text dimColor>`: the
+            // default wrap, so at 80 columns the hints fold onto a second row
+            // instead of losing "Ctrl+R to rename · … to cancel".
             View(padding_left: 2u32, flex_shrink: 0.0f32) {
                 Text(
                     content: footer_text,
                     color: theme.inactive,
-                    wrap: TextWrap::NoWrap,
+                    wrap: TextWrap::Wrap,
                 )
             }
         }
@@ -2114,10 +2135,9 @@ mod tests {
         // Alt+Backspace on empty remains in search; a paste inserts the entire
         // chunk; Ctrl+C without onCancel is swallowed without clearing query.
         let _guard = TEST_ENV_LOCK.lock().unwrap();
-        // The list footer is intentionally a single NoWrap line. At 100
-        // columns the real branch hint clips the final "Type to search" text;
-        // use enough terminal width to observe the entire source footer while
-        // preserving the full-mode-transition assertion below.
+        // The list footer wraps as CC's `<Text>` does; a wide terminal keeps
+        // the whole source footer on one line, so the full-mode-transition
+        // assertion below reads it in place.
         let (sender, receiver) = async_channel::unbounded();
         let mut app = element! { LogSearchPeerHarness };
         let mut frames = Box::pin(app.mock_terminal_render_loop(

@@ -15,18 +15,23 @@
 //! `ignoreLocation`, and `unifiedSuggestions` had neither.
 //!
 //! Names follow the library rather than this codebase, so the mapping can be
-//! checked against `node_modules/fuse.js/dist/fuse.js`: [`KeyStore`] (:255),
-//! [`BitapSearch`] (:894), [`BitapSearch::search_in`] (`searchIn`, :961),
-//! [`BitapSearch::compute_score`] (`computeScore`, :1670), and the
-//! `location` / `distance` / `threshold` / `ignoreLocation` options (:400-426).
+//! checked against `node_modules/fuse.js/dist/fuse.mjs`: [`BitapSearch`]
+//! (:730), [`BitapSearch::search_in`] (`searchIn`, :792), the bitap search's
+//! `Math.max(0.001, finalScore)` (:704), [`BitapSearch::compute_score`]
+//! (`computeScore`, :1417), and the `location` / `distance` / `threshold` /
+//! `ignoreLocation` options.
 //!
 //! # What is reproduced, and what is not
 //!
-//! Faithful: the 0..1 lower-is-better score; `KeyStore`'s configure-time weight
-//! normalization; `computeScore`'s weighted geometric product with the
-//! `Number.EPSILON` substitution; the field-length norm; `threshold` as a
-//! cutoff; and `computeScore$1`'s `accuracy + proximity / distance` for exact
-//! and substring hits.
+//! Faithful: the 0..1 lower-is-better score, 0 only for a whole-field match
+//! and at least 0.001 for any other hit; `computeScore`'s weighted geometric
+//! product with the `Number.EPSILON` substitution, over the **configured**
+//! key weights — all three call sites search with a string, so Fuse runs
+//! `_searchObjectList` (:1690) over `this._myIndex.keys`, which `createIndex`
+//! builds with `keys.map(createKey)` (:460) and their raw weights (the
+//! normalizing `KeyStore`, :92-112, serves only logical queries); the
+//! field-length norm; `threshold` as a cutoff; and `computeScore$1`'s
+//! `accuracy + proximity / distance` for exact and substring hits.
 //!
 //! **Not** faithful: the approximate-match core. Fuse's `BitapSearch` is bitap
 //! over an edit-distance window; nucleo is fzf-style subsequence matching, so a
@@ -36,50 +41,20 @@
 //! through nucleo's own `prefer_prefix` rather than through the
 //! `proximity / distance` term. Exact and substring hits — the common path for
 //! command names, agent types and MCP names — do use the real formula.
+//! Also not reproduced: a pattern longer than `MAX_BITS` (32) is split into
+//! chunks that Fuse searches one by one (:771-787), matching when any chunk
+//! does and averaging their scores (:826-852); here the pattern is searched
+//! whole.
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-/// Maps to Fuse's `KeyStore` (`fuse.js:255-272`): the configured `keys` table,
-/// summed and normalized **once at construction** — `key.weight /= totalWeight`.
-///
-/// The divisor is the full configured table, never the subset a given item
-/// happens to populate. `unifiedSuggestions` configures five keys totalling 10,
-/// so `name` is `3/10` whether it is scoring an MCP row (which has four of the
-/// five) or an agent row (three). Re-normalizing per item would make the same
-/// key `3/7` and `3/6` respectively, silently changing the ranking between two
-/// source shapes that Fuse treats identically.
-///
-/// It also fixes the weight of an array-valued key. `commandSuggestions`
-/// expands `partKey` / `aliasKey` / `descriptionKey` into one entry per element
-/// (`:41-49`), and every element shares that key's single normalized weight —
-/// so a command with a long description does not dilute its own `commandName`.
-#[derive(Clone, Copy, Debug)]
-pub struct KeyStore {
-    total_weight: f64,
-}
-
-impl KeyStore {
-    /// `weights` is the configured `keys` table, one entry per key — not per
-    /// array element and not per item.
-    pub fn new(weights: &[f64]) -> Self {
-        let total_weight = weights.iter().sum::<f64>();
-        Self {
-            total_weight: if total_weight > 0.0 {
-                total_weight
-            } else {
-                1.0
-            },
-        }
-    }
-
-    fn normalize(&self, weight: f64) -> f64 {
-        weight / self.total_weight
-    }
-}
+/// Fuse's bitap search returns `Math.max(0.001, finalScore)` (`:704`).
+const BITAP_MIN_SCORE: f64 = 0.001;
 
 /// Maps to the Fuse options the call sites set (`FuzzyOptions` /
-/// `AdvancedOptions`, `fuse.js:400-426`).
+/// `AdvancedOptions`). The `keys` table needs no entry here: each
+/// [`FuseKey`] carries its configured weight, used as it is.
 #[derive(Clone, Copy, Debug)]
 pub struct FuseOptions {
     /// Fuse `threshold` (default 0.6): where the match algorithm gives up.
@@ -91,21 +66,18 @@ pub struct FuseOptions {
     /// spells this out at 100 so a hit inside a description can still land.
     pub distance: f64,
     /// Fuse `ignoreLocation` (default false). When true, `location` and
-    /// `distance` drop out of the score entirely (`computeScore$1:676-678`).
+    /// `distance` drop out of the score entirely (`computeScore$1`, :488-490).
     pub ignore_location: bool,
-    /// Fuse `keys`, already summed — see [`KeyStore`].
-    pub keys: KeyStore,
 }
 
 impl Default for FuseOptions {
-    /// Fuse's own defaults, with a single unweighted key.
+    /// Fuse's own defaults.
     fn default() -> Self {
         Self {
             threshold: 0.6,
             location: 0,
             distance: 100.0,
             ignore_location: false,
-            keys: KeyStore::new(&[1.0]),
         }
     }
 }
@@ -114,8 +86,10 @@ impl Default for FuseOptions {
 ///
 /// Fuse resolves `name` against the item to read the text out; every call site
 /// here already holds that text, so `value` stands where the resolved `name`
-/// would be. `weight` is the **raw configured** weight — [`KeyStore`] does the
-/// dividing.
+/// would be. `weight` is the raw configured weight, which is the one Fuse
+/// scores with. An array-valued key (`commandSuggestions`'s `partKey`,
+/// `aliasKey`, `descriptionKey`, `:41-49`) is one entry per element, each with
+/// that key's weight.
 #[derive(Clone, Copy, Debug)]
 pub struct FuseKey<'a> {
     pub value: &'a str,
@@ -128,7 +102,7 @@ impl<'a> FuseKey<'a> {
     }
 }
 
-/// Maps to Fuse's field-length norm (`norm()`, `fuse.js:436-452`):
+/// Maps to Fuse's field-length norm (`norm()`, `fuse.mjs:283-307`):
 /// `1 / numTokens^(0.5 * fieldNormWeight)` with the default
 /// `fieldNormWeight: 1`, rounded to three decimals as Fuse does to keep its
 /// index small.
@@ -144,7 +118,7 @@ fn field_norm(value: &str) -> f64 {
     (norm * 1000.0).round() / 1000.0
 }
 
-/// Maps to Fuse's `BitapSearch` (`fuse.js:894`): a pattern compiled once, then
+/// Maps to Fuse's `BitapSearch` (`fuse.mjs:730`): a pattern compiled once, then
 /// tested against many texts.
 pub struct BitapSearch {
     pattern_text: String,
@@ -158,7 +132,7 @@ pub struct BitapSearch {
 }
 
 impl BitapSearch {
-    /// Maps to `new BitapSearch(pattern, options)` (`fuse.js:895`).
+    /// Maps to `new BitapSearch(pattern, options)` (`fuse.mjs:731`).
     pub fn new(pattern: &str, options: FuseOptions) -> Self {
         let pattern_text = pattern.to_lowercase();
         let compiled = Pattern::new(
@@ -188,7 +162,7 @@ impl BitapSearch {
     }
 
     /// Maps to `computeScore$1(pattern, { errors, currentLocation, ... })`
-    /// (`fuse.js:663-685`):
+    /// (`fuse.mjs:477-500`):
     ///
     /// ```js
     /// const accuracy = errors / pattern.length
@@ -208,23 +182,25 @@ impl BitapSearch {
         accuracy + proximity / self.options.distance
     }
 
-    /// Maps to `BitapSearch.searchIn(text)` (`fuse.js:961`), which returns
+    /// Maps to `BitapSearch.searchIn(text)` (`fuse.mjs:792`), which returns
     /// `{ isMatch, score }`. `None` here is `isMatch: false` — either no match,
-    /// or one worse than `threshold`.
+    /// or one worse than `threshold`. An empty pattern has no chunks (:759),
+    /// so it matches only an empty field.
     ///
     /// Note what an unconditional zero requires: Fuse's exact-match short
-    /// circuit is `this.pattern === text` (:969), the **whole field**. A
+    /// circuit is `this.pattern === text` (:800), the **whole field**. A
     /// substring is not that case — it is bitap with `errors: 0`, so its score
-    /// collapses to the location penalty alone. Scoring every substring 0 would
-    /// contradict `location: 0` ("prefer matches at the beginning of strings",
-    /// `commandSuggestions.ts:56`) and make `distance` unobservable.
+    /// collapses to the location penalty alone, and like every bitap hit it
+    /// comes back as `Math.max(0.001, finalScore)` (:704): a hit at offset 0
+    /// scores 0.001, not 0. Without that floor a lone description word
+    /// starting with the query would rank like a whole-field match.
     pub fn search_in(&mut self, text: &str) -> Option<f64> {
-        if self.pattern_text.is_empty() {
-            return Some(0.0);
-        }
         let text = text.to_lowercase();
         if text == self.pattern_text {
             return Some(0.0);
+        }
+        if self.pattern_text.is_empty() {
+            return None;
         }
 
         if let Some(position) = text.find(&self.pattern_text) {
@@ -232,7 +208,7 @@ impl BitapSearch {
             // counts UTF-16 units, so measure the prefix in chars.
             let current_location = text[..position].chars().count();
             let score = self.bitap_score(0.0, current_location);
-            return (score <= self.options.threshold).then_some(score);
+            return (score <= self.options.threshold).then_some(score.max(BITAP_MIN_SCORE));
         }
 
         // Approximate match: nucleo stands in for bitap. `accuracy` is the
@@ -242,10 +218,10 @@ impl BitapSearch {
             .pattern
             .score(Utf32Str::new(&text, &mut self.buffer), &mut self.matcher)?;
         let accuracy = (1.0 - f64::from(score) / f64::from(self.perfect_score)).clamp(0.0, 1.0);
-        (accuracy <= self.options.threshold).then_some(accuracy)
+        (accuracy <= self.options.threshold).then_some(accuracy.max(BITAP_MIN_SCORE))
     }
 
-    /// Maps to `computeScore(results, ...)` (`fuse.js:1670`) applied to one
+    /// Maps to `computeScore(results, ...)` (`fuse.mjs:1417`) applied to one
     /// item's keys:
     ///
     /// ```js
@@ -270,8 +246,9 @@ impl BitapSearch {
     /// - only matched keys are multiplied, mirroring Fuse iterating
     ///   `result.matches`. Matching more keys is therefore strictly better.
     ///
-    /// The weights come from [`KeyStore`], normalized against the configured
-    /// table — not against the keys passed in here.
+    /// The weights are the configured ones as they are: a string search's
+    /// `result.matches` carry `this._myIndex.keys` (:1690-1745), built by
+    /// `createKey` without normalizing.
     pub fn compute_score(&mut self, keys: &[FuseKey<'_>]) -> Option<f64> {
         let mut total_score = 1.0_f64;
         let mut matched = false;
@@ -281,8 +258,7 @@ impl BitapSearch {
             };
             matched = true;
             let base = if score == 0.0 { f64::EPSILON } else { score };
-            let weight = self.options.keys.normalize(key.weight);
-            total_score *= base.powf(weight * field_norm(key.value));
+            total_score *= base.powf(key.weight * field_norm(key.value));
         }
         matched.then_some(total_score)
     }
@@ -300,8 +276,9 @@ mod tests {
         }
     }
 
-    /// Fuse's only unconditional zero is `pattern === text` (:969). A
-    /// substring is bitap with `errors: 0`, so it keeps the location penalty.
+    /// Fuse's only zero is `pattern === text` (:800). A substring is bitap
+    /// with `errors: 0`, so it keeps the location penalty, floored at 0.001
+    /// (:704).
     #[test]
     fn only_a_whole_field_match_scores_zero() {
         let mut search = BitapSearch::new("alpha", FuseOptions::default());
@@ -314,8 +291,8 @@ mod tests {
         );
         assert_eq!(
             search.search_in("alpha thing"),
-            Some(0.0),
-            "a substring at offset 0 pays nothing"
+            Some(0.001),
+            "a substring at offset 0 pays the floor"
         );
         assert_eq!(search.search_in("zzz"), None, "no match at all is dropped");
     }
@@ -359,8 +336,8 @@ mod tests {
         );
         assert_eq!(
             BitapSearch::new("alpha", options(0.3, true)).search_in(&late),
-            Some(0.0),
-            "ignoring location leaves a clean substring hit"
+            Some(0.001),
+            "ignoring location leaves a clean substring hit, at the floor"
         );
     }
 
@@ -375,26 +352,24 @@ mod tests {
         assert!(early < late, "earlier wins: {early} vs {late}");
     }
 
-    /// The threshold is a real cutoff, not decoration.
+    /// The threshold is a real cutoff, not decoration. Fuse scores `alpha`
+    /// 45 characters in at 0.45, kept under 0.6 and dropped under 0.3 (Node
+    /// and Bun agree).
     #[test]
     fn a_stricter_threshold_rejects_more() {
-        let loose = BitapSearch::new("alpha", FuseOptions::default()).search_in("a-l-p-h-a");
-        let strict = BitapSearch::new("alpha", options(0.0, false)).search_in("a-l-p-h-a");
-        assert!(loose.is_some(), "the default threshold keeps it");
-        assert_eq!(strict, None, "a zero threshold keeps only perfect hits");
+        let late = format!("{}alpha", "x".repeat(45));
+        let loose = BitapSearch::new("alpha", FuseOptions::default()).search_in(&late);
+        let strict = BitapSearch::new("alpha", options(0.3, false)).search_in(&late);
+        assert_eq!(loose, Some(0.45), "the default threshold keeps it");
+        assert_eq!(strict, None, "a stricter threshold drops it");
     }
 
-    /// `KeyStore` divides by the CONFIGURED table, so a key keeps its weight
-    /// whatever subset of keys an item populates. The two calls below stand in
-    /// for an MCP row (four keys) and an agent row (three) under
-    /// `unifiedSuggestions`'s five-key, total-10 configuration.
+    /// A key scores with its own configured weight whatever subset of keys an
+    /// item populates. The two calls below stand in for an MCP row (four
+    /// keys) and an agent row (three) under `unifiedSuggestions`'s five keys.
     #[test]
-    fn key_weights_normalize_against_the_configured_table_not_the_item() {
-        let configured = FuseOptions {
-            keys: KeyStore::new(&[2.0, 3.0, 1.0, 1.0, 3.0]),
-            ..FuseOptions::default()
-        };
-        let mut search = BitapSearch::new("alpha", configured);
+    fn a_key_scores_the_same_whatever_siblings_the_item_has() {
+        let mut search = BitapSearch::new("alpha", FuseOptions::default());
         let four_keys = search
             .compute_score(&[
                 FuseKey::new("nothing", 2.0),
@@ -414,26 +389,17 @@ mod tests {
             four_keys, three_keys,
             "the same key scores the same however many siblings it has"
         );
-
-        // Re-normalizing per item would have produced 3/7 and 3/6 — different
-        // numbers for the same key.
-        let per_item = KeyStore::new(&[2.0, 3.0, 1.0, 1.0]);
-        assert!(
-            (per_item.normalize(3.0) - configured.keys.normalize(3.0)).abs() > f64::EPSILON,
-            "the two normalizations really do differ, so the test above has teeth"
-        );
     }
 
     /// An array-valued key expands into one entry per element, and every
-    /// element shares the key's single normalized weight — so a long
-    /// description cannot dilute `commandName`.
+    /// element carries the key's weight — so a long description cannot
+    /// dilute `commandName`.
     #[test]
     fn array_keys_do_not_dilute_their_siblings() {
         // commandSuggestions: commandName 3, partKey 2, aliasKey 2,
-        // descriptionKey 0.5 — total 7.5 regardless of element counts.
+        // descriptionKey 0.5.
         let configured = FuseOptions {
             threshold: 0.3,
-            keys: KeyStore::new(&[3.0, 2.0, 2.0, 0.5]),
             ..FuseOptions::default()
         };
         let mut search = BitapSearch::new("deploy", configured);
@@ -454,10 +420,7 @@ mod tests {
     /// The weights are the whole point of `keys`.
     #[test]
     fn key_weights_keep_low_value_fields_behind() {
-        let configured = FuseOptions {
-            keys: KeyStore::new(&[3.0, 1.0]),
-            ..FuseOptions::default()
-        };
+        let configured = FuseOptions::default();
         let mut search = BitapSearch::new("deploy", configured);
         let on_name = search
             .compute_score(&[FuseKey::new("deploy", 3.0), FuseKey::new("unrelated", 1.0)])
@@ -471,27 +434,31 @@ mod tests {
         );
     }
 
-    /// With a linear weight scale a light key's literal hit is capped at
-    /// `1 - w/max` and loses to a heavy key's fuzzy hit. Fuse never does that.
+    /// With a linear weight scale a light key's perfect hit is capped at
+    /// `1 - w/max` and loses to a heavy key's substring hit. Fuse keeps it
+    /// ahead: for keys `a` (3) and `b` (1), searching `alpha` scores
+    /// `{ a: 'nothing', b: 'alpha' }` at `EPSILON` and
+    /// `{ a: 'an alpha', b: 'nothing' }` at 0.000588808649732… (Node and Bun
+    /// agree). Both hits stay on the faithful path; an approximate hit would
+    /// test nucleo, not Fuse (see the module doc).
     #[test]
-    fn a_literal_hit_on_a_light_key_still_beats_a_fuzzy_hit_on_a_heavy_one() {
-        let configured = FuseOptions {
-            keys: KeyStore::new(&[3.0, 1.0]),
-            ..FuseOptions::default()
-        };
+    fn a_whole_field_hit_on_a_light_key_still_beats_a_substring_hit_on_a_heavy_one() {
+        let configured = FuseOptions::default();
         let mut search = BitapSearch::new("alpha", configured);
-        let literal_on_light = search
-            .compute_score(&[
-                FuseKey::new("nothing", 3.0),
-                FuseKey::new("alpha here", 1.0),
-            ])
-            .expect("light key matches literally");
-        let fuzzy_on_heavy = search
-            .compute_score(&[FuseKey::new("a-l-p-h-a", 3.0), FuseKey::new("nothing", 1.0)])
-            .expect("heavy key matches fuzzily");
+        let whole_on_light = search
+            .compute_score(&[FuseKey::new("nothing", 3.0), FuseKey::new("alpha", 1.0)])
+            .expect("light key matches the whole field");
+        let substring_on_heavy = search
+            .compute_score(&[FuseKey::new("an alpha", 3.0), FuseKey::new("nothing", 1.0)])
+            .expect("heavy key matches a substring");
+        assert_eq!(whole_on_light, f64::EPSILON);
         assert!(
-            literal_on_light < fuzzy_on_heavy,
-            "literal beats fuzzy regardless of weight: {literal_on_light} vs {fuzzy_on_heavy}"
+            (substring_on_heavy - 0.000_588_808_649_732_149_4).abs() < 1e-15,
+            "0.03 ^ (3 * 0.707): {substring_on_heavy}"
+        );
+        assert!(
+            whole_on_light < substring_on_heavy,
+            "a perfect hit wins regardless of weight: {whole_on_light} vs {substring_on_heavy}"
         );
     }
 
@@ -499,10 +466,7 @@ mod tests {
     /// better — and matching none drops the row.
     #[test]
     fn matching_more_keys_scores_better_than_matching_one() {
-        let configured = FuseOptions {
-            keys: KeyStore::new(&[1.0, 1.0]),
-            ..FuseOptions::default()
-        };
+        let configured = FuseOptions::default();
         let mut search = BitapSearch::new("alpha", configured);
         let one_key = search
             .compute_score(&[
