@@ -191,7 +191,7 @@ fn settle(options: LockOptions) -> Settled {
 
 /// `retry.timeouts` (`lib/retry.js:12-47`): `minTimeout * 2^attempt`,
 /// rounded and capped at `maxTimeout`, ascending.
-fn retry_timeouts(options: &RetryOptions) -> Result<Vec<f64>, LockError> {
+pub(crate) fn retry_timeouts(options: &RetryOptions) -> Result<Vec<f64>, LockError> {
     let min_timeout = options.min_timeout.unwrap_or(1000.0);
     let max_timeout = options.max_timeout.unwrap_or(f64::INFINITY);
     if min_timeout > max_timeout {

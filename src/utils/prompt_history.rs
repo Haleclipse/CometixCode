@@ -32,6 +32,34 @@ pub struct TextReference {
     pub index: usize,
 }
 
+/// Maps to: CC `history.ts:44-49#getPastedTextRefNumLines`: the count of
+/// `\r\n|\r|\n` line breaks, so three lines count as +2.
+pub fn get_pasted_text_ref_num_lines(text: &str) -> usize {
+    let mut count = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                count += 1;
+            }
+            '\n' => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Maps to: CC `history.ts:51-56#formatPastedTextRef`.
+pub fn format_pasted_text_ref(id: usize, num_lines: usize) -> String {
+    if num_lines == 0 {
+        return format!("[Pasted text #{id}]");
+    }
+    format!("[Pasted text #{id} +{num_lines} lines]")
+}
+
 /// Maps to: CC `history.ts#formatImageRef`.
 pub fn format_image_ref(id: usize) -> String {
     format!("[Image #{id}]")
@@ -160,9 +188,9 @@ pub fn add_to_history_with_pasted(
         session_id: Some(crate::bootstrap::state::get_session_id()),
     };
 
-    if let Err(_err) = append_log_entry(&entry) {
-        // Match CC's behavior: history write failures are non-fatal and should
-        // never disturb the prompt input path.
+    // CC `history.ts:321-322`: a failed write is only logged.
+    if let Err(error) = append_log_entry(&entry) {
+        crate::utils::debug::log_for_debugging(&format!("Failed to write prompt history: {error}"));
     }
 }
 
@@ -252,8 +280,8 @@ fn log_entry_to_history_entry(entry: LogEntry) -> HistoryEntry {
 /// other error is passed on (`:136-141`).
 ///
 /// CC first yields the not-yet-flushed `pendingEntries`. This port has no
-/// pending buffer: `add_to_history` appends at once, and only when
-/// `COMETIX_WRITE_ENABLED` is truthy, so without it the prompts of this
+/// pending buffer: `add_to_history` appends at once, unless
+/// `COMETIX_WRITE_ENABLED` is set falsy, in which case the prompts of this
 /// session are in no history at all. CC also skips entries
 /// `removeLastFromHistory` (`:453-464`, called by the REPL's
 /// restore-on-interrupt, `REPL.tsx:4069`) put in `skippedTimestamps`; that
@@ -438,13 +466,26 @@ fn pasted_contents_from_json(value: &serde_json::Value) -> BTreeMap<usize, Paste
         .collect()
 }
 
+/// The repository-wide mutation gate: production writes unless
+/// `COMETIX_WRITE_ENABLED` is set falsy, tests opt in. An opt-in
+/// `is_env_truthy` check here meant a normal run never recorded a prompt, so
+/// ↑ recalled nothing CC had not written.
 fn history_write_enabled() -> bool {
-    crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("COMETIX_WRITE_ENABLED").as_deref(),
-    )
+    crate::utils::env_utils::is_cometix_write_enabled()
 }
 
+/// Maps to: CC `history.ts:291-326` `immediateFlushHistory`: the file is
+/// made to exist (`flag: 'a'`, 0600) so it can be locked (`stale: 10000`,
+/// three retries from 50 ms), and the line goes out in one append, so a
+/// concurrent CC flush cannot land inside it. CC's flush is detached async
+/// work; this port appends at once on the caller's thread, which the retries
+/// therefore sleep, only while another process holds the lock. A write that
+/// still fails is dropped with its log line, where CC keeps the entry in
+/// `pendingEntries` for its 500 ms retries and the exit flush
+/// (`history.ts:328-350`); the log line has no JS `Error: ` prefix.
 fn append_log_entry(entry: &LogEntry) -> anyhow::Result<()> {
+    use crate::utils::lockfile::{LockOptions, RetryOptions, lock_sync, retry_timeouts};
+
     let path = history_file_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -458,8 +499,31 @@ fn append_log_entry(entry: &LogEntry) -> anyhow::Result<()> {
         options.mode(0o600);
     }
 
-    let mut file = options.open(path)?;
-    writeln!(file, "{}", serde_json::to_string(entry)?)?;
+    let mut file = options.open(&path)?;
+    let mut timeouts = retry_timeouts(&RetryOptions {
+        retries: Some(3),
+        min_timeout: Some(50.0),
+        max_timeout: None,
+    })?
+    .into_iter();
+    let _release = loop {
+        match lock_sync(
+            &path,
+            LockOptions {
+                stale: Some(10_000.0),
+                ..Default::default()
+            },
+        ) {
+            Ok(release) => break release,
+            Err(error) => match timeouts.next() {
+                Some(timeout) => {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(timeout / 1000.0))
+                }
+                None => return Err(error.into()),
+            },
+        }
+    };
+    file.write_all(format!("{}\n", serde_json::to_string(entry)?).as_bytes())?;
     Ok(())
 }
 
