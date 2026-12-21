@@ -315,12 +315,15 @@ pub(crate) fn render_tool_result_lines(
                 ),
             );
         } else {
-            lines.extend(
-                output
-                    .new_source
-                    .lines()
-                    .map(|line| ToolRenderLine::new(line.to_string(), ToolRenderTone::Inactive)),
-            );
+            // CC `UI.tsx:119` mounts HighlightedCode without `dim`: its
+            // fallback is the source, leading tabs as spaces, in the default
+            // colour, one text (`HighlightedCode/Fallback.tsx:48-55`).
+            lines.push(ToolRenderLine::new(
+                crate::components::highlighted_code::fallback::highlighted_code_fallback_text(
+                    &output.new_source,
+                ),
+                ToolRenderTone::Normal,
+            ));
         }
     }
     lines

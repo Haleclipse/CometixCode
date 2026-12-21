@@ -416,8 +416,14 @@ pub fn render_tool_result_lines(
                 }
             } else {
                 // CC `:62-72` passes HighlightedCode no `dim`: its fallback
-                // text keeps the default colour.
-                lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Normal));
+                // is the text with leading tabs as spaces in the default
+                // colour (`HighlightedCode/Fallback.tsx:48-55`).
+                lines.push(ToolRenderLine::new(
+                    crate::components::highlighted_code::fallback::highlighted_code_fallback_text(
+                        &preview_text,
+                    ),
+                    ToolRenderTone::Normal,
+                ));
             }
         }
         // CC UI.tsx:74-81: the "+N lines" marker keys on plain `verbose`;

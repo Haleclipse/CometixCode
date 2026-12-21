@@ -80,8 +80,10 @@ pub fn highlighted_code_lines(
     .collect()
 }
 
-/// Maps to: CC `HighlightedCode/Fallback.tsx:50-62` `<Text dimColor={dim}>`:
-/// the theme's inactive colour, not SGR dim.
+/// Line form of the fallback for `highlighted_code_lines`' string consumers
+/// and an empty ColorFile render; the component mounts
+/// `HighlightedCodeFallback` itself. Dims as `<Text dimColor={dim}>` does
+/// (`HighlightedCode/Fallback.tsx:50-62`): the inactive colour, not SGR dim.
 fn fallback_render_lines(code: &str, dim: bool) -> Vec<ToolRenderLine> {
     highlighted_code_fallback_text(code)
         .lines()
@@ -127,6 +129,22 @@ pub fn HighlightedCode(
         || settings_disabled
         || crate::components::structured_diff::color_diff::syntax_highlighting_disabled_by_env()
             .is_some();
+    // CC `:94-101`: no ColorFile mounts `HighlightedCodeFallback`, which
+    // skips colouring only when the setting turned highlighting off — under
+    // the env var alone it still colours through cli-highlight.
+    if syntax_highlighting_disabled {
+        return element! {
+            View {
+                fallback::HighlightedCodeFallback(
+                    code: props.code.clone(),
+                    file_path: props.file_path.clone(),
+                    dim: props.dim,
+                    skip_coloring: props.syntax_highlighting_disabled || settings_disabled,
+                )
+            }
+        }
+        .into_any();
+    }
     let syntax_theme = props
         .syntax_theme
         .unwrap_or_else(|| SyntaxHighlightTheme::from_theme(*theme));
@@ -139,8 +157,8 @@ pub fn HighlightedCode(
         syntax_theme,
         theme_name,
     );
-    // CC dims through `colorFile.render(theme, width, dim)` or the fallback's
-    // `dimColor` (`HighlightedCode.tsx:65`, `:95-99`); the rows carry it.
+    // CC dims through `colorFile.render(theme, width, dim)`
+    // (`HighlightedCode.tsx:65`); the rows carry it.
     let inactive = theme.inactive;
 
     element! {
@@ -180,4 +198,5 @@ pub fn HighlightedCode(
             }).collect::<Vec<_>>())
         }
     }
+    .into_any()
 }
