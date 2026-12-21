@@ -273,8 +273,11 @@ pub fn render_tool_use_message(input: &serde_json::Value, verbose: bool) -> Opti
     })
 }
 
+/// `first_line` is CC's `originalFile.split('\n')[0]` (`UI.tsx:101`), which
+/// picks the language when the path does not.
 pub fn render_tool_result_lines(
     path: Option<&str>,
+    first_line: Option<&str>,
     additions: usize,
     removals: usize,
     operation: &str,
@@ -330,7 +333,7 @@ pub fn render_tool_result_lines(
         ToolResultStatus::Success | ToolResultStatus::Rejected
     ) {
         lines.extend(render_structured_diff_lines(
-            path, diff_lines, diff_hunks, options,
+            path, first_line, diff_lines, diff_hunks, options,
         ));
     }
     lines
@@ -358,6 +361,7 @@ fn diff_summary(additions: usize, removals: usize) -> Option<String> {
 
 fn render_structured_diff_lines(
     path: Option<&str>,
+    first_line: Option<&str>,
     diff_lines: &[String],
     diff_hunks: &[StructuredDiffHunk],
     options: ToolRenderOptions,
@@ -365,7 +369,7 @@ fn render_structured_diff_lines(
     let width = options.terminal_width.saturating_sub(12).max(1);
     let syntax = || structured_diff::SyntaxHighlightOptions {
         file_path: path.map(str::to_string),
-        first_line: None,
+        first_line: first_line.map(str::to_string),
         theme: options.syntax_theme,
         theme_name: options.theme_name,
         prefix_content: None,

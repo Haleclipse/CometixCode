@@ -236,30 +236,54 @@ fn named_syntect_theme(name: &'static str) -> &'static SyntectTheme {
     theme
 }
 
+/// Maps to: CC `native-ts/color-diff/index.ts:422-451` `detectLanguage`
+/// against syntect's table: the file name (CC's `FILENAME_LANGS`; syntect's
+/// extension list carries names such as `Makefile`), then the extension,
+/// then CC's own first-line rules. Nothing is read from disk — syntect's
+/// `find_syntax_for_file` opens the file for a first line when the name says
+/// nothing, which CC never does.
 fn detect_syntax(
     syntax_set: &'static SyntaxSet,
     file_path: Option<&str>,
     first_line: Option<&str>,
 ) -> Option<&'static SyntaxReference> {
-    if let Some(path) = file_path {
-        if let Ok(Some(syntax)) = syntax_set.find_syntax_for_file(Path::new(path)) {
-            return Some(syntax);
+    if let Some(path) = file_path.map(Path::new) {
+        if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+            if let Some(syntax) = syntax_set.find_syntax_by_extension(name) {
+                return Some(syntax);
+            }
         }
-        if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
+        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
             if let Some(syntax) = syntax_set.find_syntax_by_extension(extension) {
                 return Some(syntax);
             }
         }
     }
-    if let Some(line) = first_line {
-        let line = line.trim_start_matches('\u{feff}');
-        if line.starts_with("#!") {
-            if let Some(syntax) = syntax_set.find_syntax_by_first_line(line) {
-                return Some(syntax);
-            }
+    // CC `:437-449`: `if (firstLine)`, one BOM stripped, then fixed tests.
+    let line = first_line.filter(|line| !line.is_empty())?;
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    let language = if line.starts_with("#!") {
+        if line.contains("bash") || line.contains("/sh") {
+            Some("bash")
+        } else if line.contains("python") {
+            Some("python")
+        } else if line.contains("node") {
+            Some("javascript")
+        } else if line.contains("ruby") {
+            Some("ruby")
+        } else if line.contains("perl") {
+            Some("perl")
+        } else {
+            None
         }
-    }
-    None
+    } else if line.starts_with("<?php") {
+        Some("php")
+    } else if line.starts_with("<?xml") {
+        Some("xml")
+    } else {
+        None
+    }?;
+    syntax_set.find_syntax_by_token(language)
 }
 
 fn color_from_syntect_style(style: SyntectStyle, mode: ColorMode) -> Option<Color> {

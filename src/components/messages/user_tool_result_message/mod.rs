@@ -794,6 +794,7 @@ fn render_tool_result_lines_by_tool_name(
             if status == ToolResultStatus::Error {
                 return Some(file_edit_tool::ui::render_tool_result_lines(
                     None,
+                    None,
                     0,
                     0,
                     "update",
@@ -817,6 +818,7 @@ fn render_tool_result_lines_by_tool_name(
                 .collect::<Vec<_>>();
             return Some(file_edit_tool::ui::render_tool_result_lines(
                 Some(&output.file_path),
+                output.original_file.split('\n').next(),
                 crate::utils::diff::count_added_lines(&diff_lines),
                 crate::utils::diff::count_removed_lines(&diff_lines),
                 "update",

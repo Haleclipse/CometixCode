@@ -460,8 +460,10 @@ pub fn render_tool_result_lines(
         }
     });
     lines.push(ToolRenderLine::new(summary, status_tone(status)));
+    // CC `UI.tsx:326` `firstLine={content.split('\n')[0] ?? null}`.
+    let first_line = preview_content.and_then(|content| content.split('\n').next());
     lines.extend(render_structured_diff_lines(
-        path, diff_lines, diff_hunks, options,
+        path, first_line, diff_lines, diff_hunks, options,
     ));
     lines
 }
@@ -496,6 +498,7 @@ fn diff_summary(diff_lines: &[String]) -> Option<String> {
 
 fn render_structured_diff_lines(
     path: Option<&str>,
+    first_line: Option<&str>,
     diff_lines: &[String],
     diff_hunks: &[StructuredDiffHunk],
     options: ToolRenderOptions,
@@ -503,7 +506,7 @@ fn render_structured_diff_lines(
     let width = options.terminal_width.saturating_sub(12).max(1);
     let syntax = || structured_diff::SyntaxHighlightOptions {
         file_path: path.map(str::to_string),
-        first_line: None,
+        first_line: first_line.map(str::to_string),
         theme: options.syntax_theme,
         theme_name: options.theme_name,
         prefix_content: None,
