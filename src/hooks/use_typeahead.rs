@@ -1425,14 +1425,6 @@ fn visible_file_suggestions(
 pub struct TypeaheadState {
     pub suggestions: Arc<Vec<SuggestionItem>>,
     pub selected: State<i32>,
-    /// Maps to CC `onChange → setSelectedSuggestion(0)`: set it when the
-    /// input text changes and the next suggestion recompute preserves the
-    /// selection from index 0 instead of the current one. A flag rather than
-    /// a write of `selected`: the recompute runs during render and writes
-    /// `selected` only when the preserved index differs, so a keystroke
-    /// whose suggestions stay empty (or keep the same item first) does not
-    /// force the settle pass to re-run the update.
-    pub selection_reset: Ref<bool>,
     pub has_suggestions: bool,
     /// Maps to CC `maxColumnWidth` state (`useTypeahead.tsx:490`), *not* the
     /// `allCommandsMaxWidth` memo behind it.
@@ -1498,7 +1490,14 @@ pub fn use_typeahead(
     // across producer refreshes. As a `State` it was written on every
     // recompute — a render-phase write that forced a second update pass.
     let previous_suggestions = hooks.use_ref(|| Arc::<Vec<SuggestionItem>>::default());
-    let selection_reset = hooks.use_ref(|| false);
+    // The input and command set the command rows last took their first-row
+    // selection for. CC's command branch selects row 0 on every
+    // `updateSuggestions` (`useTypeahead.tsx:986-990`), which its effect runs
+    // when the input or the callback's inputs, the commands among them,
+    // change (`:1140-1155`). The memo below also reruns when an async file
+    // result lands, which CC's command branch never sees; keyed this way,
+    // such a rerun keeps the row the user moved to.
+    let command_selection_key = hooks.use_ref(|| None::<(String, usize)>);
     let file_requests =
         hooks.use_const(|| Arc::new(async_channel::unbounded::<FileSuggestionRequest>()));
     // Monotonic request generation mirrors the source's latestSearchTokenRef:
@@ -1854,16 +1853,18 @@ pub fn use_typeahead(
             let file_query = file_query.clone();
             let direct_agents = direct_agents.clone();
             let mut previous_suggestions = previous_suggestions;
-            let mut selection_reset = selection_reset;
+            let mut command_selection_key = command_selection_key;
             move || {
                 // Maps to: CC useTypeahead.tsx:684-688 — suppression clears
                 // suggestions before every consumer, including keybindings.
                 if suppress_suggestions {
+                    command_selection_key.set(None);
                     if selected.get() != -1 {
                         selected.set(-1);
                     }
                     return Arc::new(Vec::new());
                 }
+                let mut command_rows = false;
                 let suggestions = if !direct_agents.is_empty() {
                     direct_agents
                 } else if !is_bash_mode && input.starts_with('/') {
@@ -1882,6 +1883,7 @@ pub fn use_typeahead(
                     ) {
                         Vec::new()
                     } else {
+                        command_rows = true;
                         generate_command_suggestions_with_index(&input, commands.as_slice(), &index)
                     }
                 } else if is_bash_mode {
@@ -1901,25 +1903,31 @@ pub fn use_typeahead(
                         &file_result.items,
                     )
                 };
-                // CC :984-990 regenerates selection too, preserving the same
-                // item by id whenever a producer refreshes its result list.
                 let suggestions = Arc::new(suggestions);
                 let previous = previous_suggestions.read().clone();
-                // Only write when the preserved index actually moves: the
-                // memo recomputes during render, and a `State` write there is
-                // a render-phase update. Typing usually keeps the selection at
-                // the same index, so this stays silent on most keystrokes.
-                // CC onChange resets the selection to 0 before
-                // `updateSuggestions` preserves it; the flag carries that
-                // reset here without a state write of its own.
-                let base = if selection_reset.get() {
-                    selection_reset.set(false);
-                    0
+                // Command rows start at the first row for each new input or
+                // command set (CC :986-990); every other producer keeps the
+                // selected item by id across its refreshes (`getPreservedSelection`
+                // at :593, :658, :791, :859, :903, :1066, :1486).
+                let command_key = command_rows.then(|| (input.clone(), commands_identity));
+                let key_changed = *command_selection_key.read() != command_key;
+                let first_row_for_new_command_input = command_rows && key_changed;
+                if key_changed {
+                    command_selection_key.set(command_key);
+                }
+                let preserved = if first_row_for_new_command_input {
+                    if suggestions.is_empty() { -1 } else { 0 }
                 } else {
-                    selected.get()
+                    get_preserved_selection(
+                        previous.as_slice(),
+                        selected.get(),
+                        suggestions.as_slice(),
+                    )
                 };
-                let preserved =
-                    get_preserved_selection(previous.as_slice(), base, suggestions.as_slice());
+                // Only write when the selection actually moves: the memo
+                // recomputes during render, and a `State` write there is a
+                // render-phase update. Typing usually keeps the selection at
+                // the same index, so this stays silent on most keystrokes.
                 if preserved != selected.get() {
                     selected.set(preserved);
                 }
@@ -1975,7 +1983,6 @@ pub fn use_typeahead(
     TypeaheadState {
         suggestions,
         selected,
-        selection_reset,
         has_suggestions,
         max_column_width,
         kind,
@@ -2060,6 +2067,66 @@ mod tests {
             "{canvases:?}"
         );
         assert!(settled.contains("width=None"), "{settled}");
+    }
+
+    #[component]
+    fn CommandSelectionLifecycle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut narrowed = hooks.use_state(|| false);
+        // `/color` leads the bare "/" list; under "/he" `/help` matches by
+        // name and `/color` only by its description ("the prompt bar"), so it
+        // falls to the second row.
+        let commands = hooks.use_const(|| {
+            Arc::new(vec![
+                crate::commands::color::command(),
+                crate::commands::help::command(),
+            ])
+        });
+        let input = if narrowed.get() { "/he" } else { "/" };
+        let typeahead = use_typeahead(
+            &mut hooks,
+            input,
+            input.len(),
+            commands,
+            Arc::new(std::collections::BTreeMap::new()),
+            Arc::new(Vec::new()),
+            false,
+            false,
+        );
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(event) = event {
+                if event.code == KeyCode::F(2) {
+                    narrowed.set(true);
+                }
+            }
+        });
+        let rows = typeahead
+            .suggestions
+            .iter()
+            .map(|item| item.display_text.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        element!(Text(content: format!("rows={rows} selected={}", typeahead.selected.get())))
+    }
+
+    #[test]
+    fn command_rows_select_the_first_row_for_a_new_input() {
+        // CC's command branch sets `selectedSuggestion` to 0 on every update
+        // (useTypeahead.tsx:986-990). Keeping the "/" list's first row by id
+        // instead put the highlight on `/color`, now the second row.
+        let (canvases, settled) = lifecycle_frames(
+            element!(CommandSelectionLifecycle).into_any(),
+            &[KeyCode::F(2)],
+        );
+        assert!(
+            canvases
+                .first()
+                .is_some_and(|canvas| canvas.contains("rows=/color,/help selected=0")),
+            "{canvases:?}"
+        );
+        assert!(
+            settled.contains("rows=/help,/color selected=0"),
+            "{settled}"
+        );
     }
 
     fn command_item(name: &str) -> SuggestionItem {

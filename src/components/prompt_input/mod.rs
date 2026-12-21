@@ -850,30 +850,22 @@ fn on_input_text_changed(
     app_store: Option<&crate::state::store::AppStore>,
     text: &str,
     prev_input: iocraft::hooks::State<String>,
-    typeahead_selection_reset: iocraft::hooks::Ref<bool>,
     autocomplete_dismissed_input: iocraft::hooks::State<Option<String>>,
     help_open: iocraft::hooks::State<bool>,
 ) {
     cancel_on_change(app_store, help_open);
-    on_input_text_replaced(
-        text,
-        prev_input,
-        typeahead_selection_reset,
-        autocomplete_dismissed_input,
-    );
+    on_input_text_replaced(text, prev_input, autocomplete_dismissed_input);
 }
 
-/// Any change to the input, typed or programmatic: the typeahead's selection
-/// resets for the new text (CC's `useTypeahead` recomputes its suggestions
-/// for every input) and a dismissed autocomplete may show again.
+/// Any change to the input, typed or programmatic: a dismissed autocomplete
+/// may show again (CC `useTypeahead.tsx:1150-1153`). The typeahead picks its
+/// selection itself when it recomputes for the new text.
 fn on_input_text_replaced(
     text: &str,
     mut prev_input: iocraft::hooks::State<String>,
-    mut typeahead_selection_reset: iocraft::hooks::Ref<bool>,
     mut autocomplete_dismissed_input: iocraft::hooks::State<Option<String>>,
 ) {
     prev_input.set(text.to_string());
-    typeahead_selection_reset.set(true);
     autocomplete_dismissed_input.set(None);
 }
 
@@ -2395,7 +2387,6 @@ pub fn PromptInput<'a>(
         && autocomplete_dismissed_input.read().as_deref() != Some(input.read().as_str());
     let typeahead_count = typeahead.suggestions.len() as i32;
     let mut typeahead_selected = typeahead.selected;
-    let typeahead_selection_reset = typeahead.selection_reset;
     let typeahead_suggestions = Arc::clone(&typeahead.suggestions);
     let typeahead_kind = typeahead.kind;
     let typeahead_file_token = typeahead.file_token.clone();
@@ -2405,8 +2396,10 @@ pub fn PromptInput<'a>(
     let typeahead_dismiss = typeahead.dismiss.clone();
     let empty_suggestions = hooks.use_const(Arc::<Vec<_>>::default);
 
-    // Reset autocomplete selection when the actual input text changes. This is
-    // the `onChange → selectedSuggestion=0` behavior from CC PromptInput.
+    // Track the input text and let a dismissed autocomplete show again when
+    // it changes (CC `useTypeahead.tsx:1140-1155` clears
+    // `dismissedForInputRef` on every input change). The suggestion
+    // selection is the typeahead's own (see `use_typeahead`).
     //
     // Typed changes already ran this in the text input's change event (the
     // `on_change` handler below, CC's `onChange`), so on a typing frame
@@ -2415,12 +2408,7 @@ pub fn PromptInput<'a>(
     // accept, controlled updates, …) that set `input` without going through
     // the text input — CC's `trackAndSetInput`, which is not `onChange`.
     if prev_input.read().as_str() != input.read().as_str() {
-        on_input_text_replaced(
-            &input.read(),
-            prev_input,
-            typeahead_selection_reset,
-            autocomplete_dismissed_input,
-        );
+        on_input_text_replaced(&input.read(), prev_input, autocomplete_dismissed_input);
     }
 
     // `useTypeahead` is the sole suggestion-state owner. Reuse its memoized
@@ -3157,7 +3145,6 @@ pub fn PromptInput<'a>(
                         app_store.as_ref(),
                         &text,
                         prev_input,
-                        typeahead_selection_reset,
                         autocomplete_dismissed_input,
                         help_open,
                     );
