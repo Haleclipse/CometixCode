@@ -295,7 +295,11 @@ impl TaskOutput {
                 ..Default::default()
             };
         }
-        let sampled_lines = content.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        // CC's backward `lastIndexOf('\n')` walk (`:129-138`) counts one per
+        // newline and one for the text before the first; it stops at offset 0,
+        // so a leading newline adds no empty first line.
+        let sampled_lines = content.bytes().filter(|byte| *byte == b'\n').count()
+            + usize::from(!content.starts_with('\n'));
         let exact_or_estimated = if bytes_read as u64 >= bytes_total {
             sampled_lines
         } else {

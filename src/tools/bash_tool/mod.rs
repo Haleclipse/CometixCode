@@ -786,7 +786,13 @@ fn run_shell_command(
                     total_lines: progress.total_lines,
                     total_bytes: progress.is_incomplete.then_some(progress.total_bytes),
                     task_id: Some(shell_command.task_output().task_id().to_string()),
-                    timeout_ms: args.get("timeout").is_some().then_some(timeout_ms),
+                    // CC `:1466` `...(timeout ? { timeoutMs } : undefined)`:
+                    // 0 is no timeout.
+                    timeout_ms: args
+                        .get("timeout")
+                        .and_then(serde_json::Value::as_f64)
+                        .is_some_and(|timeout| timeout != 0.0)
+                        .then_some(timeout_ms),
                 });
             }
         }

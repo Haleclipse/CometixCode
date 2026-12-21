@@ -4,12 +4,9 @@ use super::shell_time_display::{ShellTimeDisplay, shell_time_display_text};
 use crate::components::message_response::MessageResponse;
 use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::utils::format::format_file_size;
+use crate::utils::string_utils::JsTrim;
+use crate::utils::strip_ansi::strip_ansi;
 use iocraft::prelude::*;
-use regex::Regex;
-use std::sync::LazyLock;
-
-static ANSI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
 
 #[derive(Default, Props)]
 pub struct ShellProgressMessageProps {
@@ -29,11 +26,9 @@ pub struct ShellProgressDisplay {
     pub running_only: bool,
 }
 
-fn strip_ansi(input: &str) -> String {
-    ANSI_RE.replace_all(input, "").to_string()
-}
-
-/// Maps to: CC `components/shell/ShellProgressMessage.tsx` display shaping.
+/// Maps to: CC `components/shell/ShellProgressMessage.tsx:29-60`, the display
+/// shaping. `totalBytes` and `totalLines` are read for truthiness (`:54`,
+/// `:56`, `:79`), so 0 is as good as absent.
 pub fn shell_progress_display(
     output: &str,
     full_output: &str,
@@ -43,8 +38,10 @@ pub fn shell_progress_display(
     timeout_ms: Option<u64>,
     verbose: bool,
 ) -> ShellProgressDisplay {
-    let stripped_full_output = strip_ansi(full_output.trim());
-    let stripped_output = strip_ansi(output.trim());
+    let stripped_full_output = strip_ansi(full_output.js_trim()).into_owned();
+    let stripped_output = strip_ansi(output.js_trim());
+    let total_lines = total_lines.filter(|count| *count != 0);
+    let total_bytes = total_bytes.filter(|bytes| *bytes != 0);
     let lines = stripped_output
         .split('\n')
         .filter(|line| !line.is_empty())
@@ -122,7 +119,7 @@ pub fn ShellProgressMessage(
             MessageResponse {
                 OffscreenFreeze {
                     View(flex_direction: FlexDirection::Row) {
-                        Text(content: "Running… ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: "Running… ".to_string(), color: theme.inactive)
                         ShellTimeDisplay(elapsed_time_seconds: props.elapsed_time_seconds, timeout_ms: props.timeout_ms)
                     }
                 }
@@ -147,9 +144,12 @@ pub fn ShellProgressMessage(
                     ) {
                         Text(content: display_lines, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
+                    // The default wrap, as CC's (`:73-82`): an unwrapped item's
+                    // minimum width would hold the whole tool row wider than a
+                    // narrow terminal.
                     View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
                         #(status_items.into_iter().map(|item| element! {
-                            Text(content: item, color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: item, color: theme.inactive)
                         }).collect::<Vec<_>>())
                     }
                 }

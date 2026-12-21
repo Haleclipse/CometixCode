@@ -5,6 +5,7 @@ use crate::components::file_path_link::file_path_link_segment;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::hook_progress_message::HookProgressMessage;
 use crate::components::messages::user_tool_result_message::utils::ToolRenderOptions;
+use crate::components::shell::shell_progress_message::ShellProgressMessage;
 use crate::components::tool_use_loader::ToolUseLoader;
 use crate::constants::figures::BLACK_CIRCLE;
 use crate::tools::agent_tool::ui::AgentToolUseProgressMessage;
@@ -282,10 +283,10 @@ pub fn AssistantToolUseMessage(
         classifier_approvals.is_classifier_checking(id) || use_is_classifier_checking(&hooks, id)
     });
 
-    // CC `:199-231` renders ONE progress slot. Two Rust projections of it: a
-    // mounted component where the tool's CC renderer is a component tree
-    // (AgentTool, SkillTool, TaskOutputTool, MCP's bar), lines otherwise. The
-    // element half runs first and, when it answers, owns the slot outright.
+    // CC `:199-231` renders ONE progress slot. Two Rust projections of it:
+    // mounted elements where the tool's CC renderer is more than one dim row
+    // (`tool_use_progress_auxiliary_element` lists them), a string otherwise.
+    // The element half runs first and, when it answers, owns the slot outright.
     // CC `:203-229`: the tool's own progress, and the hook line leading it,
     // are what a running row shows when neither classifier nor permission row
     // pre-empts it.
@@ -314,7 +315,6 @@ pub fn AssistantToolUseMessage(
                 classifier_approvals.checking_is_auto(),
                 is_waiting_for_permission,
                 &tool_progress_messages,
-                progress_options,
             );
             if auxiliary_messages.is_empty() {
                 None
@@ -378,10 +378,11 @@ pub fn AssistantToolUseMessage(
                 }
                 #(hook_progress)
                 #(auxiliary_element)
-                // CC `:203-231`: the classifier and permission rows, and every
-                // progress line of the string half, are `<Text dimColor>`.
+                // CC `:203-232`: the classifier and permission rows, and every
+                // row of the string half, are
+                // `<MessageResponse height={1}><Text dimColor>`.
                 #(auxiliary_content.map(|message| {
-                    element! { MessageResponse(content: message, color: Some(theme.inactive)) }
+                    element! { MessageResponse(content: message, color: Some(theme.inactive), height: Some(1u32)) }
                 }))
             }
         }
@@ -750,13 +751,14 @@ fn assistant_transparent_wrapper_row(
             let messages = tool_use_progress_auxiliary_messages(
                 normalized_tool_name.as_str(),
                 progress_messages,
-                options,
             )
             .unwrap_or_default();
-            // The string half is all `<Text dimColor>`, as in the main row.
+            // One-row `<Text dimColor>`, as in the main row.
             (!messages.is_empty()).then(|| {
-                element! { MessageResponse(content: messages.join("\n"), color: Some(inactive)) }
-                    .into_any()
+                element! {
+                    MessageResponse(content: messages.join("\n"), color: Some(inactive), height: Some(1u32))
+                }
+                .into_any()
             })
         }
     };
@@ -1101,6 +1103,8 @@ pub(crate) fn render_tool_use_message(
     )
 }
 
+/// The progress slot's plain rows: at most one string, standing for a
+/// `<MessageResponse height={1}><Text dimColor>` in CC, and mounted so.
 fn tool_use_auxiliary_messages(
     tool_name: &str,
     status: ToolUseStatus,
@@ -1108,7 +1112,6 @@ fn tool_use_auxiliary_messages(
     is_auto_classifier: bool,
     is_waiting_for_permission: bool,
     progress_messages: &[ToolUseProgressMessage],
-    options: ToolUseProgressOptions,
 ) -> Vec<String> {
     if is_classifier_checking && status == ToolUseStatus::Running {
         return vec![if is_auto_classifier {
@@ -1127,41 +1130,35 @@ fn tool_use_auxiliary_messages(
     let normalized_tool_name = tool_name.trim().to_ascii_lowercase();
 
     if status == ToolUseStatus::Running {
-        if let Some(messages) = tool_use_progress_auxiliary_messages(
-            normalized_tool_name.as_str(),
-            progress_messages,
-            options,
-        ) {
+        if let Some(messages) =
+            tool_use_progress_auxiliary_messages(normalized_tool_name.as_str(), progress_messages)
+        {
             return messages;
         }
     }
 
-    // Maps to BashTool/UI.tsx and PowerShellTool/UI.tsx queued/progress
-    // renderers for the no-progress main-screen subset.
-    if matches!(normalized_tool_name.as_str(), "bash" | "powershell") {
-        return match status {
-            ToolUseStatus::Queued => vec!["Waiting…".to_string()],
-            ToolUseStatus::Running => vec!["Running…".to_string()],
-            _ => Vec::new(),
-        };
+    // CC `renderToolUseQueuedMessage` (`BashTool/UI.tsx:166-172`,
+    // `PowerShellTool/UI.tsx:95-101`), which only the shells draw.
+    if status == ToolUseStatus::Queued
+        && matches!(normalized_tool_name.as_str(), "bash" | "powershell")
+    {
+        return vec!["Waiting…".to_string()];
     }
 
     if status != ToolUseStatus::Running {
         return Vec::new();
     }
 
-    // Maps additional official tool progress renderers that have deterministic
-    // no-progress output and do not require live tool streams.
-    if matches!(normalized_tool_name.as_str(), "fetch" | "webfetch") {
+    // CC `WebFetchTool/UI.tsx:23-28`: one fixed row, whatever the progress.
+    if normalized_tool_name == "webfetch" {
         return vec!["Fetching…".to_string()];
     }
-    // MCP has no arm here: its own renderer owns the no-progress `Running…`
-    // (`MCPTool/UI.tsx:74-80`) and always answers, so a second copy on this
-    // fallback could only ever diverge from it.
-    // `agent`/`task`, `skill` and `taskoutput` have none either: their
-    // renderers' own empty-list returns (`AgentTool/UI.tsx:532-538`,
-    // `SkillTool/UI.tsx:85-91`, `TaskOutputTool.tsx:390-400`) belong to
-    // components that answer that case themselves.
+    // No other tool has an arm here. MCP's renderer owns its no-progress
+    // `Running…` (`MCPTool/UI.tsx:74-80`) and always answers; the shells,
+    // `agent`/`task`, `skill` and `taskoutput` are components that answer the
+    // empty list themselves (`BashTool/UI.tsx:142-148`,
+    // `AgentTool/UI.tsx:532-538`, `SkillTool/UI.tsx:85-91`,
+    // `TaskOutputTool.tsx:390-400`).
 
     Vec::new()
 }
@@ -1175,15 +1172,17 @@ fn tool_use_auxiliary_messages(
 /// `render_tool_result_message` / `render_tool_result_lines`.
 ///
 /// `None` means "no element renderer for this tool", so the caller falls
-/// through to the string half. AgentTool, SkillTool and TaskOutputTool answer
-/// ALWAYS, including for an empty progress list: none of the CC functions
-/// returns null — `Initializing…` (`AgentTool/UI.tsx:532-538`, `:645-651`;
-/// `SkillTool/UI.tsx:85-91`), Agent's condensed one-liner (`:580-599`), the
-/// outer `MessageResponse`s (`AgentTool/UI.tsx:664-719`,
-/// `SkillTool/UI.tsx:103-133`) and TaskOutput's waiting line
-/// (`TaskOutputTool.tsx:390-400`) are all their own outputs. MCPTool answers with
-/// an element only for its `total > 0` progress row (`MCPTool/UI.tsx:92-105`,
-/// whose default-colour `ProgressBar` is not plain dim text).
+/// through to the string half. AgentTool, SkillTool, TaskOutputTool, BashTool
+/// and PowerShellTool answer ALWAYS, including for an empty progress list:
+/// none of the CC functions returns null — `Initializing…`
+/// (`AgentTool/UI.tsx:532-538`, `:645-651`; `SkillTool/UI.tsx:85-91`), Agent's
+/// condensed one-liner (`:580-599`), the outer `MessageResponse`s
+/// (`AgentTool/UI.tsx:664-719`, `SkillTool/UI.tsx:103-133`), TaskOutput's
+/// waiting line (`TaskOutputTool.tsx:390-400`) and the shells' `Running…`
+/// (`BashTool/UI.tsx:142-148`) are all their own outputs. WebSearchTool answers
+/// once it has progress. MCPTool answers with an element only for its
+/// `total > 0` progress row (`MCPTool/UI.tsx:92-105`, whose default-colour
+/// `ProgressBar` is not plain dim text).
 fn tool_use_progress_auxiliary_element(
     normalized_tool_name: &str,
     progress_messages: &[ToolUseProgressMessage],
@@ -1218,6 +1217,53 @@ fn tool_use_progress_auxiliary_element(
             .into_any(),
         );
     }
+    // CC `tools/BashTool/UI.tsx:140-164` and `tools/PowerShellTool/UI.tsx:69-93`:
+    // one `Running…` row until the first progress message, then
+    // `ShellProgressMessage` over the newest.
+    if matches!(normalized_tool_name, "bash" | "powershell") {
+        return Some(match progress_messages.last() {
+            Some(ToolUseProgressMessage::BashProgress {
+                output,
+                full_output,
+                elapsed_time_seconds,
+                total_lines,
+                total_bytes,
+                // `ShellProgressMessage` takes `taskId` and never reads it
+                // (`ShellProgressMessage.tsx:16`): the background hint is the
+                // tool's own `setToolJSX` UI, not a progress row.
+                task_id: _,
+                timeout_ms,
+            }) => element! {
+                ShellProgressMessage(
+                    output: output.clone(),
+                    full_output: full_output.clone(),
+                    elapsed_time_seconds: Some(*elapsed_time_seconds),
+                    total_lines: Some(*total_lines),
+                    total_bytes: *total_bytes,
+                    timeout_ms: *timeout_ms,
+                    verbose: options.verbose,
+                )
+            }
+            .into_any(),
+            _ => element! {
+                MessageResponse(content: "Running…".to_string(), color: Some(inactive), height: Some(1u32))
+            }
+            .into_any(),
+        });
+    }
+    // CC `tools/WebSearchTool/UI.tsx:67-99`: null without progress. Its rows
+    // are the one-text rows without `height={1}`, so a long query wraps.
+    if normalized_tool_name == "websearch" {
+        let text = match progress_messages.last() {
+            Some(ToolUseProgressMessage::QueryUpdate { query }) => format!("Searching: {query}"),
+            Some(ToolUseProgressMessage::SearchResultsReceived {
+                query,
+                result_count,
+            }) => format!("Found {result_count} results for \"{query}\""),
+            _ => return None,
+        };
+        return Some(element! { MessageResponse(content: text, color: Some(inactive)) }.into_any());
+    }
     // CC `tools/MCPTool/UI.tsx:92-105`: the `total > 0` row is its own tree —
     // a `<Text dimColor>` progress message above a row of the default-colour
     // `ProgressBar` and the dim percentage. The other MCP shapes stay on the
@@ -1238,6 +1284,8 @@ fn tool_use_progress_auxiliary_element(
                 let ratio_f64 = (*progress / *total).clamp(0.0, 1.0);
                 let percentage = (ratio_f64 * 100.0).round() as u32;
                 let ratio = ratio_f64 as f32;
+                // CC `:98` `{progressMessage && …}`: an empty message draws
+                // no line above the bar.
                 let progress_message = progress_message
                     .as_deref()
                     .filter(|message| !message.is_empty())
@@ -1310,16 +1358,13 @@ fn tool_use_auxiliary_element(
 fn tool_use_progress_auxiliary_messages(
     normalized_tool_name: &str,
     progress_messages: &[ToolUseProgressMessage],
-    options: ToolUseProgressOptions,
 ) -> Option<Vec<String>> {
-    let verbose = options.verbose;
-
     // Maps to `tools/MCPTool/UI.tsx:69-113#renderToolUseProgressMessage` — the
     // UI reads only `progress`/`total`/`progressMessage` (`:82`); the wire's
     // `status`/`serverName`/`toolName`/`elapsedTimeMs` fields are not rendered.
     //
-    // Always `Some`, and therefore ahead of the shared `.last()?` below: CC's
-    // MCP renderer never returns null. A missing `lastProgress?.data` (`:74-80`)
+    // Always `Some`: CC's MCP renderer never returns null. It reads the newest
+    // progress message (`:72` `.at(-1)`). A missing `lastProgress?.data` (`:74-80`)
     // and an `undefined` progress (`:84-90`) are its own `Running…` outputs, so
     // the empty list and a foreign progress variant (every MCP field would be
     // `undefined`) both belong to this renderer rather than to the caller's
@@ -1330,126 +1375,17 @@ fn tool_use_progress_auxiliary_messages(
         return Some(match progress_messages.last() {
             Some(ToolUseProgressMessage::McpProgress {
                 progress,
-                total,
                 progress_message,
                 ..
-            }) => mcp_progress_auxiliary_messages(*progress, *total, progress_message.as_deref()),
+            }) => mcp_progress_auxiliary_messages(*progress, progress_message.as_deref()),
             _ => vec!["Running…".to_string()],
         });
     }
 
-    // CC picks the newest progress message (`BashTool/UI.tsx:140`,
-    // `MCPTool/UI.tsx:72` — `.at(-1)`).
-    let last = progress_messages.last()?;
-
-    // Maps to `tools/WebSearchTool/UI.tsx#renderToolUseProgressMessage`.
-    if matches!(normalized_tool_name, "web search" | "websearch") {
-        return match last {
-            ToolUseProgressMessage::QueryUpdate { query } => {
-                Some(vec![format!("Searching: {query}")])
-            }
-            ToolUseProgressMessage::SearchResultsReceived {
-                query,
-                result_count,
-            } => Some(vec![format!(
-                "Found {result_count} results for \"{query}\""
-            )]),
-            _ => None,
-        };
-    }
-
-    // Maps to `tools/BashTool/UI.tsx#renderToolUseProgressMessage` and
-    // `tools/PowerShellTool/UI.tsx#renderToolUseProgressMessage`.
-    if matches!(normalized_tool_name, "bash" | "powershell") {
-        return match last {
-            ToolUseProgressMessage::BashProgress {
-                output,
-                full_output,
-                elapsed_time_seconds,
-                total_lines,
-                total_bytes,
-                // `ShellProgressMessage` takes `taskId` and never reads it
-                // (`ShellProgressMessage.tsx:16`): the background hint is the
-                // tool's own `setToolJSX` UI, not a progress row.
-                task_id: _,
-                timeout_ms,
-            } => Some(shell_progress_auxiliary_messages(
-                output,
-                full_output,
-                *elapsed_time_seconds,
-                *total_lines,
-                *total_bytes,
-                *timeout_ms,
-                verbose,
-            )),
-            _ => None,
-        };
-    }
-
-    // AgentTool, SkillTool and TaskOutputTool have no arm here: their
-    // renderers are components, not lines — see
+    // No other tool has an arm here: their renderers are mounted — see
     // [`tool_use_progress_auxiliary_element`], which runs BEFORE this
-    // dispatch.
-
+    // dispatch — or have one fixed row (`tool_use_auxiliary_messages`).
     None
-}
-
-fn shell_progress_auxiliary_messages(
-    output: &str,
-    full_output: &str,
-    elapsed_time_seconds: u64,
-    total_lines: usize,
-    total_bytes: Option<u64>,
-    timeout_ms: Option<u64>,
-    verbose: bool,
-) -> Vec<String> {
-    let stripped_full_output = strip_ansi_sequences(full_output.trim());
-    let stripped_output = strip_ansi_sequences(output.trim());
-    let lines: Vec<&str> = stripped_output
-        .split('\n')
-        .filter(|line| !line.is_empty())
-        .collect();
-    let time_display = crate::components::shell::shell_time_display::shell_time_display_text(
-        Some(elapsed_time_seconds),
-        timeout_ms,
-    );
-
-    if lines.is_empty() {
-        return vec![join_non_empty(
-            [Some("Running…".to_string()), time_display].into_iter(),
-        )];
-    }
-
-    let display_lines = if verbose {
-        stripped_full_output
-    } else {
-        lines
-            .iter()
-            .skip(lines.len().saturating_sub(5))
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    // CC ShellProgressMessage.tsx:52-60 — JS truthiness: `totalBytes &&
-    // totalLines` treats 0 like undefined, so gate on > 0 here.
-    let truthy_total_bytes = total_bytes.filter(|bytes| *bytes > 0);
-    let extra_lines = total_lines.saturating_sub(5);
-    let line_status = if !verbose && truthy_total_bytes.is_some() && total_lines > 0 {
-        Some(format!("~{total_lines} lines"))
-    } else if !verbose && extra_lines > 0 {
-        Some(format!("+{extra_lines} lines"))
-    } else {
-        None
-    };
-    let byte_status = truthy_total_bytes.map(format_shell_file_size);
-    let status_line = join_non_empty([line_status, time_display, byte_status].into_iter());
-
-    if status_line.is_empty() {
-        vec![display_lines]
-    } else {
-        vec![display_lines, status_line]
-    }
 }
 
 /// The rows of CC `tools/SkillTool/UI.tsx:93-126` — each windowed progress
@@ -1763,11 +1699,12 @@ fn subagent_tool_result_progress_text(
 // separate `sdkEventQueue.ts:33 workflow_progress` channel, not
 // `ProgressMessage.data`).
 
-/// Maps to: CC `tools/MCPTool/UI.tsx:82-112` — the body of
-/// `renderToolUseProgressMessage` once `lastProgress.data` is in hand.
+/// Maps to: CC `tools/MCPTool/UI.tsx:82-112` — the one-row outputs of
+/// `renderToolUseProgressMessage` once `lastProgress.data` is in hand. The
+/// `total > 0` row (`:92-105`) is an element and never gets here
+/// ([`tool_use_progress_auxiliary_element`]).
 fn mcp_progress_auxiliary_messages(
     progress: Option<f64>,
-    total: Option<f64>,
     progress_message: Option<&str>,
 ) -> Vec<String> {
     // CC `:84-90` — `progress === undefined`.
@@ -1775,28 +1712,9 @@ fn mcp_progress_auxiliary_messages(
         return vec!["Running…".to_string()];
     };
 
-    // On screen this row is mounted as an element by
-    // `tool_use_progress_auxiliary_element` (its default-colour `ProgressBar`
-    // cannot be coloured through one string), which runs first, so only the
-    // test below still reaches this string form.
-    if let Some(total) = total.filter(|total| *total > 0.0) {
-        // CC `:93-94` computes the percentage in JS doubles (`21/40` → 53%).
-        let ratio_f64 = (progress / total).clamp(0.0, 1.0);
-        let percentage = (ratio_f64 * 100.0).round() as u32;
-        let ratio = ratio_f64 as f32;
-        let mut messages = Vec::new();
-        // CC `:98` `{progressMessage && …}` — truthiness, so an empty message
-        // renders no line at all above the bar.
-        if let Some(message) = progress_message.filter(|message| !message.is_empty()) {
-            messages.push(message.to_string());
-        }
-        messages.push(format!("{} {percentage}%", progress_bar_text(ratio, 20)));
-        return messages;
-    }
-
     // CC `:110` `progressMessage ?? \`Processing… ${progress}\`` — NULLISH, the
-    // opposite of `:98`. An empty `progressMessage` wins over the fallback and
-    // renders as an empty row.
+    // opposite of `:98`'s `progressMessage &&` above the bar. An empty
+    // `progressMessage` wins over the fallback and renders as an empty row.
     vec![progress_message.map(ToOwned::to_owned).unwrap_or_else(|| {
         // `${progress}` is `Number::toString`, which is `1` for `1.0` and
         // `1e+21` past the exponent threshold — the zod carrier's funnel.
@@ -1805,58 +1723,6 @@ fn mcp_progress_auxiliary_messages(
             crate::utils::zod::javascript_number_to_string(progress)
         )
     })]
-}
-
-fn format_shell_file_size(bytes: u64) -> String {
-    let kb = bytes as f64 / 1024.0;
-    if kb < 1.0 {
-        return format!("{bytes} bytes");
-    }
-    if kb < 1024.0 {
-        return format!("{}KB", strip_trailing_dot_zero(kb));
-    }
-    let mb = kb / 1024.0;
-    if mb < 1024.0 {
-        return format!("{}MB", strip_trailing_dot_zero(mb));
-    }
-    let gb = mb / 1024.0;
-    format!("{}GB", strip_trailing_dot_zero(gb))
-}
-
-fn strip_trailing_dot_zero(value: f64) -> String {
-    let formatted = format!("{value:.1}");
-    formatted
-        .strip_suffix(".0")
-        .unwrap_or(&formatted)
-        .to_string()
-}
-
-fn join_non_empty(parts: impl Iterator<Item = Option<String>>) -> String {
-    parts
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn strip_ansi_sequences(input: &str) -> String {
-    let mut output = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        output.push(ch);
-    }
-    output
 }
 
 #[cfg(test)]
@@ -2603,33 +2469,8 @@ mod tests {
                 false,
                 false,
                 &empty_no_total,
-                ToolUseProgressOptions::default(),
             ),
             vec![String::new()]
-        );
-
-        // CC `:98` is truthiness (`progressMessage && …`), so the same empty
-        // message contributes no line above the bar.
-        let empty_with_total = vec![ToolUseProgressMessage::McpProgress {
-            status: "progress".to_string(),
-            server_name: "server".to_string(),
-            tool_name: "tool".to_string(),
-            elapsed_time_ms: None,
-            progress: Some(1.0),
-            total: Some(2.0),
-            progress_message: Some(String::new()),
-        }];
-        assert_eq!(
-            tool_use_auxiliary_messages(
-                "mcp",
-                ToolUseStatus::Running,
-                false,
-                false,
-                false,
-                &empty_with_total,
-                ToolUseProgressOptions::default(),
-            ),
-            vec![format!("{} 50%", progress_bar_text(0.5, 20))]
         );
     }
 

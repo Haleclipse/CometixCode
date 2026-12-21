@@ -52,10 +52,9 @@ pub fn BashModeProgress(
                     )
                 }.into_any()
             } else {
+                // CC `BashTool.renderToolUseProgressMessage([])`.
                 element! {
-                    MessageResponse {
-                        Text(content: "Running…".to_string(), color: inactive, wrap: TextWrap::NoWrap)
-                    }
+                    MessageResponse(content: "Running…".to_string(), color: Some(inactive), height: Some(1u32))
                 }.into_any()
             })
         }
