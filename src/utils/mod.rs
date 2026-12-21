@@ -62,6 +62,7 @@ pub mod diff;
 pub mod display_tags;
 pub mod doctor_context_warnings;
 pub mod doctor_diagnostic;
+pub mod editor;
 pub mod effort;
 pub mod embedded_tools;
 pub mod env;

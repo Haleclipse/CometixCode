@@ -1,20 +1,18 @@
 //! Maps to: CC `components/GlobalSearchDialog.tsx`.
 //!
-//! The picker, its rows, its preview and the query/merge/preview flow follow
-//! CC. Two sources are still Cometix stand-ins: each query runs one
-//! direct-argv ripgrep on a thread and hands back its whole result (CC
-//! debounces 100 ms and streams `ripGrepStream` chunks), and the preview is a
-//! synchronous read (CC `readFileInRange` with an abort); Enter hands the file
-//! and its line to the prompt editor's runtime, where CC calls
-//! `openFileInExternalEditor(file, line)` — the line is carried but that
-//! runtime takes only a path until UI-138b ports the call, and `onDone` waits
-//! for the runtime's async handoff.
+//! The picker, its rows, its preview, the query/merge/preview flow and the
+//! Enter handoff (`open_file_in_external_editor(file, line)`) follow CC. Two
+//! sources are still Cometix stand-ins: each query runs one direct-argv
+//! ripgrep on a thread and hands back its whole result (CC debounces 100 ms
+//! and streams `ripGrepStream` chunks), and the preview is a synchronous read
+//! (CC `readFileInRange` with an abort).
 
 use crate::components::design_system::fuzzy_picker::{
     FuzzyPicker, FuzzyPickerDirection, FuzzyPickerEmptyMessage, FuzzyPickerPreviewPosition,
     PickerAction,
 };
 use crate::components::design_system::loading_state::LoadingState;
+use crate::utils::editor::open_file_in_external_editor;
 use crate::utils::highlight_match::highlight_match;
 use crate::utils::prompt_editor::ExternalEditorRuntime;
 use crate::utils::string_utils::JsTrim;
@@ -314,15 +312,11 @@ pub fn GlobalSearchDialog<'a>(
         hooks.use_const(|| Arc::new(async_channel::unbounded::<(PathBuf, usize, usize)>()));
     let editor_receiver = editor_channel.1.clone();
     hooks.use_future(async move {
-        while let Ok((path, _line, result_count)) = editor_receiver.recv().await {
-            let opened = match editor_runtime {
-                Some(runtime) => runtime.edit_file(&path).await.content.is_some(),
-                None => false,
-            };
-            // CC `:227-230`. `opened_editor` is the prompt-editor runtime's
-            // result until `openFileInExternalEditor` is ported (UI-138b,
-            // which also takes the line), and `onDone` waits for that async
-            // handoff where CC returns at once.
+        while let Ok((path, line, result_count)) = editor_receiver.recv().await {
+            // CC `:222-232` `handleOpen`: open at the match's line, log, `onDone`.
+            let path_string = path.to_string_lossy();
+            let opened =
+                open_file_in_external_editor(editor_runtime, &path_string, Some(line)).await;
             crate::services::analytics::log_event(
                 "tengu_global_search_select",
                 serde_json::json!({

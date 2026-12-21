@@ -1,18 +1,17 @@
 //! Maps to: CC `components/QuickOpenDialog.tsx`.
 //!
-//! The picker, its rows, its preview and the query/focus/preview flow follow
-//! CC. Two sources are still Cometix stand-ins: the file list comes from a
-//! project walk filtered here (CC asks `generateFileSuggestions(q, true)`), and
-//! the preview is a synchronous read (CC `readFileInRange` with an abort per
-//! navigation); Enter hands the file to the prompt editor's runtime, where CC
-//! calls `openFileInExternalEditor` — `opened_editor` is that runtime's
-//! result, and `onDone` waits for its async handoff where CC returns at once.
+//! The picker, its rows, its preview, the query/focus/preview flow and the
+//! Enter handoff (`open_file_in_external_editor`) follow CC. Two sources are
+//! still Cometix stand-ins: the file list comes from a project walk filtered
+//! here (CC asks `generateFileSuggestions(q, true)`), and the preview is a
+//! synchronous read (CC `readFileInRange` with an abort per navigation).
 
 use crate::components::design_system::fuzzy_picker::{
     FuzzyPicker, FuzzyPickerDirection, FuzzyPickerEmptyMessage, FuzzyPickerPreviewPosition,
     PickerAction,
 };
 use crate::components::design_system::loading_state::LoadingState;
+use crate::utils::editor::open_file_in_external_editor;
 use crate::utils::highlight_match::highlight_match;
 use crate::utils::prompt_editor::ExternalEditorRuntime;
 use crate::utils::string_utils::JsTrim;
@@ -244,14 +243,9 @@ pub fn QuickOpenDialog<'a>(
     let editor_receiver = editor_channel.1.clone();
     hooks.use_future(async move {
         while let Ok((path, result_count)) = editor_receiver.recv().await {
-            let opened = match editor_runtime {
-                Some(runtime) => runtime.edit_file(&path).await.content.is_some(),
-                None => false,
-            };
-            // CC `:122-125`. `opened_editor` stands in for
-            // `openFileInExternalEditor`'s boolean until that is ported
-            // (UI-138b), and the prompt-editor runtime's handoff is async where
-            // CC returns at once and calls `onDone` right away.
+            // CC `:120-127` `handleOpen`: open, log, `onDone`.
+            let path_string = path.to_string_lossy();
+            let opened = open_file_in_external_editor(editor_runtime, &path_string, None).await;
             crate::services::analytics::log_event(
                 "tengu_quick_open_select",
                 serde_json::json!({

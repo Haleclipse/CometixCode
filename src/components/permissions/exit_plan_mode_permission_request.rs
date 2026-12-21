@@ -741,7 +741,7 @@ fn handle_empty_plan_response(
 
 /// CC `getExternalEditor()` shown through `toIDEDisplayName` (`:682-683`).
 fn external_editor_display_name() -> Option<String> {
-    let editor = crate::utils::prompt_editor::get_external_editor()?;
+    let editor = crate::utils::editor::get_external_editor()?;
     Some(crate::utils::ide::to_ide_display_name(Some(&editor)))
 }
 

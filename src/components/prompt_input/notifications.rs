@@ -389,7 +389,7 @@ pub fn Notifications(
     // Maps to: CC `Notifications.tsx:130-166`: the external-editor hint while
     // the input is wrapped. The compact check (a config read) last: the
     // result is the same.
-    let external_editor = crate::utils::prompt_editor::get_external_editor();
+    let external_editor = crate::utils::editor::get_external_editor();
     let external_editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
         &mut hooks,
         "chat:externalEditor",

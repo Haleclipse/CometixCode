@@ -1,13 +1,15 @@
 //! External-editor terminal handoff.
 //!
-//! Maps to: CC `utils/promptEditor.ts` and `utils/editor.ts`.
+//! Maps to: CC `utils/promptEditor.ts`; `getExternalEditor`,
+//! `classifyGuiEditor` and `openFileInExternalEditor` live in
+//! `utils/editor.rs`.
 //! Framework side: `AppHandle::suspend_terminal` releases raw mode, runs a
 //! synchronous closure, then restores modes and force-repaints. Application
-//! side (this module): resolve `$VISUAL`/`$EDITOR` without a shell, write
-//! prompt temp files, launch the editor inside the handoff closure, and read
-//! the result back after the user-triggered child exits.
+//! side (this module): write prompt temp files, launch the editor inside the
+//! handoff closure, and read the result back after the user-triggered child
+//! exits.
 
-use crate::utils::process_env::JsTruthy;
+use crate::utils::editor::get_external_editor;
 use iocraft::hooks::AppHandle;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +27,29 @@ pub struct ExternalEditorRuntime {
 impl ExternalEditorRuntime {
     pub fn new(app: AppHandle) -> Self {
         Self { app }
+    }
+
+    /// CC's `instances.get(process.stdout).enterAlternateScreen()` /
+    /// `exitAlternateScreen()` dance around a terminal editor
+    /// (`editor.ts:122-161`): hand the terminal to the closure via
+    /// `AppHandle::suspend_terminal`, which releases raw mode, runs it, then
+    /// reacquires and force-repaints. The closure's own result is returned in
+    /// the `Ok`; an outer `Err` is the handoff itself failing (release failed
+    /// or the handoff was interrupted), in which case CC throws before the
+    /// editor runs.
+    pub(crate) async fn hand_off_terminal<F>(
+        &self,
+        f: F,
+    ) -> Result<std::io::Result<()>, std::io::Error>
+    where
+        F: FnOnce() -> std::io::Result<()> + Send + 'static,
+    {
+        let mut app = self.app;
+        match app.suspend_terminal(f).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(std::io::Error::other("terminal handoff was interrupted")),
+        }
     }
 
     pub async fn edit_file(&self, file_path: &Path) -> EditorResult {
@@ -196,42 +221,6 @@ fn command_exists(command: &str) -> bool {
         .is_some_and(|path| {
             std::env::split_paths(path).any(|directory| directory.join(command).is_file())
         })
-}
-
-/// Resolves `$VISUAL`, `$EDITOR`, then the official `code`, `vi`, `nano`
-/// fallback order.
-///
-/// Maps to: CC `utils/editor.ts:164-183` `getExternalEditor = memoize(...)` —
-/// resolved once per process. The fallback probe stats every `PATH`
-/// directory, and `PromptInput` asks on every render (to decide whether the
-/// external-editor keybinding is live, and for its hint); unmemoized, that
-/// probe was about a fifth of each keystroke's update. Tests that vary
-/// `$VISUAL`/`$EDITOR` rely on nextest's per-test process, exactly as CC's
-/// tests do on a fresh module instance. The `win32` branch (`:175-178`,
-/// `start /wait notepad`) is not taken: the argv below runs without a shell,
-/// where `start` is no program.
-pub fn get_external_editor() -> Option<String> {
-    static RESOLVED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    RESOLVED.get_or_init(resolve_external_editor).clone()
-}
-
-fn resolve_external_editor() -> Option<String> {
-    use crate::utils::string_utils::JsTrim;
-    let configured = crate::utils::process_env::var("VISUAL")
-        .map(|value| value.js_trim().to_string())
-        .truthy()
-        .or_else(|| {
-            crate::utils::process_env::var("EDITOR")
-                .map(|value| value.js_trim().to_string())
-                .truthy()
-        });
-    // `isCommandAvailable` (`editor.ts:13-15`) is `!!whichSync(command)`.
-    configured.or_else(|| {
-        ["code", "vi", "nano"]
-            .into_iter()
-            .find(|candidate| crate::utils::which::which_sync(candidate).is_some())
-            .map(str::to_string)
-    })
 }
 
 /// The external editor as the argv this port runs directly, never by a shell.
