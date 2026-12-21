@@ -22,10 +22,9 @@ use crate::components::message_response::MessageResponse;
 // bash-input as literals there; all live in constants/xml.ts, so they are
 // imported alongside.)
 use crate::constants::xml::{
-    BASH_INPUT_TAG, BASH_STDERR_TAG, BASH_STDOUT_TAG, COMMAND_ARGS_TAG, COMMAND_MESSAGE_TAG,
-    FORK_BOILERPLATE_TAG, FORK_DIRECTIVE_PREFIX, LOCAL_COMMAND_CAVEAT_TAG,
-    LOCAL_COMMAND_STDERR_TAG, LOCAL_COMMAND_STDOUT_TAG, TASK_NOTIFICATION_TAG,
-    TEAMMATE_MESSAGE_TAG, TICK_TAG,
+    BASH_INPUT_TAG, BASH_STDERR_TAG, BASH_STDOUT_TAG, COMMAND_MESSAGE_TAG, FORK_BOILERPLATE_TAG,
+    FORK_DIRECTIVE_PREFIX, LOCAL_COMMAND_CAVEAT_TAG, LOCAL_COMMAND_STDERR_TAG,
+    LOCAL_COMMAND_STDOUT_TAG, TASK_NOTIFICATION_TAG, TEAMMATE_MESSAGE_TAG, TICK_TAG,
 };
 use crate::utils::messages::{INTERRUPT_MESSAGE, INTERRUPT_MESSAGE_FOR_TOOL_USE, extract_tag};
 use iocraft::prelude::*;
@@ -122,14 +121,10 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
         .into_any();
     }
 
-    // CC `:116-118`, and `UserCommandMessage.tsx:17-23`'s null.
+    // CC `:116-118`.
     if text.contains(&format!("<{COMMAND_MESSAGE_TAG}>")) {
-        let Some(command) = extract_tag(text, COMMAND_MESSAGE_TAG) else {
-            return element! { View }.into_any();
-        };
-        let args = extract_tag(text, COMMAND_ARGS_TAG).unwrap_or_default();
         return element! {
-            UserCommandMessage(command: command, args: args, add_margin: props.add_margin)
+            UserCommandMessage(add_margin: props.add_margin, text: text.to_string())
         }
         .into_any();
     }

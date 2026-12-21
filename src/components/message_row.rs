@@ -163,6 +163,29 @@ impl Component for MessageRow {
         // CC `MessageRow.tsx:172-186`.
         let should_animate =
             should_animate_row(&message, props.can_animate, &props.in_progress_tool_use_ids);
+        // CC `MessageRow.tsx:189-193` `hasMetadata`: on the transcript screen
+        // an assistant row holding a text block gets the right-aligned
+        // timestamp and model row (`:227-246`), and its message no margin of
+        // its own (`:199`). The timestamp is always set here, so
+        // `(timestamp || model)` holds. A grouped or collapsed row's display
+        // message carries tool uses, never text.
+        let metadata_message = match &message.kind {
+            RenderableMessageKind::Assistant {
+                message: assistant, ..
+            } if props.is_transcript_mode
+                && assistant.content.iter().any(|content| {
+                    matches!(content, crate::types::message::AssistantContent::Text(_))
+                }) =>
+            {
+                Some(crate::types::message::Message::Assistant(assistant.clone()))
+            }
+            _ => None,
+        };
+        let add_margin = if metadata_message.is_some() {
+            false
+        } else {
+            props.add_margin
+        };
 
         let mut style = iocraft::taffy::style::Style::default();
         style.flex_direction = iocraft::taffy::style::FlexDirection::Column;
@@ -185,9 +208,26 @@ impl Component for MessageRow {
                         damage_on_restore: false,
                     ) {
                         View(width: 100pct, flex_direction: FlexDirection::Column) {
+                            #(metadata_message.map(|metadata| element! {
+                                View(
+                                    flex_direction: FlexDirection::Row,
+                                    justify_content: JustifyContent::FLEX_END,
+                                    column_gap: 1u32,
+                                    margin_top: 1u32,
+                                ) {
+                                    crate::components::message_timestamp::MessageTimestamp(
+                                        message: Some(metadata.clone()),
+                                        is_transcript_mode: true,
+                                    )
+                                    crate::components::message_model::MessageModel(
+                                        message: Some(metadata),
+                                        is_transcript_mode: true,
+                                    )
+                                }
+                            }))
                             Message(
                                 message: message,
-                                add_margin: props.add_margin,
+                                add_margin: add_margin,
                                 can_animate: should_animate,
                                 verbose: props.verbose,
                                 is_transcript_mode: props.is_transcript_mode,

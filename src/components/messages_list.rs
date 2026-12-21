@@ -1723,9 +1723,10 @@ impl Component for MessageRows {
                 // Official MessageRow: `addMargin={!hasMetadata}`. Outside
                 // transcript metadata chrome that is always true — including
                 // the first row after LogoHeader — so the prompt/first turn
-                // keeps a 1-row gap under the logo. Cometix has no metadata
-                // chrome yet, so every row gets the margin (user-continuation
-                // image edge cases still use `is_user_continuation` below).
+                // keeps a 1-row gap under the logo. MessageRow itself turns
+                // the margin off where it draws the metadata row, so every row
+                // is handed the margin here (user-continuation image edge
+                // cases still use `is_user_continuation` below).
                 let add_margin = true;
                 let is_user_continuation = idx > start && is_user_continuation(all_messages, idx);
                 let has_content_after = has_content_after_index(all_messages, idx);
