@@ -121,10 +121,24 @@ pub fn FilesystemPermissionRequest(
             FileOperationType::Write
         };
 
+    // CC `:61-72`: the content box is this request's own.
+    let content = element! {
+        View(
+            flex_direction: FlexDirection::Column,
+            padding_left: 2u32,
+            padding_right: 2u32,
+            padding_top: 1u32,
+            padding_bottom: 1u32,
+        ) {
+            Text(content: content, wrap: TextWrap::Wrap)
+        }
+    }
+    .into_any();
+
     element! {
         FilePermissionDialog(
             title: title,
-            content: Some(content),
+            content_children: vec![content],
             path: path,
             tool_use_id: request.tool_use_id.clone(),
             on_reject: props.on_reject.clone(),

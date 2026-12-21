@@ -5,7 +5,6 @@
 
 use crate::components::highlighted_code::fallback::convert_leading_tabs_to_spaces;
 use crate::types::message::StructuredDiffHunk;
-use similar::{ChangeTag, TextDiff};
 
 /// Maps to: CC `utils/diff.ts#CONTEXT_LINES`.
 pub const CONTEXT_LINES: usize = 3;
@@ -144,24 +143,6 @@ pub fn adjust_hunk_line_numbers(
             new_start: (hunk.new_start as isize + offset).max(1) as usize,
             new_lines: hunk.new_lines,
             lines: hunk.lines.clone(),
-        })
-        .collect()
-}
-
-/// Unified-diff lines produced by an LCS line diff.
-pub(crate) fn simple_diff_lines(old: &str, new: &str) -> Vec<String> {
-    if old == new {
-        return Vec::new();
-    }
-    TextDiff::from_lines(old, new)
-        .iter_all_changes()
-        .map(|change| {
-            let prefix = match change.tag() {
-                ChangeTag::Delete => '-',
-                ChangeTag::Insert => '+',
-                ChangeTag::Equal => ' ',
-            };
-            format!("{prefix}{}", change.value().trim_end_matches('\n'))
         })
         .collect()
 }
@@ -516,12 +497,6 @@ mod tests {
             new_lines,
             lines: lines.iter().map(|line| (*line).to_string()).collect(),
         }
-    }
-
-    #[test]
-    fn line_diff_keeps_equal_context_instead_of_full_remove_add() {
-        let lines = simple_diff_lines("a\nold\nz\n", "a\nnew\nz\n");
-        assert_eq!(lines, vec![" a", "-old", "+new", " z"]);
     }
 
     #[test]

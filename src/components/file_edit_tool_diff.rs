@@ -112,7 +112,12 @@ pub fn load_diff_data(file_path: &str, edits: &[FileEdit]) -> DiffData {
     };
 
     if let Some(edit) = single.filter(|edit| !edit.old_string.is_empty()) {
-        match crate::utils::read_edit_context::scan_for_context(&mut file, &edit.old_string, 4) {
+        // CC `FileEditToolDiff.tsx:133` scans with `CONTEXT_LINES`.
+        match crate::utils::read_edit_context::scan_for_context(
+            &mut file,
+            &edit.old_string,
+            crate::utils::diff::CONTEXT_LINES,
+        ) {
             Ok(context) if !context.content.is_empty() => {
                 let normalized = normalize_edit(&context.content, edit);
                 let local_patch = get_patch_for_display(

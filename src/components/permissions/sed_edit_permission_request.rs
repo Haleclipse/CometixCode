@@ -13,11 +13,11 @@ use super::file_permission_dialog::{
     file_permission_relative_to_cwd,
 };
 use super::worker_badge::WorkerBadgeProps;
+use crate::components::file_edit_tool_diff::{FileEdit, FileEditToolDiff};
 use crate::tools::bash_tool::sed_edit_parser::{SedEditInfo, apply_sed_substitution};
 use crate::types::permissions::{
     PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
-use crate::utils::diff::simple_diff_lines;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
@@ -104,14 +104,6 @@ pub fn sed_no_changes_message(file_exists: bool) -> &'static str {
     }
 }
 
-/// Maps to: CC `edits` construction for `FileEditToolDiff`.
-pub fn sed_edit_preview_content(old_content: &str, new_content: &str, file_exists: bool) -> String {
-    if old_content == new_content {
-        return sed_no_changes_message(file_exists).to_string();
-    }
-    simple_diff_lines(old_content, new_content).join("\n")
-}
-
 /// Maps to: CC `parseInput` adding `_simulatedSedEdit`.
 pub fn sed_edit_updated_input(
     input: &serde_json::Value,
@@ -182,6 +174,7 @@ pub fn SedEditPermissionRequest(
             }
         }
     });
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let read_result = match snapshot.read().clone() {
         None => return element! { View }.into_any(),
         Some(Ok(result)) => result,
@@ -192,11 +185,31 @@ pub fn SedEditPermissionRequest(
         }
     };
     let new_content = apply_sed_substitution(&read_result.old_content, &sed_info);
-    let content = sed_edit_preview_content(
-        &read_result.old_content,
-        &new_content,
-        read_result.file_exists,
-    );
+    // CC `:78-89`, `:126-132`: the whole file as one edit through
+    // `FileEditToolDiff`, or the dimmed `noChangesMessage` when nothing
+    // changes.
+    let content = if read_result.old_content == new_content {
+        element! {
+            Text(
+                content: sed_no_changes_message(read_result.file_exists).to_string(),
+                color: theme.inactive,
+                wrap: TextWrap::Wrap,
+            )
+        }
+        .into_any()
+    } else {
+        element! {
+            FileEditToolDiff(
+                file_path: file_path.clone(),
+                edits: vec![FileEdit {
+                    old_string: read_result.old_content.clone(),
+                    new_string: new_content.clone(),
+                    replace_all: false,
+                }],
+            )
+        }
+        .into_any()
+    };
     let basename = file_permission_basename(&file_path);
     let subtitle =
         (!file_path.trim().is_empty()).then(|| file_permission_relative_to_cwd(&file_path));
@@ -210,7 +223,7 @@ pub fn SedEditPermissionRequest(
             title: "Edit file".to_string(),
             subtitle: subtitle,
             question: Some(question),
-            content: Some(content),
+            content_children: vec![content],
             path: file_path,
             tool_use_id: request.tool_use_id.clone(),
             on_reject: props.on_reject.clone(),

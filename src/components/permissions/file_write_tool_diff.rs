@@ -24,6 +24,7 @@ pub fn FileWriteToolDiff(
     props: &FileWriteToolDiffProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let (columns, _) = hooks.use_terminal_size();
     let width = (columns as usize).saturating_sub(2).max(1);
     let syntax_highlighting_disabled =
@@ -56,7 +57,9 @@ pub fn FileWriteToolDiff(
     };
     element! {
         View(flex_direction: FlexDirection::Column) {
+            // CC `FileWriteToolDiff.tsx:46-53`.
             View(
+                border_color: theme.subtle,
                 border_style: BorderStyle::Dashed,
                 border_left: false,
                 border_right: false,

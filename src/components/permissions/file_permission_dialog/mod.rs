@@ -50,9 +50,7 @@ pub struct FilePermissionDialogProps {
     /// `'Do you want to proceed?'` at `:66`): every caller's node is one `<Text>` with
     /// a bold span, carried as that text's segments.
     pub question: Option<Vec<StyledSegment>>,
-    /// Text convenience for official `content?: React.ReactNode`.
-    pub content: Option<String>,
-    /// Rich retained content (StructuredDiff/HighlightedCode/etc.).
+    /// CC `content?: React.ReactNode`, the caller's element as it is.
     pub content_children: Vec<AnyElement<'static>>,
     pub path: String,
     pub operation_type: FileOperationType,
@@ -385,6 +383,8 @@ pub fn FilePermissionDialog(
         .clone()
         .unwrap_or_else(|| vec![StyledSegment::new("Do you want to proceed?")]);
     let warning = symlink_target.as_deref().map(symlink_warning);
+    // CC `:232` places `{content}` straight into the dialog, with whatever
+    // spacing the caller's element has of its own.
     let content_children = props.content_children.drain(..).collect::<Vec<_>>();
     // CC `:262-269`.
     let show_tab_to_amend = (file_dialog_result.focused_option == "yes"
@@ -410,19 +410,7 @@ pub fn FilePermissionDialog(
                         Text(content: warning, color: theme.warning, wrap: TextWrap::Wrap)
                     }
                 }))
-                #(if !content_children.is_empty() {
-                    Some(element! {
-                        View(flex_direction: FlexDirection::Column, padding_top: 1u32, padding_bottom: 1u32) {
-                            #(content_children)
-                        }
-                    }.into_any())
-                } else {
-                    props.content.as_ref().filter(|content| !content.trim().is_empty()).map(|content| element! {
-                        View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
-                            Text(content: content.clone(), wrap: TextWrap::Wrap)
-                        }
-                    }.into_any())
-                })
+                #(content_children)
                 View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32) {
                     Text(segments: Some(question), wrap: TextWrap::Wrap)
                     Select(
