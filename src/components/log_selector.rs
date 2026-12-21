@@ -20,12 +20,8 @@ use crate::utils::session_storage::get_session_id_from_log;
 use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -33,9 +29,13 @@ const ALL_TAG_LABEL: &str = "All";
 const AGENTIC_SEARCH_OPTION_LABEL: &str = "Search deeply using Claude →";
 const AGENTIC_SEARCH_READONLY_NOTICE: &str =
     "Agentic search is unavailable in Cometix UI-only mode.";
-const DEEP_SEARCH_READ_WINDOW_BYTES: u64 = 256 * 1024;
+// CC `LogSelector.tsx:74-79`.
+const DEEP_SEARCH_MAX_MESSAGES: usize = 2000;
+const DEEP_SEARCH_CROP_SIZE: usize = 1000;
 const DEEP_SEARCH_MAX_TEXT_LENGTH: usize = 50_000;
 const DEEP_SEARCH_SNIPPET_CONTEXT_CHARS: usize = 50;
+/// CC `:262-266`: the deep search waits this long after typing stops.
+const DEEP_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 const FUSE_LIKE_THRESHOLD: f64 = 0.3;
 const DATE_TIE_THRESHOLD_MS: u128 = 60 * 1000;
 
@@ -150,50 +150,48 @@ fn build_log_metadata(log: &LogOption, show_project_path: bool) -> String {
     metadata
 }
 
-/// The transcript a deep search reads; a log without one is not searched.
-fn log_deep_search_key(log: &LogOption) -> Option<String> {
+/// A log's identity in CC's `snippets` map, a `Map<LogOption, Snippet>` keyed
+/// by the object (`:472-506`): its session file, which every listed log has.
+fn log_snippet_key(log: &LogOption) -> Option<String> {
     log.full_path
         .as_ref()
         .map(|path| path.display().to_string())
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct DeepSearchMatch {
-    log_key: String,
+/// One `fuseIndex.search` result as CC keeps it (`:451-455`): the log and
+/// its score.
+#[derive(Clone, Debug)]
+struct DeepSearchResult {
+    log: LogOption,
     score: f64,
-    modified: std::time::SystemTime,
-    snippet: Option<String>,
 }
 
-fn lookup_deep_search_match<'a>(
-    log: &LogOption,
-    deep_search_matches: &'a [DeepSearchMatch],
-) -> Option<&'a DeepSearchMatch> {
-    let key = log_deep_search_key(log)?;
-    deep_search_matches
-        .iter()
-        .find(|candidate| candidate.log_key == key)
-}
-
-fn lookup_deep_search_snippet<'a>(
-    log: &LogOption,
-    deep_search_matches: &'a [DeepSearchMatch],
-) -> Option<&'a str> {
-    lookup_deep_search_match(log, deep_search_matches)
-        .and_then(|candidate| candidate.snippet.as_deref())
+/// CC's `deepSearchResults` state (`:270-274`): the results and the query
+/// they answer, with each result's unstyled snippet by log. CC derives the
+/// snippets in a memo over the results and the debounced query (`:472-506`),
+/// which are exactly what this value holds, so they are taken once, when the
+/// search runs; only the warning colour is applied at render.
+#[derive(Debug)]
+struct DeepSearchResults {
+    results: Vec<DeepSearchResult>,
+    query: String,
+    snippets: HashMap<String, Snippet>,
 }
 
 fn build_log_metadata_with_deep_snippet(
     log: &LogOption,
     show_project_path: bool,
     is_child: bool,
-    deep_search_matches: &[DeepSearchMatch],
+    snippets: Option<&HashMap<String, Snippet>>,
+    highlight: Color,
 ) -> String {
     let metadata = build_log_metadata(log, show_project_path);
-    match (
-        lookup_deep_search_snippet(log, deep_search_matches),
-        is_child,
-    ) {
+    // `snippets.get(log)` and `formatSnippet` (`:535-537`, `:558-560`).
+    let snippet = snippets
+        .zip(log_snippet_key(log))
+        .and_then(|(snippets, key)| snippets.get(&key))
+        .map(|snippet| format_snippet(snippet, highlight));
+    match (snippet, is_child) {
         (Some(snippet), true) => format!("    {metadata}\n      {snippet}"),
         (Some(snippet), false) => format!("{metadata}\n  {snippet}"),
         (None, true) => format!("    {metadata}"),
@@ -246,7 +244,8 @@ fn group_log_rows(
     show_project_path: bool,
     expanded_group_session_ids: &[String],
     expand_all_groups: bool,
-    deep_search_matches: &[DeepSearchMatch],
+    snippets: Option<&HashMap<String, Snippet>>,
+    highlight: Color,
 ) -> Vec<LogDisplayRow> {
     let mut groups: Vec<(String, Vec<(usize, LogOption)>)> = Vec::new();
     for (index, log) in logs.iter().cloned().enumerate() {
@@ -278,7 +277,8 @@ fn group_log_rows(
             &parent_log,
             show_project_path,
             false,
-            deep_search_matches,
+            snippets,
+            highlight,
         );
         let parent_is_expanded = fork_count > 0
             && (expand_all_groups || is_group_expanded(&session_id, expanded_group_session_ids));
@@ -311,7 +311,8 @@ fn group_log_rows(
                 &child_log,
                 show_project_path,
                 true,
-                deep_search_matches,
+                snippets,
+                highlight,
             );
             let child_label = build_grouped_log_label(&child_log, max_label_width, true, 0, false);
             rows.push(LogDisplayRow {
@@ -380,81 +381,45 @@ fn log_matches_query(log: &LogOption, query_lower: &str) -> bool {
         || pr_info.contains(query_lower)
 }
 
-fn normalize_search_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn read_bounded_text(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let file_size = file.metadata().ok()?.len();
-    if file_size <= DEEP_SEARCH_READ_WINDOW_BYTES.saturating_mul(2) {
-        let mut text = String::new();
-        file.read_to_string(&mut text).ok()?;
-        return Some(text);
+/// Maps to: CC `LogSelector.tsx:1342-1370` `extractSearchableText`: the text
+/// of a user or assistant message — a string content as it is, an array's
+/// string blocks and `text` strings joined by spaces, empty ones dropped —
+/// and nothing for thinking blocks, tool names or other message types.
+fn extract_searchable_text(message: &serde_json::Value) -> String {
+    if !matches!(
+        message.get("type").and_then(|value| value.as_str()),
+        Some("user" | "assistant")
+    ) {
+        return String::new();
     }
-
-    let mut head = vec![0u8; DEEP_SEARCH_READ_WINDOW_BYTES as usize];
-    file.read_exact(&mut head).ok()?;
-    file.seek(SeekFrom::End(-(DEEP_SEARCH_READ_WINDOW_BYTES as i64)))
-        .ok()?;
-    let mut tail = vec![0u8; DEEP_SEARCH_READ_WINDOW_BYTES as usize];
-    file.read_exact(&mut tail).ok()?;
-
-    let mut text = String::from_utf8_lossy(&head).to_string();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(&tail));
-    Some(text)
-}
-
-fn searchable_text_from_content(content: &serde_json::Value) -> String {
-    match content {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(blocks) => blocks
+    match message
+        .get("message")
+        .and_then(|inner| inner.get("content"))
+    {
+        Some(serde_json::Value::String(content)) => content.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
             .iter()
             .filter_map(|block| match block {
                 serde_json::Value::String(text) => Some(text.as_str()),
-                serde_json::Value::Object(_) => block.get("text").and_then(|value| value.as_str()),
-                _ => None,
+                _ => block.get("text").and_then(|value| value.as_str()),
             })
+            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
     }
 }
 
-fn searchable_text_from_entry(entry: &serde_json::Value) -> String {
-    if !matches!(
-        entry.get("type").and_then(|value| value.as_str()),
-        Some("user" | "assistant")
-    ) {
-        return String::new();
-    }
-
-    entry
-        .get("message")
-        .and_then(|message| message.get("content"))
-        .map(searchable_text_from_content)
-        .unwrap_or_default()
-}
-
-fn searchable_text_from_jsonl(raw: &str) -> String {
-    raw.lines()
-        .filter_map(|line| crate::utils::json::parse_json_value(line).ok())
-        .map(|entry| searchable_text_from_entry(&entry))
-        // CC `.filter(Boolean)` (`LogSelector.tsx:1366`).
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Maps to: CC `LogSelector.tsx:1377-1406` `buildSearchableText`. The
-/// transcript is read from the session file (bounded by `read_bounded_text`)
-/// where CC crops `log.messages`; the rest is built as CC builds it: `PR #<n>`
-/// sits between the tag and the repository, the whole is trimmed but its
-/// whitespace is not collapsed — Fuse's field norm counts runs split on `' '`
-/// alone — and it is cut with `slice(0, DEEP_SEARCH_MAX_TEXT_LENGTH)`, in
-/// UTF-16 units.
-fn build_deep_search_text(log: &LogOption) -> String {
+/// Maps to: CC `LogSelector.tsx:1377-1406` `buildSearchableText`: the
+/// metadata (`PR #<n>` between the tag and the repository) and the text of
+/// `log.messages` — the first and last `DEEP_SEARCH_CROP_SIZE` past
+/// `DEEP_SEARCH_MAX_MESSAGES` — trimmed but with its whitespace kept (Fuse's
+/// field norm counts runs split on `' '` alone), then cut with
+/// `slice(0, DEEP_SEARCH_MAX_TEXT_LENGTH)` in UTF-16 units. `/resume` lists
+/// lite logs whose `messages` are empty (`enrichLog` keeps them,
+/// `sessionStorage.ts:5027-5043`), so there the text is the metadata alone,
+/// as in CC; nothing reads the session file.
+fn build_searchable_text(log: &LogOption) -> String {
     // CC `log.prNumber ? \`PR #${log.prNumber}\` : undefined`.
     let pr_number = log
         .pr_number
@@ -474,13 +439,22 @@ fn build_deep_search_text(log: &LogOption) -> String {
     .filter(|value| !value.is_empty())
     .collect::<Vec<_>>()
     .join(" ");
-    let transcript = log
-        .full_path
-        .as_deref()
-        .and_then(read_bounded_text)
-        .map(|raw| searchable_text_from_jsonl(&raw))
-        .unwrap_or_default();
-    let full_text = format!("{metadata} {transcript}");
+    let searchable_messages: Vec<&serde_json::Value> =
+        if log.messages.len() <= DEEP_SEARCH_MAX_MESSAGES {
+            log.messages.iter().collect()
+        } else {
+            log.messages[..DEEP_SEARCH_CROP_SIZE]
+                .iter()
+                .chain(&log.messages[log.messages.len() - DEEP_SEARCH_CROP_SIZE..])
+                .collect()
+        };
+    let message_text = searchable_messages
+        .into_iter()
+        .map(extract_searchable_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let full_text = format!("{metadata} {message_text}");
     let full_text = full_text.js_trim();
     if full_text.encode_utf16().count() <= DEEP_SEARCH_MAX_TEXT_LENGTH {
         return full_text.to_string();
@@ -492,73 +466,100 @@ fn build_deep_search_text(log: &LogOption) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn slice_chars(text: &str, start: usize, end: usize) -> String {
-    text.chars()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .collect()
+/// Maps to: CC `LogSelector.tsx:81` `Snippet`.
+#[derive(Clone, Debug, PartialEq)]
+struct Snippet {
+    before: String,
+    matched: String,
+    after: String,
 }
 
-fn format_deep_search_snippet(normalized: &str, match_start: usize, match_end: usize) -> String {
-    let total_chars = normalized.chars().count();
-    let snippet_start = match_start.saturating_sub(DEEP_SEARCH_SNIPPET_CONTEXT_CHARS);
-    let snippet_end = (match_end + DEEP_SEARCH_SNIPPET_CONTEXT_CHARS).min(total_chars);
-    let mut snippet = String::new();
+/// JS `/\s+/g` replaced by one space.
+fn collapse_js_whitespace(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut in_run = false;
+    for ch in text.chars() {
+        if crate::utils::string_utils::is_js_whitespace(ch) {
+            if !in_run {
+                collapsed.push(' ');
+            }
+            in_run = true;
+        } else {
+            collapsed.push(ch);
+            in_run = false;
+        }
+    }
+    collapsed
+}
+
+/// Maps to: CC `LogSelector.tsx:90-119` `extractSnippet`: the first
+/// case-insensitive occurrence of the query, by `indexOf` alone — a Fuse hit
+/// that is not literal gets no snippet ("this may miss some fuzzy matches") —
+/// with `context_chars` around it. As in JS, the positions are UTF-16 units of
+/// the lowercased text applied to the original, and the match runs for the
+/// query's own length.
+fn extract_snippet(text: &str, query: &str, context_chars: usize) -> Option<Snippet> {
+    let lower = text.to_lowercase().encode_utf16().collect::<Vec<_>>();
+    let query_lower = query.to_lowercase().encode_utf16().collect::<Vec<_>>();
+    let match_index = crate::utils::string_utils::utf16_index_of(&lower, &query_lower, 0)?;
+
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    let slice = |start: usize, end: usize| {
+        let start = start.min(units.len());
+        let end = end.min(units.len()).max(start);
+        String::from_utf16_lossy(&units[start..end])
+    };
+    let match_end = match_index + query.encode_utf16().count();
+    let snippet_start = match_index.saturating_sub(context_chars);
+    let snippet_end = units.len().min(match_end + context_chars);
+
+    let before_raw = slice(snippet_start, match_index);
+    let match_text = slice(match_index, match_end);
+    let after_raw = slice(match_end, snippet_end);
+
+    let mut before = String::new();
     if snippet_start > 0 {
-        snippet.push('…');
+        before.push('…');
     }
-    snippet.push_str(&slice_chars(normalized, snippet_start, snippet_end));
-    if snippet_end < total_chars {
-        snippet.push('…');
+    before.push_str(collapse_js_whitespace(&before_raw).js_trim_start());
+    let mut after = collapse_js_whitespace(&after_raw).js_trim_end().to_string();
+    if snippet_end < units.len() {
+        after.push('…');
     }
-    snippet
+    Some(Snippet {
+        before,
+        matched: match_text.js_trim().to_string(),
+        after,
+    })
 }
 
-fn fuzzy_deep_search_match_range(normalized: &str, query: &str) -> Option<(usize, usize)> {
-    let pattern = Pattern::new(
-        query,
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buf = Vec::new();
-    let mut indices = Vec::new();
-    pattern.indices(
-        Utf32Str::new(normalized, &mut buf),
-        &mut matcher,
-        &mut indices,
-    )?;
-    indices.sort_unstable();
-    indices.dedup();
-    let first = *indices.first()? as usize;
-    let last = *indices.last()? as usize;
-    Some((first, last.saturating_add(1)))
-}
-
-fn extract_deep_search_snippet(text: &str, query_lower: &str) -> Option<String> {
-    let query = normalize_search_text(query_lower).to_lowercase();
-    if query.is_empty() {
-        return None;
-    }
-    let normalized = normalize_search_text(text);
-    let lower = normalized.to_lowercase();
-    if let Some(match_byte) = lower.find(&query) {
-        let match_char = lower[..match_byte].chars().count();
-        let query_chars = query.chars().count().max(1);
-        return Some(format_deep_search_snippet(
-            &normalized,
-            match_char,
-            match_char + query_chars,
-        ));
-    }
-
-    let (match_start, match_end) = fuzzy_deep_search_match_range(&normalized, &query)?;
-    Some(format_deep_search_snippet(
-        &normalized,
-        match_start,
-        match_end,
-    ))
+/// Maps to: CC `LogSelector.tsx:83-88` `formatSnippet` with the component's
+/// `highlightColor` (`:197-200`, `applyColor(text, theme.warning)`):
+/// `chalk.dim` around the context — a real SGR 2 in the string — and the
+/// warning colour on the match.
+fn format_snippet(snippet: &Snippet, highlight: Color) -> String {
+    // Chalk styles an empty string as an empty string.
+    let dim = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            chalk::Chalk::new().dim().apply(text)
+        }
+    };
+    let highlighted = if snippet.matched.is_empty() {
+        String::new()
+    } else {
+        crate::components::design_system::color::colorize(
+            &snippet.matched,
+            Some(highlight),
+            crate::components::design_system::color::ColorType::Foreground,
+        )
+    };
+    format!(
+        "{}{highlighted}{}",
+        dim(&snippet.before),
+        dim(&snippet.after)
+    )
 }
 
 /// Maps to: CC `LogSelector.tsx:301-306`
@@ -568,19 +569,19 @@ fn extract_deep_search_snippet(text: &str, query_lower: &str) -> Option<String> 
 /// One `searchableText` key, but the result still goes through Fuse's
 /// `computeScore`: `createKey` gives the bare name weight 1, so the field
 /// score is raised to its field-length norm and a whole-field 0 becomes
-/// `EPSILON`. A long transcript's hit therefore counts for less than the same
-/// hit in a short one, which is what orders matches inside the one-minute
-/// window (`:439-447`). The query goes in as typed, as CC hands
+/// `EPSILON`. A long text's hit therefore counts for less than the same hit
+/// in a short one, which is what orders results inside the one-minute window
+/// (`:439-447`). The query goes in as typed, as CC hands
 /// `debouncedDeepSearchQuery` to `fuseIndex.search` (`:435`). Fuse itself is
 /// ported in `utils/fuse.rs`, shared with the other two sites that import it
 /// in CC.
-fn fuse_score(text: &str, query_lower: &str) -> Option<f64> {
+fn fuse_score(text: &str, query: &str) -> Option<f64> {
     BitapSearch::new(
-        query_lower,
+        query,
         FuseOptions {
             threshold: FUSE_LIKE_THRESHOLD,
             // `ignoreLocation: true` here, unlike the other two sites: a hit
-            // anywhere in a transcript counts, so `location` / `distance` drop
+            // anywhere in the text counts, so `location` / `distance` drop
             // out of the score entirely.
             ignore_location: true,
             ..FuseOptions::default()
@@ -589,95 +590,177 @@ fn fuse_score(text: &str, query_lower: &str) -> Option<f64> {
     .compute_score(&[FuseKey::new(text, 1.0)])
 }
 
-fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
+fn sort_deep_search_results(results: &mut Vec<DeepSearchResult>) {
+    // The sort moves light keys — index, score, date — and the results follow
+    // once at the end, so a log is never copied by the merge sort.
+    let mut keys = results
+        .iter()
+        .enumerate()
+        .map(|(index, result)| (index, result.score, result.log.modified))
+        .collect::<Vec<_>>();
     // `fuseIndex.search` hands its results over already sorted by Fuse's
     // default `sortFn` (`fuse.mjs:236-237`, :1587-1588): ascending score, then
-    // ascending index. The matches are collected in index order, so a stable
+    // ascending index. The results are collected in index order, so a stable
     // sort by score is that order.
-    matches.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal));
+    keys.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
     // CC `LogSelector.tsx:439-447` — the `> DATE_TIE_THRESHOLD_MS` gate is not
     // a total order (a≈b, b≈c but a̸≈c across the window). Kept verbatim, so
     // the sort goes through the non-validating JS-sort primitive; `sort_by`
     // panics on comparators like this (see `utils/js_sort.rs`; mirror PR #7).
     // Equal scores inside the window compare as 0 and keep Fuse's order.
-    crate::utils::js_sort::sort_by(matches, |a, b| {
-        let date_diff_ms = if a.modified >= b.modified {
-            a.modified
-                .duration_since(b.modified)
+    crate::utils::js_sort::sort_by(&mut keys, |a, b| {
+        let (a_modified, b_modified) = (a.2, b.2);
+        let date_diff_ms = if a_modified >= b_modified {
+            a_modified
+                .duration_since(b_modified)
                 .map(|duration| duration.as_millis())
                 .unwrap_or(0)
         } else {
-            b.modified
-                .duration_since(a.modified)
+            b_modified
+                .duration_since(a_modified)
                 .map(|duration| duration.as_millis())
                 .unwrap_or(0)
         };
 
         if date_diff_ms > DATE_TIE_THRESHOLD_MS {
-            return b.modified.cmp(&a.modified);
+            return b_modified.cmp(&a_modified);
         }
 
-        a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal)
+        a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal)
     });
+    let mut slots = std::mem::take(results)
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<_>>();
+    *results = keys
+        .into_iter()
+        .filter_map(|(index, _, _)| slots[index].take())
+        .collect();
 }
 
-fn deep_search_matches_for_logs(logs: &[LogOption], query_lower: &str) -> Vec<DeepSearchMatch> {
-    // CC `!debouncedDeepSearchQuery` (`:421`): no trim.
-    if query_lower.is_empty() {
-        return Vec::new();
-    }
-
-    let mut matches = logs
+/// Maps to: CC `LogSelector.tsx:285-307` and `:420-447` — the Fuse index over
+/// every log that has searchable text (`.filter(item => item.searchableText)`),
+/// not the tag, branch or worktree view of them, searched with the query as
+/// typed and ordered newest first with the score deciding within a minute —
+/// and the snippets of `:484-496`, taken from each result's text here.
+fn deep_search(logs: &[LogOption], query: &str) -> DeepSearchResults {
+    let mut snippets = HashMap::new();
+    let mut results = logs
         .iter()
         .filter_map(|log| {
-            let log_key = log_deep_search_key(log)?;
-            let text = build_deep_search_text(log);
-            let score = fuse_score(&text, query_lower)?;
-            Some(DeepSearchMatch {
-                log_key,
+            let searchable_text = build_searchable_text(log);
+            if searchable_text.is_empty() {
+                return None;
+            }
+            let score = fuse_score(&searchable_text, query)?;
+            let snippet =
+                extract_snippet(&searchable_text, query, DEEP_SEARCH_SNIPPET_CONTEXT_CHARS);
+            if let (Some(snippet), Some(key)) = (snippet, log_snippet_key(log)) {
+                snippets.insert(key, snippet);
+            }
+            Some(DeepSearchResult {
+                log: log.clone(),
                 score,
-                modified: log.modified,
-                snippet: extract_deep_search_snippet(&text, query_lower),
             })
         })
         .collect::<Vec<_>>();
-    sort_deep_search_matches(&mut matches);
-    matches
+    sort_deep_search_results(&mut results);
+    DeepSearchResults {
+        results,
+        query: query.to_string(),
+        snippets,
+    }
 }
 
+/// Stands in for the identity of CC's `logs` array, which the Fuse index
+/// memo depends on (`:291-307`): the parent hands this component a fresh
+/// `Vec` every render, so what is compared is every field the searchable
+/// text, the order, the rows and `onSelect` read from a result.
+fn deep_search_logs_signature(logs: &[LogOption]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    logs.len().hash(&mut hasher);
+    for log in logs {
+        log.full_path.hash(&mut hasher);
+        log.modified.hash(&mut hasher);
+        log.session_id.hash(&mut hasher);
+        log.leaf_uuid.hash(&mut hasher);
+        log.custom_title.hash(&mut hasher);
+        log.summary.hash(&mut hasher);
+        log.first_prompt.hash(&mut hasher);
+        log.agent_name.hash(&mut hasher);
+        log.git_branch.hash(&mut hasher);
+        log.tag.hash(&mut hasher);
+        log.pr_number.hash(&mut hasher);
+        log.pr_repository.hash(&mut hasher);
+        log.project_path.hash(&mut hasher);
+        log.file_size.hash(&mut hasher);
+        log.message_count.hash(&mut hasher);
+        log.is_lite.hash(&mut hasher);
+        log.messages.len().hash(&mut hasher);
+        first_message_uuid(log).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// CC's `log.messages[0]?.uuid`; `None` is `undefined`.
+fn first_message_uuid(log: &LogOption) -> Option<String> {
+    log.messages
+        .first()
+        .and_then(|message| message.get("uuid"))
+        .and_then(|uuid| uuid.as_str())
+        .map(str::to_string)
+}
+
+/// Maps to: CC `LogSelector.tsx:385-406` (`titleFilteredLogs`) and
+/// `:471-507` (the merge). The instant title filter runs over the filtered
+/// logs; then the results — already checked to answer the current debounced
+/// query — not among the title matches are appended in their order, with no
+/// tag, branch or worktree filter. CC tells the two apart by
+/// `log.messages[0]?.uuid`: the lite logs `/resume` lists have no messages,
+/// so every one reads `undefined` there and the results are appended only
+/// when no log matched by title.
 fn merge_title_and_deep_search_logs(
     logs: &[LogOption],
     query_lower: &str,
-    deep_search_matches: &[DeepSearchMatch],
+    deep_search: Option<&DeepSearchResults>,
 ) -> Vec<LogOption> {
     // CC `if (!searchQuery)` (`:388`): a query of spaces still filters.
-    if query_lower.is_empty() {
-        return logs.to_vec();
-    }
+    let mut filtered = if query_lower.is_empty() {
+        logs.to_vec()
+    } else {
+        logs.iter()
+            .filter(|log| log_matches_query(log, query_lower))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let Some(deep_search) = deep_search else {
+        return filtered;
+    };
 
-    let mut title_matched_keys = HashSet::new();
-    let mut merged = logs
+    let title_match_ids = filtered
         .iter()
-        .filter(|log| log_matches_query(log, query_lower))
-        .map(|log| {
-            title_matched_keys.extend(log_deep_search_key(log));
-            log.clone()
-        })
+        .map(first_message_uuid)
+        .collect::<HashSet<_>>();
+    let transcript_only_matches = deep_search
+        .results
+        .iter()
+        .map(|result| &result.log)
+        .filter(|log| !title_match_ids.contains(&first_message_uuid(log)))
+        .cloned()
         .collect::<Vec<_>>();
+    filtered.extend(transcript_only_matches);
+    filtered
+}
 
-    for deep_match in deep_search_matches {
-        if title_matched_keys.contains(&deep_match.log_key) {
-            continue;
-        }
-        if let Some(log) = logs.iter().find(|candidate| {
-            log_deep_search_key(candidate).as_deref() == Some(deep_match.log_key.as_str())
-        }) {
-            title_matched_keys.insert(deep_match.log_key.clone());
-            merged.push(log.clone());
-        }
-    }
-
-    merged
+/// CC's merge condition (`:478-481`): the results show only while they
+/// answer the current debounced query.
+fn answering_deep_search<'a>(
+    deep_search: Option<&'a DeepSearchResults>,
+    debounced_query: &str,
+) -> Option<&'a DeepSearchResults> {
+    deep_search
+        .filter(|deep_search| !debounced_query.is_empty() && deep_search.query == debounced_query)
 }
 
 fn unique_tags(logs: &[LogOption]) -> Vec<String> {
@@ -805,8 +888,9 @@ fn should_show_agentic_search_option(query: &str, notice_active: bool) -> bool {
     !query.js_trim().is_empty() && is_agentic_search_enabled() && !notice_active
 }
 
-/// CC `:194` `isDeepSearchEnabled = "external" === 'ant'`: transcript-text
-/// matching exists only for the internal audience.
+/// CC `:194` `isDeepSearchEnabled = "external" === 'ant'`: the Fuse search
+/// over each log's searchable text (see `build_searchable_text`) exists only
+/// for the internal audience.
 fn is_deep_search_enabled() -> bool {
     crate::utils::build_profile::has_internal_capability(
         crate::utils::build_profile::InternalCapability::Ui,
@@ -828,10 +912,17 @@ fn is_agentic_search_focus_key(code: &KeyCode) -> bool {
 /// The four footers' `ConfigurableShortcutHint action="confirm:no"
 /// context="Confirmation" fallback="Esc"` (`LogSelector.tsx:1247-1324`) is
 /// `cancel`, the component's `use_shortcut_display` of it.
-fn search_footer_text(cancel: &str) -> String {
+fn search_footer_text(cancel: &str, is_searching: bool) -> String {
     // Official LogSelector keeps the footer action as `Enter to select` even
     // when Enter/Down first moves focus to the optional agentic-search row.
-    format!("Type to Search · Enter to select · {cancel} to clear")
+    // `isSearching && isDeepSearchEnabled ? 'Searching…' : 'Type to Search'`
+    // (`:1284-1286`); `is_searching` is only ever set with deep search on.
+    let lead = if is_searching {
+        "Searching…"
+    } else {
+        "Type to Search"
+    };
+    format!("{lead} · Enter to select · {cancel} to clear")
 }
 
 fn exit_double_press_key(code: &KeyCode, modifiers: &KeyModifiers) -> Option<&'static str> {
@@ -959,6 +1050,22 @@ pub fn LogSelector<'a>(
         props.initial_search_query.as_deref().unwrap_or_default(),
     );
     let rename_input = use_search_input(&mut hooks, "");
+    // CC `:255-275`: the debounced deep-search query, its pending 300 ms
+    // timeout, the results with the query they answer, and `isSearching`.
+    // The three effects that drive them (`:259-268`, `:408-417`, `:419-469`)
+    // run in the body below, each when its dependencies change — the refs
+    // hold the dependencies they last ran with. The pending timeout is a ref
+    // as well: setting it must not cost a render of its own, as
+    // `setTimeout` does not. The results sit behind an `Arc` so a render
+    // reads them without copying.
+    let mut debounced_deep_search_query = hooks.use_state(String::new);
+    let mut deep_search_deadline = hooks.use_ref(|| Option::<(String, std::time::Instant)>::None);
+    let mut deep_search_results =
+        hooks.use_state(|| Option::<std::sync::Arc<DeepSearchResults>>::None);
+    let mut is_searching = hooks.use_state(|| false);
+    let mut debounce_effect_deps = hooks.use_ref(|| Option::<String>::None);
+    let mut searching_effect_deps = hooks.use_ref(|| Option::<(String, String)>::None);
+    let mut search_effect_deps = hooks.use_ref(|| Option::<(String, u64)>::None);
     let mut pending_cancel = hooks.use_state(|| false);
     let exit_ctrl_c = use_double_press(&mut hooks);
     let exit_ctrl_d = use_double_press(&mut hooks);
@@ -1093,16 +1200,103 @@ pub fn LogSelector<'a>(
             )
         })
         .collect();
-    // CC `:421` `if (!isDeepSearchEnabled || …) return []`.
-    let deep_search_matches = if is_deep_search_enabled() {
-        deep_search_matches_for_logs(&structurally_filtered_logs, &query_lower)
+    let deep_search_enabled = is_deep_search_enabled();
+    // CC `:259-268`, deps `[deferredSearchQuery]` (the deferred value is the
+    // query by the time effects run): an empty query clears the debounced one
+    // at once, any other restarts the 300 ms timeout.
+    let debounce_due = debounce_effect_deps.read().as_deref() != Some(query.as_str());
+    if debounce_due {
+        debounce_effect_deps.set(Some(query.clone()));
+        if query.is_empty() {
+            let pending = deep_search_deadline.read().is_some();
+            if pending {
+                deep_search_deadline.set(None);
+            }
+            let changed = !debounced_deep_search_query.read().is_empty();
+            if changed {
+                debounced_deep_search_query.set(String::new());
+            }
+        } else {
+            deep_search_deadline.set(Some((
+                query.clone(),
+                std::time::Instant::now() + DEEP_SEARCH_DEBOUNCE,
+            )));
+        }
+    }
+    // `setTimeout(setDebouncedDeepSearchQuery, 300, deferredSearchQuery)`
+    // (`:262-266`) as a deadline poll (PORTING `Resettable one-shot JS timer →
+    // deadline poll`): it fires within [300, 375) ms of the last keystroke,
+    // and polls only while a deadline is pending — read after the block above,
+    // so the keystroke that sets one starts the poll in the same pass.
+    let deep_search_pending = deep_search_deadline.read().is_some();
+    hooks.use_interval(
+        move || {
+            let due = deep_search_deadline
+                .read()
+                .as_ref()
+                .filter(|(_, deadline)| std::time::Instant::now() >= *deadline)
+                .map(|(query, _)| query.clone());
+            if let Some(query) = due {
+                deep_search_deadline.set(None);
+                let changed = *debounced_deep_search_query.read() != query;
+                if changed {
+                    debounced_deep_search_query.set(query);
+                }
+            }
+        },
+        deep_search_pending.then_some(DEEP_SEARCH_DEBOUNCE / 4),
+    );
+    let debounced_query = debounced_deep_search_query.read().clone();
+    // CC `:408-417`, deps `[deferredSearchQuery, debouncedDeepSearchQuery]`:
+    // a query still waiting on the debounce shows "Searching…". Only the
+    // search effect below turns it off.
+    let searching_deps = (query.clone(), debounced_query.clone());
+    let searching_due = searching_effect_deps.read().as_ref() != Some(&searching_deps);
+    if searching_due {
+        searching_effect_deps.set(Some(searching_deps));
+        if deep_search_enabled
+            && !query.is_empty()
+            && query != debounced_query
+            && !is_searching.get()
+        {
+            is_searching.set(true);
+        }
+    }
+    // CC `:419-469`, deps `[debouncedDeepSearchQuery, fuseIndex]` — the index
+    // is rebuilt whenever `logs` changes. CC runs the search in a
+    // `setTimeout(0)` after the commit; here it runs in this pass, once per
+    // debounced query and set of logs, over every log. With deep search off
+    // the effect only ever clears, so the logs need no signature.
+    let logs_signature = if deep_search_enabled {
+        deep_search_logs_signature(&props.logs)
     } else {
-        Vec::new()
+        0
     };
-    let displayed_logs: Vec<LogOption> = merge_title_and_deep_search_logs(
+    let search_deps = (debounced_query.clone(), logs_signature);
+    let search_due = search_effect_deps.read().as_ref() != Some(&search_deps);
+    if search_due {
+        search_effect_deps.set(Some(search_deps));
+        if !deep_search_enabled || debounced_query.is_empty() {
+            if deep_search_results.read().is_some() {
+                deep_search_results.set(None);
+            }
+        } else {
+            deep_search_results.set(Some(std::sync::Arc::new(deep_search(
+                &props.logs,
+                &debounced_query,
+            ))));
+        }
+        if is_searching.get() {
+            is_searching.set(false);
+        }
+    }
+    let current_deep_search_results = deep_search_results.read().clone();
+    let answering_results =
+        answering_deep_search(current_deep_search_results.as_deref(), &debounced_query);
+    let displayed_logs = merge_title_and_deep_search_logs(
         &structurally_filtered_logs,
         &query_lower,
-        &deep_search_matches,
+        answering_results,
     );
     let max_label_width = columns.saturating_sub(4).max(30);
     // CC `:1185-1191` `isNodeExpanded`: every group opens in search mode or
@@ -1115,7 +1309,8 @@ pub fn LogSelector<'a>(
         props.show_all_projects,
         &expanded_groups,
         expand_all_groups,
-        &deep_search_matches,
+        answering_results.map(|deep_search| &deep_search.snippets),
+        theme.warning,
     );
     let displayed_len = displayed_rows.len();
     let focused = clamp_focus(focused_index.get(), displayed_len);
@@ -1687,7 +1882,7 @@ pub fn LogSelector<'a>(
     } else if agentic_option_focused {
         agentic_search_option_footer_text(&cancel_shortcut)
     } else if is_search {
-        search_footer_text(&cancel_shortcut)
+        search_footer_text(&cancel_shortcut, is_searching.get())
     } else {
         // CC `:646-666` `getExpandCollapseHint`: gated on
         // `isCustomTitleEnabled()` only, so it shows under the branch filter
@@ -1923,52 +2118,111 @@ mod tests {
             .join("\n")
     }
 
-    #[test]
-    fn deep_search_extracts_transcript_text_from_jsonl_like_official() {
-        let raw = format!(
-            "{}\n{}\n",
-            json!({"type":"user","message":{"content":[{"type":"text","text":"needle in user text"}]}}),
-            json!({"type":"assistant","message":{"content":"assistant followup"}})
-        );
-
-        let searchable = searchable_text_from_jsonl(&raw);
-
-        assert!(searchable.contains("needle in user text"));
-        assert!(searchable.contains("assistant followup"));
+    /// The search mode's footer, whichever lead it shows: with deep search on
+    /// (the internal audience) a query waiting on the debounce reads
+    /// "Searching…" (`:1284-1286`).
+    fn shows_search_footer(text: &str) -> bool {
+        text.contains(&search_footer_text("Esc", false))
+            || text.contains(&search_footer_text("Esc", true))
     }
 
+    fn session_ids(logs: &[LogOption]) -> Vec<Option<&str>> {
+        logs.iter().map(|log| log.session_id.as_deref()).collect()
+    }
+
+    /// CC `buildSearchableText` (`:1377-1406`) over `extractSearchableText`
+    /// (`:1342-1370`): the metadata, `PR #<n>` before the repository, then
+    /// the user and assistant text — string blocks and `text` fields only.
     #[test]
-    fn deep_search_nucleo_query_includes_transcript_with_fuzzy_snippet() {
-        let path = std::env::temp_dir().join(format!(
-            "cometix-log-selector-fuzzy-{}.jsonl",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n",
-                json!({"type":"assistant","message":{"content":"instrumentation metrics only appear in the transcript"}})
-            ),
-        )
-        .expect("fixture write should succeed");
-        let mut log = summary("fuzzy", None, None, "/repo");
-        log.first_prompt = "ordinary title".to_string();
-        log.full_path = Some(path.clone());
+    fn searchable_text_reads_metadata_and_message_text_like_official() {
+        let mut log = summary("text", Some("release"), Some("main"), "/repo");
+        log.custom_title = Some("Custom".to_string());
+        log.pr_number = Some(12);
+        log.pr_repository = Some("org/repo".to_string());
+        log.messages = vec![
+            json!({"type":"user","message":{"content":[
+                {"type":"text","text":"needle in user text"},
+                {"type":"image"},
+                "raw string block"
+            ]}}),
+            json!({"type":"assistant","message":{"content":"assistant followup"}}),
+            json!({"type":"system","message":{"content":"not searched"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"}]}}),
+        ];
 
-        let matches = deep_search_matches_for_logs(&[log.clone()], "instrmnt");
-        let merged = merge_title_and_deep_search_logs(&[log.clone()], "instrmnt", &matches);
-
-        assert!(!log_matches_query(&log, "instrmnt"));
-        assert_eq!(matches.len(), 1);
-        assert!(matches[0].score > 0.0);
-        assert!(
-            lookup_deep_search_snippet(&log, &matches)
-                .expect("fuzzy snippet should exist")
-                .contains("instrumentation metrics")
+        assert_eq!(
+            build_searchable_text(&log),
+            "Custom prompt text main release PR #12 org/repo needle in user text raw string block assistant followup"
         );
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].session_id.as_deref(), Some("fuzzy"));
-        let _ = std::fs::remove_file(path);
+    }
+
+    /// The lite logs `/resume` lists carry no messages, so the deep search
+    /// reads their metadata. Fuse 7 (Node and Bun) finds both logs below for
+    /// `instrmnt`, the literal one first (0.0076 against 0.538); a snippet
+    /// needs the query literally (`extractSnippet` is `indexOf` alone); and
+    /// since every lite log reads `messages[0]?.uuid` as `undefined`, a
+    /// title match keeps the deep results out (`:497-502`).
+    #[test]
+    fn deep_search_reads_lite_metadata_and_merges_like_official() {
+        let mut fuzzy = summary("fuzzy", None, None, "/repo");
+        fuzzy.first_prompt = "instrumentation metrics only appear here".to_string();
+        let mut literal = summary("literal", None, None, "/repo");
+        literal.first_prompt = "instrmnt notes".to_string();
+        let both = [fuzzy.clone(), literal.clone()];
+
+        let answered = deep_search(&both, "instrmnt");
+        assert_eq!(
+            answered
+                .results
+                .iter()
+                .map(|result| result.log.session_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("literal"), Some("fuzzy")]
+        );
+        let snippet_of = |log: &LogOption| answered.snippets.get(&log_snippet_key(log).unwrap());
+        assert!(snippet_of(&literal).is_some());
+        assert_eq!(snippet_of(&fuzzy), None);
+
+        let merged = merge_title_and_deep_search_logs(&both, "instrmnt", Some(&answered));
+        assert_eq!(session_ids(&merged), [Some("literal")]);
+
+        // No title match: the deep results are appended in their order.
+        let only_fuzzy = deep_search(std::slice::from_ref(&fuzzy), "instrmnt");
+        let merged = merge_title_and_deep_search_logs(
+            std::slice::from_ref(&fuzzy),
+            "instrmnt",
+            Some(&only_fuzzy),
+        );
+        assert_eq!(session_ids(&merged), [Some("fuzzy")]);
+
+        // Results for another debounced query are not merged (`:478-481`).
+        assert!(answering_deep_search(Some(&only_fuzzy), "instr").is_none());
+        assert!(answering_deep_search(Some(&only_fuzzy), "").is_none());
+
+        // `extractSnippet` (`:90-119`), as it runs under Node and Bun:
+        // whitespace runs collapse, the context is trimmed toward the match,
+        // `…` marks a cut end, and a query not literally there gets none.
+        let snippet = |before: &str, matched: &str, after: &str| Snippet {
+            before: before.to_string(),
+            matched: matched.to_string(),
+            after: after.to_string(),
+        };
+        assert_eq!(
+            extract_snippet("alpha beta\t\tgamma needle delta", "NEEDLE", 8),
+            Some(snippet("…gamma ", "needle", " delta"))
+        );
+        assert_eq!(
+            extract_snippet(
+                "ordinary title metrics dashboard  and more words follow here",
+                "metrics",
+                6
+            ),
+            Some(snippet("…title ", "metrics", " dashb…"))
+        );
+        assert_eq!(
+            extract_snippet("instrumentation metrics only appear here", "instrmnt", 50),
+            None
+        );
     }
 
     /// Regression for the release SIGABRT (mirror PR #7): the verbatim
@@ -1981,33 +2235,26 @@ mod tests {
     /// x first), z is over the window against both (newest first).
     #[test]
     fn deep_search_ranking_survives_a_cycle_across_the_date_tie_window() {
-        let mut matches = vec![
-            DeepSearchMatch {
-                log_key: "x".to_string(),
-                score: 0.0,
-                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(0),
-                snippet: None,
+        let result = |id: &str, score: f64, seconds: u64| DeepSearchResult {
+            log: LogOption {
+                session_id: Some(id.to_string()),
+                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+                ..LogOption::default()
             },
-            DeepSearchMatch {
-                log_key: "y".to_string(),
-                score: 0.1,
-                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(50),
-                snippet: None,
-            },
-            DeepSearchMatch {
-                log_key: "z".to_string(),
-                score: 0.2,
-                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(110),
-                snippet: None,
-            },
+            score,
+        };
+        let mut results = vec![
+            result("x", 0.0, 0),
+            result("y", 0.1, 50),
+            result("z", 0.2, 110),
         ];
-        sort_deep_search_matches(&mut matches);
+        sort_deep_search_results(&mut results);
         assert_eq!(
-            matches
+            results
                 .iter()
-                .map(|entry| entry.log_key.as_str())
+                .map(|entry| entry.log.session_id.as_deref())
                 .collect::<Vec<_>>(),
-            ["z", "x", "y"]
+            [Some("z"), Some("x"), Some("y")]
         );
     }
 
@@ -2164,7 +2411,7 @@ mod tests {
                     sender.send(press(KeyCode::Char('/'))).await.unwrap();
                     step = 1;
                 }
-                1 if last.contains(&search_footer_text("Esc")) => {
+                1 if shows_search_footer(&last) => {
                     let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
                     key.modifiers = KeyModifiers::ALT;
                     sender.send(TerminalEvent::Key(key)).await.unwrap();
@@ -2178,7 +2425,7 @@ mod tests {
                     && !last.contains("unrelated peer conversation") =>
                 {
                     assert!(
-                        last.contains(&search_footer_text("Esc")),
+                        shows_search_footer(&last),
                         "Meta+Backspace must not exit: {last}"
                     );
                     assert!(
@@ -2194,7 +2441,7 @@ mod tests {
                 }
                 3 if search_line.contains("needle marker") => {
                     assert!(
-                        last.contains(&search_footer_text("Esc")),
+                        shows_search_footer(&last),
                         "Ctrl+C must preserve search mode: {last}"
                     );
                     assert!(
@@ -2204,9 +2451,7 @@ mod tests {
                     sender.send(ctrl_char('n')).await.unwrap();
                     step = 4;
                 }
-                4 if !last.contains(&search_footer_text("Esc"))
-                    && last.contains("Type to search") =>
-                {
+                4 if !shows_search_footer(&last) && last.contains("Type to search") => {
                     assert!(
                         search_line.contains("needle marker"),
                         "Ctrl+N must retain query: {last}"
