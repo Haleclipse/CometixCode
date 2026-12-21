@@ -631,8 +631,15 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                             Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
                         }
                     }
+                    // CC `LogoV2.tsx:393-400` `height="100%"`: the divider runs
+                    // down the tallest column — a feed title that wraps
+                    // included. The row's height comes from its content, so
+                    // Yoga finds no base for the percentage and stretches the
+                    // auto box instead (`native-ts/yoga-layout/index.ts:
+                    // 1355-1360`, `:1683-1700`). Taffy would leave the
+                    // percentage unresolved and the box empty; left auto, the
+                    // row's default stretch gives the same full height.
                     View(
-                        height: 9u32,
                         border_style: BorderStyle::Single,
                         border_color: theme.claude,
                         border_dim_color: true,

@@ -175,6 +175,38 @@ fn DirectoryInput(props: &DirectoryInputProps, hooks: Hooks) -> impl Into<AnyEle
 /// Callback owners transport local-state delivery to their retained frame.
 pub type AddWorkspaceDirectoryCallback = Arc<dyn Fn(AddWorkspaceDirectorySelection) + Send + Sync>;
 
+/// CC's `void handleSubmit(path)` calls, one per path: promises the event
+/// starts, not mount effects, so they run to the end even if the dialog goes
+/// away; a validation message comes back through `errors` to `setError`.
+/// `join_all` in one task starts them in the given order without waiting for
+/// the first validation before starting the next.
+fn start_submits(
+    paths: Vec<String>,
+    permission_context: Arc<ToolPermissionContext>,
+    on_add_directory: Option<AddWorkspaceDirectoryCallback>,
+    errors: async_channel::Sender<String>,
+) {
+    tokio::spawn(async move {
+        futures::future::join_all(paths.into_iter().map(|path| {
+            let permission_context = permission_context.clone();
+            let on_add_directory = on_add_directory.clone();
+            let errors = errors.clone();
+            async move {
+                match handle_submit(path, permission_context, on_add_directory).await {
+                    Ok(Some(message)) => {
+                        let _ = errors.send(message).await;
+                    }
+                    Ok(None) => {}
+                    Err(failure) => crate::utils::log::log_error(crate::utils::log::LogError::new(
+                        failure.to_string(),
+                    )),
+                }
+            }
+        }))
+        .await;
+    });
+}
+
 /// Maps to CC `AddWorkspaceDirectory.tsx:151-165#handleSubmit`.
 /// A returned validation message transports setError to the mounted frame;
 /// successful external callbacks retain source Promise lifetime independently.
@@ -449,36 +481,27 @@ pub fn AddWorkspaceDirectory<'a>(
                             value: Some(directory_input), cursor_offset: Some(cursor_offset),
                             error: error.read().clone(), suggestions: suggestion_values.clone(),
                             selected_suggestion: selected_suggestion.get(),
-                            // CC App.tsx:615-620 emits InputEvent before the DOM
-                            // keydown. TextInput submits raw text first; a selected
-                            // suggestion starts a second promise (CC :184-192).
-                            // The native delivery carrier preserves both inputs,
-                            // captured callbacks and concurrent continuations.
+                            // CC App.tsx:615-620 emits the InputEvent before the
+                            // DOM keydown: TextInput's `onSubmit` (CC :94, `:282`)
+                            // submits the typed text, then the box keydown
+                            // (CC :183-191) submits a selected suggestion. The
+                            // TextInput here hands its Enter on through a pending
+                            // submit and stops it, so the box never sees it; both
+                            // submits start from here, in that order. Not
+                            // reproduced: during a paste BaseTextInput swallows
+                            // the Enter (CC BaseTextInput.tsx:48-58) while CC's
+                            // keydown still submits the suggestion (UI-137 ①).
                             on_submit: Some(Arc::new(move |value| {
                                 let mut paths = vec![value];
                                 if let Some(suggestion) = suggestion_values.get(input_selected_suggestion) {
                                     paths.push(format!("{}/", suggestion.id));
                                 }
-                                let context = input_context.clone();
-                                let callback = input_callback.clone();
-                                let errors = error_tx.clone();
-                                // These are event-started promises, not mount effects.
-                                // join_all starts them in source order without waiting
-                                // for the first validation before starting the second.
-                                tokio::spawn(async move {
-                                    futures::future::join_all(paths.into_iter().map(|path| {
-                                        let context = context.clone();
-                                        let callback = callback.clone();
-                                        let errors = errors.clone();
-                                        async move {
-                                            match handle_submit(path, context, callback).await {
-                                                Ok(Some(message)) => { let _ = errors.send(message).await; },
-                                                Ok(None) => {},
-                                                Err(failure) => crate::utils::log::log_error(crate::utils::log::LogError::new(failure.to_string())),
-                                            }
-                                        }
-                                    })).await;
-                                });
+                                start_submits(
+                                    paths,
+                                    input_context.clone(),
+                                    input_callback.clone(),
+                                    error_tx.clone(),
+                                );
                             }) as Arc<dyn Fn(String) + Send + Sync>),
                         )
                     }

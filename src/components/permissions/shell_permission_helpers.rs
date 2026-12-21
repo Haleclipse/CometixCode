@@ -59,7 +59,8 @@ fn command_list_display(commands: &[String]) -> SelectOptionLabel {
 
 /// Maps to: CC `commandListDisplayTruncated(...)` (`:29-36`).
 pub fn command_list_display_truncated(commands: &[String]) -> SelectOptionLabel {
-    if commands.join(", ").chars().count() > 50 {
+    // `plainText.length > 50`: JS length, in UTF-16 units.
+    if commands.join(", ").encode_utf16().count() > 50 {
         return vec![plain("similar")];
     }
     command_list_display(commands)
@@ -139,17 +140,21 @@ pub fn generate_shell_suggestions_label(
 
     let directories = add_directory_entries(suggestions);
 
+    // CC :100-102 `ruleContent?.replace('/**', '')`: the first occurrence,
+    // wherever it sits.
     let read_paths = read_rules
         .into_iter()
         .filter_map(|rule| rule.rule_content.as_deref())
-        .map(|content| content.strip_suffix("/**").unwrap_or(content).to_string())
+        .map(|content| content.replacen("/**", "", 1))
         .filter(|path| !path.is_empty())
         .collect::<Vec<_>>();
 
+    // CC :104-112: `if (!rule.ruleContent) return []` drops an empty one too.
     let mut seen = BTreeSet::new();
     let shell_commands = shell_rules
         .into_iter()
         .filter_map(|rule| rule.rule_content.as_deref())
+        .filter(|rule_content| !rule_content.is_empty())
         .map(|rule_content| permission_rule_extract_prefix(rule_content).unwrap_or(rule_content))
         .map(|command| {
             command_transform

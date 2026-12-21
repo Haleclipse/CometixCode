@@ -104,7 +104,18 @@ pub fn MCPToolListView<'a>(
     });
     let tools = tools_for_tool_list_server(&server);
     let tool_count = tools.len();
-    let mut focused_index = hooks.use_state(|| 0usize);
+    // CC's Select owns its focus and five-row viewport
+    // (`use-select-navigation.ts`); the keys below drive the same reducer, so
+    // the viewport follows the focus past the fifth tool.
+    let navigation = crate::components::custom_select::use_select_navigation::use_select_navigation(
+        &mut hooks,
+        crate::components::custom_select::use_select_navigation::UseSelectNavigationProps {
+            visible_option_count: Some(5),
+            values: (0..tool_count).map(|index| index.to_string()).collect(),
+            initial_focus_value: None,
+            focus_value: None,
+        },
+    );
     let mut pending_select = hooks.use_state(|| Option::<usize>::None);
     let mut pending_back = hooks.use_state(|| false);
 
@@ -114,18 +125,26 @@ pub fn MCPToolListView<'a>(
             TerminalEvent::Key(KeyEvent { code, kind, .. }) if *kind != KeyEventKind::Release => {
                 match code {
                     KeyCode::Up | KeyCode::Char('k') => {
-                        let count = tools.len().max(1);
-                        let current = focused_index.get();
-                        focused_index.set(if current == 0 { count - 1 } else { current - 1 });
+                        navigation.focus_previous_option();
                         event.stop_propagation();
                     }
                     KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                        focused_index.set((focused_index.get() + 1) % tools.len().max(1));
+                        navigation.focus_next_option();
+                        event.stop_propagation();
+                    }
+                    // CC `use-select-input.ts:233-239`.
+                    KeyCode::PageDown => {
+                        navigation.focus_next_page();
+                        event.stop_propagation();
+                    }
+                    KeyCode::PageUp => {
+                        navigation.focus_previous_page();
                         event.stop_propagation();
                     }
                     KeyCode::Enter => {
-                        if focused_index.get() < tools.len() {
-                            pending_select.set(Some(focused_index.get()));
+                        let focused = navigation.snapshot().focused_index();
+                        if let Some(index) = focused.filter(|index| *index < tools.len()) {
+                            pending_select.set(Some(index));
                         }
                         event.stop_propagation();
                     }
@@ -170,6 +189,7 @@ pub fn MCPToolListView<'a>(
     }
 
     let theme = *hooks.use_context::<crate::utils::theme::Theme>();
+    let navigation_snapshot = navigation.snapshot();
     let options = tools
         .iter()
         .enumerate()
@@ -201,7 +221,8 @@ pub fn MCPToolListView<'a>(
                 Some(element! {
                     Select(
                         options: options,
-                        focused_index: focused_index.get().min(tool_count.saturating_sub(1)),
+                        focused_index: navigation_snapshot.focused_index().unwrap_or(0),
+                        visible_from_index: navigation_snapshot.visible_from_index,
                         visible_option_count: 5usize,
                         // CC `MCPToolListView.tsx` sets no `hideIndexes`.
                         layout: SelectLayout::Compact,

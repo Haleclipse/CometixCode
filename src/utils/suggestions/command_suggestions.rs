@@ -9,7 +9,7 @@ use crate::commands::{
     Command, CommandKind, CommandSource, format_description_with_source, get_command_name,
 };
 use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions};
-use crate::utils::string_utils::JS_WHITESPACE_CLASS;
+use crate::utils::string_utils::{JS_WHITESPACE_CLASS, JsTrim};
 use crate::utils::suggestions::skill_usage_tracking::get_skill_usage_score;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -201,7 +201,9 @@ pub fn generate_command_suggestions(input: &str, commands: &[Command]) -> Vec<Su
         return Vec::new();
     }
 
-    let query = input[1..].trim().to_lowercase();
+    // CC `input.slice(1).toLowerCase().trim()` (:306): lowercase, then the
+    // JS whitespace set.
+    let query = input[1..].to_lowercase().js_trim().to_string();
     if query.is_empty() {
         #[cfg(test)]
         COMMAND_SUGGESTION_SEARCHES.with(|count| count.set(count.get() + 1));
@@ -228,7 +230,9 @@ pub(crate) fn generate_command_suggestions_with_index(
     #[cfg(test)]
     COMMAND_SUGGESTION_SEARCHES.with(|count| count.set(count.get() + 1));
 
-    let query = input[1..].trim().to_lowercase();
+    // CC `input.slice(1).toLowerCase().trim()` (:306): lowercase, then the
+    // JS whitespace set.
+    let query = input[1..].to_lowercase().js_trim().to_string();
     if query.is_empty() {
         return empty_query_commands(commands)
             .into_iter()
@@ -242,19 +246,15 @@ pub(crate) fn generate_command_suggestions_with_index(
         .map(|matched| create_command_suggestion_item(matched.command, matched.matched_alias))
         .collect::<Vec<_>>();
 
+    // CC :491-496: the hidden command goes first as its own name, no alias
+    // in parentheses (`createCommandSuggestionItem(hiddenExact)`).
     if let Some(command) = hidden_exact {
         let hidden_id = command_id(command);
         if !suggestions
             .iter()
             .any(|suggestion| suggestion.id == hidden_id)
         {
-            suggestions.insert(
-                0,
-                create_command_suggestion_item(
-                    command,
-                    find_matched_alias(&query, &command.aliases),
-                ),
-            );
+            suggestions.insert(0, create_command_suggestion_item(command, None));
         }
     }
 
@@ -430,14 +430,16 @@ fn empty_query_commands(commands: &[Command]) -> Vec<&Command> {
         .collect()
 }
 
+/// Maps to: CC :391-401 — `getCommandName(cmd).toLowerCase() === query`, a
+/// full Unicode lowercase rather than an ASCII-only comparison.
 fn hidden_exact_command<'a>(query: &str, commands: &'a [Command]) -> Option<&'a Command> {
     let hidden = commands.iter().find(|command| {
         crate::commands::is_command_hidden(command)
-            && get_command_name(command).eq_ignore_ascii_case(query)
+            && get_command_name(command).to_lowercase() == query
     })?;
     let visible_same_name = commands.iter().any(|command| {
         !crate::commands::is_command_hidden(command)
-            && get_command_name(command).eq_ignore_ascii_case(query)
+            && get_command_name(command).to_lowercase() == query
     });
     (!visible_same_name).then_some(hidden)
 }
@@ -585,19 +587,8 @@ fn clean_word(word: &str) -> String {
         .collect()
 }
 
-fn find_matched_alias<'a>(
-    query: &str,
-    aliases: &'a [std::borrow::Cow<'static, str>],
-) -> Option<&'a str> {
-    if query.is_empty() {
-        return None;
-    }
-    aliases
-        .iter()
-        .map(std::borrow::Cow::as_ref)
-        .find(|alias| alias.to_lowercase().starts_with(query))
-}
-
+/// Maps to: CC `findMatchedAlias` (:250-259) over the aliases the index
+/// already lowercased.
 fn find_matched_indexed_alias<'a>(
     command: &'a Command,
     entry: &CommandSearchEntry,
