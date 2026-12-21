@@ -87,19 +87,36 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
             props.lookups.as_ref(),
             props.last_thinking_block_id.as_deref(),
         ),
-        RenderableMessageKind::System(message) => render_system(
-            message,
-            props.add_margin,
-            props.verbose,
-            props.is_transcript_mode,
-        ),
+        // System and attachment rows get the box CC's stand in.
+        // `MessageRow.tsx:224` wraps a row in OffscreenFreeze's `<Box>` alone,
+        // whose default direction is `row`, so each is only as wide as its
+        // content: a dismissed command's echo and a prompt queued mid-turn
+        // paint their background to one cell past the text. User and assistant
+        // rows have `Message.tsx:115` / `:169`'s full-width column in between.
+        // `message_row.rs` stretches every row in a column. Grouped and
+        // collapsed rows stay in it: they paint nothing the width shows, and
+        // taffy's automatic minimum width, which Yoga lacks, would let one
+        // unwrapped line widen the lines that wrap beside it.
+        RenderableMessageKind::System(message) => element! {
+            View(flex_direction: FlexDirection::Row) {
+                #(Some(render_system(
+                    message,
+                    props.add_margin,
+                    props.verbose,
+                    props.is_transcript_mode,
+                )))
+            }
+        }
+        .into_any(),
         RenderableMessageKind::Attachment(attachment) => element! {
-            AttachmentMessage(
-                attachment: Some(attachment.clone()),
-                add_margin: props.add_margin,
-                verbose: props.verbose,
-                is_transcript_mode: props.is_transcript_mode,
-            )
+            View(flex_direction: FlexDirection::Row) {
+                AttachmentMessage(
+                    attachment: Some(attachment.clone()),
+                    add_margin: props.add_margin,
+                    verbose: props.verbose,
+                    is_transcript_mode: props.is_transcript_mode,
+                )
+            }
         }
         .into_any(),
         // Maps to: CC `Messages.tsx:590` — progress messages are filtered out

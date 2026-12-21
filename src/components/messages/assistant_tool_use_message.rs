@@ -284,8 +284,13 @@ pub fn AssistantToolUseMessage(
 
     // CC `:199-231` renders ONE progress slot. Two Rust projections of it: a
     // mounted component where the tool's CC renderer is a component tree
-    // (AgentTool, SkillTool), lines otherwise. The element half runs first and, when it
-    // answers, owns the slot outright.
+    // (AgentTool, SkillTool, TaskOutputTool, MCP's bar), lines otherwise. The
+    // element half runs first and, when it answers, owns the slot outright.
+    // CC `:203-229`: the tool's own progress, and the hook line leading it,
+    // are what a running row shows when neither classifier nor permission row
+    // pre-empts it.
+    let shows_tool_progress =
+        status == ToolUseStatus::Running && !is_classifier_checking && !is_waiting_for_permission;
     let auxiliary_element = tool_use_auxiliary_element(
         &props.tool_name,
         status,
@@ -295,44 +300,29 @@ pub fn AssistantToolUseMessage(
         progress_options,
         theme.inactive,
     );
-    let auxiliary_content = if auxiliary_element.is_some() {
-        None
-    } else {
-        let auxiliary_messages = tool_use_auxiliary_messages(
-            &props.tool_name,
-            status,
-            is_classifier_checking,
-            classifier_approvals.checking_is_auto(),
-            is_waiting_for_permission,
-            &tool_progress_messages,
-            progress_options,
-        );
-        if auxiliary_messages.is_empty() {
+    // CC `McpAuthTool.ts:62-214` builds its own tool object, without MCPTool's
+    // `renderToolUseProgressMessage`: a running authenticate row shows the
+    // hook line alone, not MCP's `Running…`.
+    let auxiliary_content =
+        if auxiliary_element.is_some() || (mcp_auth_tool.is_some() && shows_tool_progress) {
             None
         } else {
-            Some(auxiliary_messages.join("\n"))
-        }
-    };
-    // CC `:203-229`: the progress fragment, and the hook line leading it, are
-    // what a running row shows when neither classifier nor permission row
-    // pre-empts it.
-    let hook_progress =
-        (status == ToolUseStatus::Running && !is_classifier_checking && !is_waiting_for_permission)
-            .then(|| pre_tool_use_hook_progress(props));
-    // CC `AssistantToolUseMessage.tsx:203-231`: the classifier-checking and
-    // waiting-for-permission rows (which pre-empt any tool's renderer) and
-    // every progress renderer's text are `<Text dimColor>` (theme `inactive`).
-    // Only TaskOutputTool's own progress lines are default-coloured (its
-    // parenthetical is dim inside them). MCP's total-progress bar stays an
-    // element (default-fg bar), not this string.
-    let auxiliary_has_default_color = status == ToolUseStatus::Running
-        && !is_classifier_checking
-        && !is_waiting_for_permission
-        && matches!(
-            props.tool_name.trim().to_ascii_lowercase().as_str(),
-            "task output" | "taskoutput"
-        );
-    let auxiliary_color = (!auxiliary_has_default_color).then_some(theme.inactive);
+            let auxiliary_messages = tool_use_auxiliary_messages(
+                &props.tool_name,
+                status,
+                is_classifier_checking,
+                classifier_approvals.checking_is_auto(),
+                is_waiting_for_permission,
+                &tool_progress_messages,
+                progress_options,
+            );
+            if auxiliary_messages.is_empty() {
+                None
+            } else {
+                Some(auxiliary_messages.join("\n"))
+            }
+        };
+    let hook_progress = shows_tool_progress.then(|| pre_tool_use_hook_progress(props));
 
     element! {
         View(
@@ -388,8 +378,10 @@ pub fn AssistantToolUseMessage(
                 }
                 #(hook_progress)
                 #(auxiliary_element)
+                // CC `:203-231`: the classifier and permission rows, and every
+                // progress line of the string half, are `<Text dimColor>`.
                 #(auxiliary_content.map(|message| {
-                    element! { MessageResponse(content: message, color: auxiliary_color) }
+                    element! { MessageResponse(content: message, color: Some(theme.inactive)) }
                 }))
             }
         }
@@ -761,12 +753,10 @@ fn assistant_transparent_wrapper_row(
                 options,
             )
             .unwrap_or_default();
-            // Same dimColor rule as the main row: every progress renderer's
-            // text is `<Text dimColor>` except TaskOutputTool's own lines.
-            let color = (!matches!(normalized_tool_name.as_str(), "task output" | "taskoutput"))
-                .then_some(inactive);
+            // The string half is all `<Text dimColor>`, as in the main row.
             (!messages.is_empty()).then(|| {
-                element! { MessageResponse(content: messages.join("\n"), color: color) }.into_any()
+                element! { MessageResponse(content: messages.join("\n"), color: Some(inactive)) }
+                    .into_any()
             })
         }
     };
@@ -1168,13 +1158,10 @@ fn tool_use_auxiliary_messages(
     // MCP has no arm here: its own renderer owns the no-progress `Running…`
     // (`MCPTool/UI.tsx:74-80`) and always answers, so a second copy on this
     // fallback could only ever diverge from it.
-    if matches!(normalized_tool_name.as_str(), "task output" | "taskoutput") {
-        return vec!["Waiting for task (esc to give additional instructions)".to_string()];
-    }
-    // `agent`/`task` and `skill` used to have an `Initializing…` arm here:
-    // their renderers' own empty-list return (`AgentTool/UI.tsx:532-538`,
-    // `SkillTool/UI.tsx:85-91`). Both renderers are components now and answer
-    // that case themselves, so a second copy here would render it twice.
+    // `agent`/`task`, `skill` and `taskoutput` have none either: their
+    // renderers' own empty-list returns (`AgentTool/UI.tsx:532-538`,
+    // `SkillTool/UI.tsx:85-91`, `TaskOutputTool.tsx:390-400`) belong to
+    // components that answer that case themselves.
 
     Vec::new()
 }
@@ -1188,12 +1175,13 @@ fn tool_use_auxiliary_messages(
 /// `render_tool_result_message` / `render_tool_result_lines`.
 ///
 /// `None` means "no element renderer for this tool", so the caller falls
-/// through to the string half. AgentTool and SkillTool answer ALWAYS,
-/// including for an empty progress list: neither CC function returns null —
-/// `Initializing…` (`AgentTool/UI.tsx:532-538`, `:645-651`;
-/// `SkillTool/UI.tsx:85-91`), Agent's condensed one-liner (`:580-599`) and
-/// the outer `MessageResponse`s (`AgentTool/UI.tsx:664-719`,
-/// `SkillTool/UI.tsx:103-133`) are all their own outputs. MCPTool answers with
+/// through to the string half. AgentTool, SkillTool and TaskOutputTool answer
+/// ALWAYS, including for an empty progress list: none of the CC functions
+/// returns null — `Initializing…` (`AgentTool/UI.tsx:532-538`, `:645-651`;
+/// `SkillTool/UI.tsx:85-91`), Agent's condensed one-liner (`:580-599`), the
+/// outer `MessageResponse`s (`AgentTool/UI.tsx:664-719`,
+/// `SkillTool/UI.tsx:103-133`) and TaskOutput's waiting line
+/// (`TaskOutputTool.tsx:390-400`) are all their own outputs. MCPTool answers with
 /// an element only for its `total > 0` progress row (`MCPTool/UI.tsx:92-105`,
 /// whose default-colour `ProgressBar` is not plain dim text).
 fn tool_use_progress_auxiliary_element(
@@ -1210,6 +1198,21 @@ fn tool_use_progress_auxiliary_element(
                 crate::tools::skill_tool::ui::SkillToolUseProgressMessage(
                     progress_messages: progress_messages.to_vec(),
                     verbose: options.verbose,
+                )
+            }
+            .into_any(),
+        );
+    }
+    // CC resolves the tool by name or alias (`TaskOutputTool.tsx:171,176`), and
+    // the renderer draws no `⎿` gutter of its own.
+    if matches!(
+        normalized_tool_name,
+        "taskoutput" | "agentoutputtool" | "bashoutputtool"
+    ) {
+        return Some(
+            element! {
+                crate::tools::task_output_tool::ui::TaskOutputToolUseProgressMessage(
+                    progress_messages: progress_messages.to_vec(),
                 )
             }
             .into_any(),
@@ -1383,20 +1386,10 @@ fn tool_use_progress_auxiliary_messages(
         };
     }
 
-    // Maps to `tools/TaskOutputTool/TaskOutputTool.tsx#renderToolUseProgressMessage`.
-    if matches!(normalized_tool_name, "task output" | "taskoutput") {
-        return match last {
-            ToolUseProgressMessage::WaitingForTask {
-                task_description,
-                task_type: _,
-            } => Some(task_output_progress_auxiliary_messages(task_description)),
-            _ => None,
-        };
-    }
-
-    // AgentTool and SkillTool have no arm here: their renderers are
-    // components, not lines — see [`tool_use_progress_auxiliary_element`],
-    // which runs BEFORE this dispatch.
+    // AgentTool, SkillTool and TaskOutputTool have no arm here: their
+    // renderers are components, not lines — see
+    // [`tool_use_progress_auxiliary_element`], which runs BEFORE this
+    // dispatch.
 
     None
 }
@@ -1457,15 +1450,6 @@ fn shell_progress_auxiliary_messages(
     } else {
         vec![display_lines, status_line]
     }
-}
-
-fn task_output_progress_auxiliary_messages(task_description: &str) -> Vec<String> {
-    let mut messages = Vec::new();
-    if !task_description.is_empty() {
-        messages.push(task_description.to_string());
-    }
-    messages.push("Waiting for task (esc to give additional instructions)".to_string());
-    messages
 }
 
 /// The rows of CC `tools/SkillTool/UI.tsx:93-126` — each windowed progress
@@ -1793,8 +1777,8 @@ fn mcp_progress_auxiliary_messages(
 
     // On screen this row is mounted as an element by
     // `tool_use_progress_auxiliary_element` (its default-colour `ProgressBar`
-    // cannot be coloured through one string); this string form stays for the
-    // other projection and the tests.
+    // cannot be coloured through one string), which runs first, so only the
+    // test below still reaches this string form.
     if let Some(total) = total.filter(|total| *total > 0.0) {
         // CC `:93-94` computes the percentage in JS doubles (`21/40` → 53%).
         let ratio_f64 = (progress / total).clamp(0.0, 1.0);

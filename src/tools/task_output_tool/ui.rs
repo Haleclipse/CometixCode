@@ -29,6 +29,53 @@ pub fn render_tool_use_tag(input: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Default, iocraft::Props)]
+pub(crate) struct TaskOutputToolUseProgressMessageProps {
+    pub progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
+}
+
+/// Maps to: CC `TaskOutputTool.tsx:384-401` `renderToolUseProgressMessage`: a
+/// bare column, with no `MessageResponse` gutter — the description on two
+/// no-break spaces when there is one (`taskDescription &&`), then the waiting
+/// line on five. Both are default-coloured `<Text>`; only the parenthetical is
+/// `dimColor`. It never returns null: without progress the waiting line stands
+/// alone. A description holding SGR mounts `Ansi`, as
+/// [`TaskOutputResultDisplay`] does for the same field.
+#[iocraft::component]
+pub(crate) fn TaskOutputToolUseProgressMessage(
+    props: &TaskOutputToolUseProgressMessageProps,
+    hooks: iocraft::Hooks,
+) -> impl Into<iocraft::AnyElement<'static>> {
+    use crate::types::message::ToolUseProgressMessage;
+    use iocraft::prelude::*;
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    let task_description = match props.progress_messages.last() {
+        Some(ToolUseProgressMessage::WaitingForTask {
+            task_description, ..
+        }) if !task_description.is_empty() => Some(task_description.clone()),
+        _ => None,
+    };
+    let mut hint = StyledSegment::new("(esc to give additional instructions)");
+    hint.styles.color = Some(theme.inactive);
+    let waiting = vec![
+        StyledSegment::new("\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}Waiting for task "),
+        hint,
+    ];
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            #(task_description.map(|description| {
+                let content = format!("\u{a0}\u{a0}{description}");
+                if crate::components::messages::user_tool_result_message::contains_ansi_escape(&content) {
+                    element! { Ansi(content: content) }.into_any()
+                } else {
+                    element! { Text(content: content) }.into_any()
+                }
+            }))
+            Text(segments: Some(waiting))
+        }
+    }
+}
+
 /// The renderer's view of the raw `toolUseResult`. TaskOutputTool defines no
 /// outputSchema, so CC's `tool.outputSchema?.safeParse` short-circuits and
 /// `TaskOutputResultDisplay` receives the raw value — a string is
