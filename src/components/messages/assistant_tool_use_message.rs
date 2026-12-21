@@ -1,6 +1,6 @@
 //! Maps to: CC `components/messages/AssistantToolUseMessage.tsx`.
 
-use crate::components::design_system::progress_bar::progress_bar_text;
+use crate::components::design_system::progress_bar::{ProgressBar, progress_bar_text};
 use crate::components::file_path_link::file_path_link_segment;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::hook_progress_message::HookProgressMessage;
@@ -126,6 +126,10 @@ pub fn AssistantToolUseMessage(
         terminal_rows: Some(terminal_rows),
         in_progress_tool_call_count: props.in_progress_tool_call_count,
     };
+    // A context read (no hook slot, like the context reads below): taken
+    // before the early returns so the transparent-wrapper path can pass
+    // `theme.inactive` too.
+    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     if !assistant_tool_use_should_render(&props.tool_name) {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
@@ -176,6 +180,7 @@ pub fn AssistantToolUseMessage(
             &tool_progress_messages,
             progress_options,
             pre_tool_use_hook_progress(props),
+            theme.inactive,
         );
     }
 
@@ -249,7 +254,6 @@ pub fn AssistantToolUseMessage(
     let is_error = status == ToolUseStatus::Failed;
     let should_show_dot = props.should_show_dot.unwrap_or(true);
     let tool_name_min_width = tool_name_min_width(display_tool_name, should_show_dot);
-    let theme = hooks.use_context::<crate::utils::theme::Theme>();
     // Claude in Chrome's `renderToolUseTag` (`toolRendering.tsx:308-310`).
     let chrome_view_tab_link = (mcp_rendering_overrides
         == Some(crate::types::tools::McpRenderingOverrides::ClaudeInChrome))
@@ -289,6 +293,7 @@ pub fn AssistantToolUseMessage(
         is_waiting_for_permission,
         &tool_progress_messages,
         progress_options,
+        theme.inactive,
     );
     let auxiliary_content = if auxiliary_element.is_some() {
         None
@@ -314,6 +319,20 @@ pub fn AssistantToolUseMessage(
     let hook_progress =
         (status == ToolUseStatus::Running && !is_classifier_checking && !is_waiting_for_permission)
             .then(|| pre_tool_use_hook_progress(props));
+    // CC `AssistantToolUseMessage.tsx:203-231`: the classifier-checking and
+    // waiting-for-permission rows (which pre-empt any tool's renderer) and
+    // every progress renderer's text are `<Text dimColor>` (theme `inactive`).
+    // Only TaskOutputTool's own progress lines are default-coloured (its
+    // parenthetical is dim inside them). MCP's total-progress bar stays an
+    // element (default-fg bar), not this string.
+    let auxiliary_has_default_color = status == ToolUseStatus::Running
+        && !is_classifier_checking
+        && !is_waiting_for_permission
+        && matches!(
+            props.tool_name.trim().to_ascii_lowercase().as_str(),
+            "task output" | "taskoutput"
+        );
+    let auxiliary_color = (!auxiliary_has_default_color).then_some(theme.inactive);
 
     element! {
         View(
@@ -370,7 +389,7 @@ pub fn AssistantToolUseMessage(
                 #(hook_progress)
                 #(auxiliary_element)
                 #(auxiliary_content.map(|message| {
-                    element! { MessageResponse(content: message, color: None) }
+                    element! { MessageResponse(content: message, color: auxiliary_color) }
                 }))
             }
         }
@@ -718,6 +737,7 @@ fn assistant_transparent_wrapper_row(
     progress_messages: &[ToolUseProgressMessage],
     options: ToolUseProgressOptions,
     pre_tool_use_hook_progress: AnyElement<'static>,
+    inactive: Color,
 ) -> AnyElement<'static> {
     if status != ToolUseStatus::Running {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
@@ -731,6 +751,7 @@ fn assistant_transparent_wrapper_row(
         normalized_tool_name.as_str(),
         progress_messages,
         options,
+        inactive,
     ) {
         Some(element) => Some(element),
         None => {
@@ -740,8 +761,12 @@ fn assistant_transparent_wrapper_row(
                 options,
             )
             .unwrap_or_default();
+            // Same dimColor rule as the main row: every progress renderer's
+            // text is `<Text dimColor>` except TaskOutputTool's own lines.
+            let color = (!matches!(normalized_tool_name.as_str(), "task output" | "taskoutput"))
+                .then_some(inactive);
             (!messages.is_empty()).then(|| {
-                element! { MessageResponse(content: messages.join("\n"), color: None) }.into_any()
+                element! { MessageResponse(content: messages.join("\n"), color: color) }.into_any()
             })
         }
     };
@@ -1168,11 +1193,14 @@ fn tool_use_auxiliary_messages(
 /// `Initializing…` (`AgentTool/UI.tsx:532-538`, `:645-651`;
 /// `SkillTool/UI.tsx:85-91`), Agent's condensed one-liner (`:580-599`) and
 /// the outer `MessageResponse`s (`AgentTool/UI.tsx:664-719`,
-/// `SkillTool/UI.tsx:103-133`) are all their own outputs.
+/// `SkillTool/UI.tsx:103-133`) are all their own outputs. MCPTool answers with
+/// an element only for its `total > 0` progress row (`MCPTool/UI.tsx:92-105`,
+/// whose default-colour `ProgressBar` is not plain dim text).
 fn tool_use_progress_auxiliary_element(
     normalized_tool_name: &str,
     progress_messages: &[ToolUseProgressMessage],
     options: ToolUseProgressOptions,
+    inactive: Color,
 ) -> Option<AnyElement<'static>> {
     // CC `SkillTool/UI.tsx:75-135`: the same component the rejected and error
     // replays mount (`:137-181`).
@@ -1186,6 +1214,49 @@ fn tool_use_progress_auxiliary_element(
             }
             .into_any(),
         );
+    }
+    // CC `tools/MCPTool/UI.tsx:92-105`: the `total > 0` row is its own tree —
+    // a `<Text dimColor>` progress message above a row of the default-colour
+    // `ProgressBar` and the dim percentage. The other MCP shapes stay on the
+    // string half (all dim text).
+    if normalized_tool_name == "mcp"
+        || crate::services::mcp::utils::is_mcp_tool_name(normalized_tool_name)
+    {
+        if let Some(ToolUseProgressMessage::McpProgress {
+            progress: Some(progress),
+            total: Some(total),
+            progress_message,
+            ..
+        }) = progress_messages.last()
+        {
+            if *total > 0.0 {
+                // CC computes the percentage in JS doubles (`:93-94`); f32
+                // here would round 21/40 to 52% where CC shows 53%.
+                let ratio_f64 = (*progress / *total).clamp(0.0, 1.0);
+                let percentage = (ratio_f64 * 100.0).round() as u32;
+                let ratio = ratio_f64 as f32;
+                let progress_message = progress_message
+                    .as_deref()
+                    .filter(|message| !message.is_empty())
+                    .map(str::to_string);
+                return Some(
+                    element! {
+                        MessageResponse {
+                            View(flex_direction: FlexDirection::Column) {
+                                #(progress_message.map(|message| element! {
+                                    Text(content: message, color: inactive)
+                                }))
+                                View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
+                                    ProgressBar(ratio: ratio, width: 20u32)
+                                    Text(content: format!("{percentage}%"), color: inactive)
+                                }
+                            }
+                        }
+                    }
+                    .into_any(),
+                );
+            }
+        }
     }
     if !matches!(normalized_tool_name, "agent" | "task") {
         return None;
@@ -1217,6 +1288,7 @@ fn tool_use_auxiliary_element(
     is_waiting_for_permission: bool,
     progress_messages: &[ToolUseProgressMessage],
     options: ToolUseProgressOptions,
+    inactive: Color,
 ) -> Option<AnyElement<'static>> {
     if status != ToolUseStatus::Running {
         return None;
@@ -1228,6 +1300,7 @@ fn tool_use_auxiliary_element(
         tool_name.trim().to_ascii_lowercase().as_str(),
         progress_messages,
         options,
+        inactive,
     )
 }
 
@@ -1718,9 +1791,15 @@ fn mcp_progress_auxiliary_messages(
         return vec!["Running…".to_string()];
     };
 
+    // On screen this row is mounted as an element by
+    // `tool_use_progress_auxiliary_element` (its default-colour `ProgressBar`
+    // cannot be coloured through one string); this string form stays for the
+    // other projection and the tests.
     if let Some(total) = total.filter(|total| *total > 0.0) {
-        let ratio = (progress / total).clamp(0.0, 1.0) as f32;
-        let percentage = (ratio * 100.0).round() as u32;
+        // CC `:93-94` computes the percentage in JS doubles (`21/40` → 53%).
+        let ratio_f64 = (progress / total).clamp(0.0, 1.0);
+        let percentage = (ratio_f64 * 100.0).round() as u32;
+        let ratio = ratio_f64 as f32;
         let mut messages = Vec::new();
         // CC `:98` `{progressMessage && …}` — truthiness, so an empty message
         // renders no line at all above the bar.
