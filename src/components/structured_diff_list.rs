@@ -34,7 +34,11 @@ pub fn structured_diff_list_lines(
     syntax_theme: SyntaxHighlightTheme,
     theme_name: crate::utils::theme::ThemeName,
 ) -> Vec<ToolRenderLine> {
-    if skip_highlighting {
+    // CC `StructuredDiff.tsx:142-163`: skipped, or a falsy
+    // `CLAUDE_CODE_SYNTAX_HIGHLIGHT`, mounts the fallback.
+    if skip_highlighting
+        || structured_diff::color_diff::syntax_highlighting_disabled_by_env().is_some()
+    {
         return structured_diff::render_hunks(hunks, dim, width.max(1));
     }
     // CC `StructuredDiff.tsx:142-153`: color-diff renders whatever the path;

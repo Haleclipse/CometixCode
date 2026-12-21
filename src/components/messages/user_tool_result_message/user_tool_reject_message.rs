@@ -188,6 +188,7 @@ pub fn UserToolRejectMessage(
                         ToolRenderTone::Warning => Some(theme.warning),
                         ToolRenderTone::Error => Some(theme.error),
                         ToolRenderTone::Inactive => Some(theme.inactive),
+                        ToolRenderTone::Text => Some(theme.text),
                     };
                     element! {
                         Text(

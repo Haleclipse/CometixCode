@@ -489,6 +489,7 @@ pub fn GroupedToolUseContent(
                     ToolRenderTone::Warning => theme.warning,
                     ToolRenderTone::Error => theme.error,
                     ToolRenderTone::Inactive => theme.inactive,
+                    ToolRenderTone::Text => theme.text,
                 };
                 element! {
                     View(flex_direction: FlexDirection::Row) {

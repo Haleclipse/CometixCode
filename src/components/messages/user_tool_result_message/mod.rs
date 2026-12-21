@@ -268,6 +268,7 @@ pub(crate) fn render_tool_result_message(
                     ToolRenderTone::Warning => Some(theme.warning),
                     ToolRenderTone::Error => Some(theme.error),
                     ToolRenderTone::Inactive => Some(theme.inactive),
+                    ToolRenderTone::Text => Some(theme.text),
                 };
                 let background_color = line.background.map(|background| background.resolve(theme));
                 let has_ansi = contains_ansi_escape(&line.text);

@@ -441,8 +441,23 @@ fn split_code_lines(code: &str) -> Vec<String> {
     lines
 }
 
+/// The rows of `StructuredDiff` with highlighting off, hunk after hunk with
+/// `StructuredDiffList`'s dim `...` between them: each hunk is
+/// `StructuredDiffFallback`'s `formatDiff` (`StructuredDiff.tsx:157-163`).
 pub fn render_hunks(hunks: &[StructuredDiffHunk], dim: bool, width: usize) -> Vec<ToolRenderLine> {
-    render_hunks_inner(hunks, dim, width, None)
+    let mut rendered = Vec::new();
+    for (idx, hunk) in hunks.iter().enumerate() {
+        if idx > 0 {
+            rendered.push(ToolRenderLine::new("...", ToolRenderTone::Inactive));
+        }
+        rendered.extend(crate::components::structured_diff_fallback::format_diff(
+            &hunk.lines,
+            hunk.old_start,
+            width,
+            dim,
+        ));
+    }
+    rendered
 }
 
 pub fn render_hunks_with_syntax(
@@ -467,25 +482,6 @@ pub fn render_hunks_with_syntax(
             .render(syntax.theme, syntax.theme_name, safe_width, dim),
         );
     }
-    rendered
-}
-
-fn render_hunks_inner(
-    hunks: &[StructuredDiffHunk],
-    dim: bool,
-    width: usize,
-    syntax: Option<&SyntaxHighlightOptions>,
-) -> Vec<ToolRenderLine> {
-    let safe_width = width.max(1);
-    let mut rendered = Vec::new();
-
-    for (idx, hunk) in hunks.iter().enumerate() {
-        if idx > 0 {
-            rendered.push(ToolRenderLine::new("...", ToolRenderTone::Inactive));
-        }
-        rendered.extend(render_hunk(hunk, dim, safe_width, syntax));
-    }
-
     rendered
 }
 
@@ -563,10 +559,8 @@ fn render_hunk(
     let max_width = max_line_number.to_string().len() + 1;
 
     // CC `render` builds its palette from the theme name (`index.ts:861-862`).
-    // Without highlighting CC mounts `StructuredDiffFallback`, which paints
-    // with the theme's diff keys; the semantic backgrounds below share those
-    // keys, but this path is not that component (dimmed keys, `dimColor`,
-    // `text` color, its numbering and widths differ — UI-118).
+    // Diffs without highlighting go to `structured_diff_fallback`; this
+    // engine runs without a palette only for the preformatted lines.
     let palette =
         syntax.map(|options| ColorDiffPalette::for_theme_name(options.theme_name.setting_value()));
     // CC `:924-926`: `mode === 'ansi' && marker === '-'` dims the content.
@@ -1257,6 +1251,7 @@ fn component_tone_color(theme: crate::utils::theme::Theme, tone: ToolRenderTone)
         ToolRenderTone::Warning => Some(theme.warning),
         ToolRenderTone::Error => Some(theme.error),
         ToolRenderTone::Inactive => Some(theme.inactive),
+        ToolRenderTone::Text => Some(theme.text),
     }
 }
 
@@ -1301,26 +1296,35 @@ pub fn StructuredDiff(
     // CC `:142-153`: color-diff renders unless highlighting is skipped or
     // disabled — by the setting, or by a falsy `CLAUDE_CODE_SYNTAX_HIGHLIGHT`
     // (`expectColorDiff`, `StructuredDiff/colorDiff.ts:18-27`); an empty path
-    // only finds no language.
-    let lines = if props.skip_highlighting
+    // only finds no language. Otherwise `:157-163` mounts the fallback, handed
+    // the width as given.
+    if props.skip_highlighting
         || syntax_highlighting_disabled
         || color_diff::syntax_highlighting_disabled_by_env().is_some()
     {
-        render_hunks(std::slice::from_ref(&props.patch), props.dim, safe_width)
-    } else {
-        render_hunks_with_syntax(
-            std::slice::from_ref(&props.patch),
-            props.dim,
-            safe_width,
-            SyntaxHighlightOptions {
-                file_path: (!props.file_path.is_empty()).then(|| props.file_path.clone()),
-                first_line: props.first_line.clone(),
-                theme: SyntaxHighlightTheme::from_theme(*theme),
-                theme_name,
-                prefix_content: props.file_content.clone(),
-            },
-        )
-    };
+        return element! {
+            View {
+                crate::components::structured_diff_fallback::StructuredDiffFallback(
+                    patch: props.patch.clone(),
+                    dim: props.dim,
+                    width: props.width,
+                )
+            }
+        }
+        .into_any();
+    }
+    let lines = render_hunks_with_syntax(
+        std::slice::from_ref(&props.patch),
+        props.dim,
+        safe_width,
+        SyntaxHighlightOptions {
+            file_path: (!props.file_path.is_empty()).then(|| props.file_path.clone()),
+            first_line: props.first_line.clone(),
+            theme: SyntaxHighlightTheme::from_theme(*theme),
+            theme_name,
+            prefix_content: props.file_content.clone(),
+        },
+    );
 
     element! {
         View(flex_direction: FlexDirection::Column, width: 100pct) {
@@ -1366,11 +1370,23 @@ pub fn StructuredDiff(
             }).collect::<Vec<_>>())
         }
     }
+    .into_any()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// color-diff with no path to find a language by: its own rows, uncolored.
+    fn no_language() -> SyntaxHighlightOptions {
+        SyntaxHighlightOptions {
+            file_path: None,
+            first_line: None,
+            theme: SyntaxHighlightTheme::Dark,
+            theme_name: ThemeName::Dark,
+            prefix_content: None,
+        }
+    }
 
     #[test]
     fn structured_diff_pairs_adjacent_remove_add_lines_for_word_highlight() {
@@ -1671,7 +1687,7 @@ mod tests {
             lines: vec!["+new line".to_string()],
         };
 
-        let lines = render_hunks(&[hunk], false, 80);
+        let lines = render_hunks_with_syntax(&[hunk], false, 80, no_language());
         assert!(lines[0].text.contains("42 +new line"));
         assert!(!lines[0].text.contains("10 +new line"));
     }
@@ -1686,7 +1702,7 @@ mod tests {
             lines: vec!["+abcd".to_string()],
         };
 
-        let lines = render_hunks(&[hunk], false, 8);
+        let lines = render_hunks_with_syntax(&[hunk], false, 8, no_language());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, " 1 +abcd");
     }
@@ -1701,7 +1717,7 @@ mod tests {
             lines: vec!["+x".to_string()],
         };
 
-        let lines = render_hunks(&[hunk], false, 80);
+        let lines = render_hunks_with_syntax(&[hunk], false, 80, no_language());
         assert!(
             lines[0].text.starts_with("   1 +x"),
             "line should reserve width for old hunk end 107: {:?}",

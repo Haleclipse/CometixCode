@@ -13,12 +13,17 @@ pub enum ToolRenderTone {
     Warning,
     Error,
     Inactive,
+    /// The theme's `text` key, as a `color='text'` row
+    /// (`StructuredDiff/Fallback.tsx:352`, `:457`).
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolRenderBackground {
     DiffAdded,
     DiffRemoved,
+    DiffAddedDimmed,
+    DiffRemovedDimmed,
     DiffAddedWord,
     DiffRemovedWord,
     /// A color the producer resolved itself — color-diff paints with its own
@@ -34,6 +39,8 @@ impl ToolRenderBackground {
         match self {
             Self::DiffAdded => theme.diff_added,
             Self::DiffRemoved => theme.diff_removed,
+            Self::DiffAddedDimmed => theme.diff_added_dimmed,
+            Self::DiffRemovedDimmed => theme.diff_removed_dimmed,
             Self::DiffAddedWord => theme.diff_added_word,
             Self::DiffRemovedWord => theme.diff_removed_word,
             Self::Color(color) => color,

@@ -148,20 +148,6 @@ pub fn adjust_hunk_line_numbers(
 }
 
 #[derive(Clone, Debug)]
-struct DiffComponent {
-    count: usize,
-    added: bool,
-    removed: bool,
-    previous: Option<std::sync::Arc<DiffComponent>>,
-}
-
-#[derive(Clone, Debug)]
-struct DiffPath {
-    old_position: isize,
-    last_component: Option<std::sync::Arc<DiffComponent>>,
-}
-
-#[derive(Clone, Debug)]
 struct LineDiffPart {
     added: bool,
     removed: bool,
@@ -186,63 +172,13 @@ fn line_tokens(value: &str) -> Vec<&str> {
     tokens
 }
 
-fn add_component(path: &mut DiffPath, added: bool, removed: bool, count: usize) {
-    if count == 0 {
-        return;
-    }
-    path.last_component = match path.last_component.as_ref() {
-        Some(last) if last.added == added && last.removed == removed => {
-            Some(std::sync::Arc::new(DiffComponent {
-                count: last.count + count,
-                added,
-                removed,
-                previous: last.previous.clone(),
-            }))
-        }
-        previous => Some(std::sync::Arc::new(DiffComponent {
-            count,
-            added,
-            removed,
-            previous: previous.cloned(),
-        })),
-    };
-}
-
-fn extract_common(
-    path: &mut DiffPath,
-    new_tokens: &[&str],
-    old_tokens: &[&str],
-    diagonal: isize,
-) -> isize {
-    let mut old_position = path.old_position;
-    let mut new_position = old_position - diagonal;
-    let mut common_count = 0usize;
-    while new_position + 1 < new_tokens.len() as isize
-        && old_position + 1 < old_tokens.len() as isize
-        && old_tokens[(old_position + 1) as usize] == new_tokens[(new_position + 1) as usize]
-    {
-        old_position += 1;
-        new_position += 1;
-        common_count += 1;
-    }
-    add_component(path, false, false, common_count);
-    path.old_position = old_position;
-    new_position
-}
-
+/// `buildValues` (`diff/libesm/diff/base.js:226-250`) with each component's
+/// lines kept apart, as `structuredPatch` splits them back out of its value.
 fn build_line_diff_parts(
-    last_component: Option<std::sync::Arc<DiffComponent>>,
+    components: Vec<crate::utils::jsdiff::Component>,
     new_tokens: &[&str],
     old_tokens: &[&str],
 ) -> Vec<LineDiffPart> {
-    let mut components = Vec::new();
-    let mut current = last_component;
-    while let Some(component) = current {
-        current = component.previous.clone();
-        components.push(component);
-    }
-    components.reverse();
-
     let mut new_position = 0usize;
     let mut old_position = 0usize;
     components
@@ -275,8 +211,8 @@ fn build_line_diff_parts(
         .collect()
 }
 
-/// Exact Rust projection of `diff`'s line-level Myers implementation and its
-/// remove-vs-add tie breaking (`diff/libesm/diff/base.js`).
+/// `diff`'s line diff: `line.js` tokens through jsdiff's Myers core
+/// (`utils/jsdiff.rs`).
 fn npm_line_diff(old: &str, new: &str) -> Option<Vec<LineDiffPart>> {
     npm_line_diff_with_timeout(old, new, std::time::Duration::from_millis(DIFF_TIMEOUT_MS))
 }
@@ -288,86 +224,8 @@ fn npm_line_diff_with_timeout(
 ) -> Option<Vec<LineDiffPart>> {
     let old_tokens = line_tokens(old);
     let new_tokens = line_tokens(new);
-    let old_len = old_tokens.len() as isize;
-    let new_len = new_tokens.len() as isize;
-    let mut initial = DiffPath {
-        old_position: -1,
-        last_component: None,
-    };
-    let new_position = extract_common(&mut initial, &new_tokens, &old_tokens, 0);
-    if initial.old_position + 1 >= old_len && new_position + 1 >= new_len {
-        return Some(build_line_diff_parts(
-            initial.last_component,
-            &new_tokens,
-            &old_tokens,
-        ));
-    }
-
-    let mut best_paths = std::collections::HashMap::<isize, DiffPath>::new();
-    best_paths.insert(0, initial);
-    let max_edit_length = old_tokens.len() + new_tokens.len();
-    let started = std::time::Instant::now();
-    let mut minimum_diagonal = isize::MIN;
-    let mut maximum_diagonal = isize::MAX;
-
-    for edit_length in 1..=max_edit_length {
-        if started.elapsed() > timeout {
-            return None;
-        }
-        let edit_length = edit_length as isize;
-        let mut diagonal = minimum_diagonal.max(-edit_length);
-        while diagonal <= maximum_diagonal.min(edit_length) {
-            let remove_path = best_paths.remove(&(diagonal - 1));
-            let add_path = best_paths.get(&(diagonal + 1)).cloned();
-            let can_add = add_path.as_ref().is_some_and(|path| {
-                let position = path.old_position - diagonal;
-                position >= 0 && position < new_len
-            });
-            let can_remove = remove_path
-                .as_ref()
-                .is_some_and(|path| path.old_position + 1 < old_len);
-            if !can_add && !can_remove {
-                best_paths.remove(&diagonal);
-                diagonal += 2;
-                continue;
-            }
-
-            let choose_add = !can_remove
-                || (can_add
-                    && remove_path.as_ref().is_some_and(|remove| {
-                        add_path
-                            .as_ref()
-                            .is_some_and(|add| remove.old_position < add.old_position)
-                    }));
-            let mut path = if choose_add {
-                let mut path = add_path.expect("can_add path");
-                add_component(&mut path, true, false, 1);
-                path
-            } else {
-                let mut path = remove_path.expect("can_remove path");
-                path.old_position += 1;
-                add_component(&mut path, false, true, 1);
-                path
-            };
-            let new_position = extract_common(&mut path, &new_tokens, &old_tokens, diagonal);
-            if path.old_position + 1 >= old_len && new_position + 1 >= new_len {
-                return Some(build_line_diff_parts(
-                    path.last_component,
-                    &new_tokens,
-                    &old_tokens,
-                ));
-            }
-            if path.old_position + 1 >= old_len {
-                maximum_diagonal = maximum_diagonal.min(diagonal - 1);
-            }
-            if new_position + 1 >= new_len {
-                minimum_diagonal = minimum_diagonal.max(diagonal + 1);
-            }
-            best_paths.insert(diagonal, path);
-            diagonal += 2;
-        }
-    }
-    None
+    let components = crate::utils::jsdiff::diff_tokens(&old_tokens, &new_tokens, Some(timeout))?;
+    Some(build_line_diff_parts(components, &new_tokens, &old_tokens))
 }
 
 /// Maps byte-for-byte to `diff`'s `structuredPatch(...).hunks`, including

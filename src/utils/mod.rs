@@ -115,6 +115,7 @@ pub mod iocraft_color;
 pub mod jetbrains;
 pub(crate) mod js_date;
 pub mod js_sort;
+pub(crate) mod jsdiff;
 pub mod json;
 pub mod kill_ring;
 pub mod local_installer;

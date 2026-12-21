@@ -149,6 +149,7 @@ fn tool_tone_color(theme: Theme, tone: ToolRenderTone) -> Option<Color> {
         ToolRenderTone::Warning => Some(theme.warning),
         ToolRenderTone::Error => Some(theme.error),
         ToolRenderTone::Inactive => Some(theme.inactive),
+        ToolRenderTone::Text => Some(theme.text),
     }
 }
 
@@ -360,7 +361,13 @@ pub fn ThemePicker<'a>(
                                             .background
                                             .map(|background| tool_background_color(palette, background))
                                             .or(background_color);
-                                        let segment_color = segment.foreground.or(line_color);
+                                        // ThemedText: `dimColor` wins over
+                                        // `color` (`ThemedText.tsx:106-112`).
+                                        let segment_color = if segment.dim_color {
+                                            Some(palette.inactive)
+                                        } else {
+                                            segment.foreground.or(line_color)
+                                        };
                                         let segment_dim = dim_text || segment.dim;
                                         element! {
                                             Text(

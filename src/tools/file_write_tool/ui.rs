@@ -496,7 +496,9 @@ fn render_structured_diff_lines(
         prefix_content: None,
     };
     if !diff_hunks.is_empty() {
-        if options.syntax_highlighting && path.is_some() {
+        // CC `StructuredDiff.tsx:142-163`: color-diff renders with or without
+        // a path; only highlighting turned off mounts the fallback.
+        if options.syntax_highlighting {
             structured_diff::render_hunks_with_syntax(diff_hunks, false, width, syntax())
         } else {
             structured_diff::render_hunks(diff_hunks, false, width)
