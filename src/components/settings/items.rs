@@ -110,21 +110,10 @@ fn enum_value(options: &[&str], value: impl Into<String>) -> SettingValue {
     }
 }
 
-fn auto_updates_are_disabled(config: &GlobalConfig) -> bool {
-    config.auto_updates == Some(false)
-        || crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("DISABLE_AUTOUPDATER").as_deref(),
-        )
-        || crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_AUTOUPDATER")
-                .as_deref(),
-        )
-        // CC `config.ts:1742` `getEssentialTrafficOnlyReason()`.
-        || crate::utils::privacy_level::get_essential_traffic_only_reason().is_some()
-}
-
-fn auto_updates_channel_display(config: &GlobalConfig, settings: &SettingsJson) -> String {
-    if auto_updates_are_disabled(config) {
+/// CC `Config.tsx:307` `getAutoUpdaterDisabledReason()` and `:739-751`: any
+/// reason shows the row as `disabled`.
+fn auto_updates_channel_display(settings: &SettingsJson) -> String {
+    if crate::utils::config::get_auto_updater_disabled_reason().is_some() {
         "disabled".to_string()
     } else {
         settings
@@ -482,7 +471,7 @@ pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
         SettingItem {
             id: "autoUpdatesChannel",
             label: "Auto-update channel".into(),
-            value: SettingValue::Display(auto_updates_channel_display(config, settings)),
+            value: SettingValue::Display(auto_updates_channel_display(settings)),
             visible: true,
         },
         SettingItem {

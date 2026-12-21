@@ -342,7 +342,7 @@ fn auto_updates_display() -> String {
         .map(|reason| {
             format!(
                 "disabled ({})",
-                crate::utils::config::format_auto_updater_disabled_reason(reason)
+                crate::utils::config::format_auto_updater_disabled_reason(&reason)
             )
         })
         .unwrap_or_else(|| "enabled".to_string())

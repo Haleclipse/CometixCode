@@ -1338,21 +1338,21 @@ fn migrate_config_fields_value(value: &mut serde_json::Value) {
         .get("autoUpdaterStatus")
         .and_then(|value| value.as_str())
         .map(str::to_string);
-    let Some(legacy_status) = legacy_status else {
-        return;
-    };
 
+    // CC `config.ts:930-951`: with no legacy status (`case undefined`) the
+    // defaults stand — `installMethod` still becomes 'unknown' and
+    // `autoUpdates` `?? true`, so /doctor reads "unknown", not "not set".
     let mut install_method = "unknown";
     let mut auto_updates = object
         .get("autoUpdates")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
 
-    match legacy_status.as_str() {
-        "migrated" => install_method = "local",
-        "installed" => install_method = "native",
-        "disabled" => auto_updates = false,
-        "enabled" | "no_permissions" | "not_configured" => install_method = "global",
+    match legacy_status.as_deref() {
+        Some("migrated") => install_method = "local",
+        Some("installed") => install_method = "native",
+        Some("disabled") => auto_updates = false,
+        Some("enabled" | "no_permissions" | "not_configured") => install_method = "global",
         _ => {}
     }
 
@@ -2421,56 +2421,63 @@ fn is_write_enabled() -> bool {
     crate::utils::env_utils::is_cometix_write_enabled()
 }
 
+/// Maps to: CC `config.ts:1710-1715` `shouldSkipPluginAutoupdate`.
 pub fn should_skip_plugin_autoupdate() -> bool {
-    if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("FORCE_AUTOUPDATE_PLUGINS").as_deref(),
-    ) {
-        return false;
-    }
-    get_auto_updater_disabled_reason().is_some()
+    is_auto_updater_disabled()
+        && !crate::utils::env_utils::is_env_truthy(
+            crate::utils::process_env::var("FORCE_AUTOUPDATE_PLUGINS").as_deref(),
+        )
 }
 
-pub fn get_auto_updater_disabled_reason() -> Option<&'static str> {
+/// Maps to: CC `config.ts:1717-1720` `AutoUpdaterDisabledReason`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoUpdaterDisabledReason {
+    Development,
+    Env { env_var: String },
+    Config,
+}
+
+/// Maps to: CC `config.ts:1722-1733` `formatAutoUpdaterDisabledReason`.
+pub fn format_auto_updater_disabled_reason(reason: &AutoUpdaterDisabledReason) -> String {
+    match reason {
+        AutoUpdaterDisabledReason::Development => "development build".to_string(),
+        AutoUpdaterDisabledReason::Env { env_var } => format!("{env_var} set"),
+        AutoUpdaterDisabledReason::Config => "config".to_string(),
+    }
+}
+
+/// Maps to: CC `config.ts:1735-1755` `getAutoUpdaterDisabledReason`.
+pub fn get_auto_updater_disabled_reason() -> Option<AutoUpdaterDisabledReason> {
+    // `process.env.NODE_ENV === 'development'`: the official bundle defines
+    // `process.env.NODE_ENV` as "production" (`scripts/build.ts:155-157`), so
+    // the branch is folded away; the call stays visible behind the constant.
+    const NODE_ENV_IS_DEVELOPMENT: bool = false;
+    if NODE_ENV_IS_DEVELOPMENT {
+        return Some(AutoUpdaterDisabledReason::Development);
+    }
     if crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("DISABLE_AUTOUPDATER").as_deref(),
-    ) || crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_AUTOUPDATER").as_deref(),
     ) {
-        return Some("environment");
-    }
-
-    if cfg!(debug_assertions)
-        && !crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("ENABLE_AUTOUPDATER_IN_DEVELOPMENT").as_deref(),
-        )
-    {
-        return Some("development");
-    }
-
-    let config = load_global_config();
-    if config.auto_updates == Some(false) {
-        return Some(if config.auto_updates_protected_for_native == Some(true) {
-            "native-protection"
-        } else {
-            "configuration"
+        return Some(AutoUpdaterDisabledReason::Env {
+            env_var: "DISABLE_AUTOUPDATER".to_string(),
         });
     }
-
+    if let Some(env_var) = crate::utils::privacy_level::get_essential_traffic_only_reason() {
+        return Some(AutoUpdaterDisabledReason::Env {
+            env_var: env_var.to_string(),
+        });
+    }
+    let config = load_global_config();
+    if config.auto_updates == Some(false)
+        && (config.install_method.as_deref() != Some("native")
+            || config.auto_updates_protected_for_native != Some(true))
+    {
+        return Some(AutoUpdaterDisabledReason::Config);
+    }
     None
 }
 
-pub fn format_auto_updater_disabled_reason(reason: &str) -> String {
-    match reason {
-        "environment" => "Auto-updates are disabled by environment variable.".to_string(),
-        "development" => "Auto-updates are disabled in development builds.".to_string(),
-        "native-protection" => {
-            "Auto-updates are disabled because the native install is protected.".to_string()
-        }
-        "configuration" => "Auto-updates are disabled by configuration.".to_string(),
-        other => format!("Auto-updates are disabled by {other}."),
-    }
-}
-
+/// Maps to: CC `config.ts:1700-1702` `isAutoUpdaterDisabled`.
 pub fn is_auto_updater_disabled() -> bool {
     get_auto_updater_disabled_reason().is_some()
 }

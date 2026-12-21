@@ -394,36 +394,6 @@ fn EnableAutoUpdatesSelect<'a>(
     }
 }
 
-fn auto_updates_disabled_env_var() -> Option<&'static str> {
-    if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("DISABLE_AUTOUPDATER").as_deref(),
-    ) {
-        Some("DISABLE_AUTOUPDATER")
-    } else if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_AUTOUPDATER").as_deref(),
-    ) {
-        Some("CLAUDE_CODE_DISABLE_AUTOUPDATER")
-    } else {
-        // CC `config.ts:1742` `getEssentialTrafficOnlyReason()`: a plain
-        // truthiness test, not `isEnvTruthy`.
-        crate::utils::privacy_level::get_essential_traffic_only_reason()
-    }
-}
-
-fn auto_updates_disabled_reason_label() -> &'static str {
-    match auto_updates_disabled_env_var() {
-        Some(env_var) => match env_var {
-            "DISABLE_AUTOUPDATER" => "DISABLE_AUTOUPDATER set",
-            "CLAUDE_CODE_DISABLE_AUTOUPDATER" => "CLAUDE_CODE_DISABLE_AUTOUPDATER set",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => {
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC set"
-            }
-            _ => "environment",
-        },
-        None => "config",
-    }
-}
-
 fn model_value_for_display(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("Default (recommended)")
@@ -2064,13 +2034,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             }
             .into_any()
         } else {
-            // Maps to: CC `Config.tsx:2015-2078` (EnableAutoUpdates). An
-            // environment variable leaves only its message (:2025-2038);
+            // Maps to: CC `Config.tsx:2015-2078` (EnableAutoUpdates). Any
+            // reason but `config` leaves only its message (:2025-2038);
             // otherwise the Select re-enables updates on the chosen channel.
-            // The port has no `development` reason here (see
-            // `auto_updates_disabled_env_var`).
-            let body = match auto_updates_disabled_env_var() {
-                Some(env_var) => vec![
+            use crate::utils::config::AutoUpdaterDisabledReason;
+            let body = match crate::utils::config::get_auto_updater_disabled_reason() {
+                Some(AutoUpdaterDisabledReason::Env { env_var }) => vec![
                     element! {
                         Text(
                             content: "Auto-updates are controlled by an environment variable and cannot be changed here.".to_string(),
@@ -2087,7 +2056,18 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                     }
                     .into_any(),
                 ],
-                None => {
+                // CC `:2028-2030`: `type !== 'config'` and not `env` — the
+                // development build (or no reason at all) reads this line.
+                Some(AutoUpdaterDisabledReason::Development) | None => vec![
+                    element! {
+                        Text(
+                            content: "Auto-updates are disabled in development builds.".to_string(),
+                            wrap: TextWrap::Wrap,
+                        )
+                    }
+                    .into_any(),
+                ],
+                Some(AutoUpdaterDisabledReason::Config) => {
                     let enable_handles = handles.clone();
                     vec![
                     element! {
@@ -2223,8 +2203,16 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                     }
                     None => element! { Text(content: val_text.clone(), color: val_color) }.into_any(),
                 };
+                // CC `:2201-2216`: `({formatAutoUpdaterDisabledReason(reason)})`.
                 let disabled_reason = (item.id == "autoUpdatesChannel" && val_text == "disabled")
-                    .then(|| format!("({})", auto_updates_disabled_reason_label()));
+                    .then(crate::utils::config::get_auto_updater_disabled_reason)
+                    .flatten()
+                    .map(|reason| {
+                        format!(
+                            "({})",
+                            crate::utils::config::format_auto_updater_disabled_reason(&reason)
+                        )
+                    });
                 // CC `:2168-2175`: after the boolean, on its line.
                 let thinking_warning = (item.id == "thinkingEnabled" && show_thinking_warning.get())
                     .then_some(THINKING_WARNING);
@@ -2432,41 +2420,6 @@ mod tests {
         }
     }
 
-    #[component]
-    fn ConfigAutoUpdatesDisabledHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let keybinding_runtime =
-            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-        let mut global_config = GlobalConfig::default();
-        global_config.auto_updates = Some(false);
-        crate::utils::config::set_test_global_config(Some(global_config));
-        let settings = SettingsJson::default();
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = Arc::new(settings);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(keybinding_runtime)) {
-
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(test_store.clone()),
-                        children: crate::state::app_state::ProviderChildren::new(move || element! {
-                            View(flex_direction: FlexDirection::Column) {
-                                Config(max_visible: Some(12u32), header_focused: false)
-                            }
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
     fn canvas_lines(canvas: &Canvas) -> Vec<String> {
         (0..canvas.height())
             .map(|y| {
@@ -2598,32 +2551,24 @@ mod tests {
         open
     }
 
-    /// `ConfigAutoUpdatesDisabledHarness` driven one key per frame; returns
-    /// the text of the frame the last key produced.
-    fn drive_auto_updates_disabled_keys_text(events: Vec<TerminalEvent>) -> String {
-        let canvases = drive_harness(
-            element!(ConfigAutoUpdatesDisabledHarness).into_any(),
-            events.into_iter().map(|event| vec![event]).collect(),
-        );
-        canvas_lines(canvases.last().unwrap()).join("\n")
-    }
-
     #[test]
     fn config_enable_auto_updates_select_sets_the_channel_and_closes() {
         // CC Config.tsx:2051-2075: the chosen channel becomes the row value
         // and is written to userSettings, `minimumVersion` cleared.
+        // The row reads `getAutoUpdaterDisabledReason()` off the global
+        // config each render (`Config.tsx:307`), so the config is a real
+        // file the Enable choice writes through, as in CC.
         let _lock = env_lock().lock().expect("env tests should serialize");
         let _disable_guard = EnvVarGuard::unset("DISABLE_AUTOUPDATER");
-        let _claude_disable_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER");
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-        let writes = IsolatedSettingsWrites::new();
-        // F12 is a key nothing binds: its frame shows the settled choice.
+        let fixture =
+            ConfigWriteFixture::new(serde_json::json!({ "autoUpdates": false }), None, None);
         let mut keys = open_auto_updates_submenu();
         keys.push(press(KeyCode::Down));
         keys.push(press(KeyCode::Enter));
-        keys.push(press(KeyCode::F(12)));
 
-        let text = drive_auto_updates_disabled_keys_text(keys);
+        let frames = fixture.play_settled(keys, false);
+        let text = frames.last().expect("a settled frame");
         let row = text
             .lines()
             .find(|line| line.contains("Auto-update channel"))
@@ -2631,18 +2576,18 @@ mod tests {
         assert!(row.contains("stable"), "canvas=\n{text}");
         assert!(!text.contains("Enable Auto-Updates"), "canvas=\n{text}");
         assert_eq!(
-            writes.user_settings(),
-            Some(serde_json::json!({ "autoUpdatesChannel": "stable" }))
+            fixture.user_settings_file(),
+            serde_json::json!({ "autoUpdatesChannel": "stable" })
         );
     }
 
     /// Clears every variable that disables auto-updates
-    /// (`items::auto_updates_are_disabled`), so the row reads the default
+    /// (`get_auto_updater_disabled_reason`), so the row reads the default
     /// `latest` channel whatever the host exports.
     fn latest_channel_env_guards() -> [EnvVarGuard; 3] {
         [
+            EnvVarGuard::unset("NODE_ENV"),
             EnvVarGuard::unset("DISABLE_AUTOUPDATER"),
-            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER"),
             EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
         ]
     }
@@ -2767,7 +2712,7 @@ mod tests {
         // Neutralize machine-level auto-update kill-switches so the
         // auto-updates picker rows behave identically on every host.
         let _disable_guard = EnvVarGuard::unset("DISABLE_AUTOUPDATER");
-        let _claude_disable_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER");
+        let _node_env_guard = EnvVarGuard::unset("NODE_ENV");
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
         let temp_root = std::env::temp_dir().join(format!(
             "cometix-settings-readonly-{}",
