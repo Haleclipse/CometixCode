@@ -468,15 +468,11 @@ pub fn render_tool_result_lines(
     lines
 }
 
+/// CC `FileEditToolUpdatedMessage.tsx:29-36` counts rows that start with `+`
+/// or `-`, nothing else.
 fn diff_summary(diff_lines: &[String]) -> Option<String> {
-    let additions = diff_lines
-        .iter()
-        .filter(|line| diff_line_marker(line) == Some('+'))
-        .count();
-    let removals = diff_lines
-        .iter()
-        .filter(|line| diff_line_marker(line) == Some('-'))
-        .count();
+    let additions = crate::utils::diff::count_added_lines(diff_lines);
+    let removals = crate::utils::diff::count_removed_lines(diff_lines);
     let mut parts = Vec::new();
     if additions > 0 {
         parts.push(format!(
@@ -524,16 +520,6 @@ fn render_structured_diff_lines(
     } else {
         structured_diff::render_preformatted_lines(diff_lines, false, width)
     }
-}
-
-fn diff_line_marker(line: &str) -> Option<char> {
-    let first = line.chars().next()?;
-    if matches!(first, '+' | '-') {
-        return Some(first);
-    }
-    let rest = line.trim_start();
-    let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    rest.trim_start().chars().next()
 }
 
 /// Maps to CC `FileWriteTool/UI.tsx#countLines`.

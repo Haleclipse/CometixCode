@@ -72,10 +72,22 @@ async fn git_output(cwd: &Path, args: &[&str]) -> Option<(i32, String)> {
         .await
         .ok()?
         .ok()?;
-    Some((
-        output.status.code().unwrap_or(1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    ))
+    let stdout = strip_final_newline(String::from_utf8_lossy(&output.stdout).into_owned());
+    Some((output.status.code().unwrap_or(1), stdout))
+}
+
+/// Maps to: npm `strip-final-newline` 3.0.0, execa's default
+/// `stripFinalNewline` as `execFileNoThrow` returns stdout
+/// (`utils/execFileNoThrow.ts:110-120`): a final LF goes, then a final CR,
+/// each on its own — a lone trailing CR goes too.
+fn strip_final_newline(mut stdout: String) -> String {
+    if stdout.ends_with('\n') {
+        stdout.pop();
+    }
+    if stdout.ends_with('\r') {
+        stdout.pop();
+    }
+    stdout
 }
 
 /// Maps to: CC `utils/gitDiff.ts:307-326` `isInTransientGitState`.
@@ -270,6 +282,29 @@ fn is_diff_metadata(line: &str) -> bool {
         || line.starts_with("Binary files")
 }
 
+/// JS `string.split(/^marker/m)`: the marker only where a line starts — the
+/// input's start or after a JS line terminator (`\n`, `\r`, U+2028, U+2029).
+/// Equivalent only for a non-empty marker without line terminators, which is
+/// what the one caller passes.
+fn split_at_line_starts<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
+    debug_assert!(
+        !marker.is_empty() && !marker.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+    );
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find(marker) {
+        let at = search + found;
+        if at == 0 || text[..at].ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            parts.push(&text[start..at]);
+            start = at + marker.len();
+        }
+        search = at + marker.len();
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 /// Maps to: CC `utils/gitDiff.ts:200-298` `parseGitDiff`.
 pub fn parse_git_diff(stdout: &str) -> BTreeMap<String, Vec<StructuredDiffHunk>> {
     let mut result = BTreeMap::new();
@@ -277,14 +312,19 @@ pub fn parse_git_diff(stdout: &str) -> BTreeMap<String, Vec<StructuredDiffHunk>>
         return result;
     }
 
-    for file_diff in stdout
-        .split("diff --git ")
-        .filter(|part| !part.trim().is_empty())
+    // CC `:207` `stdout.split(/^diff --git /m).filter(Boolean)`.
+    for file_diff in split_at_line_starts(stdout, "diff --git ")
+        .into_iter()
+        .filter(|part| !part.is_empty())
     {
         if result.len() >= MAX_FILES {
             break;
         }
-        if file_diff.len() > MAX_DIFF_SIZE_BYTES {
+        // CC `:214`: `fileDiff.length`, in UTF-16 units (never more than
+        // the UTF-8 bytes, so the byte length screens first).
+        if file_diff.len() > MAX_DIFF_SIZE_BYTES
+            && file_diff.encode_utf16().count() > MAX_DIFF_SIZE_BYTES
+        {
             continue;
         }
         let lines = file_diff.split('\n').collect::<Vec<_>>();
@@ -421,9 +461,11 @@ async fn run_single_file_git(root: &Path, args: &[&str]) -> Option<(bool, String
         .await
         .ok()?
         .ok()?;
+    // CC `gitDiff.ts:415-431` goes through `execFileNoThrowWithCwd`, the same
+    // execa default.
     Some((
         output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
+        strip_final_newline(String::from_utf8_lossy(&output.stdout).into_owned()),
     ))
 }
 
