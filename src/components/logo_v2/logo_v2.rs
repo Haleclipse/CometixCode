@@ -1027,11 +1027,15 @@ mod tests {
             let current_theme = *theme::current();
 
             eprintln!("waiting for: {shown}");
+            // In LogoHeader's column, as mounted: the logo is a fragment, and
+            // the notices after it would stand beside it in the harness's row.
             play_keys(
                 element! {
                     ContextProvider(value: Context::owned(current_theme)) {
                         crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(|| element! { Logo }.into_any()),
+                            children: crate::state::app_state::ProviderChildren::new(|| element! {
+                                View(flex_direction: FlexDirection::Column) { Logo }
+                            }.into_any()),
                         )
                     }
                 }

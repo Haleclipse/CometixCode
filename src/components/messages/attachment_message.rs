@@ -33,6 +33,7 @@ use crate::components::diagnostics_display::DiagnosticsDisplay;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
 use crate::types::message::Attachment;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -183,7 +184,6 @@ fn hook_event_emphasis_line(
 /// joined by newlines and trimmed (`utils/messages.ts:2893-2913`); the wire
 /// value is kept as JSON here (`Attachment::QueuedCommand.prompt`).
 fn prompt_text(prompt: &serde_json::Value) -> String {
-    use crate::utils::string_utils::JsTrim;
     match prompt {
         serde_json::Value::String(text) => text.clone(),
         serde_json::Value::Array(blocks) => blocks
@@ -478,7 +478,7 @@ pub fn AttachmentMessage(
                 // `<Line color="error">`: `Line` defaults `dimColor` to true
                 // (`:549-562`) and no caller passes false, and ThemedText's
                 // `dimColor` beats `color` — the row is `inactive`, not red.
-                let stderr = blocking_error.blocking_error.trim().to_string();
+                let stderr = blocking_error.blocking_error.js_trim().to_string();
                 return element! {
                     View(flex_direction: FlexDirection::Column) {
                         MessageResponse(

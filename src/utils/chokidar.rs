@@ -2340,11 +2340,15 @@ mod tests {
     fn await_write_finish_reports_a_growing_file_once_it_settles_like_chokidar() {
         use std::io::Write as _;
 
+        // Far above the 50 ms between pieces: the size also holds while the
+        // writing or the watching thread is stalled, and chokidar reports a
+        // stall as long as the threshold too.
+        let threshold = Duration::from_secs(1);
         let scratch = Scratch::new("await-write");
         let root = scratch.0.clone();
         let (_watcher, rx) = start(
             vec![root.clone()],
-            awaiting_writes(Duration::from_millis(200), Duration::from_millis(50)),
+            awaiting_writes(threshold, Duration::from_millis(50)),
         );
         ready(&rx);
 
@@ -2355,19 +2359,20 @@ mod tests {
             .open(&file)
             .unwrap();
         // About 300 ms of writing, a piece every 50 ms.
+        let mut last_write = Instant::now();
         for piece in 0..7 {
             if piece > 0 {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            last_write = Instant::now();
             handle.write_all(b"piece\n").unwrap();
             handle.flush().unwrap();
         }
-        let last_write = Instant::now();
         drop(handle);
 
         let mut seen = until_event(&rx, WatchEvent::Add(file.clone()));
         assert!(
-            last_write.elapsed() >= Duration::from_millis(200),
+            last_write.elapsed() >= threshold,
             "reported only once the size held for the threshold"
         );
         let sentinel = root.join("s.txt");

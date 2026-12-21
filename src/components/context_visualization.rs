@@ -147,7 +147,12 @@ fn percent(tokens: u64, raw_max_tokens: u64) -> String {
     if raw_max_tokens == 0 {
         "0.0%".to_string()
     } else {
-        format!("{:.1}%", (tokens as f64 / raw_max_tokens as f64) * 100.0)
+        // CC `toFixed(1)`: a tie rounds up, where `{:.1}` rounds it to even.
+        format!(
+            "{}%",
+            ryu_js::Buffer::new()
+                .format_to_fixed((tokens as f64 / raw_max_tokens as f64) * 100.0, 1)
+        )
     }
 }
 
@@ -210,8 +215,14 @@ pub fn ContextVisualization(
                         }
                     }).collect::<Vec<_>>())
                 }
-                View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
-                    Text(content: format!("{} · {}/{} tokens ({}%)", data.model, format_tokens(data.total_tokens), format_tokens(data.raw_max_tokens), data.percentage), color: theme.inactive, wrap: TextWrap::NoWrap)
+                // CC `:187` `flexShrink={0}`: a line longer than the space
+                // left beside the grid keeps its one-line layout and wraps as
+                // it is painted (`render-node-to-output.ts:568`), so what
+                // wraps lands on the line below, which is painted after it.
+                // Yoga still measures the column at most as wide as the row,
+                // so a line longer than that is laid out on several.
+                View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32, max_width: 100pct) {
+                    Text(content: format!("{} · {}/{} tokens ({}%)", data.model, format_tokens(data.total_tokens), format_tokens(data.raw_max_tokens), data.percentage), color: theme.inactive)
                     #(collapse_lines.into_iter().enumerate().map(|(idx, line)| element! {
                         Text(content: line, color: if idx == 0 { theme.inactive } else { theme.warning }, wrap: TextWrap::Wrap)
                     }).collect::<Vec<_>>())
@@ -222,26 +233,26 @@ pub fn ContextVisualization(
                         let percent_display = percent(cat.tokens, data.raw_max_tokens);
                         element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "⛁".to_string(), color: cat.color, wrap: TextWrap::NoWrap)
-                                Text(content: format!(" {}: ", cat.name), wrap: TextWrap::NoWrap)
-                                Text(content: format!("{token_display} tokens ({percent_display})"), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                Text(content: "⛁".to_string(), color: cat.color)
+                                Text(content: format!(" {}: ", cat.name))
+                                Text(content: format!("{token_display} tokens ({percent_display})"), color: theme.inactive)
                             }
                         }
                     }).collect::<Vec<_>>())
                     #(if free_space_tokens > 0 {
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: "⛶".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                Text(content: " Free space: ".to_string(), wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} ({})", format_tokens(free_space_tokens), percent(free_space_tokens, data.raw_max_tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                Text(content: "⛶".to_string(), color: theme.inactive)
+                                Text(content: " Free space: ".to_string())
+                                Text(content: format!("{} ({})", format_tokens(free_space_tokens), percent(free_space_tokens, data.raw_max_tokens)), color: theme.inactive)
                             }
                         })
                     } else { None })
                     #(autocompact_category.map(|cat| element! {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: "⛝".to_string(), color: cat.color, wrap: TextWrap::NoWrap)
-                            Text(content: format!(" {}: ", cat.name), color: theme.inactive, wrap: TextWrap::NoWrap)
-                            Text(content: format!("{} tokens ({})", format_tokens(cat.tokens), percent(cat.tokens, data.raw_max_tokens)), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: "⛝".to_string(), color: cat.color)
+                            Text(content: format!(" {}: ", cat.name), color: theme.inactive)
+                            Text(content: format!("{} tokens ({})", format_tokens(cat.tokens), percent(cat.tokens, data.raw_max_tokens)), color: theme.inactive)
                         }
                     }))
                 }
@@ -386,7 +397,7 @@ pub fn ContextVisualization(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::analyze_context::ContextMemoryFileInfo;
+    use crate::utils::analyze_context::{ContextGridSquare, ContextMemoryFileInfo};
     use crate::utils::theme;
 
     /// CC `:387-390`: a memory file path longer than the row wraps under
@@ -441,5 +452,75 @@ mod tests {
             "canvas=\n{text}"
         );
         assert_eq!(rows[2], "└ /repo/CLAUDE.md: 6k tokens", "canvas=\n{text}");
+    }
+
+    /// CC `:187-262` beside a 1M model's 20-cell grid at 80 columns: a legend
+    /// line longer than what is left wraps instead of losing its tail, and a
+    /// title longer than the whole row pushes the lines below it down. The
+    /// rows are what CC's own Ink paints for the same tree.
+    #[test]
+    fn a_legend_line_too_long_for_the_space_beside_the_grid_wraps() {
+        let legend = |model: &str, raw_max_tokens: u64, percentage: u64| {
+            let square = ContextGridSquare {
+                category_name: "Free space".to_string(),
+                color: Color::Reset,
+                square_fullness: 1.0,
+            };
+            let data = ContextData {
+                categories: vec![ContextCategory {
+                    name: RESERVED_CATEGORY_NAME.to_string(),
+                    tokens: 33_000,
+                    color: Color::Reset,
+                    is_deferred: false,
+                }],
+                total_tokens: 27_100,
+                raw_max_tokens,
+                percentage,
+                grid_rows: vec![vec![square; 20]; 10],
+                model: model.to_string(),
+                ..ContextData::default()
+            };
+            element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    ContextVisualization(data: data)
+                }
+            }
+            .render(Some(80))
+            .to_string()
+            .lines()
+            .map(|line| line.chars().skip(40).collect::<String>().trim().to_string())
+            .collect::<Vec<_>>()
+        };
+
+        let rows = legend("deepseek/deepseek-v4.1-flash[1m]", 1_000_000, 3);
+        assert_eq!(rows[1], "deepseek/deepseek-v4.1-flash[1m] ·", "{rows:#?}");
+        assert!(rows[2].ends_with(".1k/1m tokens (3%)"), "{rows:#?}");
+        assert_eq!(
+            rows[3..6],
+            [
+                "Estimated usage by category",
+                "⛝ Autocompact buffer: 33k tokens",
+                "(3.3%)"
+            ],
+            "{rows:#?}"
+        );
+
+        let rows = legend(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
+            200_000,
+            14,
+        );
+        assert!(
+            rows[3].ends_with("27.1k/200k tokens (14%)"),
+            "the title keeps its count, {rows:#?}"
+        );
+        assert_eq!(rows[4], "Estimated usage by category", "{rows:#?}");
+    }
+
+    /// CC `:202` `toFixed(1)`.
+    #[test]
+    fn percentages_round_a_tie_up_like_official() {
+        assert_eq!(percent(500, 200_000), "0.3%");
+        assert_eq!(percent(33_000, 1_000_000), "3.3%");
     }
 }

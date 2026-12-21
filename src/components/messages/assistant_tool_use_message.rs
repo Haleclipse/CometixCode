@@ -1,6 +1,6 @@
 //! Maps to: CC `components/messages/AssistantToolUseMessage.tsx`.
 
-use crate::components::design_system::progress_bar::{ProgressBar, progress_bar_text};
+use crate::components::design_system::progress_bar::ProgressBar;
 use crate::components::file_path_link::file_path_link_segment;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::hook_progress_message::HookProgressMessage;

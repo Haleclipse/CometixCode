@@ -638,4 +638,53 @@ mod tests {
             assert!(canvas.to_string().contains("✻ Thinking…"));
         }
     }
+
+    /// CC `MessageRow.tsx:224` leaves a row in OffscreenFreeze's row `<Box>`,
+    /// so a system or attachment row is as wide as its content and paints its
+    /// background to one cell past the text; a user row has
+    /// `Message.tsx:169`'s full-width column in between.
+    #[test]
+    fn only_user_rows_paint_their_background_across_the_line_like_official() {
+        let painted = |row: RenderableMessage| {
+            let canvas = element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            View(width: 40u32, flex_direction: FlexDirection::Column) {
+                                Message(message: row.clone())
+                            }
+                        }.into_any()),
+                    )
+                }
+            }
+            .render(Some(40));
+            (0..40)
+                .filter(|column| {
+                    canvas
+                        .cell(*column, 0)
+                        .is_some_and(|cell| cell.background_color.is_some())
+                })
+                .count()
+        };
+        let echo = crate::utils::messages::format_command_input_tags("theme", "");
+        assert_eq!(
+            painted(RenderableMessage {
+                uuid: "echo".to_string(),
+                kind: RenderableMessageKind::System(SystemMessage::local_command(echo.clone())),
+            }),
+            "❯ /theme".chars().count() + 1
+        );
+        assert_eq!(painted(RenderableMessage::user("typed", echo)), 40);
+        let queued = serde_json::from_value::<crate::types::message::Attachment>(
+            serde_json::json!({ "type": "queued_command", "prompt": "hello there" }),
+        )
+        .expect("a queued command attachment");
+        assert_eq!(
+            painted(RenderableMessage {
+                uuid: "queued".to_string(),
+                kind: RenderableMessageKind::Attachment(queued),
+            }),
+            "❯ hello there".chars().count() + 1
+        );
+    }
 }
