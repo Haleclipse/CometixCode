@@ -4,36 +4,19 @@
 //! directly (CC's prop is `attachment: Attachment`) and derives every display
 //! string at render time, like CC's switch (`AttachmentMessage.tsx:162`).
 //! Read summaries derive their counts from the FileReadToolOutput payload
-//! (`:169-192`) and hook attachments render per-hook-type lines with CC's
+//! (`:169-194`) and hook attachments render per-hook-type lines with CC's
 //! colors and Stop-hook null gates (`:350-434`) — the pre-D2 simplified copy
 //! for both was aligned on 2026-08-07 (it was legacy shorthand, never a
 //! user-ruled deviation).
-//!
-//! # Known seam: `<Text bold>` spans in the shared `content` path
-//!
-//! CC emphasizes a substring of many rows — `Listed directory <Text bold>{path}</Text>`
-//! (`:166`), `Read <Text bold>{path}</Text> (…)` (`:174-192`),
-//! `Referenced file <Text bold>{path}</Text>` (`:198`),
-//! `Loaded <Text bold>{path}</Text>` (`:220`),
-//! `Read MCP resource <Text bold>{name}</Text> from {server}` (`:342`),
-//! `Task "<Text bold>{description}</Text>" {statusText}` (`:511`), and more.
-//! The tail of this component funnels all of those through one `content: String`
-//! and a single `MessageResponse`, so every one of them renders flat.
-//!
-//! The two hook rows CC bolds (`:359-363` async completion, `:427-434`
-//! permission decision) were un-flattened under #191 via
-//! [`hook_event_emphasis_line`], and the skill/agent listing counts and the
-//! recalled-memories count render as `MixedText` in their own typed branches;
-//! the `content`-path rows above are NOT fixed and need the same `MixedText`
-//! treatment plus a `content`-as-spans refactor. Do not read the fixed arms as
-//! evidence that the rest are aligned.
 
 use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::diagnostics_display::DiagnosticsDisplay;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
 use crate::types::message::Attachment;
-use crate::utils::string_utils::JsTrim;
+use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{JsTrim, plural};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -119,18 +102,7 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// CC keeps `displayPath` beside the absolute path for stable display; old
-/// sessions may lack it (backfilled at the recovery seam per
-/// conversationRecovery.ts:112-131), so fall back to the raw path.
-fn display_or<'a>(display_path: &'a str, fallback: &'a str) -> &'a str {
-    if display_path.is_empty() {
-        fallback
-    } else {
-        display_path
-    }
-}
-
-/// Maps to: CC `AttachmentMessage.tsx:169-192` — the parenthesized read
+/// Maps to: CC `AttachmentMessage.tsx:169-194` — the parenthesized read
 /// summary derived from the typed `FileReadToolOutput` payload
 /// (`content.file.cells.length` cells / `unchanged` / `numLines` with the
 /// truncation `+` / `formatFileSize(originalSize)`).
@@ -154,29 +126,46 @@ fn read_content_summary(
     }
 }
 
-/// The two hook rows CC renders as `prefix <Text bold>{hookEvent}</Text> suffix`
-/// inside a `Line` — `async_hook_response` (`AttachmentMessage.tsx:359-363`) and
-/// `hook_permission_decision` (`:427-434`).
-///
-/// One `MixedText` run rather than sibling `Text`s: CC nests the bold span
-/// inside the `Line`'s single `<Text … wrap="wrap">` (`:562`), so the whole row
-/// wraps as one text run. `Line`'s `dimColor` default (`:550`) maps to
-/// `theme.inactive`, which every other hook arm in this file already uses, and
-/// the bold span inherits it in Ink — CC only opts out of dim+bold explicitly
-/// where it needs to (`:539-547`), which it does not do here.
-fn hook_event_emphasis_line(
-    theme: &Theme,
-    prefix: String,
-    hook_event: &str,
-    suffix: &str,
-) -> Vec<MixedTextContent> {
-    vec![
-        MixedTextContent::new(prefix).color(theme.inactive),
-        MixedTextContent::new(hook_event)
-            .color(theme.inactive)
-            .weight(Weight::Bold),
-        MixedTextContent::new(suffix).color(theme.inactive),
-    ]
+/// Maps to: CC `AttachmentMessage.tsx:549-568` `Line` at its defaults:
+/// `MessageResponse` around one wrapping `<Text dimColor>`. The nested
+/// `<Text bold>` spans are runs of the same text, so the row wraps as one.
+fn line(contents: Vec<MixedTextContent>) -> AnyElement<'static> {
+    element! {
+        MessageResponse {
+            MixedText(wrap: TextWrap::Wrap, contents: contents)
+        }
+    }
+    .into_any()
+}
+
+/// CC's `<Box flexDirection="row" width="100%" marginTop={1}>` rows (`:439`,
+/// `:508`, `:535`): the circle, then one dim text beside it. The margin does
+/// not follow `addMargin`. The circle keeps its width where CC's two texts
+/// shrink together (PORTING `Ink row box holding wrapping text`).
+fn circle_row(theme: &Theme, contents: Vec<MixedTextContent>) -> AnyElement<'static> {
+    element! {
+        View(flex_direction: FlexDirection::Row, width: 100pct, margin_top: 1u32) {
+            View(flex_shrink: 0.0f32) {
+                Text(
+                    content: format!("{} ", crate::constants::figures::BLACK_CIRCLE),
+                    color: theme.inactive,
+                )
+            }
+            MixedText(wrap: TextWrap::Wrap, contents: contents)
+        }
+    }
+    .into_any()
+}
+
+/// A run of a row's `<Text dimColor>`.
+fn dim(theme: &Theme, text: impl ToString) -> MixedTextContent {
+    MixedTextContent::new(text).color(theme.inactive)
+}
+
+/// A `<Text bold>` nested in a row's `<Text dimColor>`, whose colour it
+/// inherits.
+fn bold(theme: &Theme, text: impl ToString) -> MixedTextContent {
+    dim(theme, text).weight(Weight::Bold)
 }
 
 /// CC `queued_command` render (`AttachmentMessage.tsx:303-306`): a string
@@ -257,18 +246,6 @@ pub fn AttachmentMessage(
         .into_any();
     }
 
-    // CC `AttachmentMessage.tsx:477-481` `TaskStatusMessage`: on ant builds a
-    // killed task's status is shown in the CoordinatorTaskPanel, so the chat
-    // renders it null.
-    if crate::utils::build_profile::build_audience().is_internal()
-        && matches!(
-            props.attachment.as_ref(),
-            Some(Attachment::TaskStatus { status, .. }) if status == "killed"
-        )
-    {
-        return element! { Fragment }.into_any();
-    }
-
     if let Some(Attachment::SkillListing {
         skill_count,
         is_initial,
@@ -280,22 +257,11 @@ pub fn AttachmentMessage(
             return element! { Fragment }.into_any();
         }
         let noun = if skill_count == 1 { "skill" } else { "skills" };
-        // CC `:284-289` through `Line` (`:549-568`): `MessageResponse` around
-        // one wrapping `<Text dimColor>` with the bold count inside it.
-        return element! {
-            MessageResponse {
-                MixedText(
-                    wrap: TextWrap::Wrap,
-                    contents: vec![
-                        MixedTextContent::new(skill_count.to_string())
-                            .color(theme.inactive)
-                            .weight(Weight::Bold),
-                        MixedTextContent::new(format!(" {noun} available")).color(theme.inactive),
-                    ],
-                )
-            }
-        }
-        .into_any();
+        // CC `:284-289`.
+        return line(vec![
+            bold(&theme, skill_count),
+            dim(&theme, format!(" {noun} available")),
+        ]);
     }
 
     if let Some(Attachment::AgentListingDelta {
@@ -311,36 +277,25 @@ pub fn AttachmentMessage(
         }
         let count = added_types.len();
         let noun = if count == 1 { "type" } else { "types" };
-        // CC `:296-299` through `Line`, as the skill listing above.
-        return element! {
-            MessageResponse {
-                MixedText(
-                    wrap: TextWrap::Wrap,
-                    contents: vec![
-                        MixedTextContent::new(count.to_string())
-                            .color(theme.inactive)
-                            .weight(Weight::Bold),
-                        MixedTextContent::new(format!(" agent {noun} available"))
-                            .color(theme.inactive),
-                    ],
-                )
-            }
-        }
-        .into_any();
+        // CC `:296-300`.
+        return line(vec![
+            bold(&theme, count),
+            dim(&theme, format!(" agent {noun} available")),
+        ]);
     }
 
+    // CC `:437-451`.
     if let Some(Attachment::TeammateShutdownBatch { count }) = props.attachment.clone() {
-        let noun = if count == 1 { "teammate" } else { "teammates" };
-        return element! {
-            View(
-                flex_direction: FlexDirection::Row,
-                margin_top: if props.add_margin { 1u32 } else { 0u32 },
-            ) {
-                Text(content: "● ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: format!("{count} {noun} shut down gracefully"), color: theme.inactive)
-            }
-        }
-        .into_any();
+        return circle_row(
+            &theme,
+            vec![dim(
+                &theme,
+                format!(
+                    "{count} {} shut down gracefully",
+                    plural(count, "teammate", None)
+                ),
+            )],
+        );
     }
 
     // CC `AttachmentMessage.tsx:302-322`: a queued command lands as the
@@ -542,31 +497,16 @@ pub fn AttachmentMessage(
             } => {
                 // Maps to: CC `AttachmentMessage.tsx:427-434` —
                 //   `{action} by <Text bold>{attachment.hookEvent}</Text> hook`
-                // The hook event name is its own BOLD span; the rest of the row
-                // is the `Line` default (`:549-568`, `dimColor` → theme.inactive
-                // here). #191: this used to be one flat `format!`, which the
-                // `hook_permission_decision` producer added by #186 made
-                // user-visible on the PermissionRequest path.
                 let action = if decision == "allow" {
                     "Allowed"
                 } else {
                     "Denied"
                 };
-                return element! {
-                    MessageResponse {
-                        MixedText(
-                            // CC `Line`'s `<Text … wrap="wrap">` (`:562`).
-                            wrap: TextWrap::Wrap,
-                            contents: hook_event_emphasis_line(
-                                &theme,
-                                format!("{action} by "),
-                                &hook_event,
-                                " hook",
-                            ),
-                        )
-                    }
-                }
-                .into_any();
+                return line(vec![
+                    dim(&theme, format!("{action} by ")),
+                    bold(&theme, hook_event),
+                    dim(&theme, " hook"),
+                ]);
             }
             Attachment::AsyncHookResponse { hook_event, .. } => {
                 // CC :350-363: SessionStart completions only in verbose; all
@@ -578,89 +518,124 @@ pub fn AttachmentMessage(
                 }
                 // Maps to: CC `AttachmentMessage.tsx:359-363` —
                 //   `Async hook <Text bold>{attachment.hookEvent}</Text> completed`
-                // Same flattened-bold defect as the `hook_permission_decision`
-                // arm above; found by reading CC's block rather than the one
-                // reported line (#191).
-                return element! {
-                    MessageResponse {
-                        MixedText(
-                            wrap: TextWrap::Wrap,
-                            contents: hook_event_emphasis_line(
-                                &theme,
-                                "Async hook ".to_string(),
-                                &hook_event,
-                                " completed",
-                            ),
-                        )
-                    }
-                }
-                .into_any();
+                return line(vec![
+                    dim(&theme, "Async hook "),
+                    bold(&theme, hook_event),
+                    dim(&theme, " completed"),
+                ]);
             }
             _ => {}
         }
     }
 
-    let content = match props.attachment.clone() {
-        Some(Attachment::Directory {
-            path, display_path, ..
-        }) => format!("Listed directory {}/", display_or(&display_path, &path)),
-        // CC AttachmentMessage.tsx:169-192: `file` and `already_read_file`
-        // share one render deriving the count from the FileReadToolOutput
-        // payload (notebook cells / unchanged / line count with truncation
-        // `+` / formatted byte size).
+    match props.attachment.clone() {
+        // CC `:163-168`.
+        Some(Attachment::Directory { display_path, .. }) => line(vec![
+            dim(&theme, "Listed directory "),
+            bold(
+                &theme,
+                format!("{display_path}{}", std::path::MAIN_SEPARATOR),
+            ),
+        ]),
+        // CC `:169-194`: `file` and `already_read_file` share one render
+        // deriving the count from the FileReadToolOutput payload (notebook
+        // cells / unchanged / line count with truncation `+` / formatted
+        // byte size).
         Some(
             Attachment::File {
-                filename,
                 content,
                 truncated,
                 display_path,
+                ..
             }
             | Attachment::AlreadyReadFile {
-                filename,
                 content,
                 truncated,
                 display_path,
+                ..
             },
-        ) => format!(
-            "Read {} ({})",
-            display_or(&display_path, &filename),
-            read_content_summary(&content, truncated)
-        ),
+        ) => line(vec![
+            dim(&theme, "Read "),
+            bold(&theme, display_path),
+            dim(
+                &theme,
+                format!(" ({})", read_content_summary(&content, truncated)),
+            ),
+        ]),
+        // CC `:201-207`.
         Some(Attachment::PdfReference {
-            filename,
             page_count,
             display_path,
             ..
-        }) => format!(
-            "Read {} (PDF reference ({page_count} pages))",
-            display_or(&display_path, &filename)
-        ),
-        Some(Attachment::CompactFileReference {
-            filename,
-            display_path,
-        }) => format!("Referenced file {}", display_or(&display_path, &filename)),
+        }) => line(vec![
+            dim(&theme, "Referenced PDF "),
+            bold(&theme, display_path),
+            dim(&theme, format!(" ({page_count} pages)")),
+        ]),
+        // CC `:195-200`.
+        Some(Attachment::CompactFileReference { display_path, .. }) => line(vec![
+            dim(&theme, "Referenced file "),
+            bold(&theme, display_path),
+        ]),
+        // CC `:137-159`: with the feature off, as in the official build, the
+        // switch's `default` renders it null.
         Some(Attachment::SkillDiscovery { skills, .. }) => {
+            if !feature_enabled(FeatureFlag::ExperimentalSkillSearch) || skills.is_empty() {
+                return element! { Fragment }.into_any();
+            }
+            // Ant users get shortIds inline so they can /skill-feedback while
+            // the turn is still fresh.
             let names = skills
                 .iter()
-                .map(|skill| skill.name.as_str())
+                .map(|skill| match skill.short_id.as_deref().truthy() {
+                    Some(short_id) => format!("{} [{short_id}]", skill.name),
+                    None => skill.name.clone(),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("Relevant skills: {names}")
+            let hint = skills[0]
+                .short_id
+                .as_deref()
+                .truthy()
+                .filter(|_| {
+                    crate::utils::build_profile::build_audience().is_internal()
+                        && !crate::utils::env_utils::is_env_truthy(
+                            crate::utils::process_env::var("IS_DEMO").as_deref(),
+                        )
+                })
+                .map(|first_id| {
+                    format!(" · /skill-feedback {first_id} 1=wrong 2=noisy 3=good [comment]")
+                })
+                .unwrap_or_default();
+            line(vec![
+                bold(&theme, skills.len()),
+                dim(
+                    &theme,
+                    format!(
+                        " relevant {}: {names}{hint}",
+                        plural(skills.len(), "skill", None)
+                    ),
+                ),
+            ])
         }
+        // CC `:268-279`.
         Some(Attachment::DynamicSkill {
             skill_names,
             display_path,
             ..
         }) => {
             let count = skill_names.len();
-            format!(
-                "Loaded {count} {} from {display_path}",
-                if count == 1 { "skill" } else { "skills" }
-            )
+            line(vec![
+                dim(&theme, "Loaded "),
+                bold(&theme, format!("{count} {}", plural(count, "skill", None))),
+                dim(&theme, " from "),
+                bold(&theme, display_path),
+            ])
         }
-        Some(Attachment::NestedMemory {
-            path, display_path, ..
-        }) => format!("Loaded {}", display_or(&display_path, &path)),
+        // CC `:217-222`.
+        Some(Attachment::NestedMemory { display_path, .. }) => {
+            line(vec![dim(&theme, "Loaded "), bold(&theme, display_path)])
+        }
         Some(
             Attachment::HookBlockingError { .. }
             | Attachment::HookNonBlockingError { .. }
@@ -678,45 +653,65 @@ pub fn AttachmentMessage(
         Some(Attachment::TeammateMailbox { .. }) => {
             unreachable!("mailbox attachments render in the typed branch above")
         }
-        Some(Attachment::McpResource { name, server, .. }) => {
-            format!("Read MCP resource {name} from {server}")
-        }
+        // CC `:339-345`.
+        Some(Attachment::McpResource { name, server, .. }) => line(vec![
+            dim(&theme, "Read MCP resource "),
+            bold(&theme, name),
+            dim(&theme, format!(" from {server}")),
+        ]),
+        // Maps to: CC `:472-491` `TaskStatusMessage`.
         Some(Attachment::TaskStatus {
+            task_id,
             task_type,
             status,
             description,
             ..
         }) => {
-            if task_type == "in_process_teammate" && status == "completed" {
-                "Teammate shut down gracefully".to_string()
-            } else {
-                let status_text = match status.as_str() {
-                    "completed" => "completed in background".to_string(),
-                    "killed" => "stopped".to_string(),
-                    "running" => "still running in background".to_string(),
-                    other => other.to_string(),
-                };
-                format!("Task \"{}\" {}", description, status_text)
+            // On ant builds a killed task's status is shown in the
+            // CoordinatorTaskPanel, so the chat renders it null.
+            if crate::utils::build_profile::build_audience().is_internal() && status == "killed" {
+                return element! { Fragment }.into_any();
             }
+            // Only a teammate's row reads AppState.
+            if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
+                && task_type == "in_process_teammate"
+            {
+                return element! {
+                    TeammateTaskStatus(task_id: task_id, status: status, description: description)
+                }
+                .into_any();
+            }
+            element! {
+                GenericTaskStatus(status: status, description: description)
+            }
+            .into_any()
         }
-        // Maps to: CC `AttachmentMessage.tsx:207-217` `case 'selected_lines_in_ide'`.
+        // CC `:208-216`.
         Some(Attachment::SelectedLinesInIde {
             ide_name,
             line_start,
             line_end,
-            filename,
             display_path,
             ..
-        }) => format!(
-            "⧉ Selected {} lines from {} in {ide_name}",
-            line_end.saturating_sub(line_start).saturating_add(1),
-            display_or(&display_path, &filename)
-        ),
-        // Maps to: CC `AttachmentMessage.tsx:339-344` `case 'plan_file_reference'`.
-        Some(Attachment::PlanFileReference { plan_file_path, .. }) => {
-            format!("Plan file referenced ({plan_file_path})")
-        }
-        // Maps to: CC `AttachmentMessage.tsx:345-351` `case 'invoked_skills'`.
+        }) => line(vec![
+            dim(&theme, "⧉ Selected "),
+            bold(
+                &theme,
+                line_end.saturating_sub(line_start).saturating_add(1),
+            ),
+            dim(&theme, " lines from "),
+            bold(&theme, display_path),
+            dim(&theme, format!(" in {ide_name}")),
+        ]),
+        // CC `:324-329`.
+        Some(Attachment::PlanFileReference { plan_file_path, .. }) => line(vec![dim(
+            &theme,
+            format!(
+                "Plan file referenced ({})",
+                crate::utils::file::get_display_path(&plan_file_path)
+            ),
+        )]),
+        // CC `:330-336`.
         Some(Attachment::InvokedSkills { skills }) => {
             if skills.is_empty() {
                 return element! { Fragment }.into_any();
@@ -726,7 +721,7 @@ pub fn AttachmentMessage(
                 .map(|skill| skill.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("Skills restored ({names})")
+            line(vec![dim(&theme, format!("Skills restored ({names})"))])
         }
         // CC's switch has no case for these; `default:` returns null
         // (AttachmentMessage.tsx:452-467).
@@ -768,9 +763,7 @@ pub fn AttachmentMessage(
             // the match exhaustive without reintroducing it as null-rendering.
             | Attachment::AgentListingDelta { .. }
             | Attachment::Unknown(_),
-        ) => {
-            return element! { Fragment }.into_any();
-        }
+        ) => element! { Fragment }.into_any(),
         Some(
             Attachment::SkillListing { .. }
             | Attachment::TeammateShutdownBatch { .. }
@@ -779,15 +772,78 @@ pub fn AttachmentMessage(
         ) => {
             unreachable!("handled above")
         }
-        None => "Attachment".to_string(),
-    };
-
-    element! {
-        View {
-            MessageResponse(content: content, color: Some(theme.inactive))
-        }
+        None => element! { Fragment }.into_any(),
     }
-    .into_any()
+}
+
+#[derive(Default, Props)]
+struct TaskStatusProps {
+    task_id: String,
+    status: String,
+    description: String,
+}
+
+/// Maps to: CC `AttachmentMessage.tsx:493-515` `GenericTaskStatus`.
+#[component]
+fn GenericTaskStatus(props: &TaskStatusProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<Theme>();
+    let status_text = match props.status.as_str() {
+        "completed" => "completed in background",
+        "killed" => "stopped",
+        "running" => "still running in background",
+        other => other,
+    };
+    circle_row(
+        &theme,
+        vec![
+            dim(&theme, "Task \""),
+            bold(&theme, &props.description),
+            dim(&theme, format!("\" {status_text}")),
+        ],
+    )
+}
+
+/// Maps to: CC `AttachmentMessage.tsx:517-546` `TeammateTaskStatus`.
+#[component]
+fn TeammateTaskStatus(props: &TaskStatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let task_id = props.task_id.clone();
+    let identity = crate::state::app_state::use_app_state(&mut hooks, move |state| {
+        state
+            .tasks
+            .get(&task_id)
+            .and_then(|task| {
+                crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+            })
+            .map(|task| {
+                (
+                    task.identity.agent_name.clone(),
+                    task.identity.color.clone(),
+                )
+            })
+    });
+    // CC `:525-528`: not in the store yet, or another type of task.
+    let Some((agent_name, color)) = identity else {
+        return element! {
+            GenericTaskStatus(status: props.status.clone(), description: props.description.clone())
+        }
+        .into_any();
+    };
+    let theme = hooks.use_context::<Theme>();
+    let agent_color = crate::utils::iocraft_color::to_iocraft_color(color.as_deref(), *theme);
+    let status_text = match props.status.as_str() {
+        "completed" => "shut down gracefully",
+        other => other,
+    };
+    circle_row(
+        &theme,
+        vec![
+            dim(&theme, "Teammate "),
+            MixedTextContent::new(format!("@{agent_name}"))
+                .color(agent_color)
+                .weight(Weight::Bold),
+            dim(&theme, format!(" {status_text}")),
+        ],
+    )
 }
 
 #[cfg(test)]

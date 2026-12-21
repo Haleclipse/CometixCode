@@ -643,12 +643,13 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
             });
         }
     }
+    // Only the built-in tools are ranked (CC `analyzeContext.ts:433`); the MCP
+    // tools (`:702-709`) and the agents keep the order they come in.
     system_tools.sort_by_key(|tool| std::cmp::Reverse(tool.tokens));
-    mcp_tools.sort_by_key(|tool| std::cmp::Reverse(tool.tokens));
     let built_in_tool_tokens = system_tools.iter().map(|tool| tool.tokens).sum::<u64>();
     let mcp_tool_tokens = mcp_tools.iter().map(|tool| tool.tokens).sum::<u64>();
 
-    let mut agents = input
+    let agents = input
         .agent_definitions
         .active_agents
         .iter()
@@ -662,7 +663,6 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
             )) as u64),
         })
         .collect::<Vec<_>>();
-    agents.sort_by_key(|agent| std::cmp::Reverse(agent.tokens));
     let agent_tokens = agents.iter().map(|agent| agent.tokens).sum::<u64>();
 
     // Maps to CC `getLimitedSkillToolCommands(getCwd())`: use the same

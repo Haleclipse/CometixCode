@@ -757,7 +757,7 @@ pub(crate) async fn generate_file_attachment(
         return None;
     }
     let path = std::path::Path::new(filename);
-    let display_path = attachment_display_path(path, &cwd);
+    let display_path = crate::utils::path::node_path_relative(&cwd, path);
 
     if mode == FileAttachmentMode::AtMention {
         // CC keeps the synchronous size gate separate from the subsequent
@@ -1001,12 +1001,6 @@ pub(crate) fn parse_at_mentioned_file_lines(mention: &str) -> AtMentionedFileLin
     }
 }
 
-fn attachment_display_path(path: &std::path::Path, cwd: &std::path::Path) -> String {
-    path.strip_prefix(cwd)
-        .map(|relative| relative.display().to_string())
-        .unwrap_or_else(|_| path.display().to_string())
-}
-
 fn file_attachment_payload(
     filename: &str,
     display_path: &str,
@@ -1063,7 +1057,7 @@ async fn process_at_mentioned_files(
         if is_file_read_denied(&path_text, &app_state.tool_permission_context, &cwd) {
             continue;
         }
-        let display_path = attachment_display_path(&path, &cwd);
+        let display_path = crate::utils::path::node_path_relative(&cwd, &path);
         if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             let Ok(entries) = std::fs::read_dir(&path) else {
                 continue;
@@ -2441,43 +2435,6 @@ fn get_critical_system_reminder_attachments(
     }]
 }
 
-fn relative_display_path(from: &std::path::Path, to: &std::path::Path) -> String {
-    use std::path::Component;
-
-    let from_components = from.components().collect::<Vec<_>>();
-    let to_components = to.components().collect::<Vec<_>>();
-    let common = from_components
-        .iter()
-        .zip(&to_components)
-        .take_while(|(left, right)| left == right)
-        .count();
-
-    // Different Windows volumes/prefixes cannot be represented relatively;
-    // Node returns the absolute destination in that case.
-    if from_components
-        .first()
-        .zip(to_components.first())
-        .is_some_and(|(left, right)| {
-            matches!(left, Component::Prefix(_) | Component::RootDir)
-                && matches!(right, Component::Prefix(_) | Component::RootDir)
-                && left != right
-        })
-    {
-        return to.display().to_string();
-    }
-
-    let mut relative = std::path::PathBuf::new();
-    for component in &from_components[common..] {
-        if matches!(component, Component::Normal(_)) {
-            relative.push("..");
-        }
-    }
-    for component in &to_components[common..] {
-        relative.push(component.as_os_str());
-    }
-    relative.display().to_string()
-}
-
 /// Maps to CC `utils/attachments.ts:getDirectoriesToProcess` (:1638-1701).
 /// Maps to: CC `utils/attachments.ts:1656-1697` `getDirectoriesToProcess`.
 fn get_directories_to_process(
@@ -2543,7 +2500,7 @@ fn memory_files_to_attachments(
         if tool_use_context.read_file_state.has(&memory_file.path) {
             continue;
         }
-        let display_path = relative_display_path(&cwd, &memory_file.path);
+        let display_path = crate::utils::path::node_path_relative(&cwd, &memory_file.path);
         let content = memory_file.content.clone();
         let disk_projection = crate::utils::claudemd::claude_md_disk_projection(&memory_file);
         let instructions_hook = match memory_file.kind {
@@ -2741,7 +2698,7 @@ async fn get_dynamic_skill_attachments(
                 return None;
             }
             // CC `:2592` `relative(getCwd(), skillDir)`.
-            let display_path = relative_display_path(
+            let display_path = crate::utils::path::node_path_relative(
                 &crate::utils::cwd::get_cwd(),
                 std::path::Path::new(&skill_dir),
             );
@@ -3972,17 +3929,6 @@ mod tests {
             uri: uri.to_string(),
             diagnostics,
         }
-    }
-
-    #[test]
-    fn dynamic_skill_display_path_matches_node_relative_outside_cwd() {
-        assert_eq!(
-            relative_display_path(
-                std::path::Path::new("/tmp/project/worktree"),
-                std::path::Path::new("/tmp/project/shared/.claude/skills"),
-            ),
-            "../shared/.claude/skills"
-        );
     }
 
     #[tokio::test]
