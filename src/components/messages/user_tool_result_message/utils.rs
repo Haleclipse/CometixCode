@@ -162,6 +162,9 @@ pub struct ToolRenderOptions {
     /// CC `InVirtualListContext` as `OutputLine` reads it — its
     /// `renderTruncatedContent(…, inVirtualList)` drops the expand hint.
     pub in_virtual_list: bool,
+    /// CC `style?: 'condensed'`, the `{ style, verbose }` every
+    /// `renderToolResultMessage` receives.
+    pub style: Option<String>,
 }
 
 impl Default for ToolRenderOptions {
@@ -176,6 +179,7 @@ impl Default for ToolRenderOptions {
             transcript_shortcut: "ctrl+o".to_string(),
             ctrl_o_to_expand: Some("(ctrl+o to expand)".to_string()),
             in_virtual_list: false,
+            style: None,
         }
     }
 }

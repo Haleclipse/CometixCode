@@ -1647,6 +1647,11 @@ fn subagent_tool_result_progress_text(
                     "ctrl+o",
                 ),
                 ctrl_o_to_expand: None,
+                // CC `SkillTool/UI.tsx:120` renders the nested messages
+                // `style="condensed"`; with `EMPTY_LOOKUPS` (`:111`) their
+                // results render nothing there, so this text is the
+                // deviation noted above, given the renderer's condensed form.
+                style: Some("condensed".to_string()),
                 ..ToolRenderOptions::default()
             },
         );

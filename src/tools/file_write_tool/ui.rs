@@ -330,9 +330,10 @@ pub fn render_tool_result_lines(
                     .to_string(),
             )
         });
-        // CC UI.tsx:294 gates on plain `verbose` (:285 destructures only
-        // {style, verbose}; isTranscriptMode is passed but ignored).
-        if is_plan_file && !options.verbose {
+        // CC UI.tsx:294-301 gates on plain `verbose` (:285 destructures only
+        // {style, verbose}; isTranscriptMode is passed but ignored): a plan
+        // file hints unless condensed, where the full created message shows.
+        if is_plan_file && !options.verbose && options.style.as_deref() != Some("condensed") {
             return vec![ToolRenderLine::new(
                 "/plan to preview",
                 ToolRenderTone::Inactive,
@@ -376,6 +377,11 @@ pub fn render_tool_result_lines(
                     .with_bold(true),
             ]),
         );
+        // CC UI.tsx:302-310: condensed and not verbose, a file other than a
+        // plan is that line alone.
+        if !is_plan_file && !options.verbose && options.style.as_deref() == Some("condensed") {
+            return lines;
+        }
 
         let preview = if !content_available {
             ""

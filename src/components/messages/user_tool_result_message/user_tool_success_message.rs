@@ -181,6 +181,7 @@ pub fn UserToolSuccessMessage(
                 transcript_shortcut,
                 ctrl_o_to_expand,
                 in_virtual_list,
+                style: props.style.clone(),
             },
             &theme,
         ),
