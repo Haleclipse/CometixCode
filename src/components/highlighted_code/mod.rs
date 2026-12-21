@@ -88,8 +88,9 @@ fn fallback_render_lines(code: &str, dim: bool) -> Vec<ToolRenderLine> {
     highlighted_code_fallback_text(code)
         .lines()
         .map(|line| {
-            ToolRenderLine::new(line.to_string(), ToolRenderTone::Normal)
-                .with_segments(vec![ToolRenderSegment::new(line.to_string()).with_dim_color(dim)])
+            ToolRenderLine::new(line.to_string(), ToolRenderTone::Normal).with_segments(vec![
+                ToolRenderSegment::new(line.to_string()).with_dim_color(dim),
+            ])
         })
         .collect()
 }

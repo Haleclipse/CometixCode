@@ -287,9 +287,7 @@ fn is_diff_metadata(line: &str) -> bool {
 /// Equivalent only for a non-empty marker without line terminators, which is
 /// what the one caller passes.
 fn split_at_line_starts<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
-    debug_assert!(
-        !marker.is_empty() && !marker.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-    );
+    debug_assert!(!marker.is_empty() && !marker.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
     let mut parts = Vec::new();
     let mut start = 0;
     let mut search = 0;

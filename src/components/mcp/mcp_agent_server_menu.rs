@@ -417,7 +417,11 @@ fn MCPAgentServerMenuSelect<'a>(
         &mut hooks,
         UseSelectStateProps {
             visible_option_count: Some(5),
-            values: props.options.iter().map(|option| option.value.clone()).collect(),
+            values: props
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
             default_value: None,
             focus_value: None,
         },

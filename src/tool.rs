@@ -1237,8 +1237,7 @@ pub struct ToolUseContextOptions {
     pub tools: Vec<crate::types::tools::Tool>,
     pub thinking_config: Option<crate::utils::thinking::ThinkingConfig>,
     pub mcp_clients: Vec<crate::services::mcp::types::McpServerConnection>,
-    pub mcp_resources:
-        indexmap::IndexMap<String, Vec<crate::services::mcp::types::ServerResource>>,
+    pub mcp_resources: indexmap::IndexMap<String, Vec<crate::services::mcp::types::ServerResource>>,
     pub is_non_interactive_session: bool,
     pub agent_definitions:
         std::sync::Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
@@ -1652,8 +1651,7 @@ pub struct ToolUseContext {
     /// and the live connection list are `getAppState().mcp`, not options.
     pub mcp_clients: Vec<crate::services::mcp::types::McpServerConnection>,
     /// Maps to CC `ToolUseContext.options.mcpResources` (`Tool.ts:167`).
-    pub mcp_resources:
-        indexmap::IndexMap<String, Vec<crate::services::mcp::types::ServerResource>>,
+    pub mcp_resources: indexmap::IndexMap<String, Vec<crate::services::mcp::types::ServerResource>>,
     /// Maps to official `ToolUseContext.options.isNonInteractiveSession`.
     /// Interactive REPL turns keep this false; SDK/headless callers can carry
     /// it through this context without changing query or tool execution
