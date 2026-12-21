@@ -6,6 +6,7 @@
 
 use super::animated_clawd::AnimatedClawd;
 use super::clawd::Clawd;
+use super::cometix_logo::{COMETIX_MARK_REPLACES_CLAWD, CometixLogo};
 use super::guest_passes_upsell::{
     GuestPassesUpsell, increment_guest_passes_seen_count, use_show_guest_passes_upsell,
 };
@@ -42,6 +43,7 @@ pub fn CondensedLogo(
     );
 
     let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
     let text_width = props.columns.saturating_sub(15).max(20);
     let version_prefix = format!("{LOGO_DISPLAY_NAME} v");
     let truncated_version = truncate_to_width(
@@ -64,7 +66,17 @@ pub fn CondensedLogo(
     element! {
         OffscreenFreeze {
             View(flex_direction: FlexDirection::Row, column_gap: 2u32, align_items: AlignItems::CENTER) {
-                #(if use_animated_clawd {
+                #(if COMETIX_MARK_REPLACES_CLAWD {
+                    // @cometix offset: the mark's design sets it one column
+                    // in (its prototype's banner, `' ' + art + '  ' + text`),
+                    // so the text starts at column 13; CC has no margin here.
+                    element! {
+                        View(margin_left: 1u32) {
+                            CometixLogo
+                        }
+                    }
+                    .into_any()
+                } else if use_animated_clawd {
                     element! { AnimatedClawd }.into_any()
                 } else {
                     element! { Clawd }.into_any()
@@ -89,7 +101,18 @@ pub fn CondensedLogo(
                     })
                     Text(content: cwd_line, color: inactive, wrap: TextWrap::NoWrap)
                     #(if show_guest_passes_upsell {
-                        Some(element! { GuestPassesUpsell }.into_any())
+                        // Its body reads the cached reward through auth and
+                        // config on every render, as CC's does; iocraft
+                        // re-renders this body on every frame the animated
+                        // mark writes, so it is retained across those.
+                        Some(element! {
+                            Memo(
+                                memo_key: format!("guest-passes:{theme_name:?}"),
+                                compare: memo_key_eq as MemoComparator,
+                            ) {
+                                GuestPassesUpsell
+                            }
+                        }.into_any())
                     } else {
                         None
                     })

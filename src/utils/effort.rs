@@ -60,7 +60,7 @@ pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Maps to CC `utils/effort.ts` `EffortValue`.
 /// Can be "high" | "medium" | "low" | "max" or an integer override.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum EffortValue {
     Named(String),

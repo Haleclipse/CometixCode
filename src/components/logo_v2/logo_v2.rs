@@ -6,10 +6,12 @@
 //! - Horizontal full logo for wide terminals.
 //!
 //! Cometix keeps the old comet artwork archived below, but the rendered main
-//! screen now follows the official Claude Code LogoV2 shapes.
+//! screen now follows the official Claude Code LogoV2 shapes, with the
+//! Cometix mark (`cometix_logo.rs`) where they mount Clawd.
 
 use crate::components::logo_v2::channels_notice::ChannelsNotice;
 use crate::components::logo_v2::clawd::Clawd;
+use crate::components::logo_v2::cometix_logo::{COMETIX_MARK_REPLACES_CLAWD, CometixLogo};
 use crate::components::logo_v2::condensed_logo::CondensedLogo;
 use crate::components::logo_v2::emergency_tip::{EmergencyTip, TipOfFeed};
 use crate::components::logo_v2::feed_column::FeedColumn;
@@ -298,7 +300,7 @@ struct LogoRuntimeNoticesProps {
 
 #[component]
 pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let (columns, _rows) = hooks.use_terminal_size();
+    let (columns, rows) = hooks.use_terminal_size();
     let columns = columns.max(1) as usize;
     // CC `LogoV2.tsx:90`.
     let show_guest_passes_upsell = use_show_guest_passes_upsell(&mut hooks);
@@ -319,7 +321,34 @@ pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         crate::state::app_state::use_app_state(&mut hooks, |state| {
             (state.effort_value.clone(), state.agent.clone())
         });
-    let data = LogoDisplayData::current(&main_loop_model, effort_value.as_ref(), app_state_agent);
+    // CC calls `getLogoDisplayData()` on every LogoV2 render, and React
+    // renders LogoV2 for the subscriptions above. iocraft also re-runs this
+    // body whenever anything beneath it updates — CondensedLogo's own hooks,
+    // the animated Cometix mark on every frame — so the data is kept across
+    // those runs and recomputed when one of LogoV2's own inputs changes.
+    // CC renders LogoV2 for two more reasons, neither of which reaches this
+    // body today: LogoHeader re-rendering on new agent definitions
+    // (`Messages.tsx:78-96`; LogoHeader's `logo` Memo is keyed on the theme
+    // alone) and the GrowthBook refresh `useMainLoopModel` forces
+    // (`useMainLoopModel.ts:24-25`, not ported). Either joins the deps once it
+    // does.
+    let data = hooks.use_memo(
+        || {
+            LogoDisplayData::current(
+                &main_loop_model,
+                effort_value.as_ref(),
+                app_state_agent.clone(),
+            )
+        },
+        (
+            columns,
+            rows,
+            show_guest_passes_upsell,
+            &main_loop_model,
+            &effort_value,
+            &app_state_agent,
+        ),
+    );
     let show_full_logo = data.should_show_full_logo(crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_FORCE_FULL_LOGO").as_deref(),
     ));
@@ -541,7 +570,11 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
             ) {
                 Text(content: welcome_message, bold: true, wrap: TextWrap::NoWrap)
                 View(margin_y: 1u32) {
-                    Clawd
+                    #(if COMETIX_MARK_REPLACES_CLAWD {
+                        element! { CometixLogo }.into_any()
+                    } else {
+                        element! { Clawd }.into_any()
+                    })
                 }
                 Text(content: left_panel_model_display_name(&props.data), color: theme.inactive, wrap: TextWrap::NoWrap)
                 Text(content: props.data.billing_type.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
@@ -625,7 +658,11 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                         View(margin_top: 1u32) {
                             Text(content: welcome_message, bold: true, wrap: TextWrap::NoWrap)
                         }
-                        Clawd
+                        #(if COMETIX_MARK_REPLACES_CLAWD {
+                            element! { CometixLogo }.into_any()
+                        } else {
+                            element! { Clawd }.into_any()
+                        })
                         View(flex_direction: FlexDirection::Column, align_items: AlignItems::CENTER) {
                             Text(content: model_line, color: theme.inactive, wrap: TextWrap::NoWrap)
                             Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)

@@ -6,6 +6,7 @@ pub mod animated_asterisk;
 pub mod animated_clawd;
 pub mod channels_notice;
 pub mod clawd;
+pub mod cometix_logo;
 pub mod condensed_logo;
 pub mod emergency_tip;
 pub mod feed;
