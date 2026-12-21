@@ -12,6 +12,14 @@ use serde_json::{Map, Value, json};
 #[component]
 pub fn ColorStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `ColorStep.tsx:42-53`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint.
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        ContextName::Confirmation,
+        "Esc",
+    );
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|value| value.clone());
@@ -39,7 +47,7 @@ pub fn ColorStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     element! {
         WizardDialogLayout(
             subtitle: Some("Choose background color".to_string()),
-            footer_text: Some("↑↓ to navigate · Enter to select · Esc to go back".to_string()),
+            footer_text: Some(format!("↑↓ to navigate · Enter to select · {back_shortcut} to go back")),
         ) {
             ColorPicker(
                 agent_name: display_name,

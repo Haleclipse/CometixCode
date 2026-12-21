@@ -76,36 +76,18 @@ pub fn ConfirmStep<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
-    let Some(agent) = final_agent(&wizard.wizard_data) else {
-        return element! { Fragment }.into_any();
-    };
-    let available = props
-        .tools
-        .iter()
-        .filter(|tool| tool.available_to_custom_agent)
-        .map(|tool| tool.name.clone())
-        .collect::<HashSet<_>>();
-    let validation = validate_agent(
-        &AgentValidationInput {
-            agent_type: agent.agent_type.clone(),
-            source: source(&agent.source),
-            when_to_use: agent.when_to_use.clone(),
-            tools: agent.tools.clone(),
-            system_prompt: agent.system_prompt.clone(),
-        },
-        &available,
-        &props.existing_agents,
+    // CC `ConfirmStep.tsx:74-85`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint (read before the early return, as a hook).
+    let cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        ContextName::Confirmation,
+        "Esc",
     );
+    // CC reads `finalAgent!` and never returns early. The port's early return
+    // for a missing agent comes after every hook, as iocraft keys hooks by
+    // call order.
     let mut pending_save = hooks.use_state(|| None::<bool>);
-    let action = { *pending_save.read() };
-    if let Some(open_editor) = action {
-        pending_save.set(None);
-        if open_editor {
-            (props.on_save_and_edit)(());
-        } else {
-            (props.on_save)(());
-        }
-    }
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|value| value.clone());
@@ -140,6 +122,35 @@ pub fn ConfirmStep<'a>(
         );
     }
     let theme = hooks.use_context::<Theme>();
+    let Some(agent) = final_agent(&wizard.wizard_data) else {
+        return element! { Fragment }.into_any();
+    };
+    let available = props
+        .tools
+        .iter()
+        .filter(|tool| tool.available_to_custom_agent)
+        .map(|tool| tool.name.clone())
+        .collect::<HashSet<_>>();
+    let validation = validate_agent(
+        &AgentValidationInput {
+            agent_type: agent.agent_type.clone(),
+            source: source(&agent.source),
+            when_to_use: agent.when_to_use.clone(),
+            tools: agent.tools.clone(),
+            system_prompt: agent.system_prompt.clone(),
+        },
+        &available,
+        &props.existing_agents,
+    );
+    let action = { *pending_save.read() };
+    if let Some(open_editor) = action {
+        pending_save.set(None);
+        if open_editor {
+            (props.on_save_and_edit)(());
+        } else {
+            (props.on_save)(());
+        }
+    }
     let memory = memory_scope(agent.memory.as_deref()).map(|scope| {
         get_memory_scope_display(Some(scope), &crate::bootstrap::state::get_original_cwd())
     });
@@ -156,7 +167,7 @@ pub fn ConfirmStep<'a>(
     element! {
         WizardDialogLayout(
             subtitle: Some("Confirm and save".to_string()),
-            footer_text: Some("s/Enter to save · e to edit in your editor · Esc to cancel".to_string()),
+            footer_text: Some(format!("s/Enter to save · e to edit in your editor · {cancel_shortcut} to cancel")),
         ) {
             View(flex_direction: FlexDirection::Column) {
                 MixedText(contents: vec![MixedTextContent::new("Name").weight(Weight::Bold), MixedTextContent::new(format!(": {}", agent.agent_type))])

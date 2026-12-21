@@ -1,16 +1,12 @@
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
-use crate::keybindings::keybinding_context::KeybindingRuntime;
-use crate::keybindings::types::ContextName;
-use crate::keybindings::use_keybinding::use_keybinding;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectLayout, SelectOptionData, UseSelectInputOptions,
+    UseSelectStateProps, use_select_input, use_select_state,
+};
 use iocraft::prelude::*;
 
-#[derive(Clone, Copy)]
-enum Action {
-    Previous,
-    Next,
-    Accept,
-    Cancel,
-}
+/// CC `select.tsx:206-207` `visibleOptionCount = 5` when the caller passes
+/// none.
+const DEFAULT_VISIBLE_OPTION_COUNT: usize = 5;
 
 #[derive(Default, Props)]
 pub struct WizardChoiceProps<'a> {
@@ -19,55 +15,61 @@ pub struct WizardChoiceProps<'a> {
     pub on_cancel: HandlerMut<'a, ()>,
 }
 
+/// Every CC caller (LocationStep, MethodStep, MemoryStep, AgentsMenu) mounts
+/// a plain `<Select options onChange onCancel>`: the default compact layout,
+/// numbered rows, and the Select's own input (`use-select-input.ts`) — the
+/// arrow and accept bindings, number keys picking a row, `onCancel` on
+/// Escape.
 #[component]
 pub fn WizardChoice<'a>(
     props: &mut WizardChoiceProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let mut focused = hooks.use_state(|| 0usize);
-    let mut pending = hooks.use_state(|| None::<Action>);
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
-        match action {
-            Action::Previous if !props.options.is_empty() => focused.set(if focused.get() == 0 {
-                props.options.len() - 1
-            } else {
-                focused.get() - 1
-            }),
-            Action::Next if !props.options.is_empty() => {
-                focused.set((focused.get() + 1) % props.options.len())
-            }
-            Action::Accept => {
-                if let Some(option) = props.options.get(focused.get()) {
-                    (props.on_select)(option.value.clone());
-                }
-            }
-            Action::Cancel => (props.on_cancel)(()),
-            _ => {}
-        }
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(DEFAULT_VISIBLE_OPTION_COUNT),
+            values: props
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    disabled: option.disabled,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_select)(value);
     }
-    let runtime = hooks
-        .try_use_context::<KeybindingRuntime>()
-        .map(|value| value.clone());
-    for (name, context, action) in [
-        ("select:previous", ContextName::Select, Action::Previous),
-        ("select:next", ContextName::Select, Action::Next),
-        ("select:accept", ContextName::Select, Action::Accept),
-        ("confirm:no", ContextName::Confirmation, Action::Cancel),
-    ] {
-        let mut pending = pending;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            || true,
-            move || {
-                pending.set(Some(action));
-                true
-            },
-        );
+    if events.take_cancelled() {
+        (props.on_cancel)(());
     }
-    element! { Select(options: props.options.clone(), focused_index: focused.get(), visible_option_count: props.options.len(), layout: SelectLayout::Expanded) }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+            layout: SelectLayout::Compact,
+        )
+    }
 }

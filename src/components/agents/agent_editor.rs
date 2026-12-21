@@ -7,10 +7,11 @@
 use super::agent_file_utils::{get_actual_agent_file_path, update_agent_file};
 use super::color_picker::ColorPicker;
 use super::model_selector::ModelSelector;
-use super::new_agent_creation::wizard_steps::choice::WizardChoice;
 use super::tool_selector::{AgentToolOption, ToolSelector};
 use super::utils::get_agent_source_display_name;
-use crate::components::custom_select::SelectOptionData;
+use crate::keybindings::keybinding_context::KeybindingRuntime;
+use crate::keybindings::types::ContextName;
+use crate::keybindings::use_keybinding::use_keybinding;
 use crate::tools::agent_tool::agent_color_manager::{AgentColorName, parse_agent_color_name};
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
@@ -150,29 +151,90 @@ pub fn AgentEditor<'a>(
     // the mode changes, and the next render panics with "Unexpected hook
     // type!". The state is only consulted inside that arm.
     let mut back = hooks.use_state(|| false);
+    // CC `:50` `selectedMenuIndex`.
+    let mut selected_menu_index = hooks.use_state(|| 0usize);
+    // CC `:142-149` handleEscape under `:169` `useKeybinding('confirm:no',
+    // …, { context: 'Confirmation' })`, active in every mode: the menu goes
+    // back, an edit view returns to the menu.
+    let runtime = hooks
+        .try_use_context::<KeybindingRuntime>()
+        .map(|value| value.clone());
+    let mut escape_mode = mode;
+    let mut escape_back = back;
+    let mut escape_error = error;
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:no",
+        ContextName::Confirmation,
+        || true,
+        move || {
+            escape_error.set(None);
+            if escape_mode.get() == EditMode::Menu {
+                escape_back.set(true);
+            } else {
+                escape_mode.set(EditMode::Menu);
+            }
+            true
+        },
+    );
     match mode.get() {
         EditMode::Menu => {
-            let mut select = pending_menu;
             if back.get() {
                 back.set(false);
                 (props.on_back)(());
             }
-            return element! { View(flex_direction: FlexDirection::Column) {
-                Text(content: format!("Source: {}", get_agent_source_display_name(Some(agent.source))), color: theme.inactive)
-                View(margin_top: 1u32) {
-                    WizardChoice(
-                        options: vec![
-                            SelectOptionData { label: "Open in editor".to_string(), value: "open".to_string(), ..Default::default() },
-                            SelectOptionData { label: "Edit tools".to_string(), value: "tools".to_string(), ..Default::default() },
-                            SelectOptionData { label: "Edit model".to_string(), value: "model".to_string(), ..Default::default() },
-                            SelectOptionData { label: "Edit color".to_string(), value: "color".to_string(), ..Default::default() },
-                        ],
-                        on_select: move |value| select.set(Some(value)),
-                        on_cancel: move |_| back.set(true),
-                    )
+            // CC `:132-140` menuItems and `:171-197` renderMenu: plain rows,
+            // the selected one in `suggestion` behind `figures.pointer`, keys
+            // from the focused Box's onKeyDown (`:151-167`) — up/down clamp
+            // at the ends, return runs the item's action.
+            const MENU_ITEMS: [(&str, &str); 4] = [
+                ("Open in editor", "open"),
+                ("Edit tools", "tools"),
+                ("Edit model", "model"),
+                ("Edit color", "color"),
+            ];
+            let selected = selected_menu_index.get().min(MENU_ITEMS.len() - 1);
+            let pointer = crate::constants::figures::get().pointer;
+            let mut select = pending_menu;
+            return element! {
+                FocusScope(handle_keys: Some(false)) {
+                    View(
+                        flex_direction: FlexDirection::Column,
+                        tab_index: Some(0),
+                        auto_focus: true,
+                        on_key_down: move |event: ViewKeyboardEvent| match event.key.as_str() {
+                            "up" => {
+                                event.prevent_default();
+                                selected_menu_index.set(selected.saturating_sub(1));
+                            }
+                            "down" => {
+                                event.prevent_default();
+                                selected_menu_index.set((selected + 1).min(MENU_ITEMS.len() - 1));
+                            }
+                            "return" => {
+                                event.prevent_default();
+                                select.set(Some(MENU_ITEMS[selected].1.to_string()));
+                            }
+                            _ => {}
+                        },
+                    ) {
+                        Text(content: format!("Source: {}", get_agent_source_display_name(Some(agent.source))), color: theme.inactive)
+                        View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
+                            #(MENU_ITEMS.iter().enumerate().map(|(index, (label, _))| {
+                                let is_selected = index == selected;
+                                element! {
+                                    Text(
+                                        content: format!("{}{label}", if is_selected { format!("{pointer} ") } else { "  ".to_string() }),
+                                        color: is_selected.then_some(theme.suggestion),
+                                    )
+                                }
+                            }))
+                        }
+                        #(error.read().clone().map(|message| element! { View(margin_top: 1u32) { Text(content: message, color: theme.error) } }))
+                    }
                 }
-                #(error.read().clone().map(|message| element! { View(margin_top: 1u32) { Text(content: message, color: theme.error) } }))
-            }}.into_any();
+            }.into_any();
         }
         EditMode::Tools => {
             let mut save = pending_save;

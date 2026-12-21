@@ -9,12 +9,20 @@ use serde_json::{Map, json};
 #[component]
 pub fn MethodStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `MethodStep.tsx:29-40`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint.
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     let select = wizard.clone();
     let back = wizard.clone();
     element! {
         WizardDialogLayout(
             subtitle: Some("Creation method".to_string()),
-            footer_text: Some("↑↓ to navigate · Enter to select · Esc to go back".to_string()),
+            footer_text: Some(format!("↑↓ to navigate · Enter to select · {back_shortcut} to go back")),
         ) {
             WizardChoice(
                 options: vec![

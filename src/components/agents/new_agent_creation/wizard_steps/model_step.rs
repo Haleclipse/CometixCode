@@ -9,13 +9,21 @@ use serde_json::json;
 #[component]
 pub fn ModelStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `ModelStep.tsx:22-33`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint.
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     let initial = string(&wizard.wizard_data, "selectedModel");
     let complete = wizard.clone();
     let back = wizard.clone();
     element! {
         WizardDialogLayout(
             subtitle: Some("Select model".to_string()),
-            footer_text: Some("↑↓ to navigate · Enter to select · Esc to go back".to_string()),
+            footer_text: Some(format!("↑↓ to navigate · Enter to select · {back_shortcut} to go back")),
         ) {
             ModelSelector(
                 initial_model: initial,

@@ -16,6 +16,20 @@ use std::sync::Arc;
 #[component]
 pub fn PromptStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `PromptStep.tsx:52-69`: the footer's Byline, the editor and Esc
+    // hints ConfigurableShortcutHints.
+    let editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:externalEditor",
+        ContextName::Chat,
+        "ctrl+g",
+    );
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        ContextName::Settings,
+        "Esc",
+    );
     let initial = string(&wizard.wizard_data, "systemPrompt").unwrap_or_default();
     let initial_len = initial.len();
     let mut value = hooks.use_state(move || initial);
@@ -96,7 +110,7 @@ pub fn PromptStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     element! {
         WizardDialogLayout(
             subtitle: Some("System prompt".to_string()),
-            footer_text: Some("Type to enter text · Enter to continue · Ctrl+G to open in editor · Esc to go back".to_string()),
+            footer_text: Some(format!("Type to enter text · Enter to continue · {editor_shortcut} to open in editor · {back_shortcut} to go back")),
         ) {
             View(flex_direction: FlexDirection::Column) {
                 Text(content: "Enter the system prompt for your agent:".to_string())
@@ -106,6 +120,11 @@ pub fn PromptStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         value: value, cursor_offset: cursor, focus: true, show_cursor: true, columns: 80usize,
                         placeholder: Some("You are a helpful code reviewer who...".to_string()),
                         on_submit: move |text| submit_handler.set(Some(text)),
+                        // CC's BaseTextInput sees Escape first (child effects
+                        // fire first, `useTextInput.ts:322-326`) and does not
+                        // stop it, so the step's `confirm:no` (`:23`) still
+                        // goes back, text or not.
+                        escape_event_passthrough: true,
                     )
                 }
                 #(error.read().clone().map(|message| element! { View(margin_top: 1u32) { Text(content: message, color: theme.error) } }))

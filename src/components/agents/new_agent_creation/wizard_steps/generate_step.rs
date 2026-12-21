@@ -31,6 +31,26 @@ type GenerationResult = (u64, Result<GeneratedAgent, String>);
 #[component]
 pub fn GenerateStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `GenerateStep.tsx:138-145`, `:158-179`: the two footers' Bylines,
+    // their hints ConfigurableShortcutHints.
+    let submit_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:yes",
+        ContextName::Confirmation,
+        "Enter",
+    );
+    let editor_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:externalEditor",
+        ContextName::Chat,
+        "ctrl+g",
+    );
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        ContextName::Settings,
+        "Esc",
+    );
     let initial = string(&wizard.wizard_data, "generationPrompt").unwrap_or_default();
     let initial_len = initial.len();
     let mut prompt = hooks.use_state(move || initial);
@@ -212,7 +232,7 @@ pub fn GenerateStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let subtitle = "Describe what this agent should do and when it should be used (be comprehensive for best results)".to_string();
     if is_generating.get() {
         return element! {
-            WizardDialogLayout(subtitle: Some(subtitle), footer_text: Some("Esc to cancel".to_string())) {
+            WizardDialogLayout(subtitle: Some(subtitle), footer_text: Some(format!("{back_shortcut} to cancel"))) {
                 View(flex_direction: FlexDirection::Row, align_items: AlignItems::CENTER) {
                     Spinner()
                     Text(content: " Generating agent from description...".to_string(), color: theme.suggestion)
@@ -222,13 +242,18 @@ pub fn GenerateStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     }
     let mut submit_handler = pending_submit;
     element! {
-        WizardDialogLayout(subtitle: Some(subtitle), footer_text: Some("Enter to submit · Ctrl+G to open in editor · Esc to go back".to_string())) {
+        WizardDialogLayout(subtitle: Some(subtitle), footer_text: Some(format!("{submit_shortcut} to submit · {editor_shortcut} to open in editor · {back_shortcut} to go back"))) {
             View(flex_direction: FlexDirection::Column) {
                 #(error.read().clone().map(|message| element! { View(margin_bottom: 1u32) { Text(content: message, color: theme.error) } }))
                 TextInput(
                     value: prompt, cursor_offset: cursor, focus: true, show_cursor: true, columns: 80usize,
                     placeholder: Some("e.g., Help me write unit tests for my code...".to_string()),
                     on_submit: move |text| submit_handler.set(Some(text)),
+                    // CC's BaseTextInput sees Escape first (child effects
+                    // fire first, `useTextInput.ts:322-326`) and does not
+                    // stop it, so the step's `confirm:no` (`:72-75`) still
+                    // goes back, text or not.
+                    escape_event_passthrough: true,
                 )
             }
         }

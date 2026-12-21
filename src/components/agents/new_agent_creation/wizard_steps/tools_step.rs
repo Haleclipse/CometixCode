@@ -14,13 +14,21 @@ pub struct ToolsStepProps {
 #[component]
 pub fn ToolsStep(props: &ToolsStepProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `ToolsStep.tsx:31-42`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint.
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     let initial = strings(&wizard.wizard_data, "selectedTools");
     let complete = wizard.clone();
     let back = wizard.clone();
     element! {
         WizardDialogLayout(
             subtitle: Some("Select tools".to_string()),
-            footer_text: Some("Enter to toggle selection · ↑↓ to navigate · Esc to go back".to_string()),
+            footer_text: Some(format!("Enter to toggle selection · ↑↓ to navigate · {back_shortcut} to go back")),
         ) {
             ToolSelector(
                 tools: props.tools.clone(), initial_tools: initial,

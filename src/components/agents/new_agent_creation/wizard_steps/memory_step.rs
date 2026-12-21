@@ -4,6 +4,9 @@ use super::choice::WizardChoice;
 use crate::components::agents::new_agent_creation::types::string;
 use crate::components::custom_select::SelectOptionData;
 use crate::components::wizard::{WizardDialogLayout, use_wizard};
+use crate::keybindings::keybinding_context::KeybindingRuntime;
+use crate::keybindings::types::ContextName;
+use crate::keybindings::use_keybinding::use_keybinding;
 use iocraft::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -18,6 +21,30 @@ fn option(label: &str, value: &str) -> SelectOptionData {
 #[component]
 pub fn MemoryStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `:26`: `useKeybinding('confirm:no', goBack, { context: 'Confirmation' })`,
+    // the step's own besides the Select's `onCancel`.
+    let runtime = hooks
+        .try_use_context::<KeybindingRuntime>()
+        .map(|value| value.clone());
+    // CC `:79-90`: the footer's Byline, its Esc hint a ConfigurableShortcutHint.
+    let back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        ContextName::Confirmation,
+        "Esc",
+    );
+    let confirm_no_back = wizard.clone();
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:no",
+        ContextName::Confirmation,
+        || true,
+        move || {
+            confirm_no_back.go_back();
+            true
+        },
+    );
     let is_user = string(&wizard.wizard_data, "location").as_deref() == Some("userSettings");
     let options = if is_user {
         vec![
@@ -42,7 +69,7 @@ pub fn MemoryStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     element! {
         WizardDialogLayout(
             subtitle: Some("Configure agent memory".to_string()),
-            footer_text: Some("↑↓ to navigate · Enter to select · Esc to go back".to_string()),
+            footer_text: Some(format!("↑↓ to navigate · Enter to select · {back_shortcut} to go back")),
         ) {
             WizardChoice(
                 options: options,

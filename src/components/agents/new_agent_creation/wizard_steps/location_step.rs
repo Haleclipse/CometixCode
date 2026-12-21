@@ -10,12 +10,20 @@ use serde_json::json;
 #[component]
 pub fn LocationStep(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let wizard = use_wizard(&mut hooks);
+    // CC `LocationStep.tsx:29-40`: the footer's Byline, its Esc hint a
+    // ConfigurableShortcutHint.
+    let cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     let next = wizard.clone();
     let cancel = wizard.clone();
     element! {
         WizardDialogLayout(
             subtitle: Some("Choose location".to_string()),
-            footer_text: Some("↑↓ to navigate · Enter to select · Esc to cancel".to_string()),
+            footer_text: Some(format!("↑↓ to navigate · Enter to select · {cancel_shortcut} to cancel")),
         ) {
             WizardChoice(
                 options: vec![
