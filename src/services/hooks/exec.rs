@@ -1246,6 +1246,11 @@ mod tests {
     /// The `{"async":true}` before the chunk's first newline is not a recent
     /// line (`TaskOutput.ts:207-254`), so the delivered stdout starts with the
     /// line after it.
+    ///
+    /// The two lines must reach the pipe in one write for "same chunk" to be
+    /// part of that chunk: `/bin/sh`'s `printf` flushes per line on a pipe, so
+    /// a reader can wake between its writes (CC would then resolve with the
+    /// first line alone too). `cat` copies the here-document in one write.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_first_line_of_async_true_backgrounds_with_the_output_so_far_like_official() {
@@ -1256,7 +1261,7 @@ mod tests {
         let gate = temp_path("first-line-gate");
         let result = exec_command_hook(
             &hook(&format!(
-                r#"printf '{{"async":true}}\nsame chunk\n'; {}; echo later"#,
+                "cat <<'EOF'\n{{\"async\":true}}\nsame chunk\nEOF\n{}; echo later",
                 wait_for_gate(&gate)
             )),
             "PostToolUse",
