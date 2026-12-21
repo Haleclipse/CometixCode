@@ -47,7 +47,7 @@ pub struct SelectMultiProps<'a> {
     /// `setValue` writes this list's input value, as typing does.
     pub on_open_editor: Handler<(String, Handler<String>)>,
     /// CC `onImagePaste` (SelectMulti.tsx:57-63).
-    pub on_image_paste: Handler<crate::utils::image_paste::ClipboardImage>,
+    pub on_image_paste: Handler<crate::hooks::use_paste_handler::PastedImage>,
     /// Deterministic adapter seam for component tests, as on `Select`.
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
 }

@@ -91,7 +91,9 @@ pub struct SelectProps {
     pub on_remove_image: Handler<usize>,
     /// CC `onOpenEditor(currentValue, setValue)`.
     pub on_open_editor: Handler<(String, Handler<String>)>,
-    pub on_image_paste: Handler<crate::utils::image_paste::ClipboardImage>,
+    /// CC `onImagePaste(base64Image, mediaType?, filename?, dimensions?,
+    /// sourcePath?)` (`select.tsx:185-191`).
+    pub on_image_paste: Handler<crate::hooks::use_paste_handler::PastedImage>,
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
     /// CC input option onChange/onSubmit, keyed by the option value.
     pub on_input_change: Handler<(String, String)>,

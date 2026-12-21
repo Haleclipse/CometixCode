@@ -214,11 +214,11 @@ fn question_has_images(pasted_by_question: &PastedByQuestion, question: &str) ->
 }
 
 /// Maps to: CC `components/permissions/AskUserQuestionPermissionRequest/AskUserQuestionPermissionRequest.tsx:187-210`.
-fn cache_and_store_permission_image(id: usize, image: &crate::utils::image_paste::ClipboardImage) {
+fn cache_and_store_permission_image(id: usize, media_type: &str, data: &str) {
     let stored = crate::utils::image_store::PastedImageContent {
         id: id as u64,
-        media_type: Some(image.media_type.clone()),
-        data: Some(image.base64.clone()),
+        media_type: Some(media_type.to_string()),
+        data: Some(data.to_string()),
     };
     crate::utils::image_store::cache_image_path(&stored);
     std::thread::spawn(move || {
@@ -459,20 +459,30 @@ pub fn AskUserQuestionPermissionRequest(
         // CC :187-210 `onImagePaste`, for this question.
         let on_image_paste = {
             let question_text = question_text.clone();
-            Handler::from(move |image: crate::utils::image_paste::ClipboardImage| {
+            Handler::from(move |image: crate::hooks::use_paste_handler::PastedImage| {
                 let (mut next_paste_id, mut pasted_contents_by_question) =
                     (next_paste_id, pasted_contents_by_question);
                 let id = next_paste_id.get();
                 next_paste_id.set(id + 1);
-                cache_and_store_permission_image(id, &image);
+                // CC `:200-201`: `mediaType || 'image/png'`, `filename ||
+                // 'Pasted image'`; `_sourcePath` is not kept.
+                let media_type = image
+                    .media_type
+                    .filter(|media_type| !media_type.is_empty())
+                    .unwrap_or_else(|| "image/png".to_string());
+                let filename = image
+                    .filename
+                    .filter(|filename| !filename.is_empty())
+                    .unwrap_or_else(|| "Pasted image".to_string());
+                cache_and_store_permission_image(id, &media_type, &image.base64);
                 let mut all = pasted_contents_by_question.read().clone();
                 all.entry(question_text.clone()).or_default().insert(
                     id,
                     PastedContent::Image {
                         id,
-                        media_type: Some(image.media_type),
+                        media_type: Some(media_type),
                         data: Some(image.base64),
-                        filename: Some("Pasted image".to_string()),
+                        filename: Some(filename),
                         dimensions: image.dimensions,
                         source_path: None,
                     },

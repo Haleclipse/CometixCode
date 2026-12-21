@@ -24,6 +24,7 @@ use crate::components::file_path_link::file_path_link_segment;
 use crate::components::permissions::permission_request_title::PermissionRequestTitle;
 use crate::components::prompt_input::input_paste::PastedContent;
 use crate::constants::figures::figures;
+use crate::hooks::use_paste_handler::PastedImage;
 use crate::utils::image_paste::ClipboardImage;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -74,7 +75,7 @@ pub struct QuestionViewProps {
     pub on_tab_next: Handler<()>,
     pub on_respond_to_claude: Handler<()>,
     pub on_finish_plan_interview: Handler<()>,
-    pub on_image_paste: Handler<ClipboardImage>,
+    pub on_image_paste: Handler<PastedImage>,
     pub on_remove_image: Handler<usize>,
     /// Deterministic adapter seam for image-paste tests.
     pub clipboard_image_override: Option<ClipboardImage>,
@@ -506,7 +507,7 @@ struct QuestionViewSelectProps {
     on_down_from_last_item: Handler<()>,
     is_disabled: bool,
     on_open_editor: Handler<(String, Handler<String>)>,
-    on_image_paste: Handler<ClipboardImage>,
+    on_image_paste: Handler<PastedImage>,
     pasted_contents: BTreeMap<usize, PastedContent>,
     on_remove_image: Handler<usize>,
     /// The Other option's `onChange`.

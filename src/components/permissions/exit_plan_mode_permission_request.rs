@@ -28,6 +28,7 @@ use crate::components::custom_select::{
 };
 use crate::components::markdown::Markdown;
 use crate::components::prompt_input::input_paste::PastedContent;
+use crate::hooks::use_paste_handler::PastedImage;
 use crate::tool::ToolPermissionContext;
 use crate::tools::exit_plan_mode_tool::AllowedPrompt;
 use crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME;
@@ -473,11 +474,11 @@ fn permission_image_blocks(
 }
 
 /// Maps to: CC `ExitPlanModePermissionRequest.tsx:255-274`.
-fn cache_and_store_permission_image(id: usize, image: &crate::utils::image_paste::ClipboardImage) {
+fn cache_and_store_permission_image(id: usize, media_type: &str, data: &str) {
     let stored = crate::utils::image_store::PastedImageContent {
         id: id as u64,
-        media_type: Some(image.media_type.clone()),
-        data: Some(image.base64.clone()),
+        media_type: Some(media_type.to_string()),
+        data: Some(data.to_string()),
     };
     crate::utils::image_store::cache_image_path(&stored);
     std::thread::spawn(move || {
@@ -1091,20 +1092,30 @@ pub fn ExitPlanModePermissionRequest(
         let mut input_cancelled = input_cancelled;
         input_cancelled.set(true);
     });
-    let on_image_paste = Handler::from(move |image: crate::utils::image_paste::ClipboardImage| {
+    let on_image_paste = Handler::from(move |image: PastedImage| {
         let mut next_paste_id = next_paste_id;
         let mut pasted_contents = pasted_contents;
         let id = next_paste_id.get();
         next_paste_id.set(id + 1);
-        cache_and_store_permission_image(id, &image);
+        // CC `:267-268`: `mediaType || 'image/png'`, `filename || 'Pasted
+        // image'`; `_sourcePath` is not kept.
+        let media_type = image
+            .media_type
+            .filter(|media_type| !media_type.is_empty())
+            .unwrap_or_else(|| "image/png".to_string());
+        let filename = image
+            .filename
+            .filter(|filename| !filename.is_empty())
+            .unwrap_or_else(|| "Pasted image".to_string());
+        cache_and_store_permission_image(id, &media_type, &image.base64);
         let mut next = pasted_contents.read().clone();
         next.insert(
             id,
             PastedContent::Image {
                 id,
-                media_type: Some(image.media_type),
+                media_type: Some(media_type),
                 data: Some(image.base64),
-                filename: Some("Pasted image".to_string()),
+                filename: Some(filename),
                 dimensions: image.dimensions,
                 source_path: None,
             },

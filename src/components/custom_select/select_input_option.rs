@@ -64,8 +64,10 @@ pub struct SelectInputOptionProps {
     /// `onOpenEditor(currentValue, setValue)`: `setValue` is this option's
     /// `onInputChange`, so the editor's text lands in the input.
     pub on_open_editor: Handler<(String, Handler<String>)>,
-    /// Maps to: CC `components/CustomSelect/select-input-option.tsx:150-167`.
-    pub on_image_paste: Handler<crate::utils::image_paste::ClipboardImage>,
+    /// Maps to: CC `components/CustomSelect/select-input-option.tsx:56-62`
+    /// `onImagePaste(base64Image, mediaType?, filename?, dimensions?,
+    /// sourcePath?)`.
+    pub on_image_paste: Handler<crate::hooks::use_paste_handler::PastedImage>,
     /// Deterministic adapter seam for component tests. Production reads the
     /// platform clipboard only after the configured action is dispatched.
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
@@ -168,18 +170,7 @@ pub fn SelectInputOption(
         }
     });
     // CC `:289`, `:330`: both TextInputs' `onImagePaste={onImagePaste}`.
-    // This Select's handler still takes the clipboard image's shape, so a
-    // pasted file's filename and source path go no further here.
-    let on_image_paste = (!props.on_image_paste.is_default()).then(|| {
-        let on_image_paste = props.on_image_paste.clone();
-        Handler::from(move |image: crate::hooks::use_paste_handler::PastedImage| {
-            on_image_paste(crate::utils::image_paste::ClipboardImage {
-                base64: image.base64,
-                media_type: image.media_type.unwrap_or_else(|| "image/png".to_string()),
-                dimensions: image.dimensions,
-            })
-        })
-    });
+    let on_image_paste = (!props.on_image_paste.is_default()).then(|| props.on_image_paste.clone());
     let image_ids = image_attachment_ids(&props.pasted_contents);
     let image_paste_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<
@@ -198,7 +189,15 @@ pub fn SelectInputOption(
     if let Some(image) = completed_image_paste {
         image_paste_result.set(None);
         if let Some(image) = image {
-            (props.on_image_paste)(image);
+            // CC `:157-162`: `onImagePaste(base64, mediaType, undefined,
+            // dimensions)`.
+            (props.on_image_paste)(crate::hooks::use_paste_handler::PastedImage {
+                base64: image.base64,
+                media_type: Some(image.media_type),
+                filename: None,
+                dimensions: image.dimensions,
+                source_path: None,
+            });
         }
     }
 
