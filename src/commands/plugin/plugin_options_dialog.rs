@@ -233,13 +233,23 @@ pub fn PluginOptionsDialog(
     let next = current_field_index.get() + 1 < fields.len();
     let on_cancel = props.on_cancel.clone();
     let theme = *hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `PluginOptionsDialog.tsx:184-187`: one `<Text bold>` whose nested
+    // `<Text color="error"> *</Text>` keeps the parent's bold.
+    let mut heading = vec![StyledSegment::new(title)];
+    if required {
+        let mut marker = StyledSegment::new(" *");
+        marker.styles.color = Some(theme.error);
+        heading.push(marker);
+    }
     element!{Dialog(title:props.title.clone(),subtitle:Some(props.subtitle.clone()),is_cancel_active:Some(false),on_cancel:move |_|on_cancel(())){
         View(flex_direction:FlexDirection::Column){
-            View {Text(content:title,weight:Weight::Bold) #(required.then(||element!{Text(content:" *",color:theme.error)}))}
-            #((!description.is_empty()).then(||element!{Text(content:description,dim:true)}))
+            Text(segments:Some(heading),weight:Weight::Bold)
+            // CC `:189` `<Text dimColor={true}>`: ThemedText's `inactive` foreground.
+            #((!description.is_empty()).then(||element!{Text(content:description,color:theme.inactive)}))
             View(margin_top:1u32){Text(content:format!("{} ",crate::constants::figures::figures().pointer_small)) Text(content:display) Text(content:"█")}
         }
-        View(flex_direction:FlexDirection::Column){Text(content:format!("Field {} of {}",current_field_index.get()+1,fields.len()),dim:true) Text(content:if next{"Tab: Next field · Enter: Save and continue"}else{"Enter: Save configuration"},dim:true)}
+        // CC `:200-210` `<Text dimColor={true}>`.
+        View(flex_direction:FlexDirection::Column){Text(content:format!("Field {} of {}",current_field_index.get()+1,fields.len()),color:theme.inactive) Text(content:if next{"Tab: Next field · Enter: Save and continue"}else{"Enter: Save configuration"},color:theme.inactive)}
     }}.into_any()
 }
 #[cfg(test)]

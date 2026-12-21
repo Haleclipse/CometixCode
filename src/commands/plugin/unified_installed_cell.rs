@@ -88,5 +88,23 @@ pub fn UnifiedInstalledCell(
             (icon, text.into(), color, "MCP", *indented)
         }
     };
-    element!{View(flex_direction:FlexDirection::Row){Text(content:if selected{format!("{} ",figures.pointer)}else{"  ".into()},color:selected.then_some(theme.suggestion)) #(indented.then(||element!{Text(content:"└ ",dim:!selected)})) Text(content:item.name.clone(),color:selected.then_some(theme.suggestion)) Text(content:" ",dim:!selected) Text(content:tag,background_color:theme.user_message_bg,dim:!selected) #(item.marketplace.as_ref().map(|m|element!{Text(content:format!(" · {m}"),dim:true)})) Text(content:" · ",dim:!selected) Text(content:icon,color:status_color,dim:!selected) Text(content:format!(" {status}"),dim:!selected)}}.into_any()
+    // CC `:45-51`, `:65-71`, `:86-92`, `:125-132`, `:143-148`: every `dimColor`
+    // here is ThemedText's `inactive` foreground. `<Text dimColor={!isSelected}>
+    // {' '}<Text backgroundColor="userMessageBackground">…</Text></Text>` is one
+    // text whose label keeps its background and takes the parent's foreground.
+    // The status icon is a pre-colored `color(…, theme)(figure)` string inside
+    // `<Text dimColor={!isSelected}> · {statusIcon} </Text>`, so it keeps its
+    // status color while the text around it is `inactive`.
+    let dim_color = (!selected).then_some(theme.inactive);
+    let mut label = StyledSegment::new(tag);
+    label.styles.background_color = Some(theme.user_message_bg);
+    let label_segments = vec![StyledSegment::new(" "), label];
+    let mut icon_segment = StyledSegment::new(icon);
+    icon_segment.styles.color = Some(status_color);
+    let status_segments = vec![
+        StyledSegment::new(" · "),
+        icon_segment,
+        StyledSegment::new(" "),
+    ];
+    element!{View(flex_direction:FlexDirection::Row){Text(content:if selected{format!("{} ",figures.pointer)}else{"  ".into()},color:selected.then_some(theme.suggestion)) #(indented.then(||element!{Text(content:"└ ",color:dim_color)})) Text(content:item.name.clone(),color:selected.then_some(theme.suggestion)) Text(segments:Some(label_segments),color:dim_color) #(item.marketplace.as_ref().map(|m|element!{Text(content:format!(" · {m}"),color:theme.inactive)})) Text(segments:Some(status_segments),color:dim_color) Text(content:status,color:dim_color)}}.into_any()
 }

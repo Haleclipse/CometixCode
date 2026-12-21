@@ -1,6 +1,7 @@
 //! Maps to: CC commands/plugin/pluginDetailsHelpers.tsx.
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::design_system::byline::Byline;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext;
 use iocraft::prelude::*;
 use serde_json::Value;
 
@@ -72,13 +73,21 @@ pub struct PluginSelectionKeyHintProps {
 #[component]
 pub fn PluginSelectionKeyHint(
     props: &PluginSelectionKeyHintProps,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    element! { View(margin_top:1u32) { Byline {
-        #(props.has_selection.then(|| element! { ConfigurableShortcutHint(action:"plugin:install".to_string(),context:"Plugin".to_string(),fallback:"i".to_string(),description:"install".to_string(),bold:true,dim:true,italic:true) }))
-        ConfigurableShortcutHint(action:"plugin:toggle".to_string(),context:"Plugin".to_string(),fallback:"Space".to_string(),description:"toggle".to_string(),dim:true,italic:true)
-        ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"details".to_string(),dim:true,italic:true)
-        ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"back".to_string(),dim:true,italic:true)
-    } } }
+    // CC `:90` `<Text dimColor italic>`: the uncolored hints inherit
+    // ThemedText's `inactive` foreground and italic.
+    let hint_style = KeyboardShortcutHintStyleContext {
+        color: Some(hooks.use_context::<crate::utils::theme::Theme>().inactive),
+        italic: true,
+        ..Default::default()
+    };
+    element! { View(margin_top:1u32) { ContextProvider(value:Context::owned(hint_style)) { Byline {
+        #(props.has_selection.then(|| element! { ConfigurableShortcutHint(action:"plugin:install".to_string(),context:"Plugin".to_string(),fallback:"i".to_string(),description:"install".to_string(),bold:true) }))
+        ConfigurableShortcutHint(action:"plugin:toggle".to_string(),context:"Plugin".to_string(),fallback:"Space".to_string(),description:"toggle".to_string())
+        ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"details".to_string())
+        ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"back".to_string())
+    } } } }
 }
 #[cfg(test)]
 mod tests {

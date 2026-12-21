@@ -9,6 +9,7 @@ use super::plugin_trust_warning::PluginTrustWarning;
 use super::use_pagination::{UsePaginationOptions, use_pagination};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::design_system::byline::Byline;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext;
 use iocraft::prelude::*;
 use std::collections::HashSet;
 
@@ -628,18 +629,33 @@ pub fn BrowseMarketplace(
     }
     if marketplace_active {
         let infos = marketplaces.read();
+        // CC `BrowseMarketplace.tsx:682-703`: an empty list returns early — no
+        // warning banner, no Enter hint, and the Esc hint sits under a
+        // non-italic `<Text dimColor>` in `marginTop={1} paddingLeft={1}`.
+        if infos.is_empty() {
+            return element!{View(flex_direction:FlexDirection::Column){
+                View(margin_bottom:1u32){Text(content:"Select marketplace",weight:Weight::Bold)}
+                Text(content:"No marketplaces configured.")
+                Text(content:"Add a marketplace first using 'Add marketplace'.",color:theme.inactive)
+                View(margin_top:1u32,padding_left:1u32){ContextProvider(value:Context::owned(KeyboardShortcutHintStyleContext{color:Some(theme.inactive),..Default::default()})){
+                    ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"go back".to_string())
+                }}
+            }}.into_any();
+        }
         return element!{View(flex_direction:FlexDirection::Column){
             View(margin_bottom:1u32){Text(content:"Select marketplace",weight:Weight::Bold)}
-            #(infos.is_empty().then(||element!{Fragment{Text(content:"No marketplaces configured.") Text(content:"Add a marketplace first using 'Add marketplace'.",dim:true)}}))
-            #(warning.read().as_ref().map(|w|element!{View(margin_bottom:1u32){Text(content:format!("{} {w}",figures.warning),color:theme.warning)}}))
+            // CC `:712-718`: a column Box.
+            #(warning.read().as_ref().map(|w|element!{View(margin_bottom:1u32,flex_direction:FlexDirection::Column){Text(content:format!("{} {w}",figures.warning),color:theme.warning)}}))
             #(infos.iter().enumerate().map(|(i,m)|element!{View(key:m.name.clone(),flex_direction:FlexDirection::Column,margin_bottom:if i+1<infos.len(){1u32}else{0u32}){
                 Text(content:format!("{} {}",if selected_index.get()==i{figures.pointer}else{" "},m.name),color:if selected_index.get()==i{Some(theme.suggestion)}else{None})
-                View(margin_left:2u32){Text(content:format!("{} {} available{}{}",m.total_plugins,if m.total_plugins==1{"plugin"}else{"plugins"},if m.installed_count>0{format!(" · {} already installed",m.installed_count)}else{String::new()},if !m.source.is_empty(){format!(" · {}",m.source)}else{String::new()}),dim:true)}
+                // CC `:733-739` `<Text dimColor>`: ThemedText's `inactive` foreground.
+                View(margin_left:2u32){Text(content:format!("{} {} available{}{}",m.total_plugins,if m.total_plugins==1{"plugin"}else{"plugins"},if m.installed_count>0{format!(" · {} already installed",m.installed_count)}else{String::new()},if !m.source.is_empty(){format!(" · {}",m.source)}else{String::new()}),color:theme.inactive)}
             }}))
-            View(margin_top:1u32){Byline{
-                #((!infos.is_empty()).then(||element!{ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"select".to_string(),dim:true,italic:true)}))
-                ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"go back".to_string(),dim:true,italic:true)
-            }}
+            // CC `:745-760` `<Text dimColor italic><Byline>…</Byline></Text>`.
+            View(margin_top:1u32){ContextProvider(value:Context::owned(KeyboardShortcutHintStyleContext{color:Some(theme.inactive),italic:true,..Default::default()})){Byline{
+                ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"select".to_string())
+                ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"go back".to_string())
+            }}}
         }}.into_any();
     }
     if details_active {
@@ -717,45 +733,57 @@ pub fn BrowseMarketplace(
             View(margin_bottom:1u32){Text(content:"Plugin Details",weight:Weight::Bold)}
             View(flex_direction:FlexDirection::Column,margin_bottom:1u32){
                 Text(content:plugin.entry["name"].as_str().unwrap_or("").to_string(),weight:Weight::Bold)
-                #(plugin.entry["version"].as_str().filter(|s|!s.is_empty()).map(|s|element!{Text(content:format!("Version: {s}"),dim:true)}))
+                // CC `:783`, `:792-797`, `:806-858` `<Text dimColor>`: ThemedText's
+                // `inactive` foreground.
+                #(plugin.entry["version"].as_str().filter(|s|!s.is_empty()).map(|s|element!{Text(content:format!("Version: {s}"),color:theme.inactive)}))
                 #(plugin.entry["description"].as_str().filter(|s|!s.is_empty()).map(|s|element!{View(margin_top:1u32){Text(content:s.to_string())}}))
-                #(plugin.entry.get("author").filter(|v|!v.is_null()).map(|a|element!{View(margin_top:1u32){Text(content:format!("By: {}",a.as_str().or_else(||a["name"].as_str()).unwrap_or("")),dim:true)}}))
+                #(plugin.entry.get("author").filter(|v|!v.is_null()).map(|a|element!{View(margin_top:1u32){Text(content:format!("By: {}",a.as_str().or_else(||a["name"].as_str()).unwrap_or("")),color:theme.inactive)}}))
             }
-            View(flex_direction:FlexDirection::Column,margin_bottom:1u32){Text(content:"Will install:",weight:Weight::Bold) #(components.into_iter().map(|line|element!{Text(content:line,dim:true)}))}
+            View(flex_direction:FlexDirection::Column,margin_bottom:1u32){Text(content:"Will install:",weight:Weight::Bold) #(components.into_iter().map(|line|element!{Text(content:line,color:theme.inactive)}))}
             PluginTrustWarning
             #(install_error.read().as_ref().filter(|s|!s.is_empty()).map(|s|element!{View(margin_bottom:1u32){Text(content:format!("Error: {s}"),color:theme.error)}}))
             View(flex_direction:FlexDirection::Column){#(options.iter().enumerate().map(|(i,o)|element!{View{Text(content:if details_menu_index.get()==i{"> "}else{"  "}) Text(content:if is_installing.get()&&o.action=="install"{ "Installing…" }else{o.label},weight:if details_menu_index.get()==i{Weight::Bold}else{Weight::Normal})}}))}
-            View(margin_top:1u32,padding_left:1u32){Byline{ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"select".to_string(),dim:true) ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"back".to_string(),dim:true)}}
+            // CC `:890-905` non-italic `<Text dimColor><Byline>…</Byline></Text>`.
+            View(margin_top:1u32,padding_left:1u32){ContextProvider(value:Context::owned(KeyboardShortcutHintStyleContext{color:Some(theme.inactive),..Default::default()})){Byline{ConfigurableShortcutHint(action:"select:accept".to_string(),context:"Select".to_string(),fallback:"Enter".to_string(),description:"select".to_string()) ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"back".to_string())}}}
         }}.into_any();
         }
     }
     if available_plugins.read().is_empty() {
         return element!{View(flex_direction:FlexDirection::Column){
         View(margin_bottom:1u32){Text(content:"Install plugins",weight:Weight::Bold)}
-        Text(content:"No new plugins available to install.",dim:true)
-        Text(content:"All plugins from this marketplace are already installed.",dim:true)
-        View(margin_left:3u32){ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"go back".to_string(),dim:true,italic:true)}
+        // CC `:918-930` `<Text dimColor>` / `<Text dimColor italic>`: ThemedText's
+        // `inactive` foreground, inherited by the uncolored hint.
+        Text(content:"No new plugins available to install.",color:theme.inactive)
+        Text(content:"All plugins from this marketplace are already installed.",color:theme.inactive)
+        View(margin_left:3u32){ContextProvider(value:Context::owned(KeyboardShortcutHintStyleContext{color:Some(theme.inactive),italic:true,..Default::default()})){ConfigurableShortcutHint(action:"confirm:no".to_string(),context:"Confirmation".to_string(),fallback:"Esc".to_string(),description:"go back".to_string())}}
     }}.into_any();
     }
     let plugins = available_plugins.read();
     let visible = pagination.get_visible_items(&plugins);
     element!{View(flex_direction:FlexDirection::Column){
         View(margin_bottom:1u32){Text(content:"Install Plugins",weight:Weight::Bold)}
-        #(pagination.scroll_position.can_scroll_up.then(||element!{Text(content:format!(" {} more above",figures.arrow_up),dim:true)}))
+        // CC `:948`, `:1015` `<Text dimColor>`: ThemedText's `inactive` foreground.
+        #(pagination.scroll_position.can_scroll_up.then(||element!{Text(content:format!(" {} more above",figures.arrow_up),color:theme.inactive)}))
         #(visible.iter().enumerate().map(|(i,p)|{
             let selected=selected_index.get()==pagination.to_actual_index(i);
             let marker=if p.is_installed{figures.tick}else if installing_plugins.read().contains(&p.plugin_id){figures.ellipsis}else if selected_for_install.read().contains(&p.plugin_id){figures.radio_on}else{figures.radio_off};
+            // CC `:970-996`: one `<Text color={isInstalled ? 'success' : undefined}>`
+            // wrapping as one flow; its nested `<Text dimColor>` spans are
+            // ThemedText's `inactive` foreground (dimColor beats the parent color).
+            let inactive=|text:String|{let mut segment=StyledSegment::new(text);segment.styles.color=Some(theme.inactive);segment};
+            let mut name_segments=vec![StyledSegment::new(format!("{marker} {}",p.entry["name"].as_str().unwrap_or("")))];
+            if let Some(c)=p.entry["category"].as_str().filter(|s|!s.is_empty()){name_segments.push(inactive(format!(" [{c}]")));}
+            if p.entry["tags"].as_array().is_some_and(|tags|tags.iter().any(|v|v=="community-managed")){name_segments.push(inactive(" [Community Managed]".to_string()));}
+            if p.is_installed{name_segments.push(inactive(" (installed)".to_string()));}
+            if let Some(counts)=install_counts.read().as_ref().filter(|_|selected_marketplace.read().as_deref()==Some(crate::utils::plugins::official_marketplace::OFFICIAL_MARKETPLACE_NAME)){name_segments.push(inactive(format!(" · {} installs",format_install_count(counts.get(&p.plugin_id).filter(|v|!v.is_null()).map_or(InstallCountInput::Number(0.0),InstallCountInput::Value)))));}
             element!{View(key:p.plugin_id.clone(),flex_direction:FlexDirection::Column,margin_bottom:if i+1==visible.len(){0u32}else{1u32}){
-                View{Text(content:format!("{} ",if selected{figures.pointer}else{" "}),color:if selected{Some(theme.suggestion)}else{None}) Text(content:format!("{marker} {}",p.entry["name"].as_str().unwrap_or("")),color:if p.is_installed{Some(theme.success)}else{None})
-                    #(p.entry["category"].as_str().filter(|s|!s.is_empty()).map(|c|element!{Text(content:format!(" [{c}]"),dim:true)}))
-                    #(p.entry["tags"].as_array().is_some_and(|tags|tags.iter().any(|v|v=="community-managed")).then(||element!{Text(content:" [Community Managed]",dim:true)}))
-                    #(p.is_installed.then(||element!{Text(content:" (installed)",dim:true)}))
-                    #(install_counts.read().as_ref().filter(|_|selected_marketplace.read().as_deref()==Some(crate::utils::plugins::official_marketplace::OFFICIAL_MARKETPLACE_NAME)).map(|counts|element!{Text(content:format!(" · {} installs",format_install_count(counts.get(&p.plugin_id).filter(|v|!v.is_null()).map_or(InstallCountInput::Number(0.0),InstallCountInput::Value))),dim:true)}))
-                }
-                #(p.entry["description"].as_str().filter(|s|!s.is_empty()).map(|description|element!{View(margin_left:4u32){Text(content:crate::utils::truncate::truncate_to_width(description,60),dim:true) #(p.entry["version"].as_str().filter(|s|!s.is_empty()).map(|v|element!{Text(content:format!(" · v{v}"),dim:true)}))}}))
+                // PORTING `Ink row box holding wrapping text`: only the flow shrinks.
+                View{View(flex_shrink:0.0f32){Text(content:format!("{} ",if selected{figures.pointer}else{" "}),color:if selected{Some(theme.suggestion)}else{None})} Text(segments:Some(name_segments),color:if p.is_installed{Some(theme.success)}else{None})}
+                // CC `:1000`, `:1004` sibling `<Text dimColor>` nodes in a row Box.
+                #(p.entry["description"].as_str().filter(|s|!s.is_empty()).map(|description|element!{View(margin_left:4u32){Text(content:crate::utils::truncate::truncate_to_width(description,60),color:theme.inactive) #(p.entry["version"].as_str().filter(|s|!s.is_empty()).map(|v|element!{Text(content:format!(" · v{v}"),color:theme.inactive)}))}}))
             }}
         }))
-        #(pagination.scroll_position.can_scroll_down.then(||element!{Text(content:format!(" {} more below",figures.arrow_down),dim:true)}))
+        #(pagination.scroll_position.can_scroll_down.then(||element!{Text(content:format!(" {} more below",figures.arrow_down),color:theme.inactive)}))
         PluginSelectionKeyHint(has_selection:!selected_for_install.read().is_empty())
     }}.into_any()
 }

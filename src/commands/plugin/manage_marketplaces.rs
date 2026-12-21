@@ -4,7 +4,10 @@
 use super::plugin_settings::ViewState;
 use crate::components::{
     configurable_shortcut_hint::ConfigurableShortcutHint,
-    design_system::{byline::Byline, keyboard_shortcut_hint::KeyboardShortcutHint},
+    design_system::{
+        byline::Byline,
+        keyboard_shortcut_hint::{KeyboardShortcutHint, KeyboardShortcutHintStyleContext},
+    },
 };
 use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::ExitState;
 use crate::keybindings::{
@@ -511,22 +514,53 @@ pub fn ManageMarketplaces(
     let states = marketplace_states.read().clone();
     let selected = selected_marketplace.read().clone();
     let exit_state = props.exit_state.unwrap_or_default();
+    // CC `<Text dimColor italic>` wrappers (`:634`, `:793`) are ThemedText's
+    // `inactive` foreground, which the uncolored hints inside inherit.
+    let hint_style = KeyboardShortcutHintStyleContext {
+        color: Some(theme.inactive),
+        italic: true,
+        ..Default::default()
+    };
     if states.is_empty() {
         return element!{View(flex_direction:FlexDirection::Column){
         View(margin_bottom:1u32){Text(content:"Manage marketplaces",weight:Weight::Bold)}
         View(gap:1u32){Text(content:format!("{} +",figures.pointer),color:theme.suggestion) Text(content:"Add Marketplace",weight:Weight::Bold,color:theme.suggestion)}
-        View(margin_left:3u32){#(if exit_state.pending{element!{Text(content:format!("Press {} again to go back",exit_state.key_name.unwrap_or("")),dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
+        // CC `ManageMarketplaces.tsx:633-654`.
+        View(margin_left:3u32){#(if exit_state.pending{element!{Text(content:format!("Press {} again to go back",exit_state.key_name.unwrap_or("")),color:theme.inactive,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(hint_style)){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
     }}.into_any();
     }
     if view == InternalViewState::ConfirmRemove {
         if let Some(selected) = selected.as_ref() {
             let count = selected.installed_plugins.len();
+            // CC `:664-666`: one `<Text bold color="warning">` with an italic
+            // name span, wrapping as one flow.
+            let mut name_segment = StyledSegment::new(selected.name.clone());
+            name_segment.styles.italic = Some(true);
+            let title = vec![
+                StyledSegment::new("Remove marketplace "),
+                name_segment,
+                StyledSegment::new("?"),
+            ];
+            // CC `:687-690`: one `<Text>` with bold `y` / `n` spans.
+            let bold = |text: &str| {
+                let mut segment = StyledSegment::new(text);
+                segment.styles.bold = Some(true);
+                segment
+            };
+            let prompt = vec![
+                StyledSegment::new("Press "),
+                bold("y"),
+                StyledSegment::new(" to confirm or "),
+                bold("n"),
+                StyledSegment::new(" to cancel"),
+            ];
             return element!{View(flex_direction:FlexDirection::Column){
-        View{Text(content:"Remove marketplace ",weight:Weight::Bold,color:theme.warning) Text(content:selected.name.clone(),weight:Weight::Bold,italic:true,color:theme.warning) Text(content:"?",weight:Weight::Bold,color:theme.warning)}
+        Text(segments:Some(title),weight:Weight::Bold,color:theme.warning)
         View(flex_direction:FlexDirection::Column){
             #( (count>0).then(||element!{View(margin_top:1u32){Text(content:format!("This will also uninstall {count} {} from this marketplace:",plural(count,"plugin",None)),color:theme.warning)}}))
-            #( (count>0).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32,margin_left:2u32){#(selected.installed_plugins.iter().map(|plugin|element!{Text(content:format!("• {}",plugin.name),dim:true)}))}}))
-            View(margin_top:1u32){Text(content:"Press ") Text(content:"y",weight:Weight::Bold) Text(content:" to confirm or ") Text(content:"n",weight:Weight::Bold) Text(content:" to cancel")}
+            // CC `:680-682` `<Text dimColor>`: ThemedText's `inactive` foreground.
+            #( (count>0).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32,margin_left:2u32){#(selected.installed_plugins.iter().map(|plugin|element!{Text(content:format!("• {}",plugin.name),color:theme.inactive)}))}}))
+            View(margin_top:1u32){Text(segments:Some(prompt))}
         }
     }}.into_any();
         }
@@ -536,43 +570,66 @@ pub fn ManageMarketplaces(
             let updating = selected.pending_update || processing;
             let count = selected.plugin_count.unwrap_or(0);
             return element!{View(flex_direction:FlexDirection::Column){
-            Text(content:selected.name.clone(),weight:Weight::Bold) Text(content:selected.source.clone(),dim:true)
+            // CC `:708`, `:730`, `:742`, `:772`, `:785-788` `<Text dimColor>`:
+            // ThemedText's `inactive` foreground.
+            Text(content:selected.name.clone(),weight:Weight::Bold) Text(content:selected.source.clone(),color:theme.inactive)
             View(margin_top:1u32){Text(content:format!("{count} available {}",plural(count,"plugin",None)))}
             #((!selected.installed_plugins.is_empty()).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32){Text(content:format!("Installed plugins ({}):",selected.installed_plugins.len()),weight:Weight::Bold)
-                View(flex_direction:FlexDirection::Column,margin_left:1u32){#(selected.installed_plugins.iter().map(|plugin|element!{View(gap:1u32){Text(content:figures.bullet) View(flex_direction:FlexDirection::Column){Text(content:plugin.name.clone()) Text(content:plugin.manifest.description.clone().unwrap_or_default(),dim:true)}}}))}
+                View(flex_direction:FlexDirection::Column,margin_left:1u32){#(selected.installed_plugins.iter().map(|plugin|element!{View(gap:1u32){Text(content:figures.bullet) View(flex_direction:FlexDirection::Column){Text(content:plugin.name.clone()) Text(content:plugin.manifest.description.clone().unwrap_or_default(),color:theme.inactive)}}}))}
             }}))
-            #(updating.then(||element!{View(margin_top:1u32,flex_direction:FlexDirection::Column){Text(content:"Updating marketplace…",color:theme.claude) #(progress_message.read().clone().filter(|s|!s.is_empty()).map(|message|element!{Text(content:message,dim:true)}))}}))
+            #(updating.then(||element!{View(margin_top:1u32,flex_direction:FlexDirection::Column){Text(content:"Updating marketplace…",color:theme.claude) #(progress_message.read().clone().filter(|s|!s.is_empty()).map(|message|element!{Text(content:message,color:theme.inactive)}))}}))
             #((!updating).then(||success_message.read().clone()).flatten().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32){Text(content:message,color:theme.claude)}}))
             #((!updating).then(||process_error.read().clone()).flatten().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32){Text(content:message,color:theme.error)}}))
-            #((!updating).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32){#(menu_options.iter().enumerate().map(|(index,option)|element!{View{Text(content:format!("{} {}",if index==details_menu_index.get(){figures.pointer}else{" "},option.0),color:if index==details_menu_index.get(){theme.suggestion}else{theme.text}) #(option.1.as_ref().map(|label|element!{Text(content:format!(" {label}"),dim:true)}))}}))}}))
-            #((!updating&&!crate::utils::config::should_skip_plugin_autoupdate()&&selected.auto_update).then(||element!{View(margin_top:1u32){Text(content:"Auto-update enabled. Claude Code will automatically update this marketplace and its installed plugins.",dim:true)}}))
-            View(margin_left:3u32){#(if updating{element!{Text(content:"Please wait…",dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
+            // CC `:768` `color={isSelected ? 'suggestion' : undefined}`.
+            #((!updating).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32){#(menu_options.iter().enumerate().map(|(index,option)|element!{View{Text(content:format!("{} {}",if index==details_menu_index.get(){figures.pointer}else{" "},option.0),color:if index==details_menu_index.get(){Some(theme.suggestion)}else{None}) #(option.1.as_ref().map(|label|element!{Text(content:format!(" {label}"),color:theme.inactive)}))}}))}}))
+            #((!updating&&!crate::utils::config::should_skip_plugin_autoupdate()&&selected.auto_update).then(||element!{View(margin_top:1u32){Text(content:"Auto-update enabled. Claude Code will automatically update this marketplace and its installed plugins.",color:theme.inactive)}}))
+            // CC `:792-813`.
+            View(margin_left:3u32){#(if updating{element!{Text(content:"Please wait…",color:theme.inactive,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(hint_style)){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
         }}.into_any();
         }
     }
     let (update_count, remove_count) = get_pending_counts();
     element!{View(flex_direction:FlexDirection::Column){
         View(margin_bottom:1u32){Text(content:"Manage marketplaces",weight:Weight::Bold)}
-        View(gap:1u32,margin_bottom:1u32){Text(content:format!("{} +",if selected_index.get()==0{figures.pointer}else{" "}),color:if selected_index.get()==0{theme.suggestion}else{theme.text}) Text(content:"Add Marketplace",weight:Weight::Bold,color:if selected_index.get()==0{theme.suggestion}else{theme.text})}
+        // CC `:829`, `:832`, `:849` `color={isSelected ? 'suggestion' : undefined}`.
+        View(gap:1u32,margin_bottom:1u32){Text(content:format!("{} +",if selected_index.get()==0{figures.pointer}else{" "}),color:if selected_index.get()==0{Some(theme.suggestion)}else{None}) Text(content:"Add Marketplace",weight:Weight::Bold,color:if selected_index.get()==0{Some(theme.suggestion)}else{None})}
         View(flex_direction:FlexDirection::Column){#(states.iter().enumerate().map(|(index,state)|{
             let mut indicators=Vec::new();if state.pending_update{indicators.push("UPDATE");}if state.pending_remove{indicators.push("REMOVE");}
             let mut details=state.plugin_count.map(|count|format!("{count} available")).unwrap_or_default();if !state.installed_plugins.is_empty(){details.push_str(&format!(" • {} installed",state.installed_plugins.len()));}if let Some(date)=state.last_updated.as_deref().filter(|s|!s.is_empty()){details.push_str(&format!(" • Updated {}",date_string(date)));}
-            element!{View(gap:1u32,margin_bottom:1u32){Text(content:format!("{} {}",if index+1==selected_index.get(){figures.pointer}else{" "},if state.pending_remove{figures.cross}else{figures.bullet}),color:if index+1==selected_index.get(){theme.suggestion}else{theme.text})
+            // CC `:855-867`: one `<Text bold strikethrough={pendingRemove}
+            // dimColor={pendingRemove}>`. The name takes the `inactive`
+            // foreground when pending removal; the nested `<Text color="claude">`
+            // stars keep their own color but inherit bold and strikethrough.
+            let official=state.name=="claude-plugins-official";
+            let star=|text:&str|{let mut segment=StyledSegment::new(text);segment.styles.color=Some(theme.claude);segment};
+            let mut name_segments=Vec::with_capacity(3);
+            if official{name_segments.push(star("✻ "));}
+            name_segments.push(StyledSegment::new(state.name.clone()));
+            if official{name_segments.push(star(" ✻"));}
+            // PORTING `Ink row box holding wrapping text`: the marker column
+            // keeps its width, only the text column shrinks.
+            element!{View(gap:1u32,margin_bottom:1u32){View(flex_shrink:0.0f32){Text(content:format!("{} {}",if index+1==selected_index.get(){figures.pointer}else{" "},if state.pending_remove{figures.cross}else{figures.bullet}),color:if index+1==selected_index.get(){Some(theme.suggestion)}else{None})}
                 View(flex_direction:FlexDirection::Column,flex_grow:1.0f32){
-                    View(gap:1u32){View{
-                        #((state.name=="claude-plugins-official").then(||element!{Text(content:"✻ ",color:theme.claude,weight:Weight::Bold,dim:state.pending_remove)}))
-                        Text(content:state.name.clone(),weight:Weight::Bold,dim:state.pending_remove,strikethrough:state.pending_remove)
-                        #((state.name=="claude-plugins-official").then(||element!{Text(content:" ✻",color:theme.claude,weight:Weight::Bold,dim:state.pending_remove)}))
-                    } #((!indicators.is_empty()).then(||element!{Text(content:format!("[{}]",indicators.join(", ")),color:theme.warning)}))}
-                    Text(content:state.source.clone(),dim:true) Text(content:details,dim:true)
+                    View(gap:1u32){
+                        Text(segments:Some(name_segments),weight:Weight::Bold,strikethrough:state.pending_remove,color:state.pending_remove.then_some(theme.inactive))
+                        #((!indicators.is_empty()).then(||element!{Text(content:format!("[{}]",indicators.join(", ")),color:theme.warning)}))
+                    }
+                    // CC `:872`, `:873-888` `<Text dimColor>`: ThemedText's `inactive` foreground.
+                    Text(content:state.source.clone(),color:theme.inactive) Text(content:details,color:theme.inactive)
                 }
             }}
         }))}
-        #(pending.then(||element!{View(margin_top:1u32,flex_direction:FlexDirection::Column){
-            View{Text(content:"Pending changes:",weight:Weight::Bold) Text(content:" Enter to apply",dim:true)}
+        #(pending.then(||{
+            // CC `:898-901`: one `<Text>` with a bold span and an `inactive`
+            // `<Text dimColor>` span, wrapping as one flow.
+            let mut heading=StyledSegment::new("Pending changes:");heading.styles.bold=Some(true);
+            let mut apply=StyledSegment::new("Enter to apply");apply.styles.color=Some(theme.inactive);
+            let summary=vec![heading,StyledSegment::new(" "),apply];
+            element!{View(margin_top:1u32,flex_direction:FlexDirection::Column){
+            Text(segments:Some(summary))
             #((update_count>0).then(||element!{Text(content:format!("• Update {update_count} {}",plural(update_count,"marketplace",None)))}))
             #((remove_count>0).then(||element!{Text(content:format!("• Remove {remove_count} {}",plural(remove_count,"marketplace",None)),color:theme.warning)}))
-        }}))
+        }}}))
         #(processing.then(||element!{View(margin_top:1u32){Text(content:"Processing changes…",color:theme.claude)}}))
         #(process_error.read().clone().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32){Text(content:message,color:theme.error)}}))
         ManageMarketplacesKeyHints(exit_state:exit_state,has_pending_actions:pending)
@@ -589,11 +646,15 @@ struct ManageMarketplacesKeyHintsProps {
 #[component]
 fn ManageMarketplacesKeyHints(
     props: &mut ManageMarketplacesKeyHintsProps,
+    hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `:949`, `:958` `<Text dimColor italic>`: ThemedText's `inactive`
+    // foreground, which the uncolored hints inside inherit.
+    let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
     if props.exit_state.pending {
-        return element!{View(margin_top:1u32){Text(content:format!("Press {} again to go back",props.exit_state.key_name.unwrap_or("")),dim:true,italic:true)}}.into_any();
+        return element!{View(margin_top:1u32){Text(content:format!("Press {} again to go back",props.exit_state.key_name.unwrap_or("")),color:inactive,italic:true)}}.into_any();
     }
-    element!{View(margin_top:1u32){ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{
+    element!{View(margin_top:1u32){ContextProvider(value:Context::owned(KeyboardShortcutHintStyleContext{color:Some(inactive),italic:true,..Default::default()})){Byline{
         ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:if props.has_pending_actions{"apply changes"}else{"select"})
         #((!props.has_pending_actions).then(||element!{KeyboardShortcutHint(shortcut:"u",action:"update")}))
         #((!props.has_pending_actions).then(||element!{KeyboardShortcutHint(shortcut:"r",action:"remove")}))

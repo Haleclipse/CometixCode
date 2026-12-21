@@ -2,7 +2,10 @@
 use super::plugin_settings::ViewState;
 use crate::components::{
     configurable_shortcut_hint::ConfigurableShortcutHint,
-    design_system::{byline::Byline, keyboard_shortcut_hint::KeyboardShortcutHint},
+    design_system::{
+        byline::Byline,
+        keyboard_shortcut_hint::{KeyboardShortcutHint, KeyboardShortcutHintStyleContext},
+    },
     text_input::TextInput,
 };
 use crate::utils::string_utils::JsTrim;
@@ -100,16 +103,25 @@ pub fn AddMarketplace(
     let theme = *hooks.use_context::<crate::utils::theme::Theme>();
     let set_input = props.set_input_value.clone();
     let progress = progress_message.read().clone();
+    let hint_style = KeyboardShortcutHintStyleContext {
+        color: Some(theme.inactive),
+        italic: true,
+        ..Default::default()
+    };
     element! {View(flex_direction:FlexDirection::Column){
         View(flex_direction:FlexDirection::Column,padding_left:1u32,padding_right:1u32,border_style:BorderStyle::Round){
             View(margin_bottom:1u32){Text(content:"Add Marketplace",weight:Weight::Bold)}
-            View(flex_direction:FlexDirection::Column){Text(content:"Enter marketplace source:") Text(content:"Examples:",dim:true) Text(content:" · owner/repo (GitHub)",dim:true) Text(content:" · git@github.com:owner/repo.git (SSH)",dim:true) Text(content:" · https://example.com/marketplace.json",dim:true) Text(content:" · ./path/to/marketplace",dim:true)
+            // CC `AddMarketplace.tsx:148-152` `<Text dimColor>` is ThemedText's
+            // `inactive` foreground, not SGR dim.
+            View(flex_direction:FlexDirection::Column){Text(content:"Enter marketplace source:") Text(content:"Examples:",color:theme.inactive) Text(content:" · owner/repo (GitHub)",color:theme.inactive) Text(content:" · git@github.com:owner/repo.git (SSH)",color:theme.inactive) Text(content:" · https://example.com/marketplace.json",color:theme.inactive) Text(content:" · ./path/to/marketplace",color:theme.inactive)
                 View(margin_top:1u32){TextInput(value:Some(input),cursor_offset:Some(cursor),columns:80usize,focus:Some(true),show_cursor:true,escape_event_passthrough:true,on_change:move|value|set_input(value),on_submit:move|value|handle_add(value))}
             }
             #(is_loading.get().then(||element!{View(margin_top:1u32){crate::components::spinner::Spinner Text(content:if progress.is_empty(){"Adding marketplace to configuration…".into()}else{progress})}}))
             #(props.error.clone().filter(|s|!s.is_empty()).map(|error|element!{View(margin_top:1u32){Text(content:error,color:theme.error)}}))
             #(props.result.clone().filter(|s|!s.is_empty()).map(|result|element!{View(margin_top:1u32){Text(content:result)}}))
         }
-        View(margin_left:3u32){Byline{KeyboardShortcutHint(shortcut:"Enter",action:"add",dim:true,italic:true) ConfigurableShortcutHint(action:"confirm:no",context:"Settings",fallback:"Esc",description:"cancel",dim:true,italic:true)}}
+        // CC `:186-196` `<Text dimColor italic><Byline>…</Byline></Text>`: the
+        // uncolored hints inherit the parent's `inactive` foreground and italic.
+        View(margin_left:3u32){ContextProvider(value:Context::owned(hint_style)){Byline{KeyboardShortcutHint(shortcut:"Enter",action:"add") ConfigurableShortcutHint(action:"confirm:no",context:"Settings",fallback:"Esc",description:"cancel")}}}
     }}
 }
