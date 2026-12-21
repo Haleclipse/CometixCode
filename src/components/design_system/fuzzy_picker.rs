@@ -12,7 +12,7 @@ use super::keyboard_shortcut_hint::{KeyboardShortcutHint, KeyboardShortcutHintSt
 use super::list_item::ListItem;
 use super::pane::Pane;
 use crate::components::search_box::SearchBox;
-use crate::hooks::use_search_input::{use_search_input, SearchInputOptions};
+use crate::hooks::use_search_input::{SearchInputOptions, use_search_input};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
