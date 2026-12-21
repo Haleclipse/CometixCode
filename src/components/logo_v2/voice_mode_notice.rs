@@ -51,7 +51,7 @@ pub fn VoiceModeNotice(
             #(show.then(|| element! {
                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
                     AnimatedAsterisk
-                    Text(content: " Voice mode is now available · /voice to enable".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: " Voice mode is now available · /voice to enable".to_string(), color: theme.inactive)
                 }
             }))
         }

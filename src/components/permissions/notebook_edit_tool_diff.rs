@@ -143,7 +143,6 @@ fn notebook_edit_diff_element(
                 HighlightedCode(
                     code: old_source.clone(),
                     file_path: input.notebook_path.clone(),
-                    width: Some(input.width),
                     syntax_highlighting_disabled: syntax_highlighting_disabled,
                 )
             }
@@ -154,7 +153,6 @@ fn notebook_edit_diff_element(
                 HighlightedCode(
                     code: input.new_source.clone(),
                     file_path: if input.cell_type.as_deref() == Some("markdown") { "file.md".to_string() } else { input.notebook_path.clone() },
-                    width: Some(input.width),
                     syntax_highlighting_disabled: syntax_highlighting_disabled,
                 )
             }
@@ -175,7 +173,6 @@ fn notebook_edit_diff_element(
             HighlightedCode(
                 code: input.new_source.clone(),
                 file_path: if input.cell_type.as_deref() == Some("markdown") { "file.md".to_string() } else { input.notebook_path.clone() },
-                width: Some(input.width),
                 syntax_highlighting_disabled: syntax_highlighting_disabled,
             )
         }

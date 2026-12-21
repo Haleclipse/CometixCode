@@ -49,7 +49,6 @@ pub fn FileWriteToolDiff(
             HighlightedCode(
                 code: if props.content.is_empty() { "(No content)".to_string() } else { props.content.clone() },
                 file_path: props.file_path.clone(),
-                width: Some(width),
                 syntax_highlighting_disabled: syntax_highlighting_disabled,
             )
         }

@@ -33,7 +33,7 @@ pub fn Opus1mMergeNotice(
             #(show.then(|| element! {
                 View(padding_left: 2u32, flex_direction: FlexDirection::Row) {
                     AnimatedAsterisk(ch: Some(UP_ARROW.to_string()))
-                    Text(content: " Opus now defaults to 1M context · 5x more room, same pricing".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: " Opus now defaults to 1M context · 5x more room, same pricing".to_string(), color: theme.inactive)
                 }
             }))
         }

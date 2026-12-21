@@ -23,6 +23,69 @@ pub fn get_tool_use_summary(input: Option<&serde_json::Value>) -> Option<String>
     ))
 }
 
+/// Maps to: CC `tools/BashTool/BashTool.tsx:697-719` `BashTool.userFacingName`.
+///
+/// A sed in-place edit is named as a FileEdit (`Update`, or whichever name
+/// FileEdit's own derivation gives `{ file_path, old_string: 'x' }`);
+/// otherwise `SandboxedBash` when `CLAUDE_CODE_BASH_SANDBOX_SHOW_INDICATOR` is
+/// truthy and the command would run sandboxed, else `Bash`.
+pub fn user_facing_name(input: Option<&serde_json::Value>) -> String {
+    let Some(input) = input else {
+        return "Bash".to_string();
+    };
+    // CC's `userFacingName` receives the schema-parsed input, where
+    // `semanticBoolean` (BashTool.tsx:360) has already turned the string
+    // literals "true"/"false" of `dangerouslyDisableSandbox` into booleans —
+    // and CC's own field read (`if (input.dangerouslyDisableSandbox && …)`).
+    // Normalize raw tool-use JSON the same way.
+    let mut normalized = input.clone();
+    crate::utils::semantic_boolean::preprocess_object_field(
+        &mut normalized,
+        "dangerouslyDisableSandbox",
+    );
+    let input = &normalized;
+    if let Some(command) = input
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|command| !command.is_empty())
+    {
+        if let Some(sed_info) = parse_sed_edit_command(command) {
+            let edit_input = serde_json::json!({
+                "file_path": sed_info.file_path,
+                "old_string": "x",
+            });
+            return crate::tools::file_edit_tool::ui::user_facing_name(Some(&edit_input));
+        }
+    }
+    // CC checks the env var FIRST so a falsy one skips shouldUseSandbox's
+    // command parsing.
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_BASH_SANDBOX_SHOW_INDICATOR").as_deref(),
+    ) && crate::tools::bash_tool::should_use_sandbox::should_use_sandbox(&sandbox_input(input))
+    {
+        "SandboxedBash".to_string()
+    } else {
+        "Bash".to_string()
+    }
+}
+
+/// The `SandboxInput` projection of a Bash tool input for
+/// `should_use_sandbox` (`command`, `dangerouslyDisableSandbox`).
+fn sandbox_input(
+    input: &serde_json::Value,
+) -> crate::tools::bash_tool::should_use_sandbox::SandboxInput {
+    crate::tools::bash_tool::should_use_sandbox::SandboxInput {
+        command: input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        dangerously_disable_sandbox: input
+            .get("dangerouslyDisableSandbox")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
 use crate::components::ctrl_o_to_expand::ctrl_o_to_expand;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderTone,

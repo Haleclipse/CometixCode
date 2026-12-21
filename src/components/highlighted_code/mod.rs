@@ -106,6 +106,72 @@ fn tool_render_line_text(line: &ToolRenderLine) -> String {
     }
 }
 
+/// Width-only box measurement: the iocraft form of Ink's `measureElement`
+/// (`ink/measure-element.ts`, MODULE_MAP row `ink/measure-element.ts`). Local
+/// rather than the fork's `use_component_rect`, which compares the whole rect
+/// and so would wake on every scroll step.
+trait UseComponentWidth {
+    fn use_component_width(&mut self, enabled: bool) -> Option<usize>;
+}
+
+impl UseComponentWidth for Hooks<'_, '_> {
+    fn use_component_width(&mut self, enabled: bool) -> Option<usize> {
+        let hook = self.use_hook(WidthOnlyHook::new);
+        hook.enabled = enabled;
+        hook.width
+    }
+}
+
+struct WidthOnlyHook {
+    width: Option<usize>,
+    enabled: bool,
+    is_changed: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl WidthOnlyHook {
+    fn new() -> Self {
+        Self {
+            width: None,
+            enabled: false,
+            is_changed: false,
+            waker: None,
+        }
+    }
+}
+
+impl Hook for WidthOnlyHook {
+    fn poll_change(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        // Keep the waker armed on the Ready path too: the change is detected
+        // in the draw phase where no Context exists (as `use_component_rect`
+        // does).
+        self.waker = Some(cx.waker().clone());
+        if self.is_changed {
+            self.is_changed = false;
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+        if !self.enabled {
+            return;
+        }
+        let width = usize::from(drawer.size().width);
+        if self.width != Some(width) {
+            self.width = Some(width);
+            self.is_changed = true;
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+}
+
 /// Maps to: CC `components/HighlightedCode.tsx#HighlightedCode` —
 /// Ink `<Ansi>{line}</Ansi>` over ColorFile output; Cometix projects the
 /// equivalent syntect segments onto colored `Text` nodes (same as
@@ -130,6 +196,27 @@ pub fn HighlightedCode(
         || settings_disabled
         || crate::components::structured_diff::color_diff::syntax_highlighting_disabled_by_env()
             .is_some();
+    // CC `:35,52-59`: with no `width` prop the component measures its own box
+    // after mount (`measureElement(ref.current)`) and renders at
+    // `elementWidth - 2`; the effect depends on `[width]` only, so the
+    // measurement runs once. The local width-only hook is that measure: it
+    // reports the previous frame's box width and wakes only when the width
+    // changes (not when the box scrolls), as Ink's `measureElement` does; the
+    // fork's `use_component_rect` also tracks the position and would re-render
+    // — and re-run the highlighter — on every scroll step.
+    let requested_width = props.width.filter(|width| *width > 0);
+    let mut measured_once = hooks.use_state(|| false);
+    let measure_enabled = requested_width.is_none() && !measured_once.get();
+    let drawn_width = hooks.use_component_width(measure_enabled);
+    let mut measured_width = hooks.use_state(|| requested_width.unwrap_or(DEFAULT_WIDTH));
+    if measure_enabled {
+        if let Some(element_width) = drawn_width {
+            if element_width > 0 {
+                measured_width.set(element_width.saturating_sub(2));
+                measured_once.set(true);
+            }
+        }
+    }
     // CC `:94-101`: no ColorFile mounts `HighlightedCodeFallback`, which
     // skips colouring only when the setting turned highlighting off — under
     // the env var alone it still colours through cli-highlight.
@@ -149,10 +236,11 @@ pub fn HighlightedCode(
     let syntax_theme = props
         .syntax_theme
         .unwrap_or_else(|| SyntaxHighlightTheme::from_theme(*theme));
+    // CC `:65` `colorFile.render(theme, measuredWidth, dim)`.
     let lines = highlighted_code_render_lines(
         &props.code,
         &props.file_path,
-        props.width,
+        Some(measured_width.get()),
         props.dim,
         syntax_highlighting_disabled,
         syntax_theme,
@@ -163,7 +251,7 @@ pub fn HighlightedCode(
     let inactive = theme.inactive;
 
     element! {
-        View(flex_direction: FlexDirection::Column, width: 100pct) {
+        View(flex_direction: FlexDirection::Column) {
             #(lines.into_iter().map(|line| {
                 let line_dim = line.dim;
                 if line.segments.is_empty() {

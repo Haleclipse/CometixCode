@@ -126,7 +126,7 @@ pub fn Feed(props: &FeedProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     View(flex_direction: FlexDirection::Column) {
                         #(custom.lines.into_iter().enumerate().map(|(index, line)| {
                             let tone = line_tones.get(index).copied().unwrap_or_default();
-                            render_custom_feed_line(line, actual_width, tone, margin_y_first_line && index == 0, *theme)
+                            render_custom_feed_line(line, tone, margin_y_first_line && index == 0, *theme)
                         }))
                         #(props.config.footer.as_ref().map(|footer| element! {
                             Text(content: truncate_to_width(footer, actual_width), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
@@ -153,7 +153,6 @@ pub fn Feed(props: &FeedProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
 fn render_custom_feed_line(
     line: FeedLine,
-    actual_width: usize,
     tone: FeedCustomLineTone,
     margin_y: bool,
     theme: crate::utils::theme::Theme,
@@ -163,11 +162,12 @@ fn render_custom_feed_line(
         FeedCustomLineTone::Claude => Some(theme.claude),
         FeedCustomLineTone::Dim => Some(theme.inactive),
     };
-    let content = truncate_to_width(&line.text, actual_width);
-
+    // CC `Feed.tsx:70-72`: `customContent.content` renders as given — no
+    // truncation; the default wrap folds it when the column is narrower than
+    // its width.
     element! {
         View(margin_y: if margin_y { 1u32 } else { 0u32 }) {
-            Text(content: content, color: color, wrap: TextWrap::NoWrap)
+            Text(content: line.text, color: color)
         }
     }
     .into_any()

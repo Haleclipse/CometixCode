@@ -868,7 +868,7 @@ pub(crate) fn tool_use_display_name(tool_name: &str, input: Option<&serde_json::
         "readmcpresourcetool" | "readmcpresource" => "readMcpResource".to_string(),
         "write" => crate::tools::file_write_tool::ui::user_facing_name(input),
         "read" => crate::tools::file_read_tool::ui::user_facing_name(input),
-        "bash" => "Bash".to_string(),
+        "bash" => crate::tools::bash_tool::ui::user_facing_name(input),
         // CC ToolSearchTool.userFacingName: () => ''
         "toolsearch" | "todowrite" | "askuserquestion" | "enterplanmode" | "exitplanmode" => {
             String::new()

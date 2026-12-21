@@ -1032,6 +1032,13 @@ impl crate::tool::ToolCall for BashTool {
         "Bash"
     }
 
+    /// Maps to: CC `BashTool.tsx:697-719` `BashTool.userFacingName` — the sed
+    /// in-place edit reads as FileEdit's name, else `SandboxedBash` when the
+    /// sandbox indicator is on and the command would be sandboxed, else `Bash`.
+    fn user_facing_name(&self, args: Option<&serde_json::Value>) -> String {
+        ui::user_facing_name(args)
+    }
+
     /// Maps to: CC `BashTool.tsx:649-651` `async prompt() { return
     /// getSimplePrompt() }` — same source the wire schema renders eagerly.
     fn prompt(

@@ -6071,6 +6071,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         &mcp_clients,
         ide_selection_channel.0.clone(),
     );
+    // Maps to: CC `REPL.tsx:1137` `useMcpConnectivityStatus({ mcpClients })`.
+    crate::hooks::notifs::mcp_connectivity_status::use_mcp_connectivity_status(
+        &mut hooks,
+        &mcp_clients,
+    );
     let ide_selection_rx = ide_selection_channel.1.clone();
     hooks.use_future(async move {
         // Live State handle captured by the recv loop (no snapshot): each

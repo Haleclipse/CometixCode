@@ -91,8 +91,8 @@ pub fn OverageCreditUpsell(
                     let subtitle = props.max_width.map(|width| truncate(FEED_SUBTITLE, width, false)).unwrap_or_else(|| FEED_SUBTITLE.to_string());
                     element! {
                         View(flex_direction: FlexDirection::Column) {
-                            Text(content: title, color: theme.claude, wrap: TextWrap::NoWrap)
-                            Text(content: subtitle, color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: title, color: theme.claude)
+                            Text(content: subtitle, color: theme.inactive)
                         }
                     }.into_any()
                 } else {
@@ -101,11 +101,15 @@ pub fn OverageCreditUpsell(
                     let highlight_len = get_feed_title(&amount).chars().count().min(display.chars().count());
                     let highlight = display.chars().take(highlight_len).collect::<String>();
                     let rest = display.chars().skip(highlight_len).collect::<String>();
+                    // CC `:120-123`: one `<Text dimColor>` holding the claude
+                    // `<Text>` and the rest, so a narrow column wraps it as one
+                    // text flow.
+                    let mut highlight_segment = StyledSegment::new(highlight);
+                    highlight_segment.styles.color = Some(theme.claude);
+                    let mut rest_segment = StyledSegment::new(rest);
+                    rest_segment.styles.color = Some(theme.inactive);
                     element! {
-                        View(flex_direction: FlexDirection::Row) {
-                            Text(content: highlight, color: theme.claude, wrap: TextWrap::NoWrap)
-                            Text(content: rest, color: theme.inactive, wrap: TextWrap::NoWrap)
-                        }
+                        Text(segments: Some(vec![highlight_segment, rest_segment]))
                     }.into_any()
                 }
             }))

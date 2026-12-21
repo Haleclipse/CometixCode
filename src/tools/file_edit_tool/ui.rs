@@ -208,9 +208,9 @@ pub fn user_facing_name(input: Option<&serde_json::Value>) -> String {
     };
     if let Some(file_path) = input.get("file_path").and_then(|value| value.as_str()) {
         let plans = get_plans_directory();
-        if file_path.starts_with(&plans.display().to_string())
-            || std::path::Path::new(file_path).starts_with(&plans)
-        {
+        // CC `FileEditTool/UI.tsx:37` is a plain string prefix test on the
+        // plans directory path, nothing path-component-aware.
+        if file_path.starts_with(&plans.display().to_string()) {
             return "Updated plan".to_string();
         }
     }

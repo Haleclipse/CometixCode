@@ -62,6 +62,14 @@ pub fn CondensedLogo(
     );
     let cwd_line = format_cwd_line(&props.data, text_width);
     let use_animated_clawd = crate::utils::fullscreen::is_fullscreen_env_enabled();
+    // CC `CondensedLogo.tsx:94-97`: one `<Text>` holding the bold name, a
+    // space and the dim version — a single text flow, so a narrow column
+    // wraps it like CC.
+    let mut title_segment = StyledSegment::new(LOGO_DISPLAY_NAME);
+    title_segment.styles.bold = Some(true);
+    let mut version_segment = StyledSegment::new(format!("v{truncated_version}"));
+    version_segment.styles.color = Some(inactive);
+    let title_line = vec![title_segment, StyledSegment::new(" "), version_segment];
 
     element! {
         OffscreenFreeze {
@@ -82,24 +90,20 @@ pub fn CondensedLogo(
                     element! { Clawd }.into_any()
                 })
                 View(flex_direction: FlexDirection::Column) {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: LOGO_DISPLAY_NAME.to_string(), bold: true, wrap: TextWrap::NoWrap)
-                        Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: format!("v{truncated_version}"), color: inactive, wrap: TextWrap::NoWrap)
-                    }
+                    Text(segments: Some(title_line))
                     #(if model_billing.should_split {
                         element! {
                             View(flex_direction: FlexDirection::Column) {
-                                Text(content: model_billing.truncated_model.clone(), color: inactive, wrap: TextWrap::NoWrap)
-                                Text(content: model_billing.truncated_billing.clone(), color: inactive, wrap: TextWrap::NoWrap)
+                                Text(content: model_billing.truncated_model.clone(), color: inactive)
+                                Text(content: model_billing.truncated_billing.clone(), color: inactive)
                             }
                         }.into_any()
                     } else {
                         element! {
-                            Text(content: format!("{} · {}", model_billing.truncated_model, model_billing.truncated_billing), color: inactive, wrap: TextWrap::NoWrap)
+                            Text(content: format!("{} · {}", model_billing.truncated_model, model_billing.truncated_billing), color: inactive)
                         }.into_any()
                     })
-                    Text(content: cwd_line, color: inactive, wrap: TextWrap::NoWrap)
+                    Text(content: cwd_line, color: inactive)
                     #(if show_guest_passes_upsell {
                         // Its body reads the cached reward through auth and
                         // config on every render, as CC's does; iocraft

@@ -44,7 +44,7 @@ pub fn EmergencyTip(props: &EmergencyTipProps, hooks: Hooks) -> impl Into<AnyEle
                 };
                 element! {
                     View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
-                        Text(content: tip.tip, color: color, wrap: TextWrap::NoWrap)
+                        Text(content: tip.tip, color: color)
                     }
                 }
             }))

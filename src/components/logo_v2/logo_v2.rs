@@ -568,7 +568,7 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
                 align_items: AlignItems::CENTER,
                 width: columns as u32,
             ) {
-                Text(content: welcome_message, bold: true, wrap: TextWrap::NoWrap)
+                Text(content: welcome_message, bold: true)
                 View(margin_y: 1u32) {
                     #(if COMETIX_MARK_REPLACES_CLAWD {
                         element! { CometixLogo }.into_any()
@@ -576,9 +576,9 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
                         element! { Clawd }.into_any()
                     })
                 }
-                Text(content: left_panel_model_display_name(&props.data), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: props.data.billing_type.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: left_panel_model_display_name(&props.data), color: theme.inactive)
+                Text(content: props.data.billing_type.clone(), color: theme.inactive)
+                Text(content: cwd_line, color: theme.inactive)
             }
         }
     }
@@ -656,7 +656,7 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                         min_height: 9u32,
                     ) {
                         View(margin_top: 1u32) {
-                            Text(content: welcome_message, bold: true, wrap: TextWrap::NoWrap)
+                            Text(content: welcome_message, bold: true)
                         }
                         #(if COMETIX_MARK_REPLACES_CLAWD {
                             element! { CometixLogo }.into_any()
@@ -664,8 +664,8 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                             element! { Clawd }.into_any()
                         })
                         View(flex_direction: FlexDirection::Column, align_items: AlignItems::CENTER) {
-                            Text(content: model_line, color: theme.inactive, wrap: TextWrap::NoWrap)
-                            Text(content: cwd_line, color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: model_line, color: theme.inactive)
+                            Text(content: cwd_line, color: theme.inactive)
                         }
                     }
                     // CC `LogoV2.tsx:393-400` `height="100%"`: the divider runs
