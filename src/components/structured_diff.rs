@@ -310,7 +310,6 @@ struct LineObject {
     code: String,
     kind: DiffLineKind,
     original_code: String,
-    matched_original_code: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -319,7 +318,10 @@ struct NumberedDiffLine {
     kind: DiffLineKind,
     line_number: usize,
     original_code: String,
-    matched_original_code: Option<String>,
+    /// CC `ranges[i]` (`index.ts:897-909`): the word diff of the adjacent
+    /// pair this line is in, shared by both of its lines; `None` outside a
+    /// pair, when dim, over the change threshold, or with both lines empty.
+    word_diff: Option<std::sync::Arc<Vec<WordDiffPart>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,9 +593,23 @@ fn render_hunk(
     width: usize,
     syntax: Option<&SyntaxHighlightOptions>,
 ) -> Vec<ToolRenderLine> {
-    let objects = process_adjacent_lines(transform_lines_to_objects(&hunk.lines));
+    let objects = transform_lines_to_objects(&hunk.lines);
     // CC `index.ts:871-892`: the counters start at the header's starts.
-    let numbered = number_diff_lines(objects, hunk.old_start, hunk.new_start);
+    let mut numbered = number_diff_lines(objects, hunk.old_start, hunk.new_start);
+    // CC `:897-909`: one word diff per adjacent pair, skipped when dim.
+    if !dim {
+        let kinds = numbered.iter().map(|line| line.kind).collect::<Vec<_>>();
+        for (del_idx, add_idx) in find_adjacent_pairs(&kinds) {
+            if let Some(parts) = word_diff_strings(
+                &numbered[del_idx].original_code,
+                &numbered[add_idx].original_code,
+            ) {
+                let parts = std::sync::Arc::new(parts);
+                numbered[del_idx].word_diff = Some(std::sync::Arc::clone(&parts));
+                numbered[add_idx].word_diff = Some(parts);
+            }
+        }
+    }
     let max_line_number = hunk_max_line_number(hunk);
     let max_width = max_line_number.to_string().len() + 1;
 
@@ -630,48 +646,44 @@ fn transform_lines_to_objects(lines: &[String]) -> Vec<LineObject> {
                 code: code.to_string(),
                 kind,
                 original_code: code.to_string(),
-                matched_original_code: None,
             }
         })
         .collect()
 }
 
-fn process_adjacent_lines(mut lines: Vec<LineObject>) -> Vec<LineObject> {
+/// Maps to: CC `native-ts/color-diff/index.ts:576-602` `findAdjacentPairs`:
+/// each run of removals followed by additions pairs them in order, up to the
+/// shorter run; a run of removals with no addition after it is passed over
+/// whole.
+fn find_adjacent_pairs(kinds: &[DiffLineKind]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
     let mut i = 0usize;
-    while i < lines.len() {
-        if lines[i].kind != DiffLineKind::Remove {
+    while i < kinds.len() {
+        if kinds[i] != DiffLineKind::Remove {
             i += 1;
             continue;
         }
-
-        let remove_start = i;
-        let mut add_start = i;
-        while add_start < lines.len() && lines[add_start].kind == DiffLineKind::Remove {
-            add_start += 1;
+        let del_start = i;
+        let mut del_end = i;
+        while del_end < kinds.len() && kinds[del_end] == DiffLineKind::Remove {
+            del_end += 1;
         }
-
-        let mut add_end = add_start;
-        while add_end < lines.len() && lines[add_end].kind == DiffLineKind::Add {
+        let mut add_end = del_end;
+        while add_end < kinds.len() && kinds[add_end] == DiffLineKind::Add {
             add_end += 1;
         }
-
-        if add_start > remove_start && add_end > add_start {
-            let pair_count = (add_start - remove_start).min(add_end - add_start);
-            for offset in 0..pair_count {
-                let remove_idx = remove_start + offset;
-                let add_idx = add_start + offset;
-                let remove_code = lines[remove_idx].original_code.clone();
-                let add_code = lines[add_idx].original_code.clone();
-                lines[remove_idx].matched_original_code = Some(add_code);
-                lines[add_idx].matched_original_code = Some(remove_code);
+        let del_count = del_end - del_start;
+        let add_count = add_end - del_end;
+        if del_count > 0 && add_count > 0 {
+            for k in 0..del_count.min(add_count) {
+                pairs.push((del_start + k, del_end + k));
             }
             i = add_end;
         } else {
-            i += 1;
+            i = del_end;
         }
     }
-
-    lines
+    pairs
 }
 
 /// Maps to: CC `native-ts/color-diff/index.ts:832-836` `maxLineNumber`: the
@@ -723,7 +735,7 @@ fn number_diff_lines(
             kind: current.kind,
             line_number,
             original_code: current.original_code,
-            matched_original_code: current.matched_original_code,
+            word_diff: None,
         });
     }
 
@@ -739,17 +751,16 @@ fn render_numbered_line(
     ansi_delete_content_dim: bool,
     palette: Option<&ColorDiffPalette>,
 ) -> Vec<ToolRenderLine> {
-    if !dim && line.matched_original_code.is_some() {
-        if let Some(lines) = render_word_diff_line(
+    if let Some(word_diff) = &line.word_diff {
+        return render_word_diff_line(
             &line,
+            word_diff,
             max_width,
             width,
             highlighter,
             ansi_delete_content_dim,
             palette,
-        ) {
-            return lines;
-        }
+        );
     }
 
     render_standard_line(
@@ -765,37 +776,16 @@ fn render_numbered_line(
 
 fn render_word_diff_line(
     line: &NumberedDiffLine,
+    word_diff: &[WordDiffPart],
     max_width: usize,
     width: usize,
     highlighter: &mut Option<SyntaxHighlighter>,
     ansi_delete_content_dim: bool,
     palette: Option<&ColorDiffPalette>,
-) -> Option<Vec<ToolRenderLine>> {
-    let matched = line.matched_original_code.as_ref()?;
-    let (removed_text, added_text) = match line.kind {
-        DiffLineKind::Remove => (&line.original_code, matched),
-        DiffLineKind::Add => (matched, &line.original_code),
-        DiffLineKind::NoChange => return None,
-    };
-
-    let word_diffs = word_diff_strings(removed_text, added_text);
-    // CC `index.ts:609-634` measures with JS `.length`, in UTF-16 units.
-    let total_len = removed_text.encode_utf16().count() + added_text.encode_utf16().count();
-    if total_len == 0 {
-        return None;
-    }
-    let changed_len: usize = word_diffs
-        .iter()
-        .filter(|part| matches!(part.kind, WordDiffKind::Added | WordDiffKind::Removed))
-        .map(|part| part.value.encode_utf16().count())
-        .sum();
-    if (changed_len as f64 / total_len as f64) > CHANGE_THRESHOLD {
-        return None;
-    }
-
+) -> Vec<ToolRenderLine> {
     let content_width = available_content_width(width, max_width, 1);
-    let mut content_segments = word_diffs
-        .into_iter()
+    let mut content_segments = word_diff
+        .iter()
         .filter_map(|part| segment_for_line_kind(part, line.kind))
         .collect::<Vec<_>>();
     if line.kind == DiffLineKind::Add {
@@ -806,40 +796,37 @@ fn render_word_diff_line(
     }
     let wrapped = wrap_segments(&content_segments, content_width);
 
-    Some(
-        wrapped
-            .into_iter()
-            .enumerate()
-            .map(|(idx, segments)| {
-                let dim_content =
-                    should_dim_ansi_deleted_content(line.kind, ansi_delete_content_dim);
-                if let Some(palette) = palette {
-                    return color_diff_row(
-                        palette,
-                        line.kind,
-                        line_number_prefix(line.line_number, max_width, idx == 0),
-                        segments,
-                        content_width,
-                        false,
-                        dim_content,
-                    );
-                }
-                let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
-                let segments = segments_with_dim(segments, dim_content);
-                let content_width = segments_width(&segments);
-                let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
-                all_segments.extend(segments);
-                all_segments.push(
-                    ToolRenderSegment::new(padding_for(width, prefix.width() + content_width))
-                        .with_dim(dim_content),
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, segments)| {
+            let dim_content = should_dim_ansi_deleted_content(line.kind, ansi_delete_content_dim);
+            if let Some(palette) = palette {
+                return color_diff_row(
+                    palette,
+                    line.kind,
+                    line_number_prefix(line.line_number, max_width, idx == 0),
+                    segments,
+                    content_width,
+                    false,
+                    dim_content,
                 );
+            }
+            let prefix = gutter_prefix(line.line_number, max_width, line.kind, idx == 0);
+            let segments = segments_with_dim(segments, dim_content);
+            let content_width = segments_width(&segments);
+            let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
+            all_segments.extend(segments);
+            all_segments.push(
+                ToolRenderSegment::new(padding_for(width, prefix.width() + content_width))
+                    .with_dim(dim_content),
+            );
 
-                ToolRenderLine::new(segments_text(&all_segments), ToolRenderTone::Normal)
-                    .with_background(line_background(line.kind).expect("word diff line background"))
-                    .with_segments(all_segments)
-            })
-            .collect(),
-    )
+            ToolRenderLine::new(segments_text(&all_segments), ToolRenderTone::Normal)
+                .with_background(line_background(line.kind).expect("word diff line background"))
+                .with_segments(all_segments)
+        })
+        .collect()
 }
 
 fn render_standard_line(
@@ -917,28 +904,37 @@ fn segments_with_dim(mut segments: Vec<ToolRenderSegment>, dim: bool) -> Vec<Too
     segments
 }
 
-fn segment_for_line_kind(part: WordDiffPart, line_kind: DiffLineKind) -> Option<ToolRenderSegment> {
+fn segment_for_line_kind(
+    part: &WordDiffPart,
+    line_kind: DiffLineKind,
+) -> Option<ToolRenderSegment> {
     match (line_kind, part.kind) {
         (DiffLineKind::Add, WordDiffKind::Added) => Some(
-            ToolRenderSegment::new(part.value).with_background(ToolRenderBackground::DiffAddedWord),
+            ToolRenderSegment::new(part.value.clone())
+                .with_background(ToolRenderBackground::DiffAddedWord),
         ),
-        (DiffLineKind::Add, WordDiffKind::Common) => Some(ToolRenderSegment::new(part.value)),
+        (DiffLineKind::Add, WordDiffKind::Common) => {
+            Some(ToolRenderSegment::new(part.value.clone()))
+        }
         (DiffLineKind::Remove, WordDiffKind::Removed) => Some(
-            ToolRenderSegment::new(part.value)
+            ToolRenderSegment::new(part.value.clone())
                 .with_background(ToolRenderBackground::DiffRemovedWord),
         ),
-        (DiffLineKind::Remove, WordDiffKind::Common) => Some(ToolRenderSegment::new(part.value)),
+        (DiffLineKind::Remove, WordDiffKind::Common) => {
+            Some(ToolRenderSegment::new(part.value.clone()))
+        }
         _ => None,
     }
 }
 
-/// Maps to: CC `native-ts/color-diff/index.ts:604-636` `wordDiffStrings`,
-/// its diff (`:605-607`) and its walk over the ops (`:616-630`): jsdiff
-/// `diffArrays` over `tokenize`'s tokens, each op's tokens as one part
-/// (common ops carry the new side's tokens, as `buildValues` does). The
-/// change threshold (`:609`, `:632-634`) is applied by the caller,
-/// `render_word_diff_line`.
-fn word_diff_strings(old_text: &str, new_text: &str) -> Vec<WordDiffPart> {
+/// Maps to: CC `native-ts/color-diff/index.ts:604-636` `wordDiffStrings`:
+/// jsdiff `diffArrays` over `tokenize`'s tokens, each op's tokens as one part
+/// (common ops carry the new side's tokens, as `buildValues` does); `None`
+/// where CC returns `[[], []]`, more than `CHANGE_THRESHOLD` of the two lines
+/// changed (`:632-634`, lengths in UTF-16 units as JS `.length`). Two empty
+/// lines give `None` too: CC's ranges would be empty, and the pair renders as
+/// standard lines.
+fn word_diff_strings(old_text: &str, new_text: &str) -> Option<Vec<WordDiffPart>> {
     let old_tokens = tokenize(old_text);
     let new_tokens = tokenize(new_text);
     // CC passes no options, so no timeout: the Myers loop always finishes.
@@ -965,7 +961,19 @@ fn word_diff_strings(old_text: &str, new_text: &str) -> Vec<WordDiffPart> {
         push_word_part(&mut parts, kind, &value);
     }
 
-    parts
+    let total_len = old_text.encode_utf16().count() + new_text.encode_utf16().count();
+    if total_len == 0 {
+        return None;
+    }
+    let changed_len: usize = parts
+        .iter()
+        .filter(|part| matches!(part.kind, WordDiffKind::Added | WordDiffKind::Removed))
+        .map(|part| part.value.encode_utf16().count())
+        .sum();
+    if (changed_len as f64 / total_len as f64) > CHANGE_THRESHOLD {
+        return None;
+    }
+    Some(parts)
 }
 
 fn push_word_part(parts: &mut Vec<WordDiffPart>, kind: WordDiffKind, value: &str) {
