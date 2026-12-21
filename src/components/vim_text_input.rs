@@ -116,6 +116,10 @@ pub fn VimTextInput<'a>(
             on_clear_input: props.on_clear_input.clone(),
             on_history_reset: props.on_history_reset.clone(),
             on_submit: None,
+            // PromptInput, CC's one VimTextInput caller, hands the managed
+            // state in above; its paste handler is mounted there.
+            on_paste: None,
+            on_image_paste: None,
             escape_event_passthrough: false,
             select_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),

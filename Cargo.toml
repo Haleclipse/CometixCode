@@ -123,8 +123,9 @@ marked-rs = { git = "https://github.com/Haleclipse/marked-rs" }
 # port intentionally uses supermarkdown for native cross-platform conversion,
 # with divergences documented in `src/tools/web_fetch_tool/utils.rs`.
 supermarkdown = { version = "0.0.6", default-features = false }
-# Native counterpart of CC `utils/imageResizer.ts` for MCP/FileRead image blocks.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Native counterpart of CC `utils/imageResizer.ts` for MCP/FileRead image blocks;
+# `bmp` for `utils/imagePaste.ts`'s BMP → PNG conversion (sharp in CC).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 anyhow = "1"
 libc = "0.2"

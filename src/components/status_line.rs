@@ -46,8 +46,7 @@ pub fn status_line_should_display(settings: &SettingsJson) -> bool {
 /// mounted.
 ///
 /// While its text is still empty the status line reserves its row (see
-/// `StatusLine`). `is_pasting` is always false from PromptInput, which does
-/// not track an active paste yet.
+/// `StatusLine`). `is_pasting` is PromptInput's paste handler's (CC `:568`).
 pub fn status_line_should_render(
     mode: crate::components::prompt_input::input_modes::PromptInputMode,
     is_short: bool,

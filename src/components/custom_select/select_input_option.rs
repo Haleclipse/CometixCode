@@ -147,6 +147,39 @@ pub fn SelectInputOption(
             }
         }
     }
+    // Maps to: CC `:290-298` / `:331-339` both TextInputs' `onPaste`: the
+    // pasted text goes in at the cursor as typed text would, uncondensed.
+    let on_paste = Handler::from({
+        let change = props.on_input_change.clone();
+        move |pasted_text: String| {
+            let mut editing = is_user_editing;
+            editing.set(true);
+            let value = input_value.read().clone();
+            let mut offset = cursor.get().min(value.len());
+            while !value.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            let new_value = format!("{}{pasted_text}{}", &value[..offset], &value[offset..]);
+            let mut value_state = input_value;
+            value_state.set(new_value.clone());
+            change(new_value);
+            let mut cursor_state = cursor;
+            cursor_state.set(offset + pasted_text.len());
+        }
+    });
+    // CC `:289`, `:330`: both TextInputs' `onImagePaste={onImagePaste}`.
+    // This Select's handler still takes the clipboard image's shape, so a
+    // pasted file's filename and source path go no further here.
+    let on_image_paste = (!props.on_image_paste.is_default()).then(|| {
+        let on_image_paste = props.on_image_paste.clone();
+        Handler::from(move |image: crate::hooks::use_paste_handler::PastedImage| {
+            on_image_paste(crate::utils::image_paste::ClipboardImage {
+                base64: image.base64,
+                media_type: image.media_type.unwrap_or_else(|| "image/png".to_string()),
+                dimensions: image.dimensions,
+            })
+        })
+    });
     let image_ids = image_attachment_ids(&props.pasted_contents);
     let image_paste_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<
@@ -400,6 +433,8 @@ pub fn SelectInputOption(
                     on_change: { let change = props.on_input_change.clone(); move |value| { let mut editing = is_user_editing; editing.set(true); change(value) } },
                     on_submit: { let submit = props.on_submit.clone(); move |value| submit(value) },
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
+                    on_paste: Some(on_paste.clone()),
+                    on_image_paste: on_image_paste.clone(),
                 )
             }.into_any() } else { element! {
                 // Stands in for the TextInput, whose text is `truncate-end`
@@ -429,6 +464,8 @@ pub fn SelectInputOption(
                     on_change: { let change = props.on_input_change.clone(); move |value| { let mut editing = is_user_editing; editing.set(true); change(value) } },
                     on_submit: { let submit = props.on_submit.clone(); move |value| submit(value) },
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
+                    on_paste: Some(on_paste.clone()),
+                    on_image_paste: on_image_paste.clone(),
                 )
             }.into_any()]
     } else {

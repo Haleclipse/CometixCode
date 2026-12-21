@@ -373,6 +373,61 @@ fn prompt_text_input_columns(total_columns: u16) -> usize {
     (total_columns as usize).saturating_sub(3).max(1)
 }
 
+/// Maps to: CC `PromptInput.tsx:1653-1661` `insertTextAtCursor`: the undo
+/// push, then the text at the cursor as it is (no spacing, unlike
+/// `insertWithSpacing`), the cursor after it.
+///
+/// Cometix-specific deviation: this reads the input as it is now. CC's reads
+/// the render's `input` and `cursorOffset`, so the calls one paste makes in
+/// a row (`usePasteHandler.ts:148-164`: each image's `onImagePaste`, then
+/// `onPaste` for the other lines) each splice into the same old input and
+/// the last one wins — two dragged images keep only the last pill, images
+/// with text keep only the text, and the pill-less images are then pruned
+/// (`:1586-1599`). Here every insertion stays.
+fn insert_text_at_cursor(
+    mut input: State<String>,
+    mut cursor_offset: State<usize>,
+    pasted_contents: State<std::collections::BTreeMap<usize, input_paste::PastedContent>>,
+    input_buffer: UseInputBufferResult,
+    text: &str,
+) {
+    input_buffer.push_to_buffer(
+        input.read().clone(),
+        cursor_offset.get(),
+        pasted_contents.read().clone(),
+    );
+    let mut current = input.read().clone();
+    let offset = crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
+    current.insert_str(offset, text);
+    cursor_offset.set(offset + text.len());
+    input.set(current);
+}
+
+/// A call of the paste handler's `onPaste` / `onImagePaste` (CC `:2892`,
+/// `:2900`), queued for the render body: `onTextPaste` and `onImagePaste`
+/// edit the input, its undo buffer and the paste counter, which a `Send`
+/// handler does not hold here.
+#[derive(Clone)]
+enum PendingPaste {
+    Text(String),
+    Image(crate::hooks::use_paste_handler::PastedImage),
+}
+
+/// Whether the text before `offset` ends with an image pill, standing in for
+/// CC's `pendingSpaceAfterPillRef` (`:1576-1581`), which the next typed
+/// character or a text paste clears: this port spaces a character typed
+/// after a pill by looking at the text the same way (the chip hook below).
+fn ends_with_image_pill(value: &str, offset: usize) -> bool {
+    let before = &value[..crate::utils::cursor::clamp_cursor(value, offset)];
+    let Some(open) = before.rfind("[Image #") else {
+        return false;
+    };
+    before[open..].ends_with(']')
+        && before[open + "[Image #".len()..before.len() - 1]
+            .chars()
+            .all(|ch| ch.is_ascii_digit())
+}
+
 /// Maps to CC `PromptInput.tsx` `insertWithSpacing` used by quick/global search.
 fn insert_search_dialog_text(
     mut input: State<String>,
@@ -696,6 +751,12 @@ pub struct PromptInputProps<'a> {
     /// REPL for the same reason as `next_paste_id`. `None` keeps it local to
     /// this mount.
     pub has_shown_search_hint: Option<iocraft::hooks::Ref<bool>>,
+    /// The effort notification text the CC `useEffect` (`:2535-2546`) last
+    /// applied, held by the REPL for the same reason as `next_paste_id`:
+    /// that effect runs on CC's mount and on a change, not on every submit.
+    /// `None` = not yet applied in this CC mount. `None` (the prop) keeps it
+    /// local to this mount.
+    pub effort_notification_applied: Option<iocraft::hooks::Ref<Option<Option<String>>>>,
     /// CC `useTypeahead({ commands })` launch snapshot. Provider-less tests may
     /// omit it and use the same cwd-based resolver as `main.rs`.
     pub commands: Option<Arc<Vec<Command>>>,
@@ -928,6 +989,7 @@ pub fn PromptInput<'a>(
     if next_paste_id.get().is_none() {
         next_paste_id.set(Some(get_initial_paste_id(&props.messages)));
     }
+    let mut pending_pastes = hooks.use_state(Vec::<PendingPaste>::new);
     let mut last_controlled_revision = hooks.use_state(|| Option::<u64>::None);
     let mut last_insert_revision = hooks.use_state(|| Option::<u64>::None);
     if let Some(update) = props.controlled_input.as_ref() {
@@ -1059,47 +1121,131 @@ pub fn PromptInput<'a>(
             editor_result.set(Some(result));
         }
     });
+    // CC `:2554` `rows`, read by `onTextPaste`'s line budget.
+    let paste_rows = hooks.use_terminal_size().1;
+    // CC `nextPasteIdRef.current++` (`:1556`, `:1622`).
+    // Cometix-specific deviation: an id the input already holds is skipped,
+    // so a paste never replaces that content. Truncation placeholders are
+    // numbered "max id + 1" (`maybe_truncate_input`, as CC's
+    // `inputPaste.ts:65-67`), not from this counter, and ids come back after
+    // the counter was reseeded — a queue pop or message restore after a
+    // dialog unmounted PromptInput, an entry recalled from history — where
+    // CC replaces the content. While the counter issued every id, it never
+    // applies.
+    let take_next_paste_id = move || {
+        let mut next_paste_id = next_paste_id;
+        let mut id = next_paste_id.get().unwrap_or(1);
+        while id < usize::MAX && pasted_contents.read().contains_key(&id) {
+            id += 1;
+        }
+        next_paste_id.set(Some(id.saturating_add(1)));
+        id
+    };
+    // Maps to: CC `onImagePaste` (`:1546-1582`), for a pasted image path and
+    // for `chat:imagePaste`'s clipboard image alike.
+    let on_image_paste = move |image: crate::hooks::use_paste_handler::PastedImage| {
+        let mut input_mode = input_mode;
+        let mut pasted_contents = pasted_contents;
+        input_mode.set(PromptInputMode::Prompt);
+        let id = take_next_paste_id();
+        let media_type = image.media_type.unwrap_or_else(|| "image/png".to_string());
+        // CC `:1567-1571`: the path cached at once, the bytes stored in the
+        // background.
+        let stored = crate::utils::image_store::PastedImageContent {
+            id: id as u64,
+            media_type: Some(media_type.clone()),
+            data: Some(image.base64.clone()),
+        };
+        crate::utils::image_store::cache_image_path(&stored);
+        std::thread::spawn(move || {
+            let _ = crate::utils::image_store::store_image(&stored);
+        });
+        let mut next = pasted_contents.read().clone();
+        next.insert(
+            id,
+            input_paste::PastedContent::Image {
+                id,
+                media_type: Some(media_type),
+                data: Some(image.base64),
+                filename: Some(image.filename.unwrap_or_else(|| "Pasted image".to_string())),
+                dimensions: image.dimensions,
+                source_path: image.source_path,
+            },
+        );
+        // A pill straight after another gets the lazy space now (`:1576-1581`).
+        let after_pill = ends_with_image_pill(&input.read(), cursor_offset.get());
+        let text = format!(
+            "{}{}",
+            if after_pill { " " } else { "" },
+            prompt_history::format_image_ref(id)
+        );
+        // `insertTextAtCursor`'s push takes the pasted contents the paste was
+        // made from.
+        insert_text_at_cursor(input, cursor_offset, pasted_contents, input_buffer, &text);
+        pasted_contents.set(next);
+    };
+    // Maps to: CC `onTextPaste` (`:1601-1641`). Its first line clears
+    // `pendingSpaceAfterPillRef`; this port reads the pill off the text
+    // (`ends_with_image_pill`).
+    let on_text_paste = move |raw_text: String| {
+        let mut input_mode = input_mode;
+        let mut pasted_contents = pasted_contents;
+        let mut text = crate::utils::strip_ansi::strip_ansi(&raw_text)
+            .replace('\r', "\n")
+            .replace('\t', "    ");
+        // `!cmd` pasted into an empty input enters bash mode, as typed.
+        if input.read().is_empty() {
+            let pasted_mode = input_modes::get_mode_from_input(&text);
+            if pasted_mode != input_modes::HistoryMode::Prompt {
+                input_mode.set(pasted_mode.into());
+                text = input_modes::get_value_from_input(&text);
+            }
+        }
+        let num_lines = prompt_history::get_pasted_text_ref_num_lines(&text);
+        // `Math.min(rows - 10, 2)`, negative on a short terminal.
+        let max_lines = (i64::from(paste_rows) - 10).min(2);
+        if text.encode_utf16().count() > crate::utils::image_paste::PASTE_THRESHOLD
+            || num_lines as i64 > max_lines
+        {
+            let id = take_next_paste_id();
+            let mut next = pasted_contents.read().clone();
+            next.insert(id, input_paste::PastedContent::Text { id, content: text });
+            insert_text_at_cursor(
+                input,
+                cursor_offset,
+                pasted_contents,
+                input_buffer,
+                &prompt_history::format_pasted_text_ref(id, num_lines),
+            );
+            pasted_contents.set(next);
+        } else {
+            insert_text_at_cursor(input, cursor_offset, pasted_contents, input_buffer, &text);
+        }
+    };
+    let has_pending_pastes = !pending_pastes.read().is_empty();
+    if has_pending_pastes {
+        let pastes = std::mem::take(&mut *pending_pastes.write());
+        for paste in pastes {
+            match paste {
+                PendingPaste::Text(text) => on_text_paste(text),
+                PendingPaste::Image(image) => on_image_paste(image),
+            }
+        }
+    }
     let completed_image_paste = { clipboard_image_result.read().clone() };
     if let Some(image) = completed_image_paste {
         clipboard_image_result.set(None);
         if let Some(image) = image {
-            // CC `:1556`: `nextPasteIdRef.current++`.
-            // Cometix-specific deviation: an id the input already holds is
-            // skipped, so the image never replaces that content. Long pastes
-            // reach this port as truncation placeholders numbered "max id +
-            // 1" (`maybe_truncate_input`, as CC's `inputPaste.ts:65-67`), not
-            // from this counter, because CC's `onTextPaste` (`:1601-1626`),
-            // which numbers them from it, is not ported. The skip also covers
-            // ids that came back after the counter was reseeded — a queue pop
-            // or message restore after a dialog unmounted PromptInput, an
-            // entry recalled from history — where CC replaces the content.
-            // While the counter issued every id, it never applies.
-            let mut id = next_paste_id.get().unwrap_or(1);
-            while id < usize::MAX && pasted_contents.read().contains_key(&id) {
-                id += 1;
-            }
-            next_paste_id.set(Some(id.saturating_add(1)));
-            let mut next = pasted_contents.read().clone();
-            next.insert(
-                id,
-                input_paste::PastedContent::Image {
-                    id,
-                    media_type: Some(image.media_type),
-                    data: Some(image.base64),
-                    filename: Some("Pasted image".to_string()),
-                    dimensions: image.dimensions,
-                    source_path: None,
-                },
-            );
-            // CC `:1580` → `insertTextAtCursor` (`:1653-1655`): the push takes
-            // the pasted contents the paste was made from.
-            input_buffer.push_to_buffer(
-                input.read().clone(),
-                cursor_offset.get(),
-                pasted_contents.read().clone(),
-            );
-            pasted_contents.set(next);
-            insert_search_dialog_text(input, cursor_offset, prompt_history::format_image_ref(id));
+            // CC `:2099-2103` `handleImagePaste`:
+            // `onImagePaste(imageData.base64, imageData.mediaType)` — no
+            // filename, no dimensions.
+            on_image_paste(crate::hooks::use_paste_handler::PastedImage {
+                base64: image.base64,
+                media_type: Some(image.media_type),
+                filename: None,
+                dimensions: None,
+                source_path: None,
+            });
         } else {
             // CC `PromptInput.tsx:2105-2118`: `getShortcutDisplay` at the
             // miss, an SSH-specific message, immediate for one second.
@@ -1397,15 +1543,7 @@ pub fn PromptInput<'a>(
         }
         let value = input.read().clone();
         let offset = crate::utils::cursor::clamp_cursor(&value, cursor_offset.get());
-        let before = &value[..offset];
-        let Some(open) = before.rfind("[Image #") else {
-            return;
-        };
-        if before[open..].ends_with(']')
-            && before[open + "[Image #".len()..before.len() - 1]
-                .chars()
-                .all(|ch| ch.is_ascii_digit())
-        {
+        if ends_with_image_pill(&value, offset) {
             // The filtered character still reaches `onChange`
             // (`useTextInput.ts:435`).
             cancel_on_change(app_store_for_chip.as_ref(), help_open);
@@ -2974,6 +3112,18 @@ pub fn PromptInput<'a>(
     let mut text_input = use_text_input(
         &mut hooks,
         UseTextInputOptions {
+            // CC `:2892`, `:2900`: `onImagePaste` and `onPaste: onTextPaste`,
+            // queued for the render body (`PendingPaste`).
+            on_paste: Some(Handler::from(move |text: String| {
+                let mut pending_pastes = pending_pastes;
+                pending_pastes.write().push(PendingPaste::Text(text));
+            })),
+            on_image_paste: Some(Handler::from(
+                move |image: crate::hooks::use_paste_handler::PastedImage| {
+                    let mut pending_pastes = pending_pastes;
+                    pending_pastes.write().push(PendingPaste::Image(image));
+                },
+            )),
             // Maps to: CC PromptInput.tsx:1148-1160 `onChange` — the work that
             // follows a keystroke, plus `trackAndSetInput → onInputChange`
             // (:382-388), runs in the input event. Doing it here instead of by
@@ -3063,6 +3213,9 @@ pub fn PromptInput<'a>(
             cancel_passthrough: props.is_loading,
         },
     );
+    // CC `:568` `isPasting`, set through BaseTextInput's `onIsPastingChange`
+    // (`:2901`) and read by the footer (`:3071`).
+    let is_pasting = text_input.is_pasting;
 
     // Deferred actions observe the input state after TextInput has processed
     // the same terminal-event batch. This avoids action handlers racing ahead
@@ -3563,6 +3716,63 @@ pub fn PromptInput<'a>(
         },
         think_trigger_count,
     );
+    // Maps to: CC `PromptInput.tsx:2529-2546`: the effort level shows as a
+    // notification on startup and whenever it (or the model) changes; the
+    // brief-only view suppresses it, its value being the local client's.
+    // The selector takes the raw slices; the text is worked out here in the
+    // render body, as CC does, not on every store change.
+    let (effort_value, effort_main_loop_model, effort_main_loop_model_for_session) =
+        use_app_state(&mut hooks, |state| {
+            (
+                state.effort_value.clone(),
+                state.main_loop_model.clone(),
+                state.main_loop_model_for_session.clone(),
+            )
+        });
+    let effort_notification_text = if brief_owns_gap {
+        None
+    } else {
+        let model = crate::hooks::use_main_loop_model::use_main_loop_model(
+            effort_main_loop_model.as_deref(),
+            effort_main_loop_model_for_session.as_deref(),
+        );
+        crate::components::effort_indicator::get_effort_notification_text(
+            effort_value.as_ref(),
+            &model,
+        )
+    };
+    let mut notifications_for_effort = notifications_context.clone();
+    let local_effort_notification_applied = hooks.use_ref(|| Option::<Option<String>>::None);
+    let mut effort_notification_applied = props
+        .effort_notification_applied
+        .unwrap_or(local_effort_notification_applied);
+    hooks.use_effect(
+        {
+            let effort_notification_text = effort_notification_text.clone();
+            move || {
+                // A per-submit remount re-runs this effect; CC's did not run
+                // again unless the text changed.
+                let already_applied =
+                    effort_notification_applied.read().as_ref() == Some(&effort_notification_text);
+                if already_applied {
+                    return;
+                }
+                effort_notification_applied.set(Some(effort_notification_text.clone()));
+                match effort_notification_text {
+                    Some(text) => notifications_for_effort.add_notification(
+                        crate::context::notifications::Notification::text(
+                            "effort-level",
+                            text,
+                            crate::context::notifications::NotificationPriority::High,
+                        )
+                        .with_timeout_ms(12_000),
+                    ),
+                    None => notifications_for_effort.remove_notification("effort-level"),
+                }
+            }
+        },
+        effort_notification_text,
+    );
     // Maps to: CC `:750-755`, `:1060-1069`.
     let ultrareview_trigger_count =
         if crate::commands::review::ultrareview_enabled::is_ultrareview_enabled() {
@@ -3916,8 +4126,8 @@ pub fn PromptInput<'a>(
         let suppress_hint = !input_is_empty || status_line_configured || history_search_active;
         // MUST be the Footer component's own computation, fed by the exact
         // prop expressions at the Footer mount below (the Footer's INSERT
-        // flag, from `vim_mode` and `is_searching`, is `show_vim_insert_footer`,
-        // and `is_pasting` is false) — the old local `.max(1)` band-aid diverged
+        // flag, from `vim_mode` and `is_searching`, is `show_vim_insert_footer`)
+        // — the old local `.max(1)` band-aid diverged
         // and, with a status line occupying the budget's first row, left the
         // tasks-pill row unbudgeted: the prompt input row collapsed.
         prompt_input_footer::footer_height_for(
@@ -3926,7 +4136,7 @@ pub fn PromptInput<'a>(
                 input_mode.get(),
                 prompt_input_footer::footer_is_short(terminal_rows),
                 exit_hint.is_some(),
-                false,
+                is_pasting,
                 status_line_configured,
             ) {
                 status_line_text_rows
@@ -3936,7 +4146,7 @@ pub fn PromptInput<'a>(
             prompt_input_footer_left_side::left_side_row_count(
                 &footer_tasks_state,
                 exit_hint.is_some(),
-                false,
+                is_pasting,
                 history_search_active,
                 show_vim_insert_footer,
                 input_mode.get(),
@@ -4232,7 +4442,7 @@ pub fn PromptInput<'a>(
                             // the left side derives its INSERT indicator.
                             vim_mode: vim_enabled.then(|| vim_mode.get().as_official_str().to_string()),
                             mode: input_mode.get(),
-                            is_pasting: false,
+                            is_pasting: is_pasting,
                         )
                     }
                 }.into_any()
@@ -4279,6 +4489,7 @@ mod tests {
     /// stash stays stashed, and a suggestion that was on screen is settled.
     #[tokio::test(flavor = "current_thread")]
     async fn input_typed_while_viewing_a_teammate_goes_to_the_teammate_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         // Every typed character a push, so the buffer holds the typed text
         // until `clearBuffer` empties it.
         crate::hooks::use_input_buffer::set_debounce_ms_for_test(0);
@@ -4843,6 +5054,7 @@ mod tests {
 
     #[test]
     fn prompt_input_applies_controlled_and_cursor_insertion_revisions_once() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let text = prompt_with_initial_after_events(
             Some("draft".to_string()),
             Some(PromptInputTextUpdate {
@@ -4876,6 +5088,7 @@ mod tests {
 
     #[test]
     fn slash_highlights_matches_official_validity_in_prompt_and_bash() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         // CC PromptInput.tsx:768-776 and commands.ts:688-702: exact internal
         // name, display name or alias; no hidden, mode or dropdown gate.
         let current_theme = *theme::current();
@@ -4992,6 +5205,7 @@ mod tests {
 
     #[test]
     fn prompt_input_color_only_banner_matches_official_empty_text_border() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         // CC useSwarmBanner.ts:127-133 preserves color-only metadata;
         // PromptInput.tsx:2990-3003 alone decides whether to render the tag.
         // A whitespace name is truthy in JS and must retain its padded tag.
@@ -5043,6 +5257,7 @@ mod tests {
 
     #[test]
     fn prompt_input_refreshes_suggestions_when_live_merged_commands_change() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let canvases = futures::executor::block_on(
             element!(PromptWithLiveCommandProps)
                 .mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 20))
@@ -5065,6 +5280,7 @@ mod tests {
 
     #[test]
     fn prompt_input_passes_repl_api_key_status_through_footer_matches_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let text = element!(PromptWithMissingApiKey)
             .render(Some(80))
             .to_string();
@@ -5138,6 +5354,7 @@ mod tests {
     /// no agent, by JS truthiness.
     #[test]
     fn a_viewed_agent_keeps_the_gap_in_the_brief_only_view() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
@@ -5162,6 +5379,7 @@ mod tests {
     /// clips its last line.
     #[test]
     fn the_prompt_height_counts_a_queued_rows_padding() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
@@ -5176,6 +5394,7 @@ mod tests {
     /// prompt is a `You` label over its text, and the height counts both.
     #[test]
     fn the_prompt_height_counts_a_queued_prompts_brief_label() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
@@ -5272,6 +5491,7 @@ mod tests {
 
     #[test]
     fn prompt_rewind_escape_matches_official_each_pair_in_one_batch() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         // CC useDoublePress invokes onDoublePress synchronously for each
         // pair; REPL's callback toggles twice, so multiplicity must survive
         // the Rust HandlerMut render bridge.
@@ -5291,6 +5511,7 @@ mod tests {
 
     #[test]
     fn prompt_rewind_escape_matches_official_help_gate_for_entire_batch() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let (opened, frames) = rewind_escape_frames_after_batches(
             "",
             true,
@@ -5317,6 +5538,7 @@ mod tests {
 
     #[test]
     fn prompt_rewind_escape_matches_official_queue_gate_for_entire_batch() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let (opened, _) = rewind_escape_frames_after_batches(
             "",
             true,

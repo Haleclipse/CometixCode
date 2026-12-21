@@ -50,6 +50,12 @@ pub struct TextInputProps<'a> {
     pub on_history_down: HandlerMut<'a, ()>,
     pub on_clear_input: Handler<()>,
     pub on_history_reset: Handler<()>,
+    /// Maps to: CC `types/textInputTypes.ts#BaseTextInputProps.onPaste` /
+    /// `onImagePaste`, BaseTextInput's paste handler's callbacks.
+    /// (`onIsPastingChange` has one CC caller, PromptInput, which here calls
+    /// `use_text_input` itself and reads `TextInputState::is_pasting`.)
+    pub on_paste: Option<Handler<String>>,
+    pub on_image_paste: Option<Handler<crate::hooks::use_paste_handler::PastedImage>>,
 }
 
 /// Maps to: CC `TextInput.tsx` `canShowCursor` accessibility gate.
@@ -93,6 +99,8 @@ pub fn TextInput<'a>(
             on_clear_input: props.on_clear_input.clone(),
             on_history_reset: props.on_history_reset.clone(),
             on_submit: None,
+            on_paste: props.on_paste.clone(),
+            on_image_paste: props.on_image_paste.clone(),
             cancel_passthrough: props.select_navigation_passthrough,
             escape_event_passthrough: props.escape_event_passthrough,
             select_navigation_passthrough: props.select_navigation_passthrough,

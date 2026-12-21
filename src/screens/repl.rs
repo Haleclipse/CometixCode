@@ -6288,6 +6288,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // CC `useArrowKeyHistory.tsx:96` `hasShownSearchHintRef`, held here for
     // the same reason: the search hint shows once per CC mount.
     let mut prompt_has_shown_search_hint = hooks.use_ref(|| false);
+    // CC `PromptInput.tsx:2535-2546`'s effort notification effect, held here
+    // for the same reason: it fires on CC's mount and on a change only.
+    let mut prompt_effort_notification_applied = hooks.use_ref(|| Option::<Option<String>>::None);
     // Maps to: CC REPL-owned controlled `input`; PromptInput may unmount while
     // a local command panel is shown, but unsent text survives remount.
     let prompt_input_snapshot = hooks.use_state(String::new);
@@ -11186,14 +11189,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         && active_local_command_ui_snapshot
             .as_ref()
             .is_none_or(|active| !active.should_hide_prompt_input);
-    // CC unmounts PromptInput here, dropping its paste id counter and its
-    // search hint flag.
+    // CC unmounts PromptInput here, dropping its paste id counter, its
+    // search hint flag and its effects' last values.
     if !should_render_prompt_input {
         if prompt_next_paste_id.get().is_some() {
             prompt_next_paste_id.set(None);
         }
         if prompt_has_shown_search_hint.get() {
             prompt_has_shown_search_hint.set(false);
+        }
+        let effort_applied = prompt_effort_notification_applied.read().is_some();
+        if effort_applied {
+            prompt_effort_notification_applied.set(None);
         }
     }
     let is_local_command_ui_active_for_prompt = active_local_command_ui_snapshot
@@ -11207,9 +11214,33 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .as_ref()
         .is_some_and(|active| matches!(active.panel, LocalCommandPanel::Agents))
     {
-        crate::tools::get_tools(&permission_store.get().tool_permission_context)
+        // CC `commands/agents/agents.tsx:11-14` hands `getTools(ctx)` to
+        // AgentsMenu, which merges the MCP tools (`AgentsMenu.tsx:45-52`
+        // `useMergedTools`: `assembleToolPool` sorts each partition by name),
+        // and ToolSelector keeps `filterToolsForAgent({ isBuiltIn: false,
+        // isAsync: false })` (`ToolSelector.tsx:129-132`).
+        let state = permission_store.get();
+        let permission_context = &state.tool_permission_context;
+        let merged = crate::utils::tool_pool::merge_and_filter_tools(
+            &crate::tools::get_tools(permission_context),
+            crate::tools::assemble_tool_pool(permission_context, &state.mcp.tools),
+            permission_context.mode,
+        );
+        let custom_agent_tools: std::collections::HashSet<String> =
+            crate::tools::agent_tool::agent_tool_utils::filter_tools_for_agent(
+                &merged, false, false, None,
+            )
             .into_iter()
-            .map(|tool| crate::components::agents::tool_selector::AgentToolOption::new(tool.name))
+            .map(|tool| tool.name)
+            .collect();
+        merged
+            .into_iter()
+            .map(
+                |tool| crate::components::agents::tool_selector::AgentToolOption {
+                    available_to_custom_agent: custom_agent_tools.contains(&tool.name),
+                    name: tool.name,
+                },
+            )
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -12129,6 +12160,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         key: format!("prompt-{}", prompt_input_generation.get()),
                         next_paste_id: Some(prompt_next_paste_id),
                         has_shown_search_hint: Some(prompt_has_shown_search_hint),
+                        effort_notification_applied: Some(prompt_effort_notification_applied),
                         debug: debug,
                         // Maps to: CC REPL.tsx:6816 `ideSelection={ideSelection}`.
                         ide_selection: ide_selection.read().clone(),
@@ -21150,8 +21182,9 @@ mod tests {
         );
     }
 
-    /// Past the truncation threshold (`inputPaste.ts`), so the input holds a
-    /// `[...Truncated text #1 …]` reference and the text is a pasted content.
+    /// Past `onTextPaste`'s thresholds (`PromptInput.tsx:1615-1626`), so the
+    /// input holds a `[Pasted text #N +199 lines]` reference and the text is
+    /// a pasted content.
     fn long_paste() -> String {
         (0..200)
             .map(|line| format!("pasted line {line:03} {}", "x".repeat(40)))
@@ -21168,7 +21201,7 @@ mod tests {
     ) -> crate::utils::message_queue_manager::QueuedCommand {
         reject_the_bash_dialog_in_bash_mode(RejectScript {
             before: vec![TerminalEvent::Paste(pasted.to_string())],
-            ready: Box::new(|text| text.contains("[...Truncated text #1 +")),
+            ready: Box::new(|text| text.contains("[Pasted text #")),
             queued: Some(queued),
             restored: Box::new(|text| prompt_input_row_reads(text, "❯\u{a0}queued follow-up")),
             after: vec![key(KeyCode::Enter)],

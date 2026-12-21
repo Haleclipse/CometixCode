@@ -74,6 +74,12 @@ pub struct UseTextInputOptions {
     /// the Enter for `take_pending_submit`, for callers whose submit handler
     /// is a render-time prop.
     pub on_submit: Option<Handler<String>>,
+    /// Maps to CC BaseTextInput's `onPaste` / `onImagePaste` props
+    /// (`textInputTypes.ts:123-139`), handed to its `usePasteHandler`
+    /// (`BaseTextInput.tsx:48-58`). BaseTextInput's input listener is this
+    /// hook's here, so the paste handler is mounted here.
+    pub on_paste: Option<Handler<String>>,
+    pub on_image_paste: Option<Handler<crate::hooks::use_paste_handler::PastedImage>>,
     pub cursor_offset: State<usize>,
     /// Maps to CC `useTextInput`'s `inlineGhostText` option. This is a
     /// render-only carrier; accepting it remains owned by useTypeahead.
@@ -125,6 +131,9 @@ pub struct TextInputState {
     pub viewport_char_offset: usize,
     pub viewport_char_end: usize,
     pub inline_ghost_text: Option<crate::hooks::use_typeahead::InlineGhostText>,
+    /// CC `usePasteHandler`'s `isPasting`, which BaseTextInput reports
+    /// through `onIsPastingChange` (`BaseTextInput.tsx:60-66`).
+    pub is_pasting: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +206,17 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
     // Do not classify a pending double press using a later render's text:
     // following keys in the same input batch may already have changed it.
     // PromptInput owns an independent counter for empty-input rewind.
+    //
+    // CC BaseTextInput `:48-58`: `usePasteHandler` wraps the input listener,
+    // and `:50-56` reads the render's `isPasting`.
+    let paste_handler = crate::hooks::use_paste_handler::use_paste_handler(
+        hooks,
+        crate::hooks::use_paste_handler::PasteHandlerProps {
+            on_paste: options.on_paste.clone(),
+            on_image_paste: options.on_image_paste.clone(),
+        },
+    );
+    let is_pasting = paste_handler.is_pasting();
     hooks.use_propagated_terminal_events({
         let mut options = options.clone();
         move |event| {
@@ -206,17 +226,25 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
 
             match event.event() {
                 TerminalEvent::Paste(text) => {
-                    exit.clear();
-                    reset_kill_accumulation();
-                    reset_yank_state();
+                    // An empty paste nothing takes is left to others.
+                    let mut consumed = true;
+                    paste_handler.wrapped_on_input(text, true, || {
+                        exit.clear();
+                        reset_kill_accumulation();
+                        reset_yank_state();
 
-                    let inserted = normalize_paste(text, options.multiline);
-                    if inserted.is_empty() {
-                        return;
+                        let inserted = normalize_paste(text, options.multiline);
+                        if inserted.is_empty() {
+                            consumed = false;
+                            return;
+                        }
+                        let cursor =
+                            cursor_from_options(options.clone(), retained_cursor).insert(&inserted);
+                        set_from_cursor(options.clone(), retained_cursor, cursor);
+                    });
+                    if consumed {
+                        event.stop_propagation();
                     }
-                    let cursor = cursor_from_options(options.clone(), retained_cursor).insert(&inserted);
-                    set_from_cursor(options.clone(), retained_cursor, cursor);
-                    event.stop_propagation();
                 }
                 TerminalEvent::Key(
                     key_event @ KeyEvent {
@@ -292,6 +320,26 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                                 _ => {}
                             }
                         }
+                    }
+
+                    // CC BaseTextInput `:48-58`: the paste handler sees the
+                    // key first. Inside a paste's window the key joins the
+                    // paste (Enter's input is empty) and the event is left
+                    // to others, as CC returns without stopping it.
+                    let input = ink_input_for_key(code, modifiers);
+                    let mut joined_paste = true;
+                    paste_handler.wrapped_on_input(&input, false, || joined_paste = false);
+                    if joined_paste {
+                        return;
+                    }
+                    // `:50-56`: while pasting, Enter does nothing here. It
+                    // stops where this hook's own Enter would (an input with
+                    // no `on_submit` keeps the key for `take_pending_submit`).
+                    if is_pasting && matches!(code, KeyCode::Enter) {
+                        if options.on_submit.is_none() {
+                            event.stop_propagation();
+                        }
+                        return;
                     }
 
                     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
@@ -632,6 +680,23 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
         viewport_char_offset,
         viewport_char_end,
         inline_ghost_text: options.inline_ghost_text,
+        is_pasting,
+    }
+}
+
+/// Maps to: Ink `InputEvent`'s `input` for a key (`ink/events/input-event.ts:
+/// 58-185`): the character typed, the key's name under Ctrl (its letter;
+/// `space` becomes ' '), and '' for the keys Ink names (Enter, Tab, Escape,
+/// the arrows and the rest of `nonAlphanumericKeys`).
+fn ink_input_for_key(code: &KeyCode, modifiers: &KeyModifiers) -> String {
+    match code {
+        KeyCode::Char(character) if modifiers.contains(KeyModifiers::CONTROL) => {
+            character.to_ascii_lowercase().to_string()
+        }
+        // Ctrl+Space arrives as NUL (`input-event.ts:67-69`).
+        KeyCode::Null if modifiers.contains(KeyModifiers::CONTROL) => " ".to_string(),
+        KeyCode::Char(character) => character.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -806,6 +871,8 @@ mod tests {
                 }),
                 on_history_reset: Handler::default(),
                 on_submit: None,
+                on_paste: None,
+                on_image_paste: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,
@@ -897,6 +964,8 @@ mod tests {
                 on_clear_input: Handler::default(),
                 on_history_reset: Handler::default(),
                 on_submit: None,
+                on_paste: None,
+                on_image_paste: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,
@@ -969,6 +1038,8 @@ mod tests {
                 on_clear_input: Handler::default(),
                 on_history_reset: Handler::default(),
                 on_submit: None,
+                on_paste: None,
+                on_image_paste: None,
                 value,
                 cursor_offset,
                 inline_ghost_text: None,

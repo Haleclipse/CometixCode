@@ -59,12 +59,8 @@ pub fn maybe_truncate_message_for_input(text: &str, next_paste_id: usize) -> Tru
     let start = utf16_slice(text, 0, start_len);
     let end = utf16_slice(text, end_start, length);
     let placeholder_content = utf16_slice(text, start_len, end_start);
-    let lines = placeholder_content.match_indices("\r\n").count()
-        + placeholder_content
-            .replace("\r\n", "")
-            .chars()
-            .filter(|ch| matches!(ch, '\r' | '\n'))
-            .count();
+    // CC `inputPaste.ts:42`.
+    let lines = crate::utils::prompt_history::get_pasted_text_ref_num_lines(&placeholder_content);
     let reference = format!("[...Truncated text #{next_paste_id} +{lines} lines...]");
     TruncatedMessage {
         truncated_text: format!("{start}{reference}{end}"),
