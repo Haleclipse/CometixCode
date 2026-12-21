@@ -215,14 +215,17 @@ pub fn ResumeCommand<'a>(
         initial_load_sent.set(true);
         let _ = load_tx_initial.try_send(show_all_projects.get());
     }
-    // Maps to CC commands/resume/resume.tsx + main-screen local command UI behavior.
-    // Official LogSelector renders as a main-screen overlay and fills the
-    // visible terminal region while preserving native scrollback.
-    // Our LogSelector subtracts one from max_height for its root height, so pass
-    // rows + 1 to make the retained inline canvas exactly viewport-tall. Drawing
-    // a viewport-tall frame pushes any pre-existing shell/prompt rows into normal
-    // terminal scrollback, which is what makes mouse-wheel history scrolling work.
-    let max_height = rows.saturating_add(1).max(1) as usize;
+    // CC `:91` `useIsInsideModal()` and `:204`
+    // `maxHeight={insideModal ? Math.floor(rows / 2) : rows - 2}`. Inline,
+    // the two rows left over keep the `❯ /resume` prompt row above the
+    // picker, as CC shows it.
+    let inside_modal = crate::context::modal_context::use_is_inside_modal(&hooks);
+    let max_height = if inside_modal {
+        (rows / 2) as usize
+    } else {
+        rows.saturating_sub(2) as usize
+    }
+    .max(1);
 
     // CC `:179-181` `handleCancel`.
     if pending_close.get() {

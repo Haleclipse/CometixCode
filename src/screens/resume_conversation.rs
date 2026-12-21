@@ -480,9 +480,12 @@ pub fn ResumeConversation(
     // branches. CC may call this inline because React identifies hooks by the
     // component invocation; iocraft enforces the same order on every render.
     let (_, rows) = hooks.use_terminal_size();
-    // CC passes `rows`; Rust LogSelector's retained root intentionally renders
-    // `max_height - 1`, so `rows + 1` is the established framework transform.
-    let max_height = rows.saturating_add(1).max(1) as usize;
+    // CC `ResumeConversation.tsx:412` `maxHeight={rows}`; LogSelector's root
+    // is `maxHeight - 1` tall and its `visibleCount` counts from `maxHeight`
+    // (`LogSelector.tsx:1002-1010`, `:1041`), so a `rows + 1` here showed
+    // one session more than CC whenever the extra row completed a three-row
+    // slot, and then dropped the "(N of M)" title count.
+    let max_height = rows.max(1) as usize;
 
     if !initial_load_sent.get() {
         initial_load_sent.set(true);
