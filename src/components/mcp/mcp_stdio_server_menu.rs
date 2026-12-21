@@ -8,6 +8,10 @@ use super::types::ServerInfo;
 use super::utils::reconnect_helpers::{handle_reconnect_error, handle_reconnect_result};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    SelectInputOptionMeta, UseSelectInputOptions, UseSelectStateProps, use_select_input,
+    use_select_state,
+};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::keyboard_shortcut_hint::{
     KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
@@ -107,9 +111,7 @@ pub fn MCPStdioServerMenu<'a>(
     };
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
-    let mut focused_index = hooks.use_state(|| 0usize);
     let actions = menu_actions_for_stdio_server(&server);
-    let action_count = actions.len().max(1);
     let mut pending_action = hooks.use_state(|| Option::<StdioServerMenuAction>::None);
     let mut pending_cancel = hooks.use_state(|| false);
     // Maps to: CC `MCPStdioServerMenu.tsx:53-54` — the two manager hooks. The
@@ -177,56 +179,6 @@ pub fn MCPStdioServerMenu<'a>(
         }
     });
 
-    hooks.use_propagated_terminal_events({
-        let actions = actions.clone();
-        move |event| match event.event() {
-            // CC `MCPStdioServerMenu.tsx:110-121`: while reconnecting the
-            // menu's Select is not mounted.
-            TerminalEvent::Key(_) if is_reconnecting.get() => {}
-            TerminalEvent::Key(KeyEvent { code, kind, .. }) if *kind != KeyEventKind::Release => {
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let current = focused_index.get();
-                        focused_index.set(if current == 0 {
-                            action_count - 1
-                        } else {
-                            current - 1
-                        });
-                        event.stop_propagation();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                        focused_index.set((focused_index.get() + 1) % action_count);
-                        event.stop_propagation();
-                    }
-                    KeyCode::Enter => {
-                        if let Some(action) = actions.get(focused_index.get()).copied() {
-                            pending_action.set(Some(action));
-                        }
-                        event.stop_propagation();
-                    }
-                    // CC `use-select-input.ts:255-281`: a number picks its row
-                    // (`onChange` only: the focus stays, the key goes on).
-                    KeyCode::Char(character) => {
-                        let index =
-                            crate::components::custom_select::use_select_input::normalize_digit(
-                                *character,
-                            )
-                            .and_then(|digit| (digit as usize).checked_sub(1));
-                        if let Some(action) = index.and_then(|index| actions.get(index).copied()) {
-                            pending_action.set(Some(action));
-                        }
-                    }
-                    KeyCode::Esc => {
-                        pending_cancel.set(true);
-                        event.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    });
-
     if pending_cancel.get() {
         pending_cancel.set(false);
         (props.on_cancel)(());
@@ -256,17 +208,21 @@ pub fn MCPStdioServerMenu<'a>(
     }
 
     if is_reconnecting.get() {
+        // CC `:111-124`: a column with `gap={1} padding={1}`; the first line
+        // is one `color="text"` text with the name bold inside it.
+        let mut prefix = StyledSegment::new("Reconnecting to ");
+        prefix.styles.color = Some(theme.text);
+        let mut name = StyledSegment::new(server.name.clone());
+        name.styles.color = Some(theme.text);
+        name.styles.bold = Some(true);
         return element! {
-            View(flex_direction: FlexDirection::Column, padding: 1u32) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Reconnecting to ".to_string(), wrap: TextWrap::NoWrap)
-                    Text(content: server.name.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                }
+            View(flex_direction: FlexDirection::Column, gap: 1u32, padding: 1u32) {
+                Text(segments: Some(vec![prefix, name]), wrap: TextWrap::Wrap)
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: " Restarting MCP server process".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " Restarting MCP server process".to_string(), wrap: TextWrap::Wrap)
                 }
-                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
             }
         }.into_any();
     }
@@ -334,13 +290,18 @@ pub fn MCPStdioServerMenu<'a>(
                         }.into_any())
                     } else { None })
                     View(margin_top: 1u32) {
-                        Select(
+                        MCPStdioServerMenuSelect(
                             options: options,
-                            focused_index: focused_index.get().min(action_count - 1),
-                            visible_option_count: 5usize,
-                            // CC `MCPStdioServerMenu.tsx:193-219` sets no
-                            // `hideIndexes`: rows are numbered.
-                            layout: SelectLayout::Compact,
+                            on_change: move |value: String| {
+                                let action = actions
+                                    .iter()
+                                    .copied()
+                                    .find(|action| format!("{action:?}") == value);
+                                if let Some(action) = action {
+                                    pending_action.set(Some(action));
+                                }
+                            },
+                            on_cancel: move |_| pending_cancel.set(true),
                         )
                     }
                 }
@@ -374,4 +335,65 @@ pub fn MCPStdioServerMenu<'a>(
             }
         }
     }.into_any()
+}
+
+#[derive(Default, Props)]
+struct MCPStdioServerMenuSelectProps<'a> {
+    options: Vec<SelectOptionData>,
+    on_change: HandlerMut<'a, String>,
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// Maps to CC `MCPStdioServerMenu.tsx:193-219`, the menu's `<Select>`: the
+/// default five-row viewport, indexes and compact layout, `onChange` and
+/// `onCancel={onCancel}`. L1 (inline Select state carrier, PORTING.md): it is
+/// not mounted while reconnecting (`:111-124`), so its focus starts over
+/// after, as CC's does.
+#[component]
+fn MCPStdioServerMenuSelect<'a>(
+    props: &mut MCPStdioServerMenuSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: props.options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    if events.take_cancelled() {
+        (props.on_cancel)(());
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+            layout: SelectLayout::Compact,
+        )
+    }
 }

@@ -7,6 +7,10 @@
 use super::types::AgentMcpServerInfo;
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    SelectInputOptionMeta, UseSelectInputOptions, UseSelectStateProps, use_select_input,
+    use_select_state,
+};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
@@ -134,9 +138,14 @@ pub fn MCPAgentServerMenu<'a>(
         return element! { View {} }.into_any();
     };
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
-    let mut focused_index = hooks.use_state(|| 0usize);
+    // CC `:126-131` `ConfigurableShortcutHint`'s `useShortcutDisplay`.
+    let go_back_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     let actions = menu_actions_for_agent_server(&agent_server);
-    let action_count = actions.len().max(1);
     let mut pending_action = hooks.use_state(|| Option::<AgentServerMenuAction>::None);
     let mut pending_cancel = hooks.use_state(|| false);
     let mut is_authenticating = hooks.use_state(|| false);
@@ -210,68 +219,35 @@ pub fn MCPAgentServerMenu<'a>(
         }
     });
 
-    hooks.use_propagated_terminal_events({
-        let actions = actions.clone();
-        let auth_abort_cleanup = auth_abort_cleanup.clone();
-        move |event| match event.event() {
-            TerminalEvent::Key(KeyEvent { code, kind, .. }) if *kind != KeyEventKind::Release => {
+    // CC `:48-61` `handleEscCancel` on `confirm:no` (Confirmation), active
+    // while authenticating: abort the flow and drop its URL.
+    let keybinding_runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    crate::keybindings::use_keybinding::use_keybinding(
+        &mut hooks,
+        keybinding_runtime,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        move || is_authenticating.get(),
+        {
+            let auth_abort_cleanup = auth_abort_cleanup.clone();
+            move || {
                 if is_authenticating.get() {
-                    if *code == KeyCode::Esc {
-                        if let Some(handle) = { auth_abort_handle.read().clone() } {
-                            handle.abort();
-                        }
-                        if let Ok(mut cleanup_handle) = auth_abort_cleanup.lock() {
-                            cleanup_handle.take();
-                        }
-                        is_authenticating.set(false);
-                        authorization_url.set(None);
-                        auth_abort_handle.set(None);
-                        event.stop_propagation();
+                    if let Some(handle) = { auth_abort_handle.read().clone() } {
+                        handle.abort();
                     }
-                    return;
+                    if let Ok(mut cleanup_handle) = auth_abort_cleanup.lock() {
+                        cleanup_handle.take();
+                    }
+                    auth_abort_handle.set(None);
+                    is_authenticating.set(false);
+                    authorization_url.set(None);
                 }
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let current = focused_index.get();
-                        focused_index.set(if current == 0 {
-                            action_count - 1
-                        } else {
-                            current - 1
-                        });
-                        event.stop_propagation();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                        focused_index.set((focused_index.get() + 1) % action_count);
-                        event.stop_propagation();
-                    }
-                    KeyCode::Enter => {
-                        if let Some(action) = actions.get(focused_index.get()).copied() {
-                            pending_action.set(Some(action));
-                        }
-                        event.stop_propagation();
-                    }
-                    // CC `use-select-input.ts:255-281`: a number picks its row
-                    // (`onChange` only: the focus stays, the key goes on).
-                    KeyCode::Char(character) => {
-                        let index =
-                            crate::components::custom_select::use_select_input::normalize_digit(
-                                *character,
-                            )
-                            .and_then(|digit| (digit as usize).checked_sub(1));
-                        if let Some(action) = index.and_then(|index| actions.get(index).copied()) {
-                            pending_action.set(Some(action));
-                        }
-                    }
-                    KeyCode::Esc => {
-                        pending_cancel.set(true);
-                        event.stop_propagation();
-                    }
-                    _ => {}
-                }
+                true
             }
-            _ => {}
-        }
-    });
+        },
+    );
 
     if pending_cancel.get() {
         pending_cancel.set(false);
@@ -294,29 +270,31 @@ pub fn MCPAgentServerMenu<'a>(
         }
     }
 
-    let mut pending_dialog_cancel = hooks.use_state(|| false);
-    if pending_dialog_cancel.get() {
-        pending_dialog_cancel.set(false);
-        (props.on_cancel)(());
-    }
-
     if is_authenticating.get() {
         let authorization_url_value = { authorization_url.read().clone() };
+        // CC `:107-137`: a column with `gap={1} padding={1}`; the last line
+        // is one dim text holding `ConfigurableShortcutHint(confirm:no)`.
         return element! {
-            View(flex_direction: FlexDirection::Column, padding: 1u32) {
-                Text(content: format!("Authenticating with {}…", agent_server.name), color: theme.claude, wrap: TextWrap::NoWrap)
+            View(flex_direction: FlexDirection::Column, gap: 1u32, padding: 1u32) {
+                Text(content: format!("Authenticating with {}…", agent_server.name), color: theme.claude, wrap: TextWrap::Wrap)
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: " A browser window will open for authentication".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " A browser window will open for authentication".to_string(), wrap: TextWrap::Wrap)
                 }
                 #(authorization_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
-                        Text(content: "If your browser doesn't open automatically, copy this URL manually:".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: "If your browser doesn't open automatically, copy this URL manually:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                         Link(url: url)
                     }
                 }.into_any()))
                 View(margin_left: 3u32) {
-                    Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(
+                        content: format!(
+                            "Return here after authenticating in your browser. {go_back_shortcut} to go back"
+                        ),
+                        color: theme.inactive,
+                        wrap: TextWrap::Wrap,
+                    )
                 }
             }
         }.into_any();
@@ -345,8 +323,9 @@ pub fn MCPAgentServerMenu<'a>(
                     )
                 }
             }.into_any()],
-            on_cancel: move |_| pending_dialog_cancel.set(true),
+            on_cancel: move |_| pending_cancel.set(true),
         ) {
+            // CC `:176-249`: four Dialog children, spaced by the Dialog's gap.
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Type: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
@@ -389,24 +368,93 @@ pub fn MCPAgentServerMenu<'a>(
                         }
                     }.into_any())
                 } else { None })
+            }
+            View {
                 Text(content: "This server connects only when running the agent.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
-                #({ auth_error.read().clone() }.map(|error| element! {
-                    View {
-                        Text(content: format!("Error: {error}"), color: theme.error, wrap: TextWrap::Wrap)
-                    }
-                }))
-                View(margin_top: 1u32) {
-                    Select(
-                        options: options,
-                        focused_index: focused_index.get().min(action_count - 1),
-                        visible_option_count: 5usize,
-                        // CC `MCPAgentServerMenu.tsx` sets no `hideIndexes`.
-                        layout: SelectLayout::Compact,
-                    )
+            }
+            #({ auth_error.read().clone() }.map(|error| element! {
+                View {
+                    Text(content: format!("Error: {error}"), color: theme.error, wrap: TextWrap::Wrap)
                 }
+            }))
+            View {
+                MCPAgentServerMenuSelect(
+                    options: options,
+                    on_change: move |value: String| {
+                        let action = actions
+                            .iter()
+                            .copied()
+                            .find(|action| format!("{action:?}") == value);
+                        if let Some(action) = action {
+                            pending_action.set(Some(action));
+                        }
+                    },
+                    on_cancel: move |_| pending_cancel.set(true),
+                )
             }
         }
     }.into_any()
+}
+
+#[derive(Default, Props)]
+struct MCPAgentServerMenuSelectProps<'a> {
+    options: Vec<SelectOptionData>,
+    on_change: HandlerMut<'a, String>,
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// Maps to CC `MCPAgentServerMenu.tsx:235-248`, the menu's `<Select>`: the
+/// default five-row viewport, indexes and compact layout, `onChange` and
+/// `onCancel={onCancel}`. L1 (inline Select state carrier, PORTING.md): it
+/// is not mounted while authenticating (`:107-137`), and as a child of the
+/// Dialog it sees a key before the Dialog's cancel.
+#[component]
+fn MCPAgentServerMenuSelect<'a>(
+    props: &mut MCPAgentServerMenuSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: props.options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    if events.take_cancelled() {
+        (props.on_cancel)(());
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+            layout: SelectLayout::Compact,
+        )
+    }
 }
 
 #[cfg(test)]
