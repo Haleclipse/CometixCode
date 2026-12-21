@@ -1,23 +1,33 @@
 //! Maps to: CC `components/QuickOpenDialog.tsx`.
 //!
-//! Implements the explicit quick-open flow: project file discovery, bounded
-//! previews, fuzzy filtering, insert callbacks, and raw-mode-safe external
-//! editor handoff. Analytics are intentionally omitted.
+//! The picker, its rows, its preview and the query/focus/preview flow follow
+//! CC. Two sources are still Cometix stand-ins: the file list comes from a
+//! project walk filtered here (CC asks `generateFileSuggestions(q, true)`), and
+//! the preview is a synchronous read (CC `readFileInRange` with an abort per
+//! navigation); Enter hands the file to the prompt editor's runtime, where CC
+//! calls `openFileInExternalEditor` — `opened_editor` is that runtime's
+//! result, and `onDone` waits for its async handoff where CC returns at once.
 
 use crate::components::design_system::fuzzy_picker::{
-    FuzzyPicker, FuzzyPickerDirection, FuzzyPickerItem, FuzzyPickerPreviewPosition,
+    FuzzyPicker, FuzzyPickerDirection, FuzzyPickerEmptyMessage, FuzzyPickerPreviewPosition,
+    PickerAction,
 };
-use crate::hooks::use_search_input::SearchInput;
+use crate::components::design_system::loading_state::LoadingState;
+use crate::utils::highlight_match::highlight_match;
 use crate::utils::prompt_editor::ExternalEditorRuntime;
+use crate::utils::string_utils::JsTrim;
+use crate::utils::theme::Theme;
 use crate::utils::truncate::{truncate_path_middle, truncate_to_width};
 use iocraft::prelude::*;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const VISIBLE_RESULTS: usize = 8;
+const VISIBLE_RESULTS: i64 = 8;
 const PREVIEW_LINES: usize = 20;
 const MAX_DISCOVERED_FILES: usize = 20_000;
+/// CC `hooks/fileSuggestions.ts:617` `MAX_SUGGESTIONS`.
+const MAX_SUGGESTIONS: usize = 15;
 
 fn discover_quick_open_files(root: &Path) -> Vec<String> {
     fn walk(root: &Path, directory: &Path, files: &mut Vec<String>) {
@@ -54,67 +64,39 @@ fn discover_quick_open_files(root: &Path) -> Vec<String> {
     files
 }
 
-fn read_quick_open_preview(root: &Path, relative: &str, max_lines: usize) -> String {
-    let path = root.join(relative);
-    let Ok(file) = std::fs::File::open(path) else {
-        return "(preview unavailable)".to_string();
-    };
-    std::io::BufReader::new(file)
-        .lines()
-        .take(max_lines)
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Stand-in for CC `readFileInRange(absolute, 0, lines)` (`:95-109`); `None`
+/// is its rejection.
+fn read_quick_open_preview(root: &Path, relative: &str, max_lines: usize) -> Option<String> {
+    let file = std::fs::File::open(root.join(relative)).ok()?;
+    Some(
+        std::io::BufReader::new(file)
+            .lines()
+            .take(max_lines)
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct QuickOpenPreview {
-    pub path: String,
-    pub content: String,
-}
-
-impl QuickOpenPreview {
-    pub fn new(path: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            content: content.into(),
-        }
-    }
-}
-
-#[derive(Default, Props)]
-pub struct QuickOpenDialogProps<'a> {
-    pub on_done: HandlerMut<'a, ()>,
-    pub on_insert: HandlerMut<'a, String>,
-    pub initial_query: Option<String>,
-    /// Snapshot of file paths that the official `generateFileSuggestions(q,
-    /// true)` would return. Directories should be supplied with a trailing path
-    /// separator if callers want them filtered like the official component.
-    pub results: Vec<String>,
-    pub previews: Vec<QuickOpenPreview>,
-}
-
-/// Maps to: CC `QuickOpenDialog.tsx` separator normalization and directory
-/// filtering before `setResults(paths)`.
+/// Maps to: CC `QuickOpenDialog.tsx` separator normalization before
+/// `setResults(paths)` (`:76`).
 pub fn normalize_quick_open_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// Maps to: CC `QuickOpenDialog.tsx` empty-query handling plus the fuzzy file
-/// suggestion result shape. The real fuzzy ranking lives in
-/// `generateFileSuggestions`; this pure boundary keeps exact-contains before a
-/// simple subsequence fallback for snapshot tests and future callers.
+/// Stand-in for CC `generateFileSuggestions(q, true)` and the directory
+/// filtering after it (`:65-77`): exact-contains before a subsequence
+/// fallback over the walked list, capped at `MAX_SUGGESTIONS` as CC's
+/// `results.slice(0, MAX_SUGGESTIONS)` is (`fileSuggestions.ts:617,732,739`).
+/// The walk itself is capped at `MAX_DISCOVERED_FILES`, which CC's index has
+/// no counterpart for.
 pub fn filter_quick_open_paths(paths: &[String], query: &str) -> Vec<String> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-
+    let q = query.js_trim().to_lowercase();
     let mut exact = Vec::new();
     let mut fuzzy = Vec::new();
     for path in paths {
         let normalized = normalize_quick_open_path(path);
-        if normalized.ends_with('/') || normalized.ends_with('\\') {
+        if normalized.ends_with('/') {
             continue;
         }
         let lower = normalized.to_lowercase();
@@ -125,114 +107,35 @@ pub fn filter_quick_open_paths(paths: &[String], query: &str) -> Vec<String> {
         }
     }
     exact.extend(fuzzy);
+    exact.truncate(MAX_SUGGESTIONS);
     exact
 }
 
 fn is_subsequence(text: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
     let mut query_chars = query.chars();
     let mut wanted = query_chars.next();
     for ch in text.chars() {
+        if wanted.is_none() {
+            break;
+        }
         if Some(ch) == wanted {
             wanted = query_chars.next();
-            if wanted.is_none() {
-                return true;
-            }
         }
     }
-    false
+    wanted.is_none()
 }
 
-pub fn quick_open_empty_message(query: &str) -> &'static str {
-    if query.is_empty() {
-        "Start typing to search…"
-    } else {
-        "No matching files"
-    }
+/// Maps to: CC `QuickOpenDialog.tsx:39-42` preview state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Preview {
+    path: String,
+    content: String,
 }
 
-pub fn quick_open_visible_results(rows: u16) -> usize {
-    VISIBLE_RESULTS.min((usize::from(rows)).saturating_sub(14).max(4))
-}
-
-pub fn quick_open_preview_on_right(columns: u16) -> bool {
-    columns >= 120
-}
-
-fn preview_for_path(path: &str, previews: &[QuickOpenPreview]) -> Option<String> {
-    previews
-        .iter()
-        .find(|preview| preview.path == path)
-        .map(|preview| preview.content.clone())
-}
-
-fn quick_open_preview_text(
-    path: &str,
-    content: Option<String>,
-    query: &str,
-    preview_width: usize,
-    effective_preview_lines: usize,
-) -> String {
-    let Some(content) = content else {
-        return "Loading preview…".to_string();
-    };
-
-    let mut lines = vec![truncate_path_middle(path, preview_width)];
-    lines.extend(
-        content
-            .split('\n')
-            .take(effective_preview_lines)
-            .map(|line| truncate_to_width(line, preview_width)),
-    );
-    if !query.is_empty() {
-        lines.push(format!("query: {query}"));
-    }
-    lines.join("\n")
-}
-
-fn quick_open_items(
-    paths: &[String],
-    previews: &[QuickOpenPreview],
-    query: &str,
-    columns: u16,
-    preview_on_right: bool,
-) -> Vec<FuzzyPickerItem> {
-    let max_path_width = if preview_on_right {
-        ((usize::from(columns)).saturating_sub(10) * 4 / 10).max(20)
-    } else {
-        usize::from(columns).saturating_sub(8).max(20)
-    };
-    let preview_width = if preview_on_right {
-        usize::from(columns)
-            .saturating_sub(max_path_width)
-            .saturating_sub(14)
-            .max(40)
-    } else {
-        usize::from(columns).saturating_sub(6)
-    };
-    let effective_preview_lines = if preview_on_right {
-        VISIBLE_RESULTS.saturating_sub(1)
-    } else {
-        PREVIEW_LINES
-    };
-
-    paths
-        .iter()
-        .map(|path| FuzzyPickerItem {
-            key: path.clone(),
-            label: truncate_path_middle(path, max_path_width),
-            description: None,
-            preview: Some(quick_open_preview_text(
-                path,
-                preview_for_path(path, previews),
-                query,
-                preview_width,
-                effective_preview_lines,
-            )),
-        })
-        .collect()
+#[derive(Default, Props)]
+pub struct QuickOpenDialogProps<'a> {
+    pub on_done: HandlerMut<'a, ()>,
+    pub on_insert: HandlerMut<'a, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,49 +144,37 @@ enum QuickOpenAction {
     Insert(String),
 }
 
-/// Maps to: CC `components/QuickOpenDialog.tsx` `QuickOpenDialog`.
+/// Maps to: CC `components/QuickOpenDialog.tsx:29-182` `QuickOpenDialog`.
 #[component]
 pub fn QuickOpenDialog<'a>(
     props: &mut QuickOpenDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let initial_query = props.initial_query.clone().unwrap_or_default();
-    let initial_query_for_query = initial_query.clone();
-    let initial_query_len = initial_query.encode_utf16().count();
-    let mut input = SearchInput {
-        columns: hooks.use_terminal_size().0 as usize,
-        query: hooks.use_state(move || initial_query_for_query.clone()),
-        cursor: hooks.use_state(move || initial_query_len),
-    };
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_action = hooks.use_state(|| Option::<QuickOpenAction>::None);
-    // CC `QuickOpenDialog.tsx:94/121` read `getCwd()` at each use, and the
-    // list comes from `generateFileSuggestions`, which reads `getCwd()`.
-    let discovered_paths = hooks.use_state(|| {
-        if props.results.is_empty() {
-            discover_quick_open_files(&crate::utils::cwd::get_cwd())
-        } else {
-            props.results.clone()
-        }
+    // CC `:30` `useRegisterOverlay('quick-open')`: the cancel handler leaves
+    // Escape to the dialog while it is open.
+    let overlay_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let _overlay = hooks.use_state(move || {
+        overlay_store.map(|store| {
+            crate::context::overlay_context::OverlayRegistration::register(store, "quick-open")
+        })
     });
-    let editor_runtime = hooks
-        .try_use_context::<ExternalEditorRuntime>()
-        .map(|runtime| *runtime);
-    let editor_channel = hooks.use_const(|| Arc::new(async_channel::unbounded::<PathBuf>()));
-    let editor_receiver = editor_channel.1.clone();
-    hooks.use_future(async move {
-        while let Ok(path) = editor_receiver.recv().await {
-            if let Some(runtime) = editor_runtime {
-                let _ = runtime.edit_file(&path).await;
-            }
-            pending_action.set(Some(QuickOpenAction::Done));
-        }
-    });
+    let theme = *hooks.use_context::<Theme>();
+    let (columns, rows) = hooks.use_terminal_size();
+    let (columns, rows) = (i64::from(columns), i64::from(rows));
+    // CC `:32-34`.
+    let visible_results = VISIBLE_RESULTS.min(4.max(rows - 14));
 
-    let pending = {
-        let action = pending_action.read();
-        action.clone()
-    };
+    // CC `:36-43`.
+    let results = hooks.use_state(Vec::<String>::new);
+    let query = hooks.use_state(String::new);
+    let focused_path = hooks.use_state(|| Option::<String>::None);
+    let mut preview = hooks.use_state(|| Option::<Preview>::None);
+    let walked_paths = hooks.use_state(|| discover_quick_open_files(&crate::utils::cwd::get_cwd()));
+
+    let mut pending_action = hooks.use_state(|| Option::<QuickOpenAction>::None);
+    let pending = pending_action.read().clone();
     if let Some(action) = pending {
         pending_action.set(None);
         match action {
@@ -295,104 +186,199 @@ pub fn QuickOpenDialog<'a>(
         }
     }
 
-    let (columns, rows) = hooks.use_terminal_size();
-    let query = input.text();
-    let preview_on_right = quick_open_preview_on_right(columns);
-    let filtered_paths = filter_quick_open_paths(&discovered_paths.read(), &query);
-    let focused_path = filtered_paths.get(focused_index.get()).cloned();
-    let mut previews = props.previews.clone();
-    if let Some(path) = focused_path.as_deref() {
-        if !previews.iter().any(|preview| preview.path == path) {
-            previews.push(QuickOpenPreview::new(
-                path,
-                read_quick_open_preview(&crate::utils::cwd::get_cwd(), path, PREVIEW_LINES),
-            ));
-        }
-    }
-    let items = quick_open_items(
-        &filtered_paths,
-        &previews,
-        &query,
-        columns,
-        preview_on_right,
+    // CC `:46-52`.
+    let preview_on_right = columns >= 120;
+    let effective_preview_lines = if preview_on_right {
+        (VISIBLE_RESULTS - 1) as usize
+    } else {
+        PREVIEW_LINES
+    };
+
+    // CC `:81-111`: load a short preview of the focused file; no focus clears
+    // it so the empty state renders.
+    let current_focused_path = focused_path.read().clone();
+    hooks.use_effect(
+        {
+            let focused_path = current_focused_path.clone();
+            move || {
+                let Some(focused_path) = focused_path else {
+                    preview.set(None);
+                    return;
+                };
+                let content = read_quick_open_preview(
+                    &crate::utils::cwd::get_cwd(),
+                    &focused_path,
+                    effective_preview_lines,
+                )
+                .unwrap_or_else(|| "(preview unavailable)".to_string());
+                preview.set(Some(Preview {
+                    path: focused_path,
+                    content,
+                }));
+            }
+        },
+        (current_focused_path, effective_preview_lines),
     );
-    let item_count = items.len();
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_action = pending_action;
-        let filtered_paths = filtered_paths.clone();
-        let editor_sender = editor_channel.0.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent {
-                code,
-                kind,
-                modifiers,
-                ..
-            }) = event
-            else {
-                return;
+    // CC `:113-118`.
+    let max_path_width = (if preview_on_right {
+        20.max(((columns - 10) as f64 * 0.4).floor() as i64)
+    } else {
+        20.max(columns - 8)
+    }) as usize;
+    let preview_width = (if preview_on_right {
+        40.max(columns - max_path_width as i64 - 14)
+    } else {
+        columns - 6
+    })
+    .max(0) as usize;
+
+    let editor_runtime = hooks
+        .try_use_context::<ExternalEditorRuntime>()
+        .map(|runtime| *runtime);
+    // The channel carries the count at Enter time: `use_future` runs only the
+    // first closure it is given, so anything read in render would stay at the
+    // first frame's value.
+    let editor_channel =
+        hooks.use_const(|| Arc::new(async_channel::unbounded::<(PathBuf, usize)>()));
+    let editor_receiver = editor_channel.1.clone();
+    hooks.use_future(async move {
+        while let Ok((path, result_count)) = editor_receiver.recv().await {
+            let opened = match editor_runtime {
+                Some(runtime) => runtime.edit_file(&path).await.content.is_some(),
+                None => false,
             };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-
-            let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-            let shift = modifiers.contains(KeyModifiers::SHIFT);
-            match code {
-                KeyCode::Esc => pending_action.set(Some(QuickOpenAction::Done)),
-                KeyCode::Char('c' | 'C' | 'd' | 'D') if ctrl => {
-                    pending_action.set(Some(QuickOpenAction::Done));
-                }
-                KeyCode::Up | KeyCode::Char('p') if matches!(code, KeyCode::Up) || ctrl => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(filtered_paths.len().saturating_sub(1)));
-                }
-                KeyCode::Down | KeyCode::Char('n') if matches!(code, KeyCode::Down) || ctrl => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Enter => {
-                    if let Some(path) = filtered_paths.get(focused_index.get()) {
-                        let absolute = crate::utils::cwd::get_cwd().join(path);
-                        if editor_sender.try_send(absolute).is_err() {
-                            pending_action.set(Some(QuickOpenAction::Done));
-                        }
-                    }
-                }
-                KeyCode::Tab => {
-                    if let Some(path) = filtered_paths.get(focused_index.get()) {
-                        let text = if shift {
-                            format!("{path} ")
-                        } else {
-                            format!("@{path} ")
-                        };
-                        pending_action.set(Some(QuickOpenAction::Insert(text)));
-                    }
-                }
-                _ => {
-                    if input.handle_edit_key(&code, &modifiers) {
-                        focused_index.set(0);
-                    }
-                }
-            }
+            // CC `:122-125`. `opened_editor` stands in for
+            // `openFileInExternalEditor`'s boolean until that is ported
+            // (UI-138b), and the prompt-editor runtime's handoff is async where
+            // CC returns at once and calls `onDone` right away.
+            crate::services::analytics::log_event(
+                "tengu_quick_open_select",
+                serde_json::json!({
+                    "result_count": result_count,
+                    "opened_editor": opened,
+                }),
+            );
+            pending_action.set(Some(QuickOpenAction::Done));
         }
     });
 
+    // CC `:129-136`.
+    let handle_insert = move |path: String, mention: bool| {
+        let mut pending_action = pending_action;
+        let text = if mention {
+            format!("@{path} ")
+        } else {
+            format!("{path} ")
+        };
+        crate::services::analytics::log_event(
+            "tengu_quick_open_insert",
+            serde_json::json!({
+                "result_count": results.read().len(),
+                "mention": mention,
+            }),
+        );
+        pending_action.set(Some(QuickOpenAction::Insert(text)));
+    };
+
+    let items = results.read().clone();
+    let current_query = query.read().clone();
+    let current_preview = preview.read().clone();
+    let editor_sender = editor_channel.0.clone();
+
     element! {
-        FuzzyPicker(
+        FuzzyPicker<String>(
             title: "Quick Open".to_string(),
             placeholder: Some("Type to search files…".to_string()),
-            query: query.clone(),
-            cursor_offset: Some(input.offset()),
             items: items,
-            focused_index: focused_index.get().min(item_count.saturating_sub(1)),
-            visible_count: Some(quick_open_visible_results(rows) as u32),
+            get_key: |path: String| path,
+            visible_count: Some(visible_results),
             direction: FuzzyPickerDirection::Up,
             preview_position: if preview_on_right { FuzzyPickerPreviewPosition::Right } else { FuzzyPickerPreviewPosition::Bottom },
-            empty_message: Some(quick_open_empty_message(&query).to_string()),
+            // CC `:56-79` `handleQueryChange`.
+            on_query_change: move |q: String| {
+                let mut query = query;
+                let mut results = results;
+                query.set(q.clone());
+                if q.js_trim().is_empty() {
+                    results.set(Vec::new());
+                    return;
+                }
+                let paths = filter_quick_open_paths(&walked_paths.read(), &q);
+                results.set(paths);
+            },
+            on_focus: Some(Handler::from(move |path: Option<String>| {
+                let mut focused_path = focused_path;
+                focused_path.set(path);
+            })),
+            // CC `:120-127` `handleOpen`.
+            on_select: move |path: String| {
+                let mut pending_action = pending_action;
+                let absolute = crate::utils::cwd::get_cwd().join(&path);
+                if editor_sender
+                    .try_send((absolute, results.read().len()))
+                    .is_err()
+                {
+                    pending_action.set(Some(QuickOpenAction::Done));
+                }
+            },
+            on_tab: Some(PickerAction {
+                action: "mention".to_string(),
+                handler: Handler::from(move |path: String| handle_insert(path, true)),
+            }),
+            on_shift_tab: Some(PickerAction {
+                action: "insert path".to_string(),
+                handler: Handler::from(move |path: String| handle_insert(path, false)),
+            }),
+            on_cancel: move |_| {
+                let mut pending_action = pending_action;
+                pending_action.set(Some(QuickOpenAction::Done));
+            },
+            // CC `:156`.
+            empty_message: Some(FuzzyPickerEmptyMessage::FromQuery(Handler::from(|q: String| {
+                if q.is_empty() {
+                    "Start typing to search…".to_string()
+                } else {
+                    "No matching files".to_string()
+                }
+            }))),
             select_action: Some("open in editor".to_string()),
-            tab_action: Some("mention".to_string()),
-            shift_tab_action: Some("insert path".to_string()),
+            // CC `:158-162`.
+            render_item: move |(path, is_focused): (String, bool)| {
+                element! {
+                    Text(
+                        content: truncate_path_middle(&path, max_path_width),
+                        color: is_focused.then_some(theme.suggestion),
+                    )
+                }
+                .into_any()
+            },
+            // CC `:163-179`.
+            render_preview: Some(Handler::from(move |path: String| {
+                let Some(preview) = current_preview.clone() else {
+                    return element! {
+                        LoadingState(message: "Loading preview…".to_string(), dim_color: true)
+                    }
+                    .into_any();
+                };
+                let loading = if preview.path != path { " · loading…" } else { "" };
+                let query = current_query.clone();
+                element! {
+                    Fragment {
+                        Text(
+                            content: format!("{}{loading}", truncate_path_middle(&path, preview_width)),
+                            color: theme.inactive,
+                        )
+                        #(preview.content.split('\n').enumerate().map(|(i, line)| element! {
+                            Text(
+                                key: i,
+                                segments: Some(highlight_match(&truncate_to_width(line, preview_width), &query)),
+                            )
+                        }))
+                    }
+                }
+                .into_any()
+            })),
         )
     }
 }

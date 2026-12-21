@@ -3843,8 +3843,6 @@ pub fn PromptInput<'a>(
                     input_buffer,
                     text,
                 ),
-                results: Vec::<String>::new(),
-                previews: Vec::new(),
             )
         }
         .into_any();
@@ -3865,8 +3863,6 @@ pub fn PromptInput<'a>(
                     input_buffer,
                     text,
                 ),
-                matches: Vec::new(),
-                previews: Vec::new(),
             )
         }
         .into_any();

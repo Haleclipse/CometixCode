@@ -98,6 +98,7 @@ pub mod graceful_shutdown;
 pub mod handle_prompt_submit;
 pub mod hash;
 pub mod heatmap;
+pub mod highlight_match;
 pub mod hooks;
 pub mod horizontal_scroll;
 pub mod http;

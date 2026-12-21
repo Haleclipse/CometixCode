@@ -1,19 +1,19 @@
 //! Maps to: CC `components/HistorySearchDialog.tsx`.
 //!
 //! Safety boundary: the official dialog asynchronously reads prompt history and
-//! lazily resolves pasted content before `onSelect`. Cometix keeps the official
-//! picker shell, query/editing behavior, exact-then-subsequence filtering,
-//! age/preview helpers, and select/cancel callbacks from explicit snapshots.
-//! History file I/O and paste-store resolution remain in the prompt-history
-//! runtime slice.
+//! lazily resolves pasted content before `onSelect`. Cometix takes the entries
+//! as a snapshot from its caller and selects the snapshot's pasted content;
+//! history file I/O and paste-store resolution remain in the prompt-history
+//! runtime slice. The picker, its rows and its preview follow CC.
 
 use crate::components::design_system::fuzzy_picker::{
-    FuzzyPicker, FuzzyPickerDirection, FuzzyPickerItem, FuzzyPickerPreviewPosition,
+    FuzzyPicker, FuzzyPickerDirection, FuzzyPickerEmptyMessage, FuzzyPickerPreviewPosition,
 };
 use crate::components::prompt_input::input_paste::PastedContent;
-use crate::hooks::use_search_input::SearchInput;
 use crate::utils::format::format_relative_time_ago_millis;
 use crate::utils::prompt_history::HistoryEntry;
+use crate::utils::string_utils::JsTrim;
+use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use chrono::Utc;
 use iocraft::prelude::*;
@@ -45,167 +45,105 @@ impl TimestampedHistoryEntry {
     }
 }
 
-#[derive(Default, Props)]
-pub struct HistorySearchDialogProps<'a> {
-    pub initial_query: Option<String>,
-    pub entries: Option<Vec<TimestampedHistoryEntry>>,
-    pub now_ms: Option<i64>,
-    pub on_select: HandlerMut<'a, HistoryEntry>,
-    pub on_cancel: HandlerMut<'a, ()>,
+/// Maps to: CC `HistorySearchDialog.tsx:26-32` `Item`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Item {
+    entry: TimestampedHistoryEntry,
+    display: String,
+    lower: String,
+    first_line: String,
+    age: String,
 }
 
-/// Maps to: CC `HistorySearchDialog.tsx` `isSubsequence`.
-pub fn history_search_is_subsequence(text: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
+/// Maps to: CC `HistorySearchDialog.tsx:55-64`, one loaded entry.
+fn history_search_item(entry: TimestampedHistoryEntry, now_ms: i64) -> Item {
+    let display = entry.display.clone();
+    let first_line = display
+        .split_once('\n')
+        .map(|(first, _)| first)
+        .unwrap_or(display.as_str())
+        .to_string();
+    let age = format_relative_time_ago_millis(entry.timestamp_ms, now_ms);
+    let pad = AGE_WIDTH.saturating_sub(UnicodeWidthStr::width(age.as_str()));
+    Item {
+        lower: display.to_lowercase(),
+        first_line,
+        age: format!("{age}{}", " ".repeat(pad)),
+        display,
+        entry,
     }
-    let mut query_chars = query.chars();
-    let mut wanted = query_chars.next();
-    for ch in text.chars() {
-        if Some(ch) == wanted {
-            wanted = query_chars.next();
-            if wanted.is_none() {
-                return true;
-            }
+}
+
+/// Maps to: CC `HistorySearchDialog.tsx:164-170` `isSubsequence`, over UTF-16
+/// units as JS string indexing is.
+fn is_subsequence(text: &str, query: &str) -> bool {
+    let query = query.encode_utf16().collect::<Vec<_>>();
+    let mut j = 0;
+    for unit in text.encode_utf16() {
+        if j >= query.len() {
+            break;
+        }
+        if unit == query[j] {
+            j += 1;
         }
     }
-    false
+    j == query.len()
 }
 
-/// Maps to: CC `HistorySearchDialog.tsx` `filtered` memo: exact includes first,
-/// fuzzy subsequence matches second.
-pub fn filter_history_search_entries(
-    entries: &[TimestampedHistoryEntry],
-    query: &str,
-) -> Vec<TimestampedHistoryEntry> {
-    let q = query.trim().to_lowercase();
+/// Maps to: CC `HistorySearchDialog.tsx:73-87` `filtered`: exact includes
+/// first, subsequence matches second.
+fn filter_items(items: &[Item], query: &str) -> Vec<Item> {
+    let q = query.js_trim().to_lowercase();
     if q.is_empty() {
-        return entries.to_vec();
+        return items.to_vec();
     }
-
     let mut exact = Vec::new();
     let mut fuzzy = Vec::new();
-    for entry in entries {
-        let lower = entry.display.to_lowercase();
-        if lower.contains(&q) {
-            exact.push(entry.clone());
-        } else if history_search_is_subsequence(&lower, &q) {
-            fuzzy.push(entry.clone());
+    for item in items {
+        if item.lower.contains(&q) {
+            exact.push(item.clone());
+        } else if is_subsequence(&item.lower, &q) {
+            fuzzy.push(item.clone());
         }
     }
     exact.extend(fuzzy);
     exact
 }
 
-pub fn history_search_first_line(display: &str) -> &str {
-    display
-        .split_once('\n')
-        .map(|(first, _)| first)
-        .unwrap_or(display)
-}
-
-pub fn history_search_age(timestamp_ms: i64, now_ms: i64) -> String {
-    let age = format_relative_time_ago_millis(timestamp_ms, now_ms);
-    let width = UnicodeWidthStr::width(age.as_str());
-    format!("{}{}", age, " ".repeat(AGE_WIDTH.saturating_sub(width)))
-}
-
-pub fn history_search_empty_message(entries_loaded: bool, query: &str) -> &'static str {
-    if !entries_loaded {
-        "Loading…"
-    } else if query.is_empty() {
-        "No history yet"
-    } else {
-        "No matching prompts"
-    }
-}
-
-pub fn history_search_preview_on_right(columns: u16) -> bool {
-    columns >= 100
-}
-
-fn wrap_preview_lines(display: &str, preview_width: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in display.split('\n') {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        if UnicodeWidthStr::width(raw) <= preview_width {
-            out.push(raw.to_string());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for ch in raw.chars() {
-            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_width + width > preview_width && !current.is_empty() {
-                out.push(current);
-                current = String::new();
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += width;
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
-    }
-    out
-}
-
-/// Maps to: CC `HistorySearchDialog.tsx` `renderPreview` overflow copy.
-pub fn history_search_preview_text(display: &str, preview_width: usize) -> String {
-    let wrapped = wrap_preview_lines(display, preview_width);
+/// Maps to: CC `HistorySearchDialog.tsx:134-142`: the hard-wrapped rows with
+/// blank ones dropped, cut to `PREVIEW_ROWS` with room for the overflow line,
+/// and how many were left out.
+fn preview_rows(display: &str, preview_width: usize) -> (Vec<String>, usize) {
+    let wrapped = iocraft::wrap_ansi(
+        display,
+        preview_width,
+        WrapAnsiOptions {
+            hard: true,
+            ..WrapAnsiOptions::default()
+        },
+    )
+    .split('\n')
+    .filter(|row| !row.js_trim().is_empty())
+    .map(str::to_string)
+    .collect::<Vec<_>>();
     let overflow = wrapped.len() > PREVIEW_ROWS;
     let shown_count = if overflow {
-        PREVIEW_ROWS.saturating_sub(1)
+        PREVIEW_ROWS - 1
     } else {
         PREVIEW_ROWS
     };
-    let mut shown = wrapped.into_iter().take(shown_count).collect::<Vec<_>>();
-    let more = wrap_preview_lines(display, preview_width)
-        .len()
-        .saturating_sub(shown.len());
-    if more > 0 {
-        shown.push(format!("… +{more} more lines"));
-    }
-    shown.join("\n")
+    let total = wrapped.len();
+    let shown = wrapped.into_iter().take(shown_count).collect::<Vec<_>>();
+    let more = total - shown.len();
+    (shown, more)
 }
 
-fn history_search_items(
-    entries: &[TimestampedHistoryEntry],
-    now_ms: i64,
-    columns: u16,
-    preview_on_right: bool,
-) -> Vec<FuzzyPickerItem> {
-    let list_width = if preview_on_right {
-        ((usize::from(columns)).saturating_sub(6)) / 2
-    } else {
-        usize::from(columns).saturating_sub(6)
-    };
-    let row_width = list_width.saturating_sub(AGE_WIDTH + 1).max(20);
-    let preview_width = if preview_on_right {
-        usize::from(columns)
-            .saturating_sub(list_width)
-            .saturating_sub(12)
-            .max(20)
-    } else {
-        usize::from(columns).saturating_sub(10).max(20)
-    };
-
-    entries
-        .iter()
-        .map(|entry| FuzzyPickerItem {
-            key: entry.timestamp_ms.to_string(),
-            label: format!(
-                "{} {}",
-                history_search_age(entry.timestamp_ms, now_ms),
-                truncate_to_width(history_search_first_line(&entry.display), row_width)
-            ),
-            description: None,
-            preview: Some(history_search_preview_text(&entry.display, preview_width)),
-        })
-        .collect()
+#[derive(Default, Props)]
+pub struct HistorySearchDialogProps<'a> {
+    pub initial_query: Option<String>,
+    pub entries: Option<Vec<TimestampedHistoryEntry>>,
+    pub on_select: HandlerMut<'a, HistoryEntry>,
+    pub on_cancel: HandlerMut<'a, ()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,27 +152,33 @@ enum HistorySearchAction {
     Select(HistoryEntry),
 }
 
-/// Maps to: CC `components/HistorySearchDialog.tsx` `HistorySearchDialog`.
+/// Maps to: CC `components/HistorySearchDialog.tsx:34-162` `HistorySearchDialog`.
 #[component]
 pub fn HistorySearchDialog<'a>(
     props: &mut HistorySearchDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let initial_query = props.initial_query.clone().unwrap_or_default();
-    let initial_query_for_query = initial_query.clone();
-    let initial_query_len = initial_query.encode_utf16().count();
-    let mut input = SearchInput {
-        columns: hooks.use_terminal_size().0 as usize,
-        query: hooks.use_state(move || initial_query_for_query.clone()),
-        cursor: hooks.use_state(move || initial_query_len),
-    };
-    let focused_index = hooks.use_state(|| 0usize);
+    let theme = *hooks.use_context::<Theme>();
+    // CC `:39` `useRegisterOverlay('history-search')`: the cancel handler
+    // leaves Escape to the dialog while it is open.
+    let overlay_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let _overlay = hooks.use_state(move || {
+        overlay_store.map(|store| {
+            crate::context::overlay_context::OverlayRegistration::register(store, "history-search")
+        })
+    });
+    let (columns, _rows) = hooks.use_terminal_size();
+    // CC `:43`.
+    let query = hooks.use_state({
+        let initial_query = props.initial_query.clone().unwrap_or_default();
+        move || initial_query
+    });
+    // The picker's callbacks are `'static`; they hand their action to this
+    // render, which owns the caller's borrowed handlers.
     let mut pending_action = hooks.use_state(|| Option::<HistorySearchAction>::None);
-
-    let pending = {
-        let action = pending_action.read();
-        action.clone()
-    };
+    let pending = pending_action.read().clone();
     if let Some(action) = pending {
         pending_action.set(None);
         match action {
@@ -243,79 +187,123 @@ pub fn HistorySearchDialog<'a>(
         }
     }
 
-    let (columns, _rows) = hooks.use_terminal_size();
-    let query = input.text();
-    let entries_loaded = props.entries.is_some();
-    let entries = props.entries.clone().unwrap_or_default();
-    let filtered = filter_history_search_entries(&entries, &query);
-    let now_ms = props
-        .now_ms
-        .unwrap_or_else(|| Utc::now().timestamp_millis());
-    let preview_on_right = history_search_preview_on_right(columns);
-    let items = history_search_items(&filtered, now_ms, columns, preview_on_right);
-    let item_count = items.len();
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_action = pending_action;
-        let filtered = filtered.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent {
-                code,
-                kind,
-                modifiers,
-                ..
-            }) = event
-            else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-
-            let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-            match code {
-                KeyCode::Esc => pending_action.set(Some(HistorySearchAction::Cancel)),
-                KeyCode::Char('c' | 'C' | 'd' | 'D') if ctrl => {
-                    pending_action.set(Some(HistorySearchAction::Cancel));
-                }
-                KeyCode::Up | KeyCode::Char('p') if matches!(code, KeyCode::Up) || ctrl => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(filtered.len().saturating_sub(1)));
-                }
-                KeyCode::Down | KeyCode::Char('n') if matches!(code, KeyCode::Down) || ctrl => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Enter => {
-                    if let Some(entry) = filtered.get(focused_index.get()) {
-                        pending_action.set(Some(HistorySearchAction::Select(HistoryEntry {
-                            display: entry.display.clone(),
-                            timestamp_ms: entry.timestamp_ms,
-                            pasted_contents: entry.pasted_contents.clone(),
-                        })));
-                    }
-                }
-                _ => {
-                    if input.handle_edit_key(&code, &modifiers) {
-                        focused_index.set(0);
-                    }
-                }
-            }
+    // CC `:42,:45-71`: `items` is `null` until the load finishes, and each
+    // entry's age is formatted once at that moment. The entries snapshot
+    // stands for the load, and the Items are built once at mount.
+    let items = hooks.use_state({
+        let entries = props.entries.clone();
+        move || {
+            let now_ms = Utc::now().timestamp_millis();
+            entries.map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| history_search_item(entry, now_ms))
+                    .collect::<Vec<_>>()
+            })
         }
     });
+    let items_loaded = items.read().is_some();
+    let current_query = query.read().clone();
+    let filtered = {
+        let items = items.read();
+        filter_items(items.as_deref().unwrap_or_default(), &current_query)
+    };
+
+    // CC `:89-96`.
+    let columns = i64::from(columns);
+    let preview_on_right = columns >= 100;
+    let list_width = if preview_on_right {
+        (columns - 6).div_euclid(2)
+    } else {
+        columns - 6
+    };
+    let row_width = 20.max(list_width - AGE_WIDTH as i64 - 1) as usize;
+    let preview_width = (if preview_on_right {
+        20.max(columns - list_width - 12)
+    } else {
+        20.max(columns - 10)
+    }) as usize;
+
+    let result_count = filtered.len();
+    let query_length = current_query.encode_utf16().count();
 
     element! {
-        FuzzyPicker(
+        FuzzyPicker<Item>(
             title: "Search prompts".to_string(),
             placeholder: Some("Filter history…".to_string()),
-            query: query.clone(),
-            cursor_offset: Some(input.offset()),
-            items: items,
-            focused_index: focused_index.get().min(item_count.saturating_sub(1)),
+            initial_query: props.initial_query.clone(),
+            items: filtered,
+            get_key: |item: Item| item.entry.timestamp_ms.to_string(),
+            // The picker's handlers are `Fn`; each writes through its own copy
+            // of the `State` handle.
+            on_query_change: move |next: String| {
+                let mut query = query;
+                query.set(next);
+            },
+            on_select: move |item: Item| {
+                let mut pending_action = pending_action;
+                crate::services::analytics::log_event(
+                    "tengu_history_picker_select",
+                    serde_json::json!({
+                        "result_count": result_count,
+                        "query_length": query_length,
+                    }),
+                );
+                pending_action.set(Some(HistorySearchAction::Select(HistoryEntry {
+                    display: item.entry.display,
+                    timestamp_ms: item.entry.timestamp_ms,
+                    pasted_contents: item.entry.pasted_contents,
+                })));
+            },
+            on_cancel: move |_| {
+                let mut pending_action = pending_action;
+                pending_action.set(Some(HistorySearchAction::Cancel));
+            },
+            // CC `:114-120`.
+            empty_message: Some(FuzzyPickerEmptyMessage::FromQuery(Handler::from(move |q: String| {
+                if !items_loaded {
+                    "Loading…".to_string()
+                } else if !q.is_empty() {
+                    "No matching prompts".to_string()
+                } else {
+                    "No history yet".to_string()
+                }
+            }))),
+            select_action: Some("use".to_string()),
             direction: FuzzyPickerDirection::Up,
             preview_position: if preview_on_right { FuzzyPickerPreviewPosition::Right } else { FuzzyPickerPreviewPosition::Bottom },
-            empty_message: Some(history_search_empty_message(entries_loaded, &query).to_string()),
-            select_action: Some("use".to_string()),
+            // CC `:124-132`.
+            render_item: move |(item, is_focused): (Item, bool)| {
+                let mut age = StyledSegment::new(item.age);
+                age.styles.color = Some(theme.inactive);
+                let mut first_line = StyledSegment::new(format!(
+                    " {}",
+                    truncate_to_width(&item.first_line, row_width)
+                ));
+                first_line.styles.color = is_focused.then_some(theme.suggestion);
+                element! { Text(segments: Some(vec![age, first_line])) }.into_any()
+            },
+            // CC `:133-159`.
+            render_preview: Some(Handler::from(move |item: Item| {
+                let (shown, more) = preview_rows(&item.display, preview_width);
+                element! {
+                    View(
+                        flex_direction: FlexDirection::Column,
+                        border_style: BorderStyle::Round,
+                        border_dim_color: true,
+                        padding_x: 1u32,
+                        height: (PREVIEW_ROWS + 2) as u32,
+                    ) {
+                        #(shown.into_iter().enumerate().map(|(i, row)| element! {
+                            Text(key: i, content: row, color: theme.inactive)
+                        }))
+                        #((more > 0).then(|| element! {
+                            Text(content: format!("… +{more} more lines"), color: theme.inactive)
+                        }))
+                    }
+                }
+                .into_any()
+            })),
         )
     }
 }
