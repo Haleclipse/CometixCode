@@ -1015,7 +1015,7 @@ pub(crate) fn settle_submitted_input(
     // command's panel and what it holds typed over by the next command. The
     // cursor goes to the end: CC's `setCursorOffset(stashedPrompt.cursorOffset)`
     // loses to PromptInput's move for a value it did not set itself
-    // (`PromptInput.tsx:372-381`).
+    // (`PromptInput.tsx:372-380`).
     let submits_now = !is_loading || speculation_accept;
     let holds_stash = submits_now && is_slash_command_submission(submission);
     let stash = stashed_prompt.read().clone().filter(|_| !holds_stash);
@@ -5007,6 +5007,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     });
     let mut pending_responses = hooks.use_state(Vec::<PendingRuntimeMessage>::new);
     let mut streaming_text_preview = hooks.use_state(|| Option::<StreamingTextPreview>::None);
+    // Line-mode preview coalescing (CC 2.1.280, 100ms). With the preview it
+    // is CC 2.1.88's `streamingText`: the pump feeds it, and the pump's
+    // clears and `resetLoadingState` clear both. A ref, since a delta it
+    // holds is not a frame.
+    let preview_coalescer = hooks.use_ref(StreamingPreviewCoalescer::default);
     // Maps to CC `REPL.tsx` `streamMode` + `responseLengthRef`.
     let mut stream_mode = hooks.use_state(|| SpinnerMode::Responding);
     let mut response_length_ref = hooks.use_ref(|| 0usize);
@@ -5622,6 +5627,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             if streaming_text_preview.read().is_some() {
                 streaming_text_preview.set(None);
             }
+            let mut preview_coalescer = preview_coalescer;
+            preview_coalescer.write().clear();
             let mut streaming_tool_use_ids = streaming_tool_use_ids;
             if !streaming_tool_use_ids.read().is_empty() {
                 streaming_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
@@ -6501,6 +6508,70 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // The same while the query the command started runs, by its generation:
     // CC's `handlePromptSubmit` awaits `onQuery`.
     let stash_after_query = hooks.use_ref(|| Option::<(u64, PromptStash)>::None);
+    // The interrupted prompt `restoreMessageSync` puts back in the input,
+    // which PromptInput takes when it next renders, as `held_stash`. A later
+    // restore replaces the input whole, so it drops one still waiting.
+    let interrupted_prompt =
+        hooks.use_state(|| Option::<crate::components::prompt_input::PromptInputTextUpdate>::None);
+    // Maps to: CC `onQuery`'s finally (`REPL.tsx:4041-4073`), given the turn's
+    // `abortController`: if the user interrupted before any meaningful
+    // response arrived, rewind the conversation and restore their prompt —
+    // same as opening the message selector and picking the last message.
+    // Runs whether or not the turn still owned the guard: `onCancel`
+    // force-ends it. Guards: the reason (`onCancel`/Esc; programmatic aborts
+    // use 'background'/'interrupt' and must not rewind), no newer query, an
+    // empty input (text typed during loading), no queued commands (the user
+    // has moved on) and no agent in view.
+    let auto_restore_on_interrupt: Arc<dyn Fn(&crate::tool::AbortController) + Send + Sync> = {
+        let app_store = app_store.clone();
+        let query_guard = Arc::clone(&query_guard);
+        Arc::new(move |abort_controller: &crate::tool::AbortController| {
+            use crate::components::message_selector::{
+                messages_after_are_only_synthetic, selectable_user_messages_filter,
+            };
+            use crate::utils::process_env::JsTruthy as _;
+            if abort_controller.reason().as_deref() != Some("user-cancel")
+                || query_guard.is_active()
+                || !prompt_input_snapshot.read().is_empty()
+                || crate::utils::message_queue_manager::get_command_queue_length() != 0
+                || app_store
+                    .get()
+                    .viewing_agent_task_id
+                    .as_deref()
+                    .truthy()
+                    .is_some()
+            {
+                return;
+            }
+            // `msgs` from `findLast(selectableUserMessagesFilter)` on.
+            let mut tail = Vec::new();
+            for entry in history_state.read().iter().rev() {
+                let (HistoryEntry::Message(message) | HistoryEntry::ModelOnly(message)) = entry
+                else {
+                    continue;
+                };
+                tail.push(message.clone());
+                if selectable_user_messages_filter(message) {
+                    break;
+                }
+            }
+            tail.reverse();
+            if !tail.first().is_some_and(selectable_user_messages_filter)
+                || !messages_after_are_only_synthetic(&tail, 0)
+            {
+                return;
+            }
+            // The submit is being undone — undo its history entry too,
+            // otherwise Up-arrow shows the restored text twice.
+            crate::utils::prompt_history::remove_last_from_history();
+            if let Some(message) =
+                rewind_conversation_to(history_state, conversation_id, &app_store, tail[0].uuid())
+            {
+                let mut interrupted_prompt = interrupted_prompt;
+                interrupted_prompt.set(Some(restore_message_sync(&message, 0, "")));
+            }
+        })
+    };
     // Maps to: CC `REPL.tsx:2883-2899` `handleQueuedCommandOnCancel`, the
     // permission dialogs' `onReject` (`:6037`): the editable queued commands
     // go back to the input (`popAllEditable(inputValue, 0)`), the input to
@@ -6612,6 +6683,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )));
                         set_input_value(String::new());
                         restored_input.set(None);
+                        let mut interrupted_prompt = interrupted_prompt;
+                        interrupted_prompt.set(None);
                         let next_generation = prompt_input_generation.read().wrapping_add(1);
                         prompt_input_generation.set(next_generation);
                         if let (Some(message), Some(invocation)) = (success_message, invocation.as_ref()) {
@@ -6746,6 +6819,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                     if crate::utils::messages::get_user_message_text(&message).is_some() {
                         set_input_value(update.text.clone());
+                        let mut interrupted_prompt = interrupted_prompt;
+                        interrupted_prompt.set(None);
                     }
                     restored_input.set(Some(update));
                 }
@@ -6850,6 +6925,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 let pasted_contents = restored_input.read().as_ref().and_then(|update| update.pasted_contents.clone());
                                 restored_input.set(Some(crate::components::prompt_input::PromptInputTextUpdate { revision, cursor_offset: Some(text.len()), text: text.clone(), mode: Some(mode), pasted_contents }));
                                 set_input_value(text);
+                                let mut interrupted_prompt = interrupted_prompt;
+                                interrupted_prompt.set(None);
                             }
                         }
                     }
@@ -7037,10 +7114,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // Maps to: CC REPL.tsx:2839-2844 — preserve partial
             // query text before aborting. Compact has no assistant
             // preview row and therefore skips this query-only path.
+            // The coalescer has every delta; in line mode the preview lacks
+            // the ones since the last completed line.
             let mut history_state_for_cancel = history_state_for_cancel;
+            let mut preview_coalescer = preview_coalescer;
+            let streamed = preview_coalescer.write().pending.take();
             append_partial_streaming_text_message(
                 &mut history_state_for_cancel,
-                streaming_preview_for_cancel.read().clone(),
+                streamed.or_else(|| streaming_preview_for_cancel.read().clone()),
             );
             // No interrupt row here. CC's onCancel
             // (REPL.tsx:2836-2843) pushes ONLY the partial
@@ -7056,9 +7137,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // Maps to: CC `REPL.tsx:2846` `resetLoadingState()`.
         reset_loading_state_for_cancel();
         // CC `:2864`, `:2869` `abortController?.abort('user-cancel')`.
+        // The abort goes before the command: the actor answers the command
+        // with an abort of its own, and the first reason stands.
         if let Some(handle) = active_query_for_on_cancel.read().clone() {
-            let _ = handle.commands.try_send(QueryCommand::Abort);
             handle.abort_controller.abort_with_reason("user-cancel");
+            let _ = handle.commands.try_send(QueryCommand::Abort);
         }
         if let Some(abort) = active_compact_for_on_cancel.read().clone() {
             abort.abort_with_reason("user-cancel");
@@ -7311,6 +7394,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .is_some_and(|active| active.is_local_command_ui)
         || screen.get() == Screen::Transcript
         || show_bashes_dialog.get();
+    // Maps to: CC `REPL.tsx:2049` `vimMode`, which outlives PromptInput's
+    // unmounts, and its reader in the cancel gates.
+    let vim_mode = hooks.use_state(crate::components::vim_text_input::VimMode::default);
+    let cancel_request_is_vim_insert_mode: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || {
+            vim_mode.get() == crate::components::vim_text_input::VimMode::Insert
+                && crate::components::prompt_input::utils::is_vim_mode_enabled()
+        });
+    // CC's `inputMode` and `inputValue`, as PromptInput echoes them.
+    let cancel_request_is_in_special_mode_with_empty_input: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || {
+            use crate::components::prompt_input::input_modes::PromptInputMode;
+            restored_input.read().as_ref().is_some_and(|input| {
+                input.text.is_empty()
+                    && input
+                        .mode
+                        .is_some_and(|mode| mode != PromptInputMode::Prompt)
+            })
+        });
     // Maps to: CC REPL.tsx:2905-2906 `onAgentsKilled`.
     let cancel_request_on_agents_killed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let mut history_state = history_state;
@@ -7358,11 +7460,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_guard_for_pump = Arc::clone(&query_guard);
         let reset_loading_state = Arc::clone(&reset_loading_state);
         let record_turn_duration = Arc::clone(&record_turn_duration);
+        let auto_restore_on_interrupt = Arc::clone(&auto_restore_on_interrupt);
         async move {
             let mut query_pump_burst = QueryPumpBurstProfile::default();
-            // Line-mode preview coalescing (CC 2.1.280, 100ms). The timer is
-            // raced against the next event only while a flush is armed.
-            let mut preview_coalescer = StreamingPreviewCoalescer::default();
+            // The coalescer's flush, raced against the next event only while
+            // one is armed.
+            let mut preview_coalescer = preview_coalescer;
             let mut preview_flush_timer: Option<futures_timer::Delay> = None;
             loop {
                 // A row reaches the queue from the asker's dialog leg, beside
@@ -7438,9 +7541,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         StreamingTextDisplayMode::Line,
                                     )
                                 });
-                            if let Some(preview) =
-                                preview_coalescer.flush(current_visible.as_deref())
-                            {
+                            let flushed =
+                                preview_coalescer.write().flush(current_visible.as_deref());
+                            if let Some(preview) = flushed {
                                 streaming_text_preview.set(Some(preview));
                             }
                             continue;
@@ -7479,7 +7582,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 stream_mode.set(SpinnerMode::Responding);
                             } else if let Some(block_type) = stream_event_content_block_start_type(&event) {
                                 streaming_text_preview.set(None);
-                                preview_coalescer.clear();
+                                preview_coalescer.write().clear();
                                 preview_flush_timer = None;
                                 stream_mode.set(stream_block_type_to_spinner_mode(block_type));
                             }
@@ -7498,11 +7601,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     let base = || {
                                         streaming_text_preview.read().clone().unwrap_or_default()
                                     };
-                                    match preview_coalescer.push(
+                                    let write = preview_coalescer.write().push(
                                         base,
                                         &delta,
                                         streaming_text_display_mode(&settings),
-                                    ) {
+                                    );
+                                    match write {
                                         StreamingPreviewWrite::Now(preview) => {
                                             preview_flush_timer = None;
                                             streaming_text_preview.set(Some(preview));
@@ -7540,7 +7644,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // enters the ONE history — render rows and API
                             // history are projections of the same entry.
                             streaming_text_preview.set(None);
-                            preview_coalescer.clear();
+                            preview_coalescer.write().clear();
                             preview_flush_timer = None;
                             // CC REPL.tsx:3440-3526: producers update history;
                             // useLogMessages owns transcript parent selection and writes.
@@ -7605,6 +7709,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // render halves); history is fed by the paired
                             // ModelMessage arm.
                             streaming_text_preview.set(None);
+                            preview_coalescer.write().clear();
+                            preview_flush_timer = None;
                             let mut entries = history_state.read().as_ref().clone();
                             push_or_replace_entry(&mut entries, HistoryEntry::Row(message));
                             history_state.set(Arc::new(entries));
@@ -7748,6 +7854,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         ended.handle.abort_controller.is_aborted(),
                                     );
                                 }
+                                auto_restore_on_interrupt(&ended.handle.abort_controller);
                                 // The slash command that started it is done
                                 // (`REPL.tsx:4705`); a throw skips that too.
                                 let waited = stash_after_query
@@ -8342,6 +8449,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let await_pending_hooks_for_submit = await_pending_hooks.clone();
         let query_guard_for_submit = Arc::clone(&query_guard);
         let reset_loading_state_for_submit = Arc::clone(&reset_loading_state);
+        let auto_restore_on_interrupt_for_submit = Arc::clone(&auto_restore_on_interrupt);
         let reset_timing_refs_for_submit = Arc::clone(&reset_timing_refs);
         let mut running_queries = running_queries;
         let mut conversation_id = conversation_id;
@@ -8364,6 +8472,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 && query_guard_for_submit.reserve();
             let query_guard_for_submit = Arc::clone(&query_guard_for_submit);
             let reset_loading_state = Arc::clone(&reset_loading_state_for_submit);
+            let auto_restore_on_interrupt = Arc::clone(&auto_restore_on_interrupt_for_submit);
             let reset_timing_refs = Arc::clone(&reset_timing_refs_for_submit);
             let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
@@ -8530,6 +8639,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // aborts it like a dispatching submit's, and the abort
                     // kills the command.
                     let shell_abort = crate::tool::AbortController::default();
+                    let turn_abort = shell_abort.clone();
                     submit_abort_for_submit.set(Some(shell_abort.clone()));
                     #[cfg(test)]
                     let worker_gate = tests::BASH_WORKER_GATE.lock().unwrap().take();
@@ -8618,6 +8728,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // or a throw leaves it: the controller in the
                             // slot may then be a later submit's.
                             submit_abort_for_submit.set(None);
+                            auto_restore_on_interrupt(&turn_abort);
                         }
                     }
                     active_prompt_shell_command.set(None);
@@ -8695,6 +8806,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .unwrap_or_else(crate::bootstrap::state::get_session_id);
                 let dispatch_permission_mode =
                     command_context.get_app_state().tool_permission_context.mode;
+                // The turn's `abortController`, which `onQuery`'s finally reads.
+                let turn_abort = command_context.abort_controller.clone();
                 // CC `processTextPrompt.ts:66-88` mints ONE user message carrying the
                 // text block, the image blocks and `imagePasteIds`; the per-image rows
                 // come from `normalizeMessages` splitting that message per block (and
@@ -8804,6 +8917,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     last_query_completion_time,
                                     generation,
                                 );
+                                auto_restore_on_interrupt(&turn_abort);
                             }
                             finish();
                             return;
@@ -9415,6 +9529,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 last_query_completion_time,
                                 generation,
                             );
+                            auto_restore_on_interrupt(&turn_abort);
                         }
                     }
                 }
@@ -11770,6 +11885,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             on_cancel: Some(cancel_request_on_cancel.clone()),
             on_agents_killed: Some(cancel_request_on_agents_killed.clone()),
             is_context_blocked: cancel_request_context_blocked,
+            is_vim_insert_mode: Some(cancel_request_is_vim_insert_mode.clone()),
+            is_in_special_mode_with_empty_input: Some(
+                cancel_request_is_in_special_mode_with_empty_input.clone(),
+            ),
         )
         // Maps to: CC `REPL.tsx:6134-6138` — `<MCPConnectionManager
         // dynamicMcpConfig isStrictMcpConfig>` WRAPS the rest of the tree. It
@@ -12474,9 +12593,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // Maps to: CC `REPL.tsx:6835-6837`.
                         stashed_prompt: Some(stashed_prompt),
                         submit_count: submit_count.get(),
+                        // Maps to: CC `REPL.tsx:6850-6851`.
+                        vim_mode: Some(vim_mode),
                         // An immediate command is done at its `onDone`,
                         // which closes its UI (`REPL.tsx:4336-4399`).
                         held_stash: (!immediate_command_ui_open).then_some(held_stash),
+                        interrupted_prompt: Some(interrupted_prompt),
                         query_guard: Some(Arc::clone(&query_guard)),
                         has_shown_search_hint: Some(prompt_has_shown_search_hint),
                         effort_notification_applied: Some(prompt_effort_notification_applied),

@@ -742,10 +742,15 @@ pub struct PromptInputProps<'a> {
     pub stashed_prompt: Option<iocraft::hooks::State<Option<PromptStash>>>,
     /// Maps to: CC `submitCount` (`:260`), the REPL's.
     pub submit_count: u64,
-    /// Not CC props, but what `onSubmit`, a REPL closure there, works on: the
-    /// stash a slash command held back, set once the command is done, which
-    /// this takes back into the input; and `queryGuard`, read at the key.
+    /// Maps to: CC `vimMode` and `setVimMode` (`:269-270`), the REPL's as
+    /// well: its cancel handler leaves Escape to vim in INSERT.
+    pub vim_mode: Option<iocraft::hooks::State<VimMode>>,
+    /// Not CC props, but what `onSubmit` and `onQuery`, REPL closures there,
+    /// work on. Two things this takes back into the input: the stash a slash
+    /// command held back, set once the command is done, and the prompt an
+    /// interrupt undid. And `queryGuard`, read at the key.
     pub held_stash: Option<iocraft::hooks::State<Option<PromptStash>>>,
+    pub interrupted_prompt: Option<iocraft::hooks::State<Option<PromptInputTextUpdate>>>,
     pub query_guard: Option<Arc<crate::utils::query_guard::QueryGuard>>,
     /// CC `useTypeahead({ commands })` launch snapshot. Provider-less tests may
     /// omit it and use the same cwd-based resolver as `main.rs`.
@@ -958,7 +963,8 @@ pub fn PromptInput<'a>(
     let vim_enabled = props
         .vim_enabled_override
         .unwrap_or_else(utils::is_vim_mode_enabled);
-    let mut vim_mode = hooks.use_state(|| VimMode::Insert);
+    let local_vim_mode = hooks.use_state(|| VimMode::Insert);
+    let mut vim_mode = props.vim_mode.unwrap_or(local_vim_mode);
     let mut vim_pending_command = hooks.use_state(|| Option::<VimPendingCommand>::None);
     let mut pasted_contents = hooks.use_state(std::collections::BTreeMap::new);
     // CC `:513-521` `nextPasteIdRef`: the paste id counter, seeded once from
@@ -1333,15 +1339,17 @@ pub fn PromptInput<'a>(
     // CC's vim input is `BaseTextInput`'s `useInput`, active while the text
     // input has focus (`:2902`): not while a footer pill is selected. A
     // selection that went stale is cleared in this render body below. The
-    // focus's history-search term is not here: the search state is
+    // focus's history-search term comes through a ref: the search state is
     // declared after this handler.
     let footer_pill_selected_at_render = raw_footer_selection.is_some();
+    let mut is_searching_history = hooks.use_ref(|| false);
     let app_store_for_vim = app_store.clone();
     hooks.use_propagated_terminal_events(move |event| {
         if !vim_enabled
             || local_command_ui_active
             || prompt_dialog_active
             || footer_pill_selected_at_render
+            || is_searching_history.get()
         {
             return;
         }
@@ -1356,6 +1364,15 @@ pub fn PromptInput<'a>(
         };
         if *kind == KeyEventKind::Release || modifiers.contains(KeyModifiers::CONTROL) {
             return;
+        }
+        // CC `:2456-2463`: the same Escape also leaves bash mode from an
+        // empty input. The handler that does so for the plain input is after
+        // this one, which stops the key.
+        if matches!(code, KeyCode::Esc)
+            && input_mode.get() == PromptInputMode::Bash
+            && input.read().is_empty()
+        {
+            input_mode.set(PromptInputMode::Prompt);
         }
         // CC's vim input stops no key: while an agent is being selected or
         // viewed, the keys `useBackgroundTaskNavigation` acts on go on to it.
@@ -2302,6 +2319,7 @@ pub fn PromptInput<'a>(
         },
     );
     let history_search_active = history_search.is_active();
+    is_searching_history.set(history_search_active);
     // CC `:1238-1243`: the history search hint goes when a search starts.
     hooks.use_effect(
         {
@@ -3224,19 +3242,45 @@ pub fn PromptInput<'a>(
             }
         }
     }
+    // Both blocks below take something back into the input from the REPL.
+    // @cometix offset: not while a history search or a dialog is open, as
+    // each writes back the input it opened on; CC's restore is lost there.
+    let takes_input_back = !history_search_active && !prompt_dialog_active;
+    // Maps to: CC `restoreMessageSync` (`REPL.tsx:4964-4999`), its input half,
+    // for an interrupted prompt: `setInputValue`, the cursor going to the end
+    // (`PromptInput.tsx:372-380`), `setInputMode` and `setPastedContents`. CC
+    // restores at once, so what was typed before this render comes after the
+    // prompt.
+    let interrupted_prompt = props
+        .interrupted_prompt
+        .filter(|_| takes_input_back)
+        .and_then(|interrupted_prompt| interrupted_prompt.read().clone());
+    if let (Some(mut state), Some(prompt)) = (props.interrupted_prompt, interrupted_prompt) {
+        state.set(None);
+        let typed = input.read().clone();
+        cursor_offset.set(prompt.text.len() + cursor_offset.get());
+        input.set(prompt.text + &typed);
+        if let Some(mode) = prompt.mode {
+            input_mode.set(mode);
+        }
+        if let Some(mut contents) = prompt.pasted_contents {
+            contents.extend(pasted_contents.read().clone());
+            pasted_contents.set(contents);
+        }
+    }
     // Maps to: CC `REPL.tsx:4699-4710`, and `:4391-4399` for an immediate
     // command: the slash command that held the stash back is done, and the
-    // stash returns to the input, the cursor at the end (`:372-381`: not a
-    // value set here). Done in this body, where `input` has every key so far.
+    // stash returns to the input, the cursor at the end
+    // (`PromptInput.tsx:372-380`: not a value set here). Done in this body,
+    // where `input` has every key so far.
     // @cometix offset: CC puts the stash of the submit over whatever was
-    // typed since, and drops whatever was stashed since. Here only an empty
-    // input takes it, a newer stash first; otherwise what was stashed stays.
-    // It also waits for a history search or a dialog to close: each writes
-    // back the input it opened on. As in CC, a stash the user took back and
-    // sent meanwhile comes back once more.
+    // typed since or restored above, and drops whatever was stashed since.
+    // Here only an empty input takes it, a newer stash first; otherwise what
+    // was stashed stays. As in CC, a stash the user took back and sent
+    // meanwhile comes back once more.
     let held_stash = props
         .held_stash
-        .filter(|_| !history_search_active && !prompt_dialog_active)
+        .filter(|_| takes_input_back)
         .and_then(|held_stash| held_stash.read().clone());
     if let (Some(mut state), Some(held)) = (props.held_stash, held_stash) {
         state.set(None);

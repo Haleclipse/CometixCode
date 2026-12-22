@@ -187,11 +187,52 @@ pub fn add_to_history_with_pasted(
         // regenerates and a resume switches.
         session_id: Some(crate::bootstrap::state::get_session_id()),
     };
+    *LAST_ADDED_ENTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry.timestamp);
 
     // CC `history.ts:321-322`: a failed write is only logged.
     if let Err(error) = append_log_entry(&entry) {
         crate::utils::debug::log_for_debugging(&format!("Failed to write prompt history: {error}"));
     }
+}
+
+/// CC `lastAddedEntry` (`history.ts:285`), by its timestamp.
+static LAST_ADDED_ENTRY: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+
+/// CC `skippedTimestamps` (`history.ts:286-289`): the timestamps of entries
+/// already on disk that this session's reads skip.
+static SKIPPED_TIMESTAMPS: std::sync::Mutex<std::collections::BTreeSet<i64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Maps to: CC `history.ts:442-464` `removeLastFromHistory`: undoes the most
+/// recent `add_to_history`, for the REPL's auto-restore on interrupt. When
+/// Esc rewinds the conversation before any response arrives, the submit is
+/// undone, and its history entry should be too, otherwise Up shows the
+/// restored text twice. One-shot: a second call does nothing. The port writes
+/// an entry at once, so only CC's slow path applies: the entry stays on disk
+/// and is skipped by this session's reads.
+pub fn remove_last_from_history() {
+    let entry = LAST_ADDED_ENTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(timestamp) = entry {
+        SKIPPED_TIMESTAMPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(timestamp);
+    }
+}
+
+/// The filter of CC's `makeLogEntryReader` (`history.ts:117-129`), so both
+/// Up/Down history and Ctrl+R skip a removed entry.
+fn is_removed_entry(entry: &LogEntry, current_session: &str) -> bool {
+    entry.session_id.as_deref() == Some(current_session)
+        && SKIPPED_TIMESTAMPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&entry.timestamp)
 }
 
 /// Maps to: `getHistory()`; returns current-project entries, newest first, with
@@ -225,6 +266,9 @@ pub fn get_history() -> impl Iterator<Item = HistoryEntry> {
         let Ok(entry) = deserialize_log_entry(line) else {
             continue;
         };
+        if is_removed_entry(&entry, &session) {
+            continue;
+        }
         if entry.project.as_deref() != Some(project.as_str()) {
             continue;
         }
@@ -282,30 +326,37 @@ fn log_entry_to_history_entry(entry: LogEntry) -> HistoryEntry {
 /// CC first yields the not-yet-flushed `pendingEntries`. This port has no
 /// pending buffer: `add_to_history` appends at once, unless
 /// `COMETIX_WRITE_ENABLED` is set falsy, in which case the prompts of this
-/// session are in no history at all. CC also skips entries
-/// `removeLastFromHistory` (`:453-464`, called by the REPL's
-/// restore-on-interrupt, `REPL.tsx:4069`) put in `skippedTimestamps`; that
-/// function is not ported, so nothing is skipped.
+/// session are in no history at all. An entry [`remove_last_from_history`]
+/// removed is skipped (`:117-129`).
 fn make_log_entry_reader() -> impl futures::Stream<Item = std::io::Result<LogEntry>> + Send + 'static
 {
     use futures::StreamExt;
-    futures::stream::once(async { history_file_path() })
-        .flat_map(|history_path| crate::utils::fs_operations::read_lines_reverse(&history_path))
-        .filter_map(|line| async move {
-            match line {
-                Ok(line) => match deserialize_log_entry(&line) {
-                    Ok(entry) => Some(Ok(entry)),
-                    Err(error) => {
-                        crate::utils::debug::log_for_debugging(&format!(
-                            "Failed to parse history line: {error}"
-                        ));
-                        None
-                    }
-                },
-                Err(error) if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
+    futures::stream::once(async {
+        (
+            crate::bootstrap::state::get_session_id(),
+            history_file_path(),
+        )
+    })
+    .flat_map(|(current_session, history_path)| {
+        crate::utils::fs_operations::read_lines_reverse(&history_path)
+            .map(move |line| (current_session.clone(), line))
+    })
+    .filter_map(|(current_session, line)| async move {
+        match line {
+            Ok(line) => match deserialize_log_entry(&line) {
+                Ok(entry) if is_removed_entry(&entry, &current_session) => None,
+                Ok(entry) => Some(Ok(entry)),
+                Err(error) => {
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "Failed to parse history line: {error}"
+                    ));
+                    None
+                }
+            },
+            Err(error) if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
 }
 
 /// Maps to: CC `history.ts:145-149` `makeHistoryReader()`: every entry of the

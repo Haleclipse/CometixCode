@@ -1078,6 +1078,8 @@ mod tests {
                 },
                 on_agents_killed: std::sync::Arc::new(|| {}),
                 is_context_blocked: false,
+                is_vim_insert_mode: std::sync::Arc::new(|| false),
+                is_in_special_mode_with_empty_input: std::sync::Arc::new(|| false),
             },
         );
         hooks.use_propagated_terminal_events(move |event| {

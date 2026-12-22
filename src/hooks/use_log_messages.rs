@@ -90,6 +90,15 @@ pub fn use_log_messages(hooks: &mut Hooks, messages: Arc<Vec<Message>>, ignore: 
     hooks.use_effect(
         move || {
             if ignore {
+                // @cometix offset: CC leaves the cursors alone here. A resumed
+                // conversation rewound to its prefix (Esc before the first
+                // response) then has the next message land at the recorded
+                // length, and it is never written: its reply is, under the
+                // message the rewind dropped. Starting over records it: the
+                // full pass skips what is on disk.
+                if cursor.read().last_recorded_length > messages.len() {
+                    cursor.set(LogMessagesCursor::default());
+                }
                 return;
             }
             let current_first_uuid = messages.first().map(|message| message.uuid().to_string());

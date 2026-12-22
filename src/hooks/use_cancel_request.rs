@@ -22,8 +22,8 @@
 //!   single `is_context_blocked` flag (CC receives the same facts as props);
 //!   overlay gate reads `context::overlay_context::is_overlay_active` ✓;
 //!   while a teammate is viewed, Escape is `useBackgroundTaskNavigation`'s ✓;
-//!   the special-mode-empty-input exclusion joins when that state is lifted
-//!   out of PromptInput.
+//!   vim's INSERT mode and an empty input in a special mode keep Escape too,
+//!   asked at the key (`is_vim_insert_mode`, `is_in_special_mode_with_empty_input`) ✓.
 //! - `app:interrupt` is CC's Ctrl+C. Cometix binds Ctrl+C to `app:exit`
 //!   (2.0.x semantics, `default_bindings.rs`), so the interrupt leg answers
 //!   only a key a user binds to it; Ctrl+C stays PromptInput's text-level
@@ -56,6 +56,12 @@ where
     /// search, message selector, local JSX command, help. Repl computes and
     /// passes the aggregate, mirroring CC's prop-driven inputs.
     pub is_context_blocked: bool,
+    /// Maps to: CC `isVimModeEnabled() && vimMode === 'INSERT'` (`:146`):
+    /// there Escape leaves INSERT.
+    pub is_vim_insert_mode: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Maps to: CC `isInSpecialModeWithEmptyInput` (`:134-135`): Escape exits
+    /// the mode (`PromptInput.tsx:2456-2463`), and only Escape is let go.
+    pub is_in_special_mode_with_empty_input: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Maps to: CC `:169-195 killAllAgentsAndNotify`: stops every running local
@@ -127,6 +133,8 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         on_cancel,
         on_agents_killed,
         is_context_blocked,
+        is_vim_insert_mode,
+        is_in_special_mode_with_empty_input,
     } = options;
 
     let runtime = hooks
@@ -151,6 +159,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         {
             let app_store = app_store.clone();
             let can_cancel_running_task = Arc::clone(&can_cancel_running_task);
+            let is_vim_insert_mode = Arc::clone(&is_vim_insert_mode);
             move || {
                 !is_context_blocked
                     && !crate::context::overlay_context::is_overlay_active(&app_store)
@@ -158,6 +167,8 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                         .lock()
                         .expect("cancel predicate lock")()
                     && !is_viewing_teammate
+                    && !is_in_special_mode_with_empty_input()
+                    && !is_vim_insert_mode()
             }
         },
         {
@@ -188,6 +199,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                         .lock()
                         .expect("cancel predicate lock")()
                         || is_viewing_teammate)
+                    && !is_vim_insert_mode()
             }
         },
         {
@@ -278,6 +290,10 @@ pub struct CancelRequestHandlerProps {
     pub on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_agents_killed: Option<Arc<dyn Fn() + Send + Sync>>,
     pub is_context_blocked: bool,
+    /// CC `vimMode` with `isVimModeEnabled()`.
+    pub is_vim_insert_mode: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// CC `inputMode` and `inputValue`.
+    pub is_in_special_mode_with_empty_input: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Maps to: CC `useCancelRequest.ts:63-276` `CancelRequestHandler`, the
@@ -300,6 +316,14 @@ pub fn CancelRequestHandler(
         .on_agents_killed
         .clone()
         .expect("CancelRequestHandler on_agents_killed");
+    let is_vim_insert_mode = props
+        .is_vim_insert_mode
+        .clone()
+        .expect("CancelRequestHandler is_vim_insert_mode");
+    let is_in_special_mode_with_empty_input = props
+        .is_in_special_mode_with_empty_input
+        .clone()
+        .expect("CancelRequestHandler is_in_special_mode_with_empty_input");
     use_cancel_request(
         &mut hooks,
         UseCancelRequestOptions {
@@ -308,6 +332,8 @@ pub fn CancelRequestHandler(
             on_cancel: move || on_cancel(),
             on_agents_killed,
             is_context_blocked: props.is_context_blocked,
+            is_vim_insert_mode,
+            is_in_special_mode_with_empty_input,
         },
     );
     element!(View(width: 0u32, height: 0u32))
