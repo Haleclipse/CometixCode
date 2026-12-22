@@ -233,8 +233,10 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
                 config.daemon = true
             }
 
+            // It turns the debug log on (`utils/debug.ts:54-55`), not `debug`:
+            // CC's `options.debug` stays false, and with it the footer's
+            // `Debug mode`.
             other if other.starts_with("--debug-file") => {
-                config.debug = true;
                 if let Some(v) = strip_eq("--debug-file", other) {
                     config.debug_file = Some(PathBuf::from(v));
                 } else if let Some(v) = take_value(&args, &mut index) {
