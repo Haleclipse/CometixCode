@@ -2,8 +2,9 @@
 //!
 //! rmcp carries the protocol's types; what is here is what the carrier reads
 //! that rmcp does not have: the protocol version the OAuth discovery
-//! requests carry, the schemas the SDK `Client` validates an elicitation and
-//! its handler's answer against, and the message `McpError` builds.
+//! requests carry, the ones a server may answer with, the schemas the SDK
+//! `Client` validates an elicitation and its handler's answer against, and
+//! the message `McpError` builds.
 
 use crate::utils::zod::{self, ObjectField, Schema};
 use serde_json::json;
@@ -11,6 +12,16 @@ use serde_json::json;
 /// Maps to: `:2` `LATEST_PROTOCOL_VERSION`, the `MCP-Protocol-Version` OAuth
 /// discovery requests carry.
 pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Maps to: `:4` `SUPPORTED_PROTOCOL_VERSIONS`: the versions a server may
+/// answer `initialize` with.
+pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    LATEST_PROTOCOL_VERSION,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
 
 /// Maps to: `PrimitiveSchemaDefinitionSchema` (`:1714`) with the schemas it
 /// unites (`:1605-1710`): what a form's field may be. A field comes out with

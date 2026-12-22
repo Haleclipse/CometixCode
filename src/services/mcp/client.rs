@@ -1030,6 +1030,15 @@ mod runtime {
             })
             .and_then(|connected| connected.map_err(anyhow::Error::new))
             .map_err(sdk_error)?;
+        // `client/index.js:304-306`, whose catch closes the connection; here
+        // dropping `service` does. rmcp takes any version, and has sent
+        // `notifications/initialized` by now, which the SDK has not.
+        if let Some(info) = service.peer().peer_info() {
+            let version = info.protocol_version.as_str();
+            if !crate::utils::mcp_sdk::types::SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+                anyhow::bail!("Server's protocol version is not supported: {version}");
+            }
+        }
         service
             .peer()
             .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
