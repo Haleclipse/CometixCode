@@ -9,7 +9,8 @@ use crate::components::design_system::divider::Divider;
 use crate::components::search_box::SearchBox;
 use crate::components::session_preview::SessionPreview;
 use crate::components::tag_tabs::TagTabs;
-use crate::hooks::use_double_press::use_double_press;
+use crate::components::text_input::TextInput;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::hooks::use_search_input::use_search_input;
 use crate::types::logs::LogOption;
 use crate::utils::format::format_log_metadata;
@@ -874,16 +875,6 @@ fn is_empty_search_backspace_exit_key(code: &KeyCode, modifiers: &KeyModifiers) 
             && modifiers.contains(KeyModifiers::CONTROL))
 }
 
-fn is_empty_search_ctrl_d_exit_key(code: &KeyCode, modifiers: &KeyModifiers) -> bool {
-    matches!(code, KeyCode::Char('d') | KeyCode::Char('D'))
-        && modifiers.contains(KeyModifiers::CONTROL)
-}
-
-fn is_search_ctrl_c_swallow_key(code: &KeyCode, modifiers: &KeyModifiers) -> bool {
-    matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
-        && modifiers.contains(KeyModifiers::CONTROL)
-}
-
 fn should_show_agentic_search_option(query: &str, notice_active: bool) -> bool {
     !query.js_trim().is_empty() && is_agentic_search_enabled() && !notice_active
 }
@@ -923,35 +914,6 @@ fn search_footer_text(cancel: &str, is_searching: bool) -> String {
         "Type to Search"
     };
     format!("{lead} · Enter to select · {cancel} to clear")
-}
-
-fn exit_double_press_key(code: &KeyCode, modifiers: &KeyModifiers) -> Option<&'static str> {
-    if !modifiers.contains(KeyModifiers::CONTROL) {
-        return None;
-    }
-    match code {
-        KeyCode::Char('c') | KeyCode::Char('C') => Some("Ctrl-C"),
-        KeyCode::Char('d') | KeyCode::Char('D') => Some("Ctrl-D"),
-        _ => None,
-    }
-}
-
-fn exit_pending_footer_text(key_name: &str) -> String {
-    format!("Press {key_name} again to exit")
-}
-
-fn active_exit_pending_footer(
-    last_key_name: Option<&'static str>,
-    ctrl_c_pending: bool,
-    ctrl_d_pending: bool,
-) -> Option<String> {
-    match last_key_name {
-        Some("Ctrl-C") if ctrl_c_pending => Some(exit_pending_footer_text("Ctrl-C")),
-        Some("Ctrl-D") if ctrl_d_pending => Some(exit_pending_footer_text("Ctrl-D")),
-        _ if ctrl_c_pending => Some(exit_pending_footer_text("Ctrl-C")),
-        _ if ctrl_d_pending => Some(exit_pending_footer_text("Ctrl-D")),
-        _ => None,
-    }
 }
 
 fn rename_footer_text(cancel: &str) -> String {
@@ -1043,13 +1005,46 @@ pub fn LogSelector<'a>(
     let mut focused_index = hooks.use_state(|| 0usize);
     let mut visible_from_index = hooks.use_state(|| 0usize);
     let mut view_mode = hooks.use_state(|| ViewMode::List);
+    let mut pending_cancel = hooks.use_state(|| false);
+    // CC `:191` `useExitOnCtrlCDWithKeybindings(onCancel)`. Its listener is the
+    // first this component registers and stops what it takes, so Ctrl+C and
+    // Ctrl+D are its own in every view mode, the search included. The rename
+    // box's TextInput sees them first here and leaves them to it, `app:exit`
+    // having a handler.
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(
+        &mut hooks,
+        Some(std::sync::Arc::new(move || {
+            let mut pending_cancel = pending_cancel;
+            pending_cancel.set(true);
+        })),
+        true,
+    );
     // Maps to: CC LogSelector.tsx:192 `useTerminalFocus()` → SearchBox.
     let is_terminal_focused = hooks.use_terminal_focus();
     let search = use_search_input(
         &mut hooks,
         props.initial_search_query.as_deref().unwrap_or_default(),
     );
-    let rename_input = use_search_input(&mut hooks, "");
+    // CC `:208-209`.
+    let mut rename_value = hooks.use_state(String::new);
+    let rename_cursor_offset = hooks.use_state(|| 0usize);
+    // CC `:840-853`: Escape leaves the rename box. The Settings context keeps
+    // `n`, which Confirmation binds to `confirm:no`, a letter to type.
+    let keybinding_runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    crate::keybindings::use_keybinding::use_keybinding(
+        &mut hooks,
+        keybinding_runtime,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Settings,
+        move || view_mode.get() == ViewMode::Rename,
+        move || {
+            view_mode.set(ViewMode::List);
+            rename_value.set(String::new());
+            true
+        },
+    );
     // CC `:255-275`: the debounced deep-search query, its pending 300 ms
     // timeout, the results with the query they answer, and `isSearching`.
     // The three effects that drive them (`:259-268`, `:408-417`, `:419-469`)
@@ -1066,10 +1061,6 @@ pub fn LogSelector<'a>(
     let mut debounce_effect_deps = hooks.use_ref(|| Option::<String>::None);
     let mut searching_effect_deps = hooks.use_ref(|| Option::<(String, String)>::None);
     let mut search_effect_deps = hooks.use_ref(|| Option::<(String, u64)>::None);
-    let mut pending_cancel = hooks.use_state(|| false);
-    let exit_ctrl_c = use_double_press(&mut hooks);
-    let exit_ctrl_d = use_double_press(&mut hooks);
-    let mut exit_pending_key = hooks.use_state(|| Option::<&'static str>::None);
     let mut pending_select = hooks.use_state(|| Option::<usize>::None);
     let mut pending_selection = hooks.use_state(|| Option::<LogOption>::None);
     let mut preview_log = hooks.use_state(|| Option::<LogOption>::None);
@@ -1370,45 +1361,10 @@ pub fn LogSelector<'a>(
                     return;
                 }
 
+                // CC `:887-889`: the rename box's TextInput takes its keys, and
+                // Escape is the keybinding above.
                 if view_mode.get() == ViewMode::Rename {
-                    let mut rename_input = rename_input;
-                    match code {
-                        KeyCode::Esc => {
-                            rename_input.clear();
-                            view_mode.set(ViewMode::List);
-                            event.stop_propagation();
-                            return;
-                        }
-                        KeyCode::Enter => {
-                            // CC `handleRenameSubmit` (`:668-685`): a title
-                            // to save leaves the box only once the save has
-                            // gone through (the render below); anything else
-                            // leaves it now.
-                            let idx = clamp_focus(focused_index.get(), displayed_len);
-                            let title = rename_input.text().js_trim().to_string();
-                            match display_rows.get(idx) {
-                                Some(row) if !title.is_empty() => {
-                                    pending_rename_save.set(Some((
-                                        row.group_session_id.clone(),
-                                        title,
-                                        row.log.full_path.clone(),
-                                    )));
-                                }
-                                _ => {
-                                    rename_input.clear();
-                                    view_mode.set(ViewMode::List);
-                                }
-                            }
-                            event.stop_propagation();
-                            return;
-                        }
-                        _ => {
-                            if rename_input.handle_edit_key(code, modifiers) {
-                                event.stop_propagation();
-                            }
-                            return;
-                        }
-                    }
+                    return;
                 }
 
                 if view_mode.get() == ViewMode::Search {
@@ -1442,18 +1398,6 @@ pub fn LogSelector<'a>(
                         {
                             view_mode.set(ViewMode::List);
                             is_agentic_search_option_focused.set(false);
-                            event.stop_propagation();
-                            return;
-                        }
-                        _ if search.is_empty()
-                            && is_empty_search_ctrl_d_exit_key(code, modifiers) =>
-                        {
-                            view_mode.set(ViewMode::List);
-                            is_agentic_search_option_focused.set(false);
-                            event.stop_propagation();
-                            return;
-                        }
-                        _ if is_search_ctrl_c_swallow_key(code, modifiers) => {
                             event.stop_propagation();
                             return;
                         }
@@ -1496,29 +1440,6 @@ pub fn LogSelector<'a>(
                             return;
                         }
                     }
-                }
-
-                if let Some(key_name) = exit_double_press_key(code, modifiers) {
-                    exit_pending_key.set(Some(key_name));
-                    match key_name {
-                        "Ctrl-C" => {
-                            exit_ctrl_c.press();
-                            if exit_ctrl_c.take_triggered() {
-                                exit_pending_key.set(None);
-                                pending_cancel.set(true);
-                            }
-                        }
-                        "Ctrl-D" => {
-                            exit_ctrl_d.press();
-                            if exit_ctrl_d.take_triggered() {
-                                exit_pending_key.set(None);
-                                pending_cancel.set(true);
-                            }
-                        }
-                        _ => {}
-                    }
-                    event.stop_propagation();
-                    return;
                 }
 
                 if is_agentic_search_option_focused.get() {
@@ -1721,9 +1642,8 @@ pub fn LogSelector<'a>(
                     }
                     KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
                         if displayed_len > 0 {
-                            let mut rename_input = rename_input;
-                            rename_input.clear();
                             view_mode.set(ViewMode::Rename);
+                            rename_value.set(String::new());
                         }
                         event.stop_propagation();
                     }
@@ -1778,9 +1698,8 @@ pub fn LogSelector<'a>(
                 if crate::utils::session_storage::is_custom_title_enabled() {
                     (props.on_logs_changed)(());
                 }
-                let mut rename_input = rename_input;
-                rename_input.clear();
                 view_mode.set(ViewMode::List);
+                rename_value.set(String::new());
             }
             // CC's `await saveCustomTitle` rejects before `setViewMode`, so
             // the box stays open with what was typed.
@@ -1864,19 +1783,35 @@ pub fn LogSelector<'a>(
     // CC `:1124-1130` reads no view mode: a query typed before Ctrl+R keeps
     // the row above the rename box.
     let show_agentic_option = should_show_agentic_search_option(&query, agentic_notice.is_some());
-    let rename_value = rename_input.text();
     // CC `:1159-1162` `getLogDisplayTitle(focusedLog, 'Enter new session name')`.
     let rename_placeholder = displayed_rows
         .get(focused)
         .map(|row| get_log_display_title(&row.log, Some("Enter new session name")))
         .unwrap_or_else(|| "Enter new session name".to_string());
+    // CC `handleRenameSubmit` (`:668-685`): a title to save leaves the box
+    // only once the save has gone through (`pending_rename_save`, above);
+    // anything else leaves it now.
+    let handle_rename_submit = {
+        let focused_log = displayed_rows
+            .get(focused)
+            .map(|row| (row.group_session_id.clone(), row.log.full_path.clone()));
+        move |value: String| {
+            let title = value.js_trim().to_string();
+            match &focused_log {
+                Some((session_id, full_path)) if !title.is_empty() => {
+                    pending_rename_save.set(Some((session_id.clone(), title, full_path.clone())));
+                }
+                _ => {
+                    view_mode.set(ViewMode::List);
+                    rename_value.set(String::new());
+                }
+            }
+        }
+    };
     let title_label = log_selector_title_label();
-    let footer_text = if let Some(text) = active_exit_pending_footer(
-        exit_pending_key.get(),
-        exit_ctrl_c.is_pending(),
-        exit_ctrl_d.is_pending(),
-    ) {
-        text
+    // CC `:1241` `Press {exitState.keyName} again to exit`.
+    let footer_text = if let Some(hint) = exit_state.hint() {
+        hint.to_string()
     } else if is_rename {
         rename_footer_text(&cancel_shortcut)
     } else if agentic_option_focused {
@@ -1987,37 +1922,55 @@ pub fn LogSelector<'a>(
             // (`:1103-1121`), and an empty log list draws nothing (above;
             // `ResumeConversation.tsx:405-407` guards it too).
             #(if is_rename {
-                let input_line = if rename_value.is_empty() {
-                    rename_placeholder.clone()
-                } else {
-                    rename_value.clone()
-                };
-                let input_color = if rename_value.is_empty() { theme.inactive } else { theme.text };
                 Some(element! {
-                    View(padding_left: 2u32, flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
-                        Text(content: "Rename session:", weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                    // CC `:1152-1169`. No `focus` there, so the placeholder
+                    // shows no cursor cell (`renderPlaceholder.ts`).
+                    View(padding_left: 2u32, flex_direction: FlexDirection::Column) {
+                        Text(content: "Rename session:", weight: Weight::Bold)
                         View(padding_top: 1u32) {
-                            Text(content: input_line, color: input_color, wrap: TextWrap::NoWrap)
+                            TextInput(
+                                value: Some(rename_value),
+                                cursor_offset: Some(rename_cursor_offset),
+                                placeholder: Some(rename_placeholder),
+                                columns: columns,
+                                show_cursor: true,
+                                // The selector's `confirm:no` registered when
+                                // it mounted, ahead of this input, and stops
+                                // the Escape it takes: no double-press clear
+                                // here.
+                                preceding_keybinding_contexts: vec![
+                                    crate::keybindings::types::ContextName::Settings,
+                                ],
+                                on_submit: handle_rename_submit,
+                            )
                         }
                     }
                 }.into_any())
             } else {
                 Some(element! {
-                    Select(
-                        options: options,
-                        focused_index: focused,
-                        visible_from_index: visible_from,
-                        visible_option_count: visible_count,
-                        layout: SelectLayout::Expanded,
-                        is_disabled: is_search || agentic_option_focused,
-                    )
+                    // The list and the footer are the two that give way when
+                    // the rows do not fit `height`, in proportion to their
+                    // own (`flexShrink` 1; the rest have 0). Yoga has no
+                    // automatic minimum height; taffy's would keep both at
+                    // their content's.
+                    View(flex_direction: FlexDirection::Column, min_height: 0u32) {
+                        Select(
+                            options: options,
+                            focused_index: focused,
+                            visible_from_index: visible_from,
+                            visible_option_count: visible_count,
+                            layout: SelectLayout::Expanded,
+                            is_disabled: is_search || agentic_option_focused,
+                        )
+                    }
                 }.into_any())
             })
 
             // CC `:1240-1333` `<Box paddingLeft={2}><Text dimColor>`: the
             // default wrap, so at 80 columns the hints fold onto a second row
-            // instead of losing "Ctrl+R to rename · … to cancel".
-            View(padding_left: 2u32, flex_shrink: 0.0f32) {
+            // instead of losing "Ctrl+R to rename · … to cancel". It shrinks
+            // with the list, above.
+            View(padding_left: 2u32, min_height: 0u32) {
                 Text(
                     content: footer_text,
                     color: theme.inactive,
@@ -2291,20 +2244,26 @@ mod tests {
         let callback_count = Arc::new(AtomicUsize::new(0));
         let callback_for_handler = callback_count.clone();
         let current_theme = *crate::utils::theme::current();
+        // The rename box is a TextInput, which reads the store (its
+        // notifications) and the keybindings.
         let app = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                LogSelector(
-                    logs: vec![log],
-                    max_height: 20usize,
-                    force_width: Some(80usize),
-                    on_cancel: move |_| {},
-                    on_select: move |_| {},
-                    on_logs_changed: move |_| {
-                        callback_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
-                    },
-                    show_all_projects: false,
-                    on_toggle_all_projects: move |_| {},
-                )
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        LogSelector(
+                            logs: vec![log],
+                            max_height: 20usize,
+                            force_width: Some(80usize),
+                            on_cancel: move |_| {},
+                            on_select: move |_| {},
+                            on_logs_changed: move |_| {
+                                callback_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
+                            },
+                            show_all_projects: false,
+                            on_toggle_all_projects: move |_| {},
+                        )
+                    }
+                }
             }
         }
         .into_any();
@@ -2383,7 +2342,10 @@ mod tests {
         // Actual source LogSelector.tsx:231-250 useSearchInput options plus
         // complete hook are executed in consumer-search-peer-oracle.json.
         // Alt+Backspace on empty remains in search; a paste inserts the entire
-        // chunk; Ctrl+C without onCancel is swallowed without clearing query.
+        // chunk. Ctrl+C never reaches that hook: the selector's exit hook
+        // registers first and stops it (`:191`, `useKeybinding.ts`
+        // `stopImmediatePropagation`), so it arms the exit and leaves the
+        // search as it is.
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         // The list footer wraps as CC's `<Text>` does; a wide terminal keeps
         // the whole source footer on one line, so the full-mode-transition
@@ -2433,25 +2395,30 @@ mod tests {
                         "paste must filter real logs: {last}"
                     );
                     sender.send(ctrl_char('c')).await.unwrap();
+                    step = 3;
+                }
+                3 if last.contains("Press Ctrl-C again to exit") => {
+                    assert!(
+                        search_line.contains("needle"),
+                        "Ctrl+C must keep the query: {last}"
+                    );
                     sender
                         .send(TerminalEvent::Paste(" marker".to_string()))
                         .await
                         .unwrap();
-                    step = 3;
-                }
-                3 if search_line.contains("needle marker") => {
-                    assert!(
-                        shows_search_footer(&last),
-                        "Ctrl+C must preserve search mode: {last}"
-                    );
-                    assert!(
-                        last.contains("peer-cancelled=0 selected=0"),
-                        "Ctrl+C must not commit/cancel: {last}"
-                    );
-                    sender.send(ctrl_char('n')).await.unwrap();
                     step = 4;
                 }
-                4 if !shows_search_footer(&last) && last.contains("Type to search") => {
+                // The search still takes text; its footer is back once the
+                // exit is no longer armed.
+                4 if search_line.contains("needle marker") && shows_search_footer(&last) => {
+                    assert!(
+                        last.contains("peer-cancelled=0 selected=0"),
+                        "one Ctrl+C must not commit/cancel: {last}"
+                    );
+                    sender.send(ctrl_char('n')).await.unwrap();
+                    step = 5;
+                }
+                5 if !shows_search_footer(&last) && last.contains("Type to search") => {
                     assert!(
                         search_line.contains("needle marker"),
                         "Ctrl+N must retain query: {last}"
@@ -2465,6 +2432,6 @@ mod tests {
                 eprintln!("log search: step {step}");
             }
         }
-        assert_eq!(step, 4);
+        assert_eq!(step, 5);
     }
 }

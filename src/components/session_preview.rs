@@ -246,26 +246,19 @@ pub fn SessionPreview<'a>(
                 kind,
                 modifiers,
                 ..
-            }) if *kind != KeyEventKind::Release => match code {
-                // Maps to: CC SessionPreview uses configurable confirm:no/
-                // confirm:yes for Escape/Enter; Ctrl-C remains the transcript
-                // transport's raw cancellation fallback.
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                    pending_exit.set(true);
+            }) if *kind != KeyEventKind::Release => {
+                // Escape and Enter are the keybindings above, and Ctrl+C is
+                // LogSelector's exit hook's (`LogSelector.tsx:191`).
+                if let Some(navigation) = preview_navigation_for_key(code, modifiers) {
+                    preview_start.set(navigate_preview_start(
+                        current_start,
+                        total_messages,
+                        max_height,
+                        navigation,
+                    ));
                     event.stop_propagation();
                 }
-                _ => {
-                    if let Some(navigation) = preview_navigation_for_key(code, modifiers) {
-                        preview_start.set(navigate_preview_start(
-                            current_start,
-                            total_messages,
-                            max_height,
-                            navigation,
-                        ));
-                        event.stop_propagation();
-                    }
-                }
-            },
+            }
             _ => {}
         }
     });
