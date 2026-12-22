@@ -13,7 +13,6 @@ use crate::types::notebook::NotebookContent;
 use crate::utils::diff::{DisplayEdit, get_patch_for_display};
 use crate::utils::notebook::parse_cell_id;
 use iocraft::prelude::*;
-use similar::{ChangeTag, TextDiff};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotebookEditToolDiffInput {
@@ -236,32 +235,6 @@ fn notebook_edit_diff_element(
     .into_any()
 }
 
-/// Maps to: CC `NotebookEditToolDiffInner` render data selection.
-pub fn notebook_edit_tool_diff_text(input: &NotebookEditToolDiffInput) -> String {
-    let _width = input.width;
-    let notebook_data = read_notebook_data(&input.notebook_path);
-    let old_source = notebook_data
-        .as_ref()
-        .and_then(|notebook| notebook_cell_source(notebook, input.cell_id.as_deref()))
-        .unwrap_or_default();
-
-    let mut lines = vec![
-        notebook_display_path(&input.notebook_path, input.verbose),
-        notebook_edit_description_line(input),
-    ];
-
-    let body = match input.edit_mode.as_str() {
-        "delete" => old_source,
-        "insert" => input.new_source.clone(),
-        _ if notebook_data.is_some() => notebook_cell_diff_text(&old_source, &input.new_source),
-        _ => input.new_source.clone(),
-    };
-    if !body.is_empty() {
-        lines.push(body);
-    }
-    lines.join("\n")
-}
-
 /// Maps to: CC `NotebookEditToolDiff` `useMemo(...readFile...)`.
 fn next_notebook_snapshot_generation(
     requested: &(Option<String>, u64),
@@ -353,29 +326,6 @@ fn notebook_edit_description_line(input: &NotebookEditToolDiffInput) -> String {
     format!("{description} for cell {cell_id}{cell_type}")
 }
 
-/// Maps to: CC `NotebookEditToolDiffInner` `getPatchForDisplay(...)` branch.
-fn notebook_cell_diff_text(old_source: &str, new_source: &str) -> String {
-    if old_source == new_source {
-        return String::new();
-    }
-    let diff = TextDiff::from_lines(old_source, new_source);
-    let mut lines = Vec::new();
-    for change in diff.iter_all_changes() {
-        let prefix = match change.tag() {
-            ChangeTag::Delete => '-',
-            ChangeTag::Insert => '+',
-            ChangeTag::Equal => ' ',
-        };
-        let value = change.value().trim_end_matches('\n');
-        if value.is_empty() && change.value().contains('\n') {
-            lines.push(prefix.to_string());
-        } else {
-            lines.push(format!("{prefix}{value}"));
-        }
-    }
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,18 +344,6 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_string(&content).unwrap()).unwrap();
         path
-    }
-
-    fn input(path: &std::path::Path, edit_mode: &str) -> NotebookEditToolDiffInput {
-        NotebookEditToolDiffInput {
-            notebook_path: path.display().to_string(),
-            cell_id: Some("abc123".to_string()),
-            new_source: "print('new')\n".to_string(),
-            cell_type: Some("code".to_string()),
-            edit_mode: edit_mode.to_string(),
-            verbose: true,
-            width: 120,
-        }
     }
 
     #[test]
@@ -444,10 +382,12 @@ mod tests {
         let mut bom_content = vec![0xef, 0xbb, 0xbf];
         bom_content.extend(content);
         std::fs::write(&path, bom_content).unwrap();
-        let text = notebook_edit_tool_diff_text(&input(&path, "replace"));
+        let notebook = read_notebook_data(&path.display().to_string());
         let _ = std::fs::remove_file(path);
-        assert!(text.contains("-old"), "text=\n{text}");
-        assert!(text.contains("+print('new')"), "text=\n{text}");
+        assert_eq!(
+            notebook_cell_source(&notebook.expect("the notebook parses"), Some("abc123")),
+            Some("old\n".to_string())
+        );
     }
 
     #[test]

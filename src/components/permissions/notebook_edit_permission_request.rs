@@ -7,9 +7,7 @@
 use super::file_permission_dialog::{
     FileOperationType, FilePermissionDialog, file_permission_basename, file_permission_question,
 };
-use super::notebook_edit_tool_diff::{
-    NotebookEditToolDiff, NotebookEditToolDiffInput, notebook_edit_tool_diff_text,
-};
+use super::notebook_edit_tool_diff::{NotebookEditToolDiff, NotebookEditToolDiffInput};
 use super::worker_badge::WorkerBadgeProps;
 use crate::types::permissions::{
     PermissionPromptResponse, PermissionRequest as PermissionRequestData,
@@ -110,10 +108,6 @@ pub fn notebook_edit_permission_diff_input(
         verbose,
         width: if verbose { 120 } else { 80 },
     }
-}
-
-pub fn notebook_edit_permission_preview(input: &serde_json::Value, verbose: bool) -> String {
-    notebook_edit_tool_diff_text(&notebook_edit_permission_diff_input(input, verbose))
 }
 
 /// Maps to: CC `NotebookEditPermissionRequest` render path.

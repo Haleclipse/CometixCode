@@ -9,7 +9,6 @@ use crate::components::highlighted_code::HighlightedCode;
 use crate::components::structured_diff_list::StructuredDiffList;
 use crate::utils::diff::{DisplayEdit, get_patch_for_display};
 use iocraft::prelude::*;
-use similar::{ChangeTag, TextDiff};
 
 #[derive(Default, Props)]
 pub struct FileWriteToolDiffProps {
@@ -92,43 +91,5 @@ pub fn FileWriteToolDiff(
                 #(body)
             }
         }
-    }
-}
-
-/// Maps to: CC `FileWriteToolDiff` `hunks ? <StructuredDiff/> : <HighlightedCode/>`.
-pub fn file_write_tool_diff_text(
-    _file_path: &str,
-    content: &str,
-    file_exists: bool,
-    old_content: &str,
-) -> String {
-    if !file_exists {
-        return if content.is_empty() {
-            "(No content)".to_string()
-        } else {
-            content.to_string()
-        };
-    }
-
-    let diff = TextDiff::from_lines(old_content, content);
-    let mut lines = Vec::new();
-    for change in diff.iter_all_changes() {
-        let prefix = match change.tag() {
-            ChangeTag::Delete => '-',
-            ChangeTag::Insert => '+',
-            ChangeTag::Equal => ' ',
-        };
-        let value = change.value().trim_end_matches('\n');
-        if value.is_empty() && change.value().contains('\n') {
-            lines.push(prefix.to_string());
-        } else {
-            lines.push(format!("{prefix}{value}"));
-        }
-    }
-
-    if lines.is_empty() {
-        "(No changes)".to_string()
-    } else {
-        lines.join("\n")
     }
 }
