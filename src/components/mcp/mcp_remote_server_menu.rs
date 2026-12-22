@@ -697,11 +697,7 @@ pub fn MCPRemoteServerMenu<'a>(
                     authorization_url.read().is_some() && manual_callback_submit.read().is_some();
                 let typed = runtime
                     .as_ref()
-                    .and_then(|runtime| runtime.dispatching_keys())
-                    .is_some_and(|keys| {
-                        matches!(keys.as_slice(), [key] if key.key.chars().count() == 1
-                            && !(key.ctrl || key.alt || key.meta || key.super_key))
-                    });
+                    .is_some_and(|runtime| runtime.dispatching_typed_character());
                 if field_shown && typed {
                     return true;
                 }

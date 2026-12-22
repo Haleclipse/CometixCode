@@ -265,9 +265,10 @@ pub(crate) fn Onboarding<'a>(
     // once its checks pass and OAuth once the login completes. Here the
     // keys below move on through `goToNextStep`, so onboarding can be
     // walked without running the checks or logging in: Enter/Tab/Esc on
-    // preflight, which takes no keys; on the OAuth step only those its
-    // login-method Select leaves (Tab, Esc), as children see keys first and
-    // the Select takes Enter, as CC's does. Kept until its removal is asked
+    // preflight, which takes no keys; on the OAuth step Tab and Esc, which
+    // its login-method Select leaves. Enter is the login's there, and does
+    // nothing while the browser is awaited, as in CC. Escape is the paste
+    // prompt's once that shows (twice clears it). Kept until its removal is asked
     // for, which restores CC's. Walked through this way, onboarding is still
     // recorded complete in the shared global config (`complete_onboarding`),
     // so CC skips its own onboarding, login step included.
@@ -275,13 +276,14 @@ pub(crate) fn Onboarding<'a>(
         let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
             return;
         };
-        if *kind != KeyEventKind::Release
-            && matches!(
-                current_step,
-                Some(OnboardingStepId::Preflight | OnboardingStepId::OAuth)
-            )
-            && matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Esc)
-        {
+        let moves_on = match current_step {
+            Some(OnboardingStepId::Preflight) => {
+                matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Esc)
+            }
+            Some(OnboardingStepId::OAuth) => matches!(code, KeyCode::Tab | KeyCode::Esc),
+            _ => false,
+        };
+        if *kind != KeyEventKind::Release && moves_on {
             go_to_next_step();
             event.stop_propagation();
         }

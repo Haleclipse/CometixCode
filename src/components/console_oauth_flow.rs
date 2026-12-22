@@ -272,6 +272,11 @@ pub(crate) struct ConsoleOAuthFlowProps {
     pub mode: ConsoleOAuthMode,
     /// CC `forceLoginMethod`; the settings' when absent.
     pub force_login_method: Option<ForceLoginMethod>,
+    /// Not a CC prop: the screen is in a Dialog (`login.tsx:90-111`), whose
+    /// `confirm:no`, registered before the paste prompt mounts, takes Escape
+    /// ahead of it. Events reach the prompt first here, so it is told to
+    /// leave the key.
+    pub host_takes_cancel: bool,
     /// Native transport for PORTING.md A5, not a CC prop: the stores of the
     /// slash command that opened the screen, which the flow runs in. Mounted
     /// as plain UI (onboarding, teleport) it captures none.
@@ -398,6 +403,33 @@ pub(crate) fn ConsoleOAuthFlow(
         move || {
             set_status(oauth_status, status_revision, OAuthStatus::Idle);
             true
+        },
+    );
+
+    // @cometix offset: a character typed into the paste prompt is the
+    // prompt's, which has it by now, and stops here. In CC the Dialog around
+    // the screen takes `n` for its `confirm:no` and cancels the login; a
+    // pasted code is one input there and never matches. Where the terminal
+    // has no bracketed paste (crossterm on Windows) a paste comes here a key
+    // at a time, and the first `n` of a code would cancel.
+    let paste_prompt_shown =
+        matches!(status, OAuthStatus::WaitingForLogin { .. }) && show_paste_prompt.get();
+    use_keybinding(
+        &mut hooks,
+        runtime.clone(),
+        "confirm:no",
+        ContextName::Confirmation,
+        {
+            let host_takes_cancel = props.host_takes_cancel;
+            move || host_takes_cancel && paste_prompt_shown
+        },
+        {
+            let runtime = runtime.clone();
+            move || {
+                runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.dispatching_typed_character())
+            }
         },
     );
 
@@ -630,6 +662,7 @@ pub(crate) fn ConsoleOAuthFlow(
                     starting_message: props.starting_message.clone(),
                     forced_method_message: forced_method_message,
                     show_paste_prompt: show_paste_prompt_now,
+                    host_takes_cancel: props.host_takes_cancel,
                     pasted_code: Some(pasted_code),
                     cursor_offset: Some(cursor_offset),
                     text_input_columns: text_input_columns,
@@ -702,6 +735,8 @@ pub(crate) struct OAuthStatusMessageProps {
     pub starting_message: Option<String>,
     pub forced_method_message: Option<String>,
     pub show_paste_prompt: bool,
+    /// `ConsoleOAuthFlowProps::host_takes_cancel`.
+    pub host_takes_cancel: bool,
     /// CC `pastedCode` / `setPastedCode`.
     pub pasted_code: Option<State<String>>,
     /// CC `cursorOffset` / `setCursorOffset`.
@@ -730,6 +765,7 @@ pub(crate) fn OAuthStatusMessage(
         OAuthStatus::WaitingForLogin { url } => render_waiting_for_login(
             props.forced_method_message.clone(),
             props.show_paste_prompt,
+            props.host_takes_cancel,
             props.pasted_code,
             props.cursor_offset,
             props.text_input_columns,
@@ -952,6 +988,7 @@ fn render_platform_setup(theme: Theme) -> AnyElement<'static> {
 fn render_waiting_for_login(
     forced_method_message: Option<String>,
     show_paste_prompt: bool,
+    host_takes_cancel: bool,
     pasted_code: Option<State<String>>,
     cursor_offset: Option<State<usize>>,
     text_input_columns: usize,
@@ -982,6 +1019,8 @@ fn render_waiting_for_login(
                         cursor_offset: cursor_offset,
                         columns: text_input_columns,
                         mask: "*".to_string(),
+                        escape_event_passthrough: host_takes_cancel,
+                        disable_escape_double_press: host_takes_cancel,
                         on_submit: move |value: String| handle_submit_code((value, url.clone())),
                     )
                 }

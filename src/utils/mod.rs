@@ -142,6 +142,7 @@ pub mod message_queue_manager;
 pub mod messages;
 pub mod model;
 pub mod model_cost;
+pub mod modifiers;
 pub mod mtls;
 pub mod native_installer;
 pub(crate) mod node_buffer;

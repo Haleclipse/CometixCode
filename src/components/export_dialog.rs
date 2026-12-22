@@ -305,7 +305,11 @@ pub fn ExportDialog(
                             TextInput(
                                 value: Some(filename), cursor_offset: Some(cursor_offset),
                                 focus: true, show_cursor: true, columns: columns,
+                                // The dialog's `confirm:no` registered before
+                                // this field mounted: in CC the field sees
+                                // nothing of its Escape.
                                 escape_event_passthrough: true,
+                                disable_escape_double_press: true,
                                 on_submit: handle_filename_submit,
                             )
                         }

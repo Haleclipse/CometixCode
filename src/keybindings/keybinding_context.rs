@@ -97,6 +97,15 @@ impl KeybindingRuntime {
             .clone()
     }
 
+    /// Whether the key whose action is being handled is one a text input
+    /// types: a single character with no modifier but Shift.
+    pub fn dispatching_typed_character(&self) -> bool {
+        self.dispatching_keys().is_some_and(|keys| {
+            matches!(keys.as_slice(), [key] if key.key.chars().count() == 1
+                && !(key.ctrl || key.alt || key.meta || key.super_key))
+        })
+    }
+
     pub fn with_default_bindings() -> Self {
         Self::new(default_bindings())
     }

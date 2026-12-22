@@ -190,6 +190,7 @@ pub fn LoginCommand<'a>(
         ) {
             ConsoleOAuthFlow(
                 on_done: move |()| decide(true),
+                host_takes_cancel: true,
                 async_context: Some(props.async_context.clone()),
             )
         }

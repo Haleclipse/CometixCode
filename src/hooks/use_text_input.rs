@@ -8,6 +8,7 @@ use crate::hooks::use_vim_input::{VimInput, VimKey};
 use crate::keybindings::types::{ChordResolveResult, ContextName};
 use crate::utils::cursor::{Cursor, RenderedLine, clamp_cursor};
 use crate::utils::kill_ring::{reset_kill_accumulation, reset_yank_state};
+use crate::utils::modifiers::{ModifierKey, is_modifier_pressed, prewarm_modifiers};
 use crate::utils::string_utils::JsTrim;
 use crate::utils::strip_ansi::strip_ansi;
 use iocraft::prelude::*;
@@ -186,6 +187,11 @@ impl TextInputState {
 
 /// Maps to: `useTextInput({...})`.
 pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextInputState {
+    // CC `:98-101`.
+    let is_apple_terminal = crate::utils::env::get().terminal.as_deref() == Some("Apple_Terminal");
+    if is_apple_terminal {
+        prewarm_modifiers();
+    }
     let mut notifications = crate::context::notifications::use_notifications(hooks);
     let exit = use_text_input_exit(hooks);
     let escape = use_double_press(hooks);
@@ -527,7 +533,12 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                                 // help's newline hint into `\⏎ for newline`.
                                 let _ = crate::commands::terminal_setup::terminal_setup::mark_backslash_return_used();
                                 next = Some(cursor.backspace().insert("\n"));
-                            } else if modified_enter_inserts_newline(modifiers) {
+                            } else if modified_enter_inserts_newline(modifiers)
+                                // Apple Terminal doesn't support custom
+                                // Shift+Enter keybindings, so macOS is asked
+                                // whether Shift is held (`:261-265`)
+                                || (is_apple_terminal && is_modifier_pressed(ModifierKey::Shift))
+                            {
                                 next = Some(cursor.insert("\n"));
                             } else {
                                 submit = Some(options.value.read().clone());
