@@ -133,7 +133,8 @@ pub fn MCPStdioServerMenu<'a>(
             let server = server.clone();
             let reconnect_mcp_server = reconnect_mcp_server.clone();
             let toggle_mcp_server = toggle_mcp_server.clone();
-            async move {
+            // A promise in CC: leaving the menu does not stop it.
+            let work = async move {
                 match action {
                     StdioServerMenuAction::Reconnect => {
                         // CC `:200-208` — `const result = await reconnectMcpServer(server.name)`,
@@ -175,6 +176,10 @@ pub fn MCPStdioServerMenu<'a>(
                     }
                     StdioServerMenuAction::ViewTools | StdioServerMenuAction::Back => {}
                 }
+            };
+            let ended = crate::utils::process_runtime::run_to_end(work);
+            async move {
+                let _ = ended.await;
             }
         }
     });

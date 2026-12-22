@@ -1655,6 +1655,8 @@ pub fn ManagePlugins(
             return element!{View(flex_direction:FlexDirection::Column){Text(segments:Some(heading))Text(content:message,color:theme.error)View(margin_top:1u32){#(if managed{element!{Text(content:"Managed by your organization — contact your admin",color:theme.inactive)}.into_any()}else{element!{View{Text(content:format!("{} ",figures.pointer),color:theme.suggestion)Text(content:"Remove",weight:Weight::Bold)}}.into_any()})}#(snapshot.processing.then(||element!{Text(content:"Processing…")}))#(snapshot.error.clone().map(|error|element!{Text(content:error,color:theme.error)}))View(margin_top:1u32){ManageShortcuts(kind:if managed{"back"}else{"failed"})}}}.into_any();
         }
         ViewState::McpDetail(client) => {
+            let client =
+                crate::components::mcp::mcp_settings::with_live_capabilities(client, &clients);
             let selected = client.clone();
             let complete = props.set_result.clone();
             // CC ManagePlugins.tsx:2478-2483 `handleMcpComplete(result?)`: only
@@ -1668,9 +1670,11 @@ pub fn ManagePlugins(
                     change(&state, |s| s.view = ViewState::PluginList);
                 }
             });
-            return match client.transport{crate::services::mcp::types::Transport::Stdio=>element!{crate::components::mcp::mcp_stdio_server_menu::MCPStdioServerMenu(server:Some(client),on_view_tools:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::McpTools(selected.clone()))},on_cancel:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::PluginList)},on_complete:on_complete,borderless:true)}.into_any(),crate::services::mcp::types::Transport::Sse|crate::services::mcp::types::Transport::Http|crate::services::mcp::types::Transport::ClaudeAiProxy=>element!{crate::components::mcp::mcp_remote_server_menu::MCPRemoteServerMenu(server:Some(client),on_view_tools:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::McpTools(selected.clone()))},on_cancel:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::PluginList)},on_complete:on_complete,borderless:true)}.into_any(),_=>{change(&state,|s|s.view=ViewState::PluginList);element!{View}.into_any()}};
+            return match client.transport{crate::services::mcp::types::Transport::Stdio=>element!{crate::components::mcp::mcp_stdio_server_menu::MCPStdioServerMenu(server:Some(client),on_view_tools:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::McpTools(selected.clone()))},on_cancel:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::PluginList)},on_complete:on_complete,borderless:true)}.into_any(),crate::services::mcp::types::Transport::Sse|crate::services::mcp::types::Transport::Http|crate::services::mcp::types::Transport::ClaudeAiProxy=>element!{crate::components::mcp::mcp_remote_server_menu::MCPRemoteServerMenu(server:Some(client),on_view_tools:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::McpTools(selected.clone()))},on_cancel:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::PluginList)},on_complete:on_complete,borderless:true,host_takes_cancel:true)}.into_any(),_=>{change(&state,|s|s.view=ViewState::PluginList);element!{View}.into_any()}};
         }
         ViewState::McpTools(client) => {
+            let client =
+                crate::components::mcp::mcp_settings::with_live_capabilities(client, &clients);
             let (selected, back) = (client.clone(), client.clone());
             return element!{crate::components::mcp::mcp_tool_list_view::MCPToolListView(server:Some(client),on_select_tool:{let state=state.clone();move|index|change(&state,|s|s.view=ViewState::McpToolDetail(selected.clone(),index))},on_back:{let state=state.clone();move|_|change(&state,|s|s.view=ViewState::McpDetail(back.clone()))})}.into_any();
         }

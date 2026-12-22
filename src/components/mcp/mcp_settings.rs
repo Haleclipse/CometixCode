@@ -237,6 +237,21 @@ fn latest_server_for_view_state(servers: &[ServerInfo], server: ServerInfo) -> S
         .unwrap_or(server)
 }
 
+/// The record `/plugin` keeps of the server it shows, with what CC reads from
+/// `mcp` each render: its tools (`ManagePlugins.tsx:2467`,
+/// `MCPToolListView.tsx:29-34`) and its menu's prompt and resource counts
+/// (`MCPRemoteServerMenu.tsx:277-280`, `:796`). The rest of the record stays
+/// as it was picked.
+pub(crate) fn with_live_capabilities(server: ServerInfo, live: &[ServerInfo]) -> ServerInfo {
+    let live = live.iter().find(|candidate| candidate.name == server.name);
+    ServerInfo {
+        tools: live.map(|live| live.tools.clone()).unwrap_or_default(),
+        prompts_count: live.map_or(0, |live| live.prompts_count),
+        resources_count: live.map_or(0, |live| live.resources_count),
+        ..server
+    }
+}
+
 fn latest_tool_for_detail(
     servers: &[ServerInfo],
     server: ServerInfo,

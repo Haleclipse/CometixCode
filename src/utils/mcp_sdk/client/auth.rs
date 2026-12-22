@@ -278,11 +278,11 @@ pub(crate) trait OAuthClientProvider: Send + Sync {
     fn discovery_state(&self) -> BoxFuture<'_, anyhow::Result<Option<OAuthDiscoveryState>>>;
 }
 
-/// [`auth`] as a transport calls it on a 401 or a 403. Like a JS promise it
-/// runs to its end whether or not the request that asked for it still waits:
-/// rmcp drops the POST of a cancelled request, and any send of a closed
-/// connection, and a refresh dropped before `saveTokens` would lose the
-/// refresh token the server has just rotated.
+/// [`auth`] as a transport calls it on a 401 or a 403, run to its end
+/// whether or not the request that asked for it still waits: rmcp drops the
+/// POST of a cancelled request, and any send of a closed connection, and a
+/// refresh dropped before `saveTokens` would lose the refresh token the
+/// server has just rotated.
 pub(crate) async fn auth_to_its_end(
     provider: Arc<dyn OAuthClientProvider>,
     server_url: url::Url,
@@ -290,7 +290,7 @@ pub(crate) async fn auth_to_its_end(
     resource_metadata_url: Option<url::Url>,
     fetch: Arc<dyn FetchLike>,
 ) -> anyhow::Result<AuthResult> {
-    let authorization = async move {
+    crate::utils::process_runtime::run_to_end(async move {
         auth(
             provider.as_ref(),
             AuthOptions {
@@ -302,14 +302,8 @@ pub(crate) async fn auth_to_its_end(
             },
         )
         .await
-    };
-    match crate::utils::process_runtime::runtime_handle_for_detached_work() {
-        Some(runtime) => {
-            let stores = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-            runtime.spawn(stores.scope(authorization)).await?
-        }
-        None => authorization.await,
-    }
+    })
+    .await?
 }
 
 /// Maps to: `:142-159` `auth`: the flow, once more after clearing all

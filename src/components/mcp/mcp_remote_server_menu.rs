@@ -49,6 +49,11 @@ pub struct MCPRemoteServerMenuProps<'a> {
     pub on_cancel: HandlerMut<'a, ()>,
     pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
     pub borderless: bool,
+    /// Native transport for CC listener registration order, not a CC prop:
+    /// the host has a `confirm:no` of its own that registered before the menu
+    /// mounted (`ManagePlugins.tsx:645`), so in CC it takes the key ahead of
+    /// the menu's. iocraft asks the menu first, which then leaves it.
+    pub host_takes_cancel: bool,
 }
 
 /// Maps to: CC `MCPRemoteServerMenu.tsx` unmount cleanup that aborts
@@ -411,7 +416,10 @@ pub fn MCPRemoteServerMenu<'a>(
             let reconnect_mcp_server = reconnect_mcp_server.clone();
             let toggle_mcp_server = toggle_mcp_server.clone();
             let auth_abort_cleanup = auth_abort_cleanup.clone();
-            async move {
+            // A promise in CC: leaving the menu aborts a login still waiting
+            // for its callback and stops nothing else — the token exchange, a
+            // reconnect.
+            let work = async move {
                 match action {
                     RemoteServerMenuAction::Reconnect => {
                         // CC `:838-857` — `const result = await reconnectMcpServer(server.name)`,
@@ -601,6 +609,10 @@ pub fn MCPRemoteServerMenu<'a>(
                     }
                     RemoteServerMenuAction::ViewTools | RemoteServerMenuAction::Back => {}
                 }
+            };
+            let ended = crate::utils::process_runtime::run_to_end(work);
+            async move {
+                let _ = ended.await;
             }
         }
     });
@@ -657,6 +669,9 @@ pub fn MCPRemoteServerMenu<'a>(
     });
 
     // CC `:200-239`: `confirm:no` cancels whichever of the three flows is on.
+    // A host that takes the key unmounts the menu, whose cleanup aborts the
+    // OAuth flow (`:107-122`).
+    let host_takes_cancel = props.host_takes_cancel;
     let keybinding_runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
@@ -671,11 +686,13 @@ pub fn MCPRemoteServerMenu<'a>(
             let runtime = keybinding_runtime.clone();
             move || {
                 // @cometix offset: a character typed into the callback field
-                // is the field's. In CC the menu's listener, registered
-                // first, takes `n` and cancels; a pasted URL is one input
-                // there and never matches. Where the terminal has no
-                // bracketed paste (crossterm on Windows) a paste comes here
-                // a key at a time, and its first `n` would cancel.
+                // is the field's, which has it by now; it stops here, so no
+                // host's `confirm:no` acts on it either. In CC a listener
+                // registered before the field takes `n` and cancels; a pasted
+                // URL is one input there and never matches. Where the
+                // terminal has no bracketed paste (crossterm on Windows) a
+                // paste comes here a key at a time, and its first `n` would
+                // cancel.
                 let field_shown =
                     authorization_url.read().is_some() && manual_callback_submit.read().is_some();
                 let typed = runtime
@@ -686,6 +703,9 @@ pub fn MCPRemoteServerMenu<'a>(
                             && !(key.ctrl || key.alt || key.meta || key.super_key))
                     });
                 if field_shown && typed {
+                    return true;
+                }
+                if host_takes_cancel {
                     return false;
                 }
                 // What the abort leaves — the callback field and its submit —
@@ -708,7 +728,7 @@ pub fn MCPRemoteServerMenu<'a>(
         keybinding_runtime.clone(),
         "confirm:no",
         ContextName::Confirmation,
-        move || is_claude_ai_authenticating.get(),
+        move || !host_takes_cancel && is_claude_ai_authenticating.get(),
         move || {
             is_claude_ai_authenticating.set(false);
             claude_ai_auth_url.set(None);
@@ -720,7 +740,7 @@ pub fn MCPRemoteServerMenu<'a>(
         keybinding_runtime,
         "confirm:no",
         ContextName::Confirmation,
-        move || is_claude_ai_clearing_auth.get(),
+        move || !host_takes_cancel && is_claude_ai_clearing_auth.get(),
         move || {
             is_claude_ai_clearing_auth.set(false);
             claude_ai_clear_auth_url.set(None);

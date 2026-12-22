@@ -71,6 +71,27 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
     })
 }
 
+/// Starts `work` and runs it to its end whether or not anyone still waits for
+/// it, as a JS promise does: on [`runtime_handle_for_detached_work`], in the
+/// caller's stores ([`AsyncContextSnapshot`]). The returned future only
+/// waits, so dropping it — an iocraft handler's future goes with its
+/// component — drops no work. Without such a runtime (tests, embedders) the
+/// returned future is the work. `Err` is the work's panic.
+pub fn run_to_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, tokio::task::JoinError>> + Send + 'static {
+    let started = match runtime_handle_for_detached_work() {
+        Some(runtime) => Ok(runtime.spawn(AsyncContextSnapshot::capture().scope(work))),
+        None => Err(work),
+    };
+    async move {
+        match started {
+            Ok(task) => task.await,
+            Err(work) => Ok(work.await),
+        }
+    }
+}
+
 /// The `AsyncLocalStorage` stores of the current async context, captured on
 /// the spawning side of a boundary and re-entered on the far side.
 ///
