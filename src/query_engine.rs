@@ -2952,9 +2952,10 @@ impl PermissionDenials {
 /// (`structuredIO.ts:570-573`, `:639-649`). An interrupted auto-mode
 /// classifier comes back unavailable (`yoloClassifier.ts:942-947`,
 /// `:1261-1266`), which with `tengu_iron_gate_closed` on — its default, and
-/// frozen on here — is a deny too (`permissions.ts:845-867`). Here the query
-/// stops awaiting and drops the call instead, so a call dropped after it
-/// started records that deny. A rejection — the `AbortError`
+/// frozen on here — is a deny too (`permissions.ts:845-867`). Here the SDK
+/// request settles the same way, but a query that stops awaiting (the
+/// streaming tool path, an agent being backgrounded) drops the call instead,
+/// so a call dropped after it started records that deny. A rejection — the `AbortError`
 /// `hasPermissionsToUseTool` throws for a turn already aborted
 /// (`permissions.ts:1163-1165`) or rethrows from a check it interrupted
 /// (`:651-653`, `:1122-1124`, `:1219-1221`) — records nothing, in CC and

@@ -701,7 +701,7 @@ impl PartialEq for SetInProgressToolUseIds {
     }
 }
 
-/// Maps to: CC `Tool.ts:224-226` `setHasInterruptibleToolInProgress`.
+/// Maps to: CC `Tool.ts:228-229` `setHasInterruptibleToolInProgress`.
 ///
 /// `handlePromptSubmit` uses this ref to decide whether an active turn may be
 /// interrupted by a new prompt.  The setter is deliberately separate from the
@@ -1675,12 +1675,9 @@ pub struct ToolUseContext {
     pub in_progress_tool_use_ids: HashSet<String>,
     /// Maps to: CC `Tool.ts:227` `setInProgressToolUseIDs`.
     pub set_in_progress_tool_use_ids: SetInProgressToolUseIds,
-    /// Maps to: CC `Tool.ts:224-226` `setHasInterruptibleToolInProgress`.
+    /// Maps to: CC `Tool.ts:228-229` `setHasInterruptibleToolInProgress`. Only
+    /// `StreamingToolExecutor` writes it (`StreamingToolExecutor.ts:254-260`).
     pub set_has_interruptible_tool_in_progress: SetHasInterruptibleToolInProgress,
-    /// Rust execution-local projection of the tools whose interrupt behavior is
-    /// `cancel`.  CC keeps this as `StreamingToolExecutor` state; the context
-    /// carries the same state across Rust's cloned actor snapshots.
-    pub interruptible_tool_use_ids: HashSet<String>,
     /// Maps to: CC `Tool.ts:215-223` optional trigger Sets.
     /// L1 (`FileReadTool fallible source-position state carrier`): each Set
     /// keeps an independently replaceable shallow-shared identity; `None` is
@@ -1807,7 +1804,6 @@ impl ToolUseContext {
             in_progress_tool_use_ids: HashSet::new(),
             set_in_progress_tool_use_ids: SetInProgressToolUseIds::default(),
             set_has_interruptible_tool_in_progress: SetHasInterruptibleToolInProgress::default(),
-            interruptible_tool_use_ids: HashSet::new(),
             nested_memory_attachment_triggers: Some(SharedOrderedTriggerSet::fresh()),
             loaded_nested_memory_paths: SharedOrderedTriggerSet::fresh(),
             dynamic_skill_dir_triggers: Some(SharedOrderedTriggerSet::fresh()),
@@ -2060,29 +2056,11 @@ impl ToolUseContext {
     /// `setInProgressToolUseIDs(prev => new Set(prev).add(id))` when a tool
     /// starts. The local mirror and the REPL-owned set move together.
     pub fn mark_in_progress(&mut self, tool_use_id: impl Into<String>) {
-        self.mark_in_progress_with_behavior(tool_use_id, InterruptBehavior::Block);
-    }
-
-    /// Maps to: CC `StreamingToolExecutor.executeTool` adding a tracked tool
-    /// and recomputing `hasInterruptibleToolInProgress` from all executing
-    /// tools.  The default `mark_in_progress` remains the block behavior for
-    /// legacy callers that do not have a tool definition at the call site.
-    pub fn mark_in_progress_with_behavior(
-        &mut self,
-        tool_use_id: impl Into<String>,
-        behavior: InterruptBehavior,
-    ) {
         let tool_use_id = tool_use_id.into();
         if let Some(set) = self.set_in_progress_tool_use_ids.0.as_ref() {
             set(tool_use_id.as_str(), true);
         }
-        self.in_progress_tool_use_ids.insert(tool_use_id.clone());
-        if behavior == InterruptBehavior::Cancel {
-            self.interruptible_tool_use_ids.insert(tool_use_id.clone());
-        } else {
-            self.interruptible_tool_use_ids.remove(&tool_use_id);
-        }
-        self.update_interruptible_tool_state();
+        self.in_progress_tool_use_ids.insert(tool_use_id);
     }
 
     /// Maps to: CC tool execution calling
@@ -2093,16 +2071,6 @@ impl ToolUseContext {
             set(tool_use_id, false);
         }
         self.in_progress_tool_use_ids.remove(tool_use_id);
-        self.interruptible_tool_use_ids.remove(tool_use_id);
-        self.update_interruptible_tool_state();
-    }
-
-    fn update_interruptible_tool_state(&self) {
-        let value = !self.in_progress_tool_use_ids.is_empty()
-            && self.in_progress_tool_use_ids.len() == self.interruptible_tool_use_ids.len();
-        if let Some(set) = self.set_has_interruptible_tool_in_progress.0.as_ref() {
-            set(value);
-        }
     }
 }
 

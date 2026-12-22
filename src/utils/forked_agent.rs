@@ -154,7 +154,6 @@ pub fn create_subagent_context(
     // the parent turn is blocked on that fork.
     child.set_has_interruptible_tool_in_progress =
         crate::tool::SetHasInterruptibleToolInProgress::default();
-    child.interruptible_tool_use_ids.clear();
     child.nested_memory_attachment_triggers = parent
         .nested_memory_attachment_triggers
         .as_ref()

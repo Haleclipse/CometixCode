@@ -11302,6 +11302,45 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             on_submit_message: Arc::clone(&handle_incoming_prompt),
         },
     );
+    // Maps to: CC `REPL.tsx:5444-5450`: a `'now'` priority command, from a
+    // chat UI client, aborts the current operation with `'interrupt'`. CC's
+    // one `abortControllerRef` is the query's, a compaction's, a dispatching
+    // submit's or a foregrounded task's, which the port keeps apart. Only the
+    // controllers are aborted, as in print
+    // (`cli/print.rs#abort_for_now_command`): `QueryCommand::Abort` would also
+    // end a permission ask, which an `'interrupt'` leaves open. The
+    // dependency stands for the queue snapshot's identity. Nothing in this
+    // version queues a `'now'` command in the REPL.
+    hooks.use_effect(
+        {
+            let interrupts = queued_commands.iter().any(|command| {
+                command.priority == crate::utils::message_queue_manager::QueuePriority::Now
+            });
+            move || {
+                if !interrupts {
+                    return;
+                }
+                if let Some(handle) = active_query.read().clone() {
+                    handle.abort_controller.abort_with_reason("interrupt");
+                }
+                for abort in [active_compact_abort, submit_abort, foreground_task_abort] {
+                    if let Some(abort) = abort.read().clone() {
+                        abort.abort_with_reason("interrupt");
+                    }
+                }
+            }
+        },
+        queued_commands
+            .iter()
+            .map(|command| {
+                (
+                    command.priority.rank_for_query(),
+                    command.uuid.as_deref(),
+                    command.value.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     // Maps to CC `REPL.tsx:2780-2797`: while loading, the turn clock stands
     // still for as long as a tool permission dialog has focus, recorded the
     // moment the focus changes.

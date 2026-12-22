@@ -3580,9 +3580,9 @@ fn microcompact_boundary_message(
 ///
 /// The guard is CC's `signal.reason !== 'interrupt'`: a submit-interrupt is
 /// followed immediately by the queued user message that caused it, and that
-/// message already tells the model what happened. Only the REPL's
-/// submit paths call `abort_with_reason("interrupt")` (`repl.rs:3816,4304`);
-/// a plain Esc leaves the default reason and does produce the marker.
+/// message already tells the model what happened. The REPL's submit paths and
+/// a queued `'now'` command, in the REPL and in print, use that reason; an
+/// Esc aborts with another and does produce the marker.
 ///
 /// This is a whole `QueryEvent::Message`, not a `ModelMessage`: CC yields it,
 /// so it renders, enters model history, and is written to the transcript.
@@ -9840,8 +9840,7 @@ mod tests {
 
     /// Maps to: CC `query.ts:1045-1046` — `if (signal.reason !== 'interrupt')`.
     /// A submit-interrupt is followed immediately by the queued user message
-    /// that caused it, so CC skips the marker; only the REPL's submit paths
-    /// (`repl.rs:3816,4304`) use that reason.
+    /// that caused it, so CC skips the marker.
     #[test]
     fn query_actor_submit_interrupt_skips_the_interruption_marker() {
         #[derive(Clone, Debug, Default)]

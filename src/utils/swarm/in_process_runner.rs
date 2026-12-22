@@ -203,6 +203,16 @@ pub(crate) fn create_in_process_can_use_tool(
                         });
                         let permission_start = std::time::Instant::now();
                         let mut abort_signal = abort_controller.signal();
+                        // `:209-217` `onAbortListener`, run by the abort
+                        // itself, so a key pressed after the abort, which
+                        // settles the queue first, finds the row claimed; the
+                        // arm below also covers an abort that came before the
+                        // row was queued.
+                        let _on_abort = abort_controller.add_abort_listener({
+                            let setter = setter.clone();
+                            let tool_use_id = request.tool_use_id.clone();
+                            move |_: &str| setter.claim_and_remove_from_queue(&tool_use_id)
+                        });
                         let ask = crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
                             request.clone(),
                         )

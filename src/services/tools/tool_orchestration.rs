@@ -8,7 +8,7 @@ use super::tool_execution::{
     MessageUpdateLazy, ToolContextModifier, ToolExecutionUpdate, find_tool_call, run_tool_use,
     run_tool_use_permission_gate, tool_input_schema,
 };
-use crate::tool::{InterruptBehavior, ToolUseContext};
+use crate::tool::ToolUseContext;
 use crate::types::message::RenderableMessage;
 use crate::types::message::{
     AssistantContent, AssistantMessage, Message, ToolUseBlock, UserMessage,
@@ -253,10 +253,7 @@ pub fn run_tools_serially(
         else {
             continue;
         };
-        current_context.mark_in_progress_with_behavior(
-            tool_use.id.0.clone(),
-            interrupt_behavior_for_tool(&tool_use.name),
-        );
+        current_context.mark_in_progress(tool_use.id.0.clone());
         let update = run_tool_use(
             tool_use,
             assistant_message,
@@ -304,10 +301,7 @@ pub fn run_tools_concurrently(
     for chunk in tool_use_blocks.chunks(max_concurrency) {
         let mut in_progress_context = tool_use_context.clone();
         for tool_use in chunk {
-            in_progress_context.mark_in_progress_with_behavior(
-                tool_use.id.0.clone(),
-                interrupt_behavior_for_tool(&tool_use.name),
-            );
+            in_progress_context.mark_in_progress(tool_use.id.0.clone());
         }
 
         let mut handles = Vec::new();
@@ -369,14 +363,6 @@ fn assistant_message_for_tool_use<'a>(
             _ => false,
         })
     })
-}
-
-/// Maps to CC `StreamingToolExecutor.getToolInterruptBehavior`: unknown and
-/// MCP tools use the fail-closed `block` default from `Tool.ts`.
-fn interrupt_behavior_for_tool(tool_name: &str) -> InterruptBehavior {
-    find_tool_call(tool_name)
-        .map(|tool| tool.interrupt_behavior())
-        .unwrap_or(InterruptBehavior::Block)
 }
 
 pub fn run_tools_for_message(

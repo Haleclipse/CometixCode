@@ -577,12 +577,15 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
     // Maps to: CC `runToolUse` abort gate at toolExecution.ts:415 — refuse to
     // start permission/hooks/tool work when the turn is already cancelled.
     if context.abort_controller.is_aborted() {
-        // The cancelled row records the bare sentinel as its raw
-        // `toolUseResult` for every tool (CC `toolExecution.ts:448`).
+        // The model reads the sentinel with the memory-correction hint
+        // (`toolExecution.ts:443-444`); the row's raw `toolUseResult` is the
+        // bare sentinel for every tool (`:448`).
         let message = RenderableMessage::user_tool_result(
             uuid::Uuid::new_v4().to_string(),
             tool_use.tool_use_id.clone(),
-            crate::utils::messages::CANCEL_MESSAGE,
+            crate::utils::messages::with_memory_correction_hint(
+                crate::utils::messages::CANCEL_MESSAGE,
+            ),
             true,
         )
         .with_tool_use_result(Some(serde_json::Value::String(
@@ -2301,26 +2304,24 @@ fn mcp_tool_result_block_content<'a>(
     }
 }
 
-/// Terminal (deny/cancel) `tool_result` with official control copy.
-/// Maps to: CC `services/tools/toolExecution.ts` rejected/cancelled
-/// tool-use result emission (REJECT_MESSAGE / CANCEL_MESSAGE flow).
+/// A denied tool use's `tool_result` with official control copy.
+/// Maps to: CC `services/tools/toolExecution.ts` rejected tool-use result
+/// emission (the REJECT_MESSAGE flow, `:995-1069`).
 pub(crate) fn permission_terminal_result(
     request: &PermissionRequest,
-    status: ToolResultStatus,
     is_subagent: bool,
 ) -> RenderableMessage {
-    permission_terminal_result_with_feedback(request, status, None, is_subagent)
+    permission_terminal_result_with_feedback(request, None, is_subagent)
 }
 
 /// Maps to: CC `PermissionContext.cancelAndAbort(feedback, ...)` reject-copy
 /// shaping for permission dialogs that collect user instructions.
 pub(crate) fn permission_terminal_result_with_feedback(
     request: &PermissionRequest,
-    status: ToolResultStatus,
     feedback: Option<&str>,
     is_subagent: bool,
 ) -> RenderableMessage {
-    permission_terminal_result_for_decision(request, status, feedback, None, is_subagent)
+    permission_terminal_result_for_decision(request, feedback, None, is_subagent)
 }
 
 /// Maps to: CC `services/tools/toolExecution.ts:1023`
@@ -2332,7 +2333,7 @@ pub(crate) fn permission_terminal_result_with_feedback(
 /// permission dialog resolved the request, because CC replaces the decision
 /// there with `PermissionContext.cancelAndAbort`'s
 /// `{ behavior: 'ask', message: REJECT_MESSAGE… }` (`PermissionContext.ts:154-172`)
-/// — which is exactly the copy the `Rejected` arms below produce.
+/// — which is exactly the copy built here without one.
 ///
 /// `is_subagent` is CC's `const sub = !!toolUseContext.agentId`
 /// (`PermissionContext.ts:159`). It selects the SUBAGENT_* copy and suppresses
@@ -2342,7 +2343,6 @@ pub(crate) fn permission_terminal_result_with_feedback(
 /// dialog seam calls.
 pub(crate) fn permission_terminal_result_for_decision(
     request: &PermissionRequest,
-    status: ToolResultStatus,
     feedback: Option<&str>,
     decision_message: Option<&str>,
     is_subagent: bool,
@@ -2351,47 +2351,27 @@ pub(crate) fn permission_terminal_result_for_decision(
 
     let trimmed_feedback = feedback.map(str::trim).filter(|value| !value.is_empty());
     let decision_message = decision_message.filter(|message| !message.is_empty());
-    let content = match (status, request.tool_name.as_str(), trimmed_feedback) {
-        (ToolResultStatus::Rejected, _, None) if decision_message.is_some() => {
-            decision_message.unwrap_or_default().to_string()
-        }
+    let content = match (trimmed_feedback, decision_message) {
+        (None, Some(decision_message)) => decision_message.to_string(),
         // No AskUserQuestion special case: CC's "User declined to answer
         // questions" lives ONLY in the UI renderer
         // (`AskUserQuestionTool.tsx:285-292` renderToolUseRejectedMessage);
         // the MODEL receives the generic reject copy like every other tool.
         // Writing the UI string here also broke `derived_status()` — the
         // sentinel is what marks the result Rejected for the renderer.
-        (ToolResultStatus::Rejected, _, feedback) => {
-            cancel_and_abort_message(is_subagent, feedback)
-        }
-        // CC `toolExecution.ts:443-444`: `content.content =
-        // withMemoryCorrectionHint(CANCEL_MESSAGE)` while `toolUseResult` keeps
-        // the bare sentinel — the `raw` below preserves that split.
-        (ToolResultStatus::Canceled, _, _) => crate::utils::messages::with_memory_correction_hint(
-            crate::utils::messages::CANCEL_MESSAGE,
-        ),
-        _ => String::new(),
+        (feedback, _) => cancel_and_abort_message(is_subagent, feedback),
     };
     // Every denied tool records `Error: {message}` as its raw `toolUseResult`
-    // (CC `toolExecution.ts:1068`, which reuses the same hinted `errorMessage`),
-    // while a cancelled one records the bare un-hinted sentinel with no prefix
-    // (`:448` `toolUseResult: CANCEL_MESSAGE`).
-    let raw = match status {
-        ToolResultStatus::Rejected => Some(serde_json::Value::String(format!("Error: {content}"))),
-        ToolResultStatus::Canceled => Some(serde_json::Value::String(
-            crate::utils::messages::CANCEL_MESSAGE.to_string(),
-        )),
-        _ => None,
-    };
-    // CC wire shape (query.ts:136-147): reject and cancel both travel as
-    // `is_error: true`; the sentinel text in `content` distinguishes them.
+    // (CC `toolExecution.ts:1068`, which reuses the same hinted
+    // `errorMessage`).
+    let raw = serde_json::Value::String(format!("Error: {content}"));
     RenderableMessage::user_tool_result(
         uuid::Uuid::new_v4().to_string(),
         request.tool_use_id.clone(),
         content,
-        !matches!(status, ToolResultStatus::Success),
+        true,
     )
-    .with_tool_use_result(raw)
+    .with_tool_use_result(Some(raw))
 }
 
 /// Maps to: CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool` pre-permission
@@ -3346,60 +3326,18 @@ fn pre_tool_use_stopped_continuation(
     Message::Attachment(stopped)
 }
 
-/// Maps to: CC `runToolUse` abort gate ahead of `canUseTool`
-/// (toolExecution.ts:415-453) — an already-aborted turn yields the official
-/// cancelled tool_result instead of running hooks or the tool. A refusal is
-/// the decision `canUseTool` resolved with, after that gate: the abort a
-/// dialog reject raises (`cancelAndAbort`) leaves its REJECT copy as the
-/// result (`toolExecution.ts:995-1068`).
-///
-/// The port checks again where a call resumes after its permission answer,
-/// on both the configured and the hook-less path, as the answer can arrive
-/// after the turn was aborted.
-fn aborted_before_call_result(
-    request: &PermissionRequest,
-    choice: PermissionPromptChoice,
-    context: &ToolUseContext,
-    assistant_message: Option<&AssistantMessage>,
-) -> Option<ToolExecutionResult> {
-    if !context.abort_controller.is_aborted() || choice == PermissionPromptChoice::Deny {
-        return None;
-    }
-    let message = permission_terminal_result(
-        request,
-        crate::types::message::ToolResultStatus::Canceled,
-        context.agent_id.is_some(),
-    );
-    let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
-    // CC `toolExecution.ts:449` (pre-canUseTool abort cancel result).
-    stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
-    Some(ToolExecutionResult {
-        message: Some(message),
-        hook_messages: Vec::new(),
-        pre_tool_messages: Vec::new(),
-        pre_tool_model_messages: Vec::new(),
-        post_tool_messages: Vec::new(),
-        post_tool_model_messages: Vec::new(),
-        new_messages: Vec::new(),
-        continuation_messages: Vec::new(),
-        new_context: context.clone(),
-        // CC's pre-canUseTool abort gate (`toolExecution.ts:415-453`)
-        // yields CANCEL_MESSAGE and returns WITHOUT any permission
-        // decision. This field is Rust structural glue with no production
-        // reader; the real cancellation signal is the Canceled-status
-        // message above.
-        permission_decision: crate::utils::permissions::permissions::decision_for_choice(
-            request,
-            PermissionPromptChoice::Deny,
-        ),
-        tool_result,
-        // Aborted before `tool.call(...)`; nothing produced a modifier.
-        context_modifier: None,
-    })
-}
-
 /// Maps to: CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool` permission-response
 /// continuation; Rust resumes this segment after the deferred permission actor responds.
+///
+/// Like CC, it does not look at the abort signal: `runToolUse`'s one gate is
+/// ahead of all this (`toolExecution.ts:415-453`), and the steps before the
+/// decision look for themselves — the PreToolUse hooks (`toolHooks.ts:582`),
+/// the start of the permission check (`permissions.ts:1163`), the REPL's
+/// `canUseTool` (`resolveIfAborted`, `PermissionContext.ts:148-153`) and the
+/// SDK's request (`structuredIO.ts:490-504`). An allow is followed
+/// by the call (`:1207`): a tool that reads the signal stops there, and one
+/// that does not (Edit, Write) runs. CC awaits nothing between the two; here
+/// the answer crosses threads first, so an abort can also land in between.
 pub async fn check_permissions_and_call_tool_with_response_async(
     request: &PermissionRequest,
     response: &PermissionPromptResponse,
@@ -3408,12 +3346,6 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     context: &ToolUseContext,
     assistant_message: Option<&AssistantMessage>,
 ) -> ToolExecutionResult {
-    if let Some(result) =
-        aborted_before_call_result(request, response.choice, context, assistant_message)
-    {
-        return result;
-    }
-
     if let Some(result) = mutation_disabled_result(request, context, response.choice) {
         return result;
     }
@@ -3678,11 +3610,6 @@ async fn check_permissions_and_call_tool_with_config_inner(
             Some(prepared) => lead_with_prepared_pre_tool_messages(result, prepared),
             None => result,
         };
-    if let Some(result) =
-        aborted_before_call_result(request, response.choice, context, assistant_message)
-    {
-        return preflight_refusal(result, prepared);
-    }
     if let Some(result) = mutation_disabled_result(request, context, response.choice) {
         return preflight_refusal(result, prepared);
     }
@@ -3755,8 +3682,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             continuation_messages: Vec::new(),
             new_context: context.clone(),
             // No permission decision was made; Rust structural glue with no
-            // production reader, as on the abort gate of
-            // `check_permissions_and_call_tool_with_response_async`.
+            // production reader.
             permission_decision: crate::utils::permissions::permissions::decision_for_choice(
                 request,
                 PermissionPromptChoice::Deny,
@@ -7817,7 +7743,6 @@ mod tests {
         // error text verbatim.
         let terminal = permission_terminal_result_for_decision(
             &required.request,
-            ToolResultStatus::Rejected,
             None,
             Some(required.request.message.as_str()),
             false,
@@ -8784,7 +8709,6 @@ impl LocalToolExecutor {
                             return LocalToolExecutionMessageResult {
                                 message: Some(permission_terminal_result(
                                     request,
-                                    crate::types::message::ToolResultStatus::Rejected,
                                     context.agent_id.is_some(),
                                 )),
                                 outcome: CallOutcome::Denied,
@@ -9056,7 +8980,6 @@ impl LocalToolExecutor {
                     LocalToolExecutionMessageResult {
                         message: Some(permission_terminal_result_for_decision(
                             request,
-                            ToolResultStatus::Rejected,
                             response.feedback.as_deref(),
                             response.decision_message.as_deref(),
                             context.agent_id.is_some(),
@@ -10369,11 +10292,8 @@ rl.on('line', line => {
             serde_json::json!({"file_path": path}),
             PermissionMode::Default,
         );
-        let rejected_message = permission_terminal_result(
-            &success_request,
-            ToolResultStatus::Rejected,
-            context.agent_id.is_some(),
-        );
+        let rejected_message =
+            permission_terminal_result(&success_request, context.agent_id.is_some());
         let rejected_model = transcript_tool_result_to_model_message(&rejected_message, "Read")
             .expect("subagent Read permission rejection");
         // Re-derived 2026-08-26 (#135): this row is a SUBAGENT rejection
@@ -11009,11 +10929,16 @@ rl.on('line', line => {
         ));
     }
 
-    /// CC `toolExecution.ts:415-453`: an aborted turn still yields the
-    /// cancelled tool_result after the permission was answered — the abort,
-    /// not the answer, decides.
+    /// CC gates on the abort once, ahead of `canUseTool`
+    /// (`toolExecution.ts:415-453`). An allow that settles later is followed
+    /// by the call (`:1207`), and the tool reads the signal itself: Bash
+    /// spawns nothing and resolves `createAbortedCommand`'s result
+    /// (`Shell.ts:240-243`), which `formatError` renders.
     #[tokio::test]
-    async fn local_tool_executor_permission_terminal_results_match_official_control_copy() {
+    async fn an_allow_after_an_abort_still_calls_the_tool_like_official() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        // No shell snapshot is built with writes off.
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
         let request = mock_permission_request(
             "perm-bash".to_string(),
             "toolu_bash".to_string(),
@@ -11023,7 +10948,7 @@ rl.on('line', line => {
         );
         let aborted_context = crate::tool::ToolUseContext::default();
         aborted_context.abort_controller.abort();
-        let canceled = check_permissions_and_call_tool_with_response_async(
+        let message = check_permissions_and_call_tool_with_response_async(
             &request,
             &PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
             false,
@@ -11033,12 +10958,13 @@ rl.on('line', line => {
         )
         .await
         .message
-        .expect("an aborted turn should produce the cancelled tool_result");
-        assert!(matches!(
-            user_tool_result_block(&canceled),
-            Some(block) if block.derived_status() == ToolResultStatus::Canceled
-                && block.content == crate::utils::messages::CANCEL_MESSAGE
-        ));
+        .expect("the call answers with the tool's own result");
+        let block = user_tool_result_block(&message).expect("bash tool_result block");
+        assert_eq!(block.derived_status(), ToolResultStatus::Error);
+        assert_eq!(
+            block.content,
+            "Exit code 145\n[Request interrupted by user for tool use]"
+        );
     }
 
     /// Maps to: CC `AskUserQuestionTool.tsx:285-292` — "User declined to
@@ -11056,13 +10982,7 @@ rl.on('line', line => {
             "questions".to_string(),
             PermissionMode::Default,
         );
-        let rejected = permission_terminal_result_for_decision(
-            &request,
-            ToolResultStatus::Rejected,
-            None,
-            None,
-            false,
-        );
+        let rejected = permission_terminal_result_for_decision(&request, None, None, false);
         let block = user_tool_result_block(&rejected).expect("rejected tool_result block");
         assert!(
             !block.content.contains("User declined to answer questions"),

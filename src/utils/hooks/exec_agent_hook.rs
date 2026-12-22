@@ -118,10 +118,9 @@ where
     );
     context.is_non_interactive_session = true;
     context.thinking_config = Some(crate::utils::thinking::ThinkingConfig::Disabled);
+    // CC `execAgentHook.ts:136` replaces this setter alone; the spread keeps
+    // the parent's `setHasInterruptibleToolInProgress`.
     context.set_in_progress_tool_use_ids = SetInProgressToolUseIds::default();
-    context.set_has_interruptible_tool_in_progress =
-        crate::tool::SetHasInterruptibleToolInProgress::default();
-    context.interruptible_tool_use_ids.clear();
     context.can_use_tool =
         crate::utils::permissions::permissions::has_permissions_to_use_tool_callback();
     let parent_state = parent.app_store.clone();

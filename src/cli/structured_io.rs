@@ -62,8 +62,7 @@
 //! class shell, `prependUserMessage` (`:204-213`),
 //! `setUnexpectedResponseCallback` (`:269-273`), `injectControlResponse`
 //! (`:283-309`), the `setOnControlRequestSent`/`setOnControlRequestResolved`
-//! bridge callbacks (`:316-331`), the `resolvedToolUseIds` duplicate-response
-//! guard (`:155`/`:176-187`), `sendMcpMessage` (`:758-773`), and
+//! bridge callbacks (`:316-331`), `sendMcpMessage` (`:758-773`), and
 //! `createSandboxAskCallback` + `SANDBOX_NETWORK_ACCESS_TOOL_NAME`
 //! (`:62`/`:731-753`).
 
@@ -331,6 +330,36 @@ impl SdkControlBridge {
         if resolved.len() > MAX_RESOLVED_TOOL_USE_IDS {
             resolved.shift_remove_index(0);
         }
+    }
+
+    /// Maps to: CC `sendRequest`'s abort listener (`:490-504`), for the
+    /// `can_use_tool` request `request_id`: the host is told with a
+    /// `control_cancel_request`, so its canUseTool callback is released, and
+    /// the request is rejected at once, without waiting for the host. Its
+    /// tool use is resolved first (`:497-501`), so a late answer is not an
+    /// orphan; dropping the `Sender` is the rejection.
+    ///
+    /// Does nothing once the request has settled: CC takes the listener off
+    /// then (`:524-528`). The reader takes a request out under the same lock
+    /// to answer it, so of an answer and an abort the first one in decides, as
+    /// on CC's one thread.
+    fn cancel_permission_request(&self, request_id: &str) {
+        let sender = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(sender) = pending.remove(request_id) else {
+                return;
+            };
+            self.track_resolved_tool_use_id(request_id);
+            sender
+        };
+        (self.emit)(serde_json::json!({
+            "type": "control_cancel_request",
+            "request_id": request_id,
+        }));
+        drop(sender);
     }
 
     /// A `can_use_tool` request for `tool_use_id` waiting on `sender`, as
@@ -931,6 +960,29 @@ async fn sdk_tool_permission_response(
         "request": can_use_tool_control_request(request, agent_id),
     }));
 
+    // CC `:573`, `:505-509`: the asker's abort cancels the request there and
+    // then, so an answer that comes after the abort settles nothing.
+    let _abort_listener = abort.add_abort_listener({
+        let bridge = bridge.clone();
+        let request_id = request_id.clone();
+        move |_: &str| bridge.cancel_permission_request(&request_id)
+    });
+    // An abort that came before that did not run the listener, and an answer
+    // may have followed it already: the request ends here, whatever the host
+    // says. CC registers the same way and leaves a signal aborted beforehand
+    // to the host's answer, but nothing can abort between its sending and
+    // listening. No hook starts: an aborted signal runs none
+    // (`hooks.ts:2015-2017`).
+    if abort.is_aborted() {
+        bridge.cancel_permission_request(&request_id);
+        return normalized_sdk_permission_response(
+            sdk_permission_request_failed(request, "AbortError"),
+            request,
+            abort,
+            app_store,
+        );
+    }
+
     // CC `:576-583` — start the hook evaluation in the background. Spawned
     // (not merely selected) so an SDK win leaves it running to completion
     // exactly like CC's un-awaited promise: the losing hook's side effects
@@ -966,80 +1018,55 @@ async fn sdk_tool_permission_response(
     };
     let mut hook_task = Some(hook_future);
 
-    // Enqueue the outbound cancel and drop the local pending entry without
-    // waiting for host acknowledgement (CC `:490-504`).
-    let cancel_sdk_request = |bridge: &SdkControlBridge, request_id: &str| {
-        (bridge.emit)(serde_json::json!({
-            "type": "control_cancel_request",
-            "request_id": request_id,
-        }));
-        // CC `:497-501`: the tool use is resolved before the request is
-        // rejected, so a late answer from the host is not an orphan. Both
-        // happen under the pending lock: the reader removes the entry under
-        // it, so an answer it reads meanwhile finds the tool use resolved.
-        let mut pending = bridge
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending.remove(request_id).is_some() {
-            bridge.track_resolved_tool_use_id(request_id);
-        }
-    };
     // An asker that stops waiting drops this future: CC's abort listener
     // (`:490-504`) is how that ends there, so the request is cancelled the
-    // same way rather than left open on the host.
-    struct CancelOnDrop<'a, F: Fn(&SdkControlBridge, &str)> {
+    // same way rather than left open on the host. A request that has settled
+    // is no longer pending, and nothing is sent for it.
+    struct CancelOnDrop<'a> {
         bridge: &'a SdkControlBridge,
         request_id: &'a str,
-        cancel: &'a F,
         armed: bool,
     }
-    impl<F: Fn(&SdkControlBridge, &str)> Drop for CancelOnDrop<'_, F> {
+    impl Drop for CancelOnDrop<'_> {
         fn drop(&mut self) {
             if self.armed {
-                (self.cancel)(self.bridge, self.request_id);
+                self.bridge.cancel_permission_request(self.request_id);
             }
         }
     }
     let mut cancel_on_drop = CancelOnDrop {
         bridge,
         request_id: &request_id,
-        cancel: &cancel_sdk_request,
         armed: true,
     };
 
     let response = loop {
-        if abort.is_aborted() {
-            // CC `structuredIO.ts:490-504` — the abort listener first enqueues
-            // an outbound `control_cancel_request` (so the host's canUseTool
-            // callback is released instead of hanging), then rejects the
-            // pending request with `AbortError` (stringifies as "AbortError",
-            // `utils/errors.ts:12-17`); `createCanUseTool`'s catch turns it
-            // into a deny through the canonical normalizer. This used to
-            // return `PermissionPromptChoice::Cancel`, a variant CC's answer
-            // space does not have — and used to skip the cancel message.
-            cancel_on_drop.armed = false;
-            cancel_sdk_request(bridge, &request_id);
-            return normalized_sdk_permission_response(
-                sdk_permission_request_failed(request, "AbortError"),
-                request,
-                abort,
-                app_store,
-            );
-        }
         tokio::select! {
             // CC `Promise.race([hookPromise, sdkPromise])` lists the hook
             // first; `biased` keeps that ordering when both are ready.
             biased;
             hook = async { hook_task.as_mut().expect("guarded by if").await }, if hook_task.is_some() => {
+                // An answer, an abort or the end of the input that came before
+                // the hooks' outcome is read here has settled the request, and
+                // the race with it (`:611`): the outcome is dropped, and
+                // `recv()` below ends the wait.
+                if abort.is_aborted()
+                    || !bridge
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains_key(&request_id)
+                {
+                    hook_task = None;
+                    continue;
+                }
                 // A JoinError (panicked hook task) maps to CC's always-resolves
                 // contract: no decision, keep awaiting the SDK prompt.
                 match hook.unwrap_or(SdkPermissionHooks::PassedThrough) {
                     SdkPermissionHooks::Decided(decision) => {
                         // CC `:613-619` — hook decided: suppress and abort the
                         // pending SDK request, return the hook decision.
-                        cancel_on_drop.armed = false;
-                        cancel_sdk_request(bridge, &request_id);
+                        bridge.cancel_permission_request(&request_id);
                         *still_pending = counted.take();
                         return decision;
                     }
@@ -1071,23 +1098,26 @@ async fn sdk_tool_permission_response(
                 }
             }
             response = receiver.recv() => break response.ok(),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
     };
-    cancel_on_drop.armed = false;
     let Some(response) = response else {
-        // CC `structuredIO.ts:254-260` — closing the input stream rejects every
-        // pending request with `Tool permission stream closed before response
-        // received`; the catch wraps it as `Error: …`.
+        // The request was rejected: its `Sender` is gone with no answer sent.
+        // `createCanUseTool`'s catch (`:639-649`) stringifies the error into a
+        // deny. Two things reject:
         //
-        // The producer is [`SdkControlBridge::close_input`], which the
-        // `sdk-stdin-reader` thread calls when stdin ends: it drops this
-        // request's `Sender`, so `recv()` errors instead of parking forever.
+        // - the asker's abort, with `AbortError` (`:490-504`; it stringifies
+        //   as "AbortError", `utils/errors.ts:12-17`), which resolves the tool
+        //   use first ([`SdkControlBridge::cancel_permission_request`]);
+        // - the end of the input (`:254-260`), which resolves none. The
+        //   `sdk-stdin-reader` thread calls [`SdkControlBridge::close_input`]
+        //   when stdin ends.
+        let error = if abort.is_aborted() && bridge.is_resolved_tool_use_id(&request.tool_use_id) {
+            "AbortError"
+        } else {
+            "Error: Tool permission stream closed before response received"
+        };
         return normalized_sdk_permission_response(
-            sdk_permission_request_failed(
-                request,
-                "Error: Tool permission stream closed before response received",
-            ),
+            sdk_permission_request_failed(request, error),
             request,
             abort,
             app_store,
@@ -2079,7 +2109,7 @@ mod tests {
     }
 
     /// Awaits a race that is supposed to be resolved by a hook. With no SDK
-    /// response in flight the loop in `request_sdk_tool_permission` polls
+    /// response in flight the loop in `request_sdk_tool_permission` waits
     /// forever, so a hook that never runs leaves the test to the harness
     /// timeout, after this line.
     async fn hook_race<F>(future: F) -> F::Output
@@ -2500,8 +2530,8 @@ mod tests {
     /// alone — the two process-level sources — so with no settings/registered
     /// PermissionRequest hook the `has_hooks` guard returned `None` at once and
     /// this deny never ran. The race then had no resolver left (the test sends
-    /// no SDK response), so it spun in its 25 ms poll loop forever, which
-    /// fails at the harness timeout after `hook_race`'s line.
+    /// no SDK response), so it waited forever, which fails at the harness
+    /// timeout after `hook_race`'s line.
     #[test]
     fn sdk_permission_race_runs_session_registered_hooks() {
         use crate::services::hooks::{HookCommand, HookEvent};

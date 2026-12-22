@@ -396,13 +396,10 @@ impl StreamingToolExecutor {
         let query_abort = self.tool_use_context.abort_controller.clone();
         let mut context = self.tool_use_context.clone();
         context.abort_controller = AbortController::child_of(self.sibling_abort_controller.clone());
-        let interrupt_behavior = find_tool_call(&block.name)
-            .map(|tool| tool.interrupt_behavior())
-            .unwrap_or(InterruptBehavior::Block);
-        context.mark_in_progress_with_behavior(id.clone(), interrupt_behavior);
-        self.tool_use_context
-            .mark_in_progress_with_behavior(id.clone(), interrupt_behavior);
+        context.mark_in_progress(id.clone());
+        self.tool_use_context.mark_in_progress(id.clone());
         self.tools[index].status = ToolStatus::Executing;
+        self.update_interruptible_state();
 
         // CC `executeTool`'s `initialAbortReason` (`:278-292`).
         if self.has_errored || abort_takes_update(&context.abort_controller, &block.name) {
@@ -683,6 +680,42 @@ impl StreamingToolExecutor {
         for modifier in &tool.context_modifiers {
             self.tool_use_context = modifier.modify_context(self.tool_use_context.clone());
         }
+        self.update_interruptible_state();
+    }
+
+    /// Maps to: CC `StreamingToolExecutor.updateInterruptibleState()`
+    /// (`StreamingToolExecutor.ts:254-260`): whether every executing tool may
+    /// be cancelled by a new prompt, read off the executor's own tools as one
+    /// starts (`:270`) and as one completes (`:290`, `:386`). A worker never
+    /// writes it: its context is a copy from its start.
+    ///
+    /// Seam: a discarded executor reads no more completions, so its last value
+    /// stays until the executor that replaces it starts a tool or the turn
+    /// ends, where the REPL clears the flag; CC's discarded tools keep
+    /// updating it as they finish. No tool cancels in this version, so the
+    /// flag is always false.
+    fn update_interruptible_state(&self) {
+        let mut executing = self
+            .tools
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    tool.status,
+                    ToolStatus::Executing | ToolStatus::PermissionBlocked
+                )
+            })
+            .peekable();
+        let interruptible = executing.peek().is_some()
+            && executing
+                .all(|tool| tool_interrupt_behavior(&tool.block.name) == InterruptBehavior::Cancel);
+        if let Some(set) = self
+            .tool_use_context
+            .set_has_interruptible_tool_in_progress
+            .0
+            .as_ref()
+        {
+            set(interruptible);
+        }
     }
 
     /// Maps to: CC `services/tools/StreamingToolExecutor.ts#StreamingToolExecutor.hasExecutingTools`.
@@ -920,12 +953,13 @@ async fn run_tool_use_in_worker(
     // `'interrupt'` of a blocking tool takes nothing (`getAbortReason`), so
     // the ask goes on as CC's does. In print that is the `'now'` command's
     // (`print.ts:1858-1863`): the SDK request, cancelled by its own abort
-    // check (`structured_io.rs`), settles as the `Tool permission request
+    // listener (`structured_io.rs`), settles as the `Tool permission request
     // failed` deny the tool keeps. The REPL's dialog keeps waiting, as CC's
-    // does; the REPL interrupts on submit only when every running tool
-    // cancels (`handlePromptSubmit.ts:319-332`), and no tool on either side
-    // does. The future is dropped at the end of this block, before `context`
-    // is written below.
+    // does: its own `'now'` interrupt (`REPL.tsx:5444-5450`) has no producer,
+    // and it interrupts on submit only when every running tool cancels
+    // (`handlePromptSubmit.ts:319-332`), which no tool on either side does.
+    // The future is dropped at the end of this block, before `context` is
+    // written below.
     let required = {
         let mut interrupted = query_abort.signal();
         let mut pending = std::pin::pin!(
@@ -1266,10 +1300,16 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 fn abort_takes_update(controller: &AbortController, tool_name: &str) -> bool {
     controller.is_aborted()
         && !(controller.reason().as_deref() == Some("interrupt")
-            && find_tool_call(tool_name)
-                .map(|tool| tool.interrupt_behavior())
-                .unwrap_or(InterruptBehavior::Block)
-                == InterruptBehavior::Block)
+            && tool_interrupt_behavior(tool_name) == InterruptBehavior::Block)
+}
+
+/// Maps to: CC `StreamingToolExecutor.getToolInterruptBehavior`
+/// (`StreamingToolExecutor.ts:233-241`): an unknown tool, an MCP one or one
+/// without `interruptBehavior` is `'block'`.
+fn tool_interrupt_behavior(tool_name: &str) -> InterruptBehavior {
+    find_tool_call(tool_name)
+        .map(|tool| tool.interrupt_behavior())
+        .unwrap_or(InterruptBehavior::Block)
 }
 
 fn is_error_tool_result(user_message: Option<&UserMessage>) -> bool {
