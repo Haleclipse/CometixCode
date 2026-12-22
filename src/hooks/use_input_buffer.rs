@@ -14,7 +14,8 @@
 //! `ink/components/App.tsx:388-401`) that changes the buffer and then pushes
 //! again reads the changed values here and the render's in CC. `undo` and
 //! `canUndo` read the slots as they are too, where CC's read the render's;
-//! PromptInput runs its undo as a deferred action, after the batch's keys.
+//! PromptInput runs its `chat:undo` as a deferred action, after the batch's
+//! keys, and vim's `u` at the key.
 //!
 //! `setTimeout(pushToBuffer, debounceMs, …)` is the hook's timer future
 //! running the push with the values taken when it was scheduled (the

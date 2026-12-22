@@ -4,7 +4,8 @@
 //! source movement operations consult shared Intl grapheme/word boundaries.
 
 use crate::utils::intl::{get_grapheme_segmenter, get_word_segmenter};
-use crate::utils::string_utils::JsTrim;
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+use crate::vim::types::FindType;
 use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
@@ -134,27 +135,50 @@ pub struct Cursor {
     columns: usize,
     offset: usize,
     source_offset: usize,
-    wrapped_lines: WrappedLinesCache,
+    /// `wrappedLines` (`Cursor.ts:1143-1148`).
+    wrapped_lines: MeasureCache<Vec<WrappedLine>>,
+    /// `getGraphemeBoundaries()` (`Cursor.ts:1150-1160`).
+    grapheme_boundaries: MeasureCache<Vec<usize>>,
 }
 
-/// CC `MeasuredText`'s lazily measured `wrappedLines` (`Cursor.ts:1143-1148`),
-/// shared by the cursors moved over one text; a new text measures afresh.
+/// What CC's `MeasuredText` measures lazily, shared by the cursors moved over
+/// one text; a new text measures afresh.
 #[derive(Clone, Default)]
-struct WrappedLinesCache(std::sync::Arc<OnceLock<Vec<WrappedLine>>>);
+struct MeasureCache<T>(std::sync::Arc<OnceLock<T>>);
 
-impl PartialEq for WrappedLinesCache {
+impl<T> PartialEq for MeasureCache<T> {
     /// A cache: cursors compare by text, width and offset alone.
     fn eq(&self, _other: &Self) -> bool {
         true
     }
 }
 
-impl Eq for WrappedLinesCache {}
+impl<T> Eq for MeasureCache<T> {}
 
-impl std::fmt::Debug for WrappedLinesCache {
+impl<T> std::fmt::Debug for MeasureCache<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WrappedLinesCache")
+        f.write_str("MeasureCache")
     }
+}
+
+/// Maps to: CC `Cursor.ts:134-139` `isVimWordChar`: one letter, digit, mark
+/// or `_`. It is asked of a grapheme, so a cluster of several code points is
+/// none.
+pub fn is_vim_word_char(grapheme: &str) -> bool {
+    static VIM_WORD_CHAR: OnceLock<Regex> = OnceLock::new();
+    VIM_WORD_CHAR
+        .get_or_init(|| Regex::new(r"^[\p{L}\p{N}\p{M}_]$").expect("valid vim word-char regex"))
+        .is_match(grapheme)
+}
+
+/// Maps to: CC `Cursor.ts:135-141` `isVimWhitespace`.
+pub fn is_vim_whitespace(grapheme: &str) -> bool {
+    grapheme.contains(is_js_whitespace)
+}
+
+/// Maps to: CC `Cursor.ts:142-143` `isVimPunctuation`.
+pub fn is_vim_punctuation(grapheme: &str) -> bool {
+    !grapheme.is_empty() && !is_vim_whitespace(grapheme) && !is_vim_word_char(grapheme)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,7 +232,8 @@ impl Cursor {
             // zero width, which `wrapAnsi` leaves unwrapped.
             columns: columns.saturating_sub(1),
             offset,
-            wrapped_lines: WrappedLinesCache::default(),
+            wrapped_lines: MeasureCache::default(),
+            grapheme_boundaries: MeasureCache::default(),
         }
     }
 
@@ -226,7 +251,8 @@ impl Cursor {
             columns: columns.saturating_sub(1),
             offset,
             source_offset,
-            wrapped_lines: WrappedLinesCache::default(),
+            wrapped_lines: MeasureCache::default(),
+            grapheme_boundaries: MeasureCache::default(),
         }
     }
 
@@ -252,7 +278,9 @@ impl Cursor {
     }
 
     pub fn is_at_end(&self) -> bool {
-        self.source_offset >= self.text.encode_utf16().count()
+        // Inside the last character's surrogate pair the byte offset is that
+        // character's start, so neither is the end.
+        self.offset >= self.text.len()
     }
 
     /// Maps to: `cursor.left()`, including Image chip hopping.
@@ -263,12 +291,9 @@ impl Cursor {
         if let Some((start, _end)) = self.image_ref_ending_at(self.offset) {
             return self.with_offset(start);
         }
-        let boundary = grapheme_boundaries(&self.text)
-            .into_iter()
-            .take_while(|byte| self.text[..*byte].encode_utf16().count() < self.source_offset)
-            .last()
-            .unwrap_or(0);
-        self.with_offset(boundary)
+        // Inside a surrogate pair, the pair's own start is before the cursor.
+        let inside_pair = self.text[..self.offset].encode_utf16().count() < self.source_offset;
+        self.with_offset(self.prev_offset(self.offset + usize::from(inside_pair)))
     }
 
     /// Maps to: `cursor.right()`, including Image chip hopping.
@@ -279,11 +304,7 @@ impl Cursor {
         if let Some((_start, end)) = self.image_ref_starting_at(self.offset) {
             return self.with_offset(end);
         }
-        let boundary = grapheme_boundaries(&self.text)
-            .into_iter()
-            .find(|byte| self.text[..*byte].encode_utf16().count() > self.source_offset)
-            .unwrap_or(self.text.len());
-        self.with_offset(boundary)
+        self.with_offset(self.next_offset(self.offset))
     }
 
     /// Maps to: CC `Cursor.ts:428-443` `startOfLine()` (visual wrapped line):
@@ -420,6 +441,244 @@ impl Cursor {
             return self.clone();
         }
         self.with_offset(next_word_start(&self.text, self.source_offset))
+    }
+
+    /// Maps to: CC `Cursor.ts:495-497` `endOfLogicalLine`.
+    pub fn end_of_logical_line(&self) -> Self {
+        self.with_offset(self.find_logical_line_end(self.offset))
+    }
+
+    /// Maps to: CC `Cursor.ts:499-501` `startOfLogicalLine`.
+    pub fn start_of_logical_line(&self) -> Self {
+        self.with_offset(self.find_logical_line_start(self.offset))
+    }
+
+    /// Maps to: CC `Cursor.ts:503-509` `firstNonBlankInLogicalLine`: the line
+    /// start when the line is blank.
+    pub fn first_non_blank_in_logical_line(&self) -> Self {
+        let start = self.find_logical_line_start(self.offset);
+        let end = self.find_logical_line_end(self.offset);
+        let blanks = self.text[start..end]
+            .find(|ch: char| !is_js_whitespace(ch))
+            .unwrap_or(0);
+        self.with_offset(start + blanks)
+    }
+
+    /// Past the graphemes from `pos` on that are `kind`.
+    fn skip_graphemes(&self, mut pos: usize, kind: fn(&str) -> bool) -> usize {
+        while pos < self.text.len() && kind(self.grapheme_at(pos)) {
+            pos = self.next_offset(pos);
+        }
+        pos
+    }
+
+    /// Maps to: CC `Cursor.ts:658-689` `nextVimWord`. A vim word is a run of
+    /// word characters or a run of punctuation.
+    pub fn next_vim_word(&self) -> Self {
+        if self.is_at_end() {
+            return self.clone();
+        }
+        let mut pos = self.offset;
+        let current_grapheme = self.grapheme_at(pos);
+        if is_vim_word_char(current_grapheme) {
+            pos = self.skip_graphemes(pos, is_vim_word_char);
+        } else if is_vim_punctuation(current_grapheme) {
+            pos = self.skip_graphemes(pos, is_vim_punctuation);
+        }
+        self.with_offset(self.skip_graphemes(pos, is_vim_whitespace))
+    }
+
+    /// Maps to: CC `Cursor.ts:691-735` `endOfVimWord`: the last grapheme of
+    /// the word after this one, or of this word when the cursor is not on it
+    /// yet.
+    pub fn end_of_vim_word(&self) -> Self {
+        if self.is_at_end() {
+            return self.clone();
+        }
+        let mut pos = self.skip_graphemes(self.next_offset(self.offset), is_vim_whitespace);
+        if pos >= self.text.len() {
+            return self.with_offset(self.text.len());
+        }
+        let char_at_pos = self.grapheme_at(pos);
+        let kind: fn(&str) -> bool = if is_vim_word_char(char_at_pos) {
+            is_vim_word_char
+        } else {
+            is_vim_punctuation
+        };
+        loop {
+            let next_pos = self.next_offset(pos);
+            if next_pos >= self.text.len() || !kind(self.grapheme_at(next_pos)) {
+                break;
+            }
+            pos = next_pos;
+        }
+        self.with_offset(pos)
+    }
+
+    /// Maps to: CC `Cursor.ts:737-772` `prevVimWord`.
+    pub fn prev_vim_word(&self) -> Self {
+        if self.is_at_start() {
+            return self.clone();
+        }
+        let mut pos = self.prev_offset(self.offset);
+        while pos > 0 && is_vim_whitespace(self.grapheme_at(pos)) {
+            pos = self.prev_offset(pos);
+        }
+        // At position 0 with whitespace means no previous word exists, go to
+        // start
+        let char_at_pos = self.grapheme_at(pos);
+        if is_vim_whitespace(char_at_pos) {
+            return self.with_offset(0);
+        }
+        let kind: fn(&str) -> bool = if is_vim_word_char(char_at_pos) {
+            is_vim_word_char
+        } else {
+            is_vim_punctuation
+        };
+        while pos > 0 {
+            let prev_pos = self.prev_offset(pos);
+            if !kind(self.grapheme_at(prev_pos)) {
+                break;
+            }
+            pos = prev_pos;
+        }
+        self.with_offset(pos)
+    }
+
+    /// Maps to: CC `Cursor.ts:774-786` `nextWORD`. A WORD is a run of
+    /// non-blanks.
+    #[allow(non_snake_case)]
+    pub fn next_WORD(&self) -> Self {
+        let mut next_cursor = self.clone();
+        // If we're on a non-whitespace character, move to the next whitespace
+        while !next_cursor.is_over_whitespace() && !next_cursor.is_at_end() {
+            next_cursor = next_cursor.right();
+        }
+        // now move to the next non-whitespace character
+        while next_cursor.is_over_whitespace() && !next_cursor.is_at_end() {
+            next_cursor = next_cursor.right();
+        }
+        next_cursor
+    }
+
+    /// Maps to: CC `Cursor.ts:788-819` `endOfWORD`.
+    #[allow(non_snake_case)]
+    pub fn end_of_WORD(&self) -> Self {
+        let mut cursor = self.clone();
+        loop {
+            if cursor.is_at_end() {
+                return cursor;
+            }
+            // Check if we're already at the end of a WORD (current character
+            // is non-whitespace, but next character is whitespace or we're at
+            // the end); if so, move to the next WORD
+            let next = cursor.right();
+            if cursor.is_over_whitespace() || !(next.is_over_whitespace() || next.is_at_end()) {
+                break;
+            }
+            cursor = next;
+        }
+        // If we're on a whitespace character, find the next WORD
+        if cursor.is_over_whitespace() {
+            cursor = cursor.next_WORD();
+        }
+        // Now move to the end of the current WORD
+        while !cursor.right().is_over_whitespace() && !cursor.is_at_end() {
+            cursor = cursor.right();
+        }
+        cursor
+    }
+
+    /// Maps to: CC `Cursor.ts:821-843` `prevWORD`.
+    #[allow(non_snake_case)]
+    pub fn prev_WORD(&self) -> Self {
+        let mut cursor = self.clone();
+        // if we are already at the beginning of a WORD, step off it
+        if cursor.left().is_over_whitespace() {
+            cursor = cursor.left();
+        }
+        // Move left over any whitespace characters
+        while cursor.is_over_whitespace() && !cursor.is_at_start() {
+            cursor = cursor.left();
+        }
+        // If we're over a non-whitespace character, move to the start of this
+        // WORD
+        if !cursor.is_over_whitespace() {
+            while !cursor.left().is_over_whitespace() && !cursor.is_at_start() {
+                cursor = cursor.left();
+            }
+        }
+        cursor
+    }
+
+    /// Maps to: CC `Cursor.ts:1004-1007` `startOfFirstLine`.
+    pub fn start_of_first_line(&self) -> Self {
+        self.with_offset(0)
+    }
+
+    /// Maps to: CC `Cursor.ts:1009-1020` `startOfLastLine`: with one logical
+    /// line, `startOfLine`'s wrapped row.
+    pub fn start_of_last_line(&self) -> Self {
+        match self.text.rfind('\n') {
+            None => self.start_of_line(),
+            Some(last_newline) => self.with_offset(last_newline + 1),
+        }
+    }
+
+    /// Maps to: CC `Cursor.ts:1022-1032` `goToLine`: the start of a logical
+    /// line, counted from 1.
+    pub fn go_to_line(&self, line_number: usize) -> Self {
+        let offset = self
+            .text
+            .match_indices('\n')
+            .take(line_number.saturating_sub(1))
+            .last()
+            .map_or(0, |(newline, _)| newline + 1);
+        self.with_offset(offset)
+    }
+
+    /// Maps to: CC `Cursor.ts:1062-1105` `findCharacter`: where vim's
+    /// `f`/`F`/`t`/`T` go for the `count`th `character`.
+    pub fn find_character(
+        &self,
+        character: &str,
+        find_type: FindType,
+        count: usize,
+    ) -> Option<usize> {
+        let mut found = 0;
+        let mut is_target = |pos: usize| {
+            found += usize::from(self.grapheme_at(pos) == character);
+            found == count && self.grapheme_at(pos) == character
+        };
+        match find_type {
+            FindType::Forward | FindType::ForwardTill => {
+                let mut pos = self.next_offset(self.offset);
+                while pos < self.text.len() {
+                    if is_target(pos) {
+                        return Some(if find_type == FindType::ForwardTill {
+                            self.offset.max(self.prev_offset(pos))
+                        } else {
+                            pos
+                        });
+                    }
+                    pos = self.next_offset(pos);
+                }
+            }
+            FindType::Backward | FindType::BackwardTill => {
+                let mut pos = self.offset;
+                while pos > 0 {
+                    pos = self.prev_offset(pos);
+                    if is_target(pos) {
+                        return Some(if find_type == FindType::BackwardTill {
+                            self.offset.min(self.next_offset(pos))
+                        } else {
+                            pos
+                        });
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Maps to: CC `Cursor.ts:845-859` modifyText.
@@ -714,13 +973,48 @@ impl Cursor {
             .collect()
     }
 
-    fn with_offset(&self, offset: usize) -> Self {
+    pub(crate) fn with_offset(&self, offset: usize) -> Self {
         // The same text (already NFC) and width: CC's `new Cursor(
         // this.measuredText, offset)` keeps its `MeasuredText`.
+        let offset = clamp_byte_offset(&self.text, offset);
         Self {
-            wrapped_lines: self.wrapped_lines.clone(),
-            ..Self::from_text(self.text.clone(), self.columns + 1, offset)
+            offset,
+            source_offset: self.text[..offset].encode_utf16().count(),
+            ..self.clone()
         }
+    }
+
+    /// Maps to: CC `Cursor.ts:1150-1160` `getGraphemeBoundaries`.
+    fn grapheme_boundaries(&self) -> &[usize] {
+        self.grapheme_boundaries
+            .0
+            .get_or_init(|| grapheme_boundaries(&self.text))
+    }
+
+    /// Maps to: CC `Cursor.ts:1496-1501` `nextOffset`: the first grapheme
+    /// boundary past `offset`.
+    pub(crate) fn next_offset(&self, offset: usize) -> usize {
+        let boundaries = self.grapheme_boundaries();
+        let next = boundaries.partition_point(|boundary| *boundary <= offset);
+        boundaries.get(next).copied().unwrap_or(self.text.len())
+    }
+
+    /// Maps to: CC `Cursor.ts:1503-1510` `prevOffset`: the last grapheme
+    /// boundary before `offset`.
+    pub(crate) fn prev_offset(&self, offset: usize) -> usize {
+        let boundaries = self.grapheme_boundaries();
+        let past = boundaries.partition_point(|boundary| *boundary < offset);
+        past.checked_sub(1).map_or(0, |prev| boundaries[prev])
+    }
+
+    /// Maps to: CC `Cursor.ts:980-984` `graphemeAt`.
+    fn grapheme_at(&self, pos: usize) -> &str {
+        &self.text[pos.min(self.text.len())..self.next_offset(pos)]
+    }
+
+    /// Maps to: CC `Cursor.ts:986-989` `isOverWhitespace`.
+    fn is_over_whitespace(&self) -> bool {
+        self.text[self.offset..].starts_with(is_js_whitespace)
     }
 
     fn replace_range(&self, start: usize, end: usize, replacement: &str) -> Self {
@@ -760,13 +1054,18 @@ impl Cursor {
     }
 
     fn image_ref_starting_at(&self, offset: usize) -> Option<(usize, usize)> {
-        let suffix = self.text.get(offset..)?;
+        // The prefix first: the search below goes on through the whole rest.
+        let suffix = self
+            .text
+            .get(offset..)
+            .filter(|suffix| suffix.starts_with("[Image #"))?;
         image_ref_re()
             .find(suffix)
             .and_then(|m| (m.start() == 0).then_some((offset, offset + m.end())))
     }
 
-    fn snap_out_of_image_ref(&self, offset: usize, toward: SnapToward) -> usize {
+    /// Maps to: CC `Cursor.ts:340-351` `snapOutOfImageRef`.
+    pub(crate) fn snap_out_of_image_ref(&self, offset: usize, toward: SnapToward) -> usize {
         for m in image_ref_re().find_iter(&self.text) {
             if offset > m.start() && offset < m.end() {
                 return match toward {
@@ -780,7 +1079,7 @@ impl Cursor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnapToward {
+pub(crate) enum SnapToward {
     Start,
     End,
 }

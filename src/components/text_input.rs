@@ -110,6 +110,8 @@ pub fn TextInput<'a>(
             select_navigation_passthrough: props.select_navigation_passthrough,
             arrow_navigation_passthrough: props.arrow_navigation_passthrough,
             preceding_keybinding_contexts: props.preceding_keybinding_contexts.clone(),
+            input_filter: None,
+            vim: None,
             value,
             cursor_offset,
             inline_ghost_text: None,

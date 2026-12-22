@@ -4,6 +4,7 @@
 //! paste normalization, double Ctrl-C/D exit, and double-Esc clear.
 
 use crate::hooks::use_double_press::{DoublePressState, use_double_press};
+use crate::hooks::use_vim_input::{VimInput, VimKey};
 use crate::keybindings::types::{ChordResolveResult, ContextName};
 use crate::utils::cursor::{Cursor, RenderedLine, clamp_cursor};
 use crate::utils::kill_ring::{reset_kill_accumulation, reset_yank_state};
@@ -122,6 +123,13 @@ pub struct UseTextInputOptions {
     /// key one of them takes never reaches the input. iocraft polls children
     /// first, so the input leaves such a key for them.
     pub preceding_keybinding_contexts: Vec<ContextName>,
+    /// Maps to CC `useTextInput`'s `inputFilter`: what a key's input becomes
+    /// before it is typed. CC's one filter keeps state in a ref; this one is
+    /// given the cursor the key finds.
+    pub input_filter: Option<fn(&str, &KeyModifiers, &Cursor) -> String>,
+    /// CC's `useVimInput`, whose `onInput` calls this hook's for the keys
+    /// that are not vim's.
+    pub vim: Option<VimInput>,
 }
 
 pub struct TextInputState {
@@ -283,8 +291,14 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                             event.stop_propagation();
                             return;
                         }
+                        // The vim input's Escape is its own, not to be
+                        // configured (`useVimInput.ts:189-195`). In CC it
+                        // comes before the prompt's keybindings; here one of
+                        // those bound to Escape by the user still takes it.
+                        let is_vim_escape = matches!(code, KeyCode::Esc) && options.vim.is_some();
                         if let Some(keystroke) =
                             crate::keybindings::matcher::key_event_to_keystroke(key_event)
+                                .filter(|_| !is_vim_escape)
                         {
                             // A listener that registered before this input
                             // resolves the key in its own context, as its
@@ -355,6 +369,40 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                         return;
                     }
 
+                    let cursor = cursor_from_options(options.clone(), retained_cursor);
+                    // CC `:434-435`, and for vim `useVimInput.ts:177-181`.
+                    let input = match options.input_filter {
+                        Some(filter) => filter(&input, modifiers, &cursor),
+                        None => input,
+                    };
+
+                    if let Some(vim) = options.vim.clone() {
+                        if let VimKey::Done(edit) =
+                            vim.handle_vim_input(code, modifiers, &input, &cursor)
+                        {
+                            // Cursor first, and the cursor's own (NFC) text
+                            // where the key changed none, as
+                            // `set_from_cursor` does.
+                            if let Some(offset) = edit.offset {
+                                let text =
+                                    edit.text.unwrap_or_else(|| cursor.text().to_string());
+                                options.cursor_offset.set(clamp_cursor(&text, offset));
+                                let changed = *options.value.read() != text;
+                                if changed {
+                                    options.value.set(text.clone());
+                                    (options.on_change)(text);
+                                }
+                                let mut retained_cursor = retained_cursor;
+                                retained_cursor.set(None);
+                            }
+                            // As with the text input's own Escape below.
+                            if matches!(code, KeyCode::Esc) && !options.escape_event_passthrough {
+                                event.stop_propagation();
+                            }
+                            return;
+                        }
+                    }
+
                     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                     let alt = modifiers.contains(KeyModifiers::ALT);
                     let shift = modifiers.contains(KeyModifiers::SHIFT);
@@ -415,7 +463,6 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                         return;
                     }
 
-                    let cursor = cursor_from_options(options.clone(), retained_cursor);
                     let mut next = None;
                     let mut submit = None;
                     let mut history = None;
@@ -632,9 +679,9 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                             exit.clear();
                             next = meta_action(cursor, *c);
                         }
-                        KeyCode::Char(c) => {
+                        KeyCode::Char(_) => {
                             exit.clear();
-                            next = Some(cursor.insert(&c.to_string()));
+                            next = Some(cursor.insert(&input));
                         }
                         _ => {
                             exit.clear();
@@ -765,7 +812,7 @@ fn modified_enter_inserts_newline(modifiers: &KeyModifiers) -> bool {
 /// mode as Ctrl+J, the same event a Kitty-encoded Ctrl+J gives, so both
 /// insert the newline here; CC does nothing for the Kitty one (`handleCtrl`
 /// has no `j`) — UI-112.
-fn ctrl_j_inserts_newline(c: char, modifiers: &KeyModifiers) -> bool {
+pub(crate) fn ctrl_j_inserts_newline(c: char, modifiers: &KeyModifiers) -> bool {
     c.to_ascii_lowercase() == 'j'
         && modifiers.contains(KeyModifiers::CONTROL)
         && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
@@ -915,6 +962,8 @@ mod tests {
                 select_navigation_passthrough: false,
                 arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
+                input_filter: None,
+                vim: None,
             },
         );
         element! { Text(content: format!("value={:?} cleared={:?}", value.read().as_str(), cleared.read().as_slice())) }
@@ -1009,6 +1058,8 @@ mod tests {
                 select_navigation_passthrough: false,
                 arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
+                input_filter: None,
+                vim: None,
             },
         );
         element! {
@@ -1084,6 +1135,8 @@ mod tests {
                 select_navigation_passthrough: false,
                 arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
+                input_filter: None,
+                vim: None,
             },
         );
         let status = if input.exit.should_exit() {

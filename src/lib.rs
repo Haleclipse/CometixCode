@@ -44,4 +44,5 @@ pub mod tool;
 pub mod tools;
 pub mod types;
 pub mod utils;
+pub mod vim;
 pub mod voice;

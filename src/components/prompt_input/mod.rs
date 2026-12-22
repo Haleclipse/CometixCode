@@ -56,7 +56,7 @@ use crate::components::quick_open_dialog::QuickOpenDialog;
 use crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog;
 use crate::components::teams::teams_dialog::TeamsDialog;
 use crate::components::thinking_toggle::ThinkingToggle;
-use crate::components::vim_text_input::{VimMode, VimTextInput};
+use crate::components::vim_text_input::VimTextInput;
 use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::hooks::use_arrow_key_history::use_arrow_key_history;
 use crate::hooks::use_double_press::use_double_press;
@@ -64,6 +64,7 @@ use crate::hooks::use_history_search::{UseHistorySearchOptions, use_history_sear
 use crate::hooks::use_input_buffer::{UseInputBufferProps, UseInputBufferResult, use_input_buffer};
 use crate::hooks::use_text_input::{HistoryDirection, UseTextInputOptions, use_text_input};
 use crate::hooks::use_typeahead::{SuggestionKind, use_typeahead};
+use crate::hooks::use_vim_input::{UseVimInputProps, use_vim_input};
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{
     use_keybinding, use_keybindings, use_register_keybinding_context,
@@ -72,6 +73,7 @@ use crate::state::app_state::use_app_state;
 use crate::state::app_state_store::FooterItem;
 use crate::tools::agent_tool::agent_color_manager::parse_agent_color_name;
 use crate::types::permissions::PermissionMode;
+use crate::types::text_input_types::VimMode;
 use crate::utils::process_env::JsTruthy as _;
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
 use crate::utils::prompt_history;
@@ -91,24 +93,6 @@ enum PromptDeferredAction {
     ExternalEditor,
     Newline,
     Undo,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VimPendingCommand {
-    Delete,
-    Replace,
-}
-
-fn delete_vim_logical_line(value: &str, cursor_offset: usize) -> (String, usize) {
-    let offset = crate::utils::cursor::clamp_cursor(value, cursor_offset);
-    let start = value[..offset].rfind('\n').map_or(0, |index| index + 1);
-    let end = value[offset..]
-        .find('\n')
-        .map_or(value.len(), |index| offset + index + 1);
-    let mut next = value.to_string();
-    next.replace_range(start..end, "");
-    let next_offset = start.min(next.len());
-    (next, next_offset)
 }
 
 /// Maps to: CC `stashedPrompt` (`PromptInput.tsx:244-250`).
@@ -414,9 +398,9 @@ enum PendingPaste {
 }
 
 /// Whether the text before `offset` ends with an image pill, standing in for
-/// CC's `pendingSpaceAfterPillRef` (`:1576-1581`), which the next typed
-/// character or a text paste clears: this port spaces a character typed
-/// after a pill by looking at the text the same way (the chip hook below).
+/// CC's `pendingSpaceAfterPillRef` (`:1576-1581`), which the next key or a
+/// text paste clears: this port spaces a character typed after a pill by
+/// looking at the text the same way ([`lazy_space_input_filter`]).
 fn ends_with_image_pill(value: &str, offset: usize) -> bool {
     let before = &value[..crate::utils::cursor::clamp_cursor(value, offset)];
     let Some(open) = before.rfind("[Image #") else {
@@ -426,6 +410,28 @@ fn ends_with_image_pill(value: &str, offset: usize) -> bool {
         && before[open + "[Image #".len()..before.len() - 1]
             .chars()
             .all(|ch| ch.is_ascii_digit())
+}
+
+/// Maps to: CC `lazySpaceInputFilter` (`:1643-1651`): a character typed
+/// straight after an image pill gets a space before it.
+fn lazy_space_input_filter(
+    input: &str,
+    modifiers: &KeyModifiers,
+    cursor: &crate::utils::cursor::Cursor,
+) -> String {
+    // The keys Ink names have no input.
+    let key = utils::PrintableKey {
+        ctrl: modifiers.contains(KeyModifiers::CONTROL),
+        meta: modifiers.intersects(KeyModifiers::ALT | KeyModifiers::META),
+        ..Default::default()
+    };
+    if utils::is_non_space_printable(input, key)
+        && ends_with_image_pill(cursor.text(), cursor.offset())
+    {
+        format!(" {input}")
+    } else {
+        input.to_string()
+    }
 }
 
 /// Maps to CC `PromptInput.tsx` `insertWithSpacing` used by quick/global search.
@@ -745,6 +751,10 @@ pub struct PromptInputProps<'a> {
     /// Maps to: CC `vimMode` and `setVimMode` (`:269-270`), the REPL's as
     /// well: its cancel handler leaves Escape to vim in INSERT.
     pub vim_mode: Option<iocraft::hooks::State<VimMode>>,
+    /// CC `useVimInput`'s refs (vim's register, last change and half-typed
+    /// command), held by the REPL for the same reason as `next_paste_id`.
+    /// `None` keeps them local to this mount.
+    pub vim_refs: Option<iocraft::hooks::Ref<crate::hooks::use_vim_input::VimRefs>>,
     /// Not CC props, but what `onSubmit` and `onQuery`, REPL closures there,
     /// work on. Two things this takes back into the input: the stash a slash
     /// command held back, set once the command is done, and the prompt an
@@ -816,9 +826,8 @@ pub struct PromptInputProps<'a> {
 /// speculation work is cancelled. The port's `onChange` callers are the text
 /// input's change event and the edits CC routes through `onChange` but the
 /// port makes in place: arrow-key history (`:1225-1231`), the footer's `x`
-/// on the viewed agent (`:2379`), type-to-exit from a footer pill
-/// (`:2451`), vim normal-mode edits (`VimTextInput`'s `onChange`) and the
-/// character typed after an image chip (`useTextInput.ts:435`). Edits CC
+/// on the viewed agent (`:2379`) and type-to-exit from a footer pill
+/// (`:2451`). Edits CC
 /// makes through `trackAndSetInput` (`:382-388`) — Tab accepting the
 /// suggestion, undo, stash, the queue pop, the history picker and search,
 /// controlled updates — do not run it: a speculation keeps running for the
@@ -964,8 +973,7 @@ pub fn PromptInput<'a>(
         .vim_enabled_override
         .unwrap_or_else(utils::is_vim_mode_enabled);
     let local_vim_mode = hooks.use_state(|| VimMode::Insert);
-    let mut vim_mode = props.vim_mode.unwrap_or(local_vim_mode);
-    let mut vim_pending_command = hooks.use_state(|| Option::<VimPendingCommand>::None);
+    let vim_mode = props.vim_mode.unwrap_or(local_vim_mode);
     let mut pasted_contents = hooks.use_state(std::collections::BTreeMap::new);
     // CC `:513-521` `nextPasteIdRef`: the paste id counter, seeded once from
     // the session's messages when the mount first renders and only ever
@@ -1335,265 +1343,44 @@ pub fn PromptInput<'a>(
         || is_external_editor_active.get();
     (props.on_modal_overlay_change)(prompt_dialog_active);
 
-    let vim_columns = prompt_text_input_columns(hooks.use_terminal_size().0);
-    // CC's vim input is `BaseTextInput`'s `useInput`, active while the text
-    // input has focus (`:2902`): not while a footer pill is selected. A
-    // selection that went stale is cleared in this render body below. The
-    // focus's history-search term comes through a ref: the search state is
-    // declared after this handler.
-    let footer_pill_selected_at_render = raw_footer_selection.is_some();
-    let mut is_searching_history = hooks.use_ref(|| false);
-    let app_store_for_vim = app_store.clone();
-    hooks.use_propagated_terminal_events(move |event| {
-        if !vim_enabled
-            || local_command_ui_active
-            || prompt_dialog_active
-            || footer_pill_selected_at_render
-            || is_searching_history.get()
-        {
+    // CC `:1716-1725` `handleUndo`, and the `onUndo` the text input gets
+    // (`:2906-2915`): only when `canUndo`.
+    let handle_undo = move || {
+        let mut input = input;
+        let mut cursor_offset = cursor_offset;
+        let mut pasted_contents = pasted_contents;
+        if !input_buffer.can_undo() {
             return;
         }
-        let TerminalEvent::Key(KeyEvent {
-            code,
-            kind,
-            modifiers,
-            ..
-        }) = event.event()
-        else {
-            return;
-        };
-        if *kind == KeyEventKind::Release || modifiers.contains(KeyModifiers::CONTROL) {
-            return;
+        if let Some(previous_state) = input_buffer.undo() {
+            input.set(previous_state.text);
+            cursor_offset.set(previous_state.cursor_offset);
+            pasted_contents.set(previous_state.pasted_contents);
         }
-        // CC `:2456-2463`: the same Escape also leaves bash mode from an
-        // empty input. The handler that does so for the plain input is after
-        // this one, which stops the key.
-        if matches!(code, KeyCode::Esc)
-            && input_mode.get() == PromptInputMode::Bash
-            && input.read().is_empty()
-        {
-            input_mode.set(PromptInputMode::Prompt);
-        }
-        // CC's vim input stops no key: while an agent is being selected or
-        // viewed, the keys `useBackgroundTaskNavigation` acts on go on to it.
-        let for_navigation = view_selection_mode
-            != crate::state::app_state_store::ViewSelectionMode::None
-            && (matches!(code, KeyCode::Esc)
-                || (matches!(code, KeyCode::Up | KeyCode::Down)
-                    && modifiers.contains(KeyModifiers::SHIFT))
-                || (view_selection_mode.is_selecting()
-                    && matches!(code, KeyCode::Char('f' | 'k'))));
-        if vim_mode.get() == VimMode::Insert {
-            if matches!(code, KeyCode::Esc) {
-                vim_mode.set(VimMode::Normal);
-                if !for_navigation {
-                    event.stop_propagation();
-                }
-            }
-            return;
-        }
-        let current = input.read().clone();
-        // CC's normal-mode edits reach the input through `VimTextInput`'s
-        // `onChange` (`useVimInput.ts:89`, `:120`).
-        let before_edit = current.clone();
-        let cursor_before_edit = cursor_offset.get();
-        let pasted_before_edit = pasted_contents.read().clone();
-        let app_store_for_edit = app_store_for_vim.as_ref();
-        let cancel_if_edited = move || {
-            let edited = input.read().clone();
-            if edited != before_edit {
-                cancel_on_change(app_store_for_edit, help_open);
-                push_on_change(
-                    input_buffer,
-                    &before_edit,
-                    cursor_before_edit,
-                    &pasted_before_edit,
-                    &edited,
-                );
-            }
-        };
-        let cursor =
-            crate::utils::cursor::Cursor::from_text(current, vim_columns, cursor_offset.get());
-        let pending_vim_command = *vim_pending_command.read();
-        if let Some(pending) = pending_vim_command {
-            vim_pending_command.set(None);
-            match (pending, code) {
-                (VimPendingCommand::Delete, KeyCode::Char('d')) => {
-                    let (next, offset) = delete_vim_logical_line(cursor.text(), cursor.offset());
-                    input.set(next);
-                    cursor_offset.set(offset);
-                }
-                (VimPendingCommand::Delete, KeyCode::Char('w')) => {
-                    let next = cursor.delete_word_after();
-                    input.set(next.text().to_string());
-                    cursor_offset.set(next.offset());
-                }
-                (VimPendingCommand::Delete, KeyCode::Char('$')) => {
-                    let next = cursor.delete_to_line_end().cursor;
-                    input.set(next.text().to_string());
-                    cursor_offset.set(next.offset());
-                }
-                (VimPendingCommand::Replace, KeyCode::Char(ch)) => {
-                    let next = cursor.del().insert(&ch.to_string()).left();
-                    input.set(next.text().to_string());
-                    cursor_offset.set(next.offset());
-                }
-                _ => {}
-            }
-            cancel_if_edited();
-            event.stop_propagation();
-            return;
-        }
-        let mut next_cursor = None;
-        match code {
-            KeyCode::Char('i') => vim_mode.set(VimMode::Insert),
-            KeyCode::Char('a') => {
-                cursor_offset.set(cursor.right().offset());
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('I') => {
-                cursor_offset.set(cursor.start_of_line().offset());
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('A') => {
-                cursor_offset.set(cursor.end_of_line().offset());
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('h') | KeyCode::Left => next_cursor = Some(cursor.left()),
-            KeyCode::Char('l') | KeyCode::Right => next_cursor = Some(cursor.right()),
-            KeyCode::Char('j') | KeyCode::Down => next_cursor = Some(cursor.down()),
-            KeyCode::Char('k') | KeyCode::Up => next_cursor = Some(cursor.up()),
-            KeyCode::Char('0') | KeyCode::Home => next_cursor = Some(cursor.start_of_line()),
-            KeyCode::Char('$') | KeyCode::End => next_cursor = Some(cursor.end_of_line()),
-            KeyCode::Char('w') => next_cursor = Some(cursor.next_word()),
-            KeyCode::Char('b') => next_cursor = Some(cursor.prev_word()),
-            KeyCode::Char('d') => vim_pending_command.set(Some(VimPendingCommand::Delete)),
-            KeyCode::Char('r') => vim_pending_command.set(Some(VimPendingCommand::Replace)),
-            KeyCode::Char('D') => {
-                let next = cursor.delete_to_line_end().cursor;
-                input.set(next.text().to_string());
-                cursor_offset.set(next.offset());
-            }
-            KeyCode::Char('C') => {
-                let next = cursor.delete_to_line_end().cursor;
-                input.set(next.text().to_string());
-                cursor_offset.set(next.offset());
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('o') => {
-                let end = cursor.end_of_line().offset();
-                let mut value = cursor.text().to_string();
-                value.insert(end, '\n');
-                input.set(value);
-                cursor_offset.set(end + 1);
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('O') => {
-                let start = cursor.start_of_line().offset();
-                let mut value = cursor.text().to_string();
-                value.insert(start, '\n');
-                input.set(value);
-                cursor_offset.set(start);
-                vim_mode.set(VimMode::Insert);
-            }
-            KeyCode::Char('J') => {
-                let end = cursor.end_of_line().offset();
-                let mut value = cursor.text().to_string();
-                if value[end..].starts_with('\n') {
-                    value.replace_range(end..end + 1, " ");
-                    input.set(value);
-                    cursor_offset.set(end);
-                }
-            }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                let next = cursor.del();
-                input.set(next.text().to_string());
-                cursor_offset.set(next.offset());
-            }
-            KeyCode::Esc => {}
-            KeyCode::Enter => return,
-            KeyCode::Char(_) => {}
-            _ => return,
-        }
-        cancel_if_edited();
-        if let Some(next) = next_cursor {
-            cursor_offset.set(next.offset());
-        }
-        if !for_navigation {
-            event.stop_propagation();
-        }
-    });
-
-    // Keep typed text separated from an image chip. Cursor movement already
-    // treats chips atomically; this mirrors CC's post-image spacing filter.
-    let app_store_for_chip = app_store.clone();
-    hooks.use_propagated_terminal_events(move |event| {
-        if local_command_ui_active
-            || prompt_dialog_active
-            || (vim_enabled && vim_mode.get() == VimMode::Normal)
-        {
-            return;
-        }
-        let TerminalEvent::Key(KeyEvent {
-            code: KeyCode::Char(ch),
-            kind,
-            modifiers,
-            ..
-        }) = event.event()
-        else {
-            return;
-        };
-        if *kind == KeyEventKind::Release
-            || ch.is_whitespace()
-            || modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::META)
-        {
-            return;
-        }
-        let value = input.read().clone();
-        let offset = crate::utils::cursor::clamp_cursor(&value, cursor_offset.get());
-        if ends_with_image_pill(&value, offset) {
-            // The filtered character still reaches `onChange`
-            // (`useTextInput.ts:435`).
-            cancel_on_change(app_store_for_chip.as_ref(), help_open);
-            let pasted = pasted_contents.read().clone();
-            insert_search_dialog_text(input, cursor_offset, ch.to_string());
-            push_on_change(input_buffer, &value, offset, &pasted, &input.read());
-            event.stop_propagation();
-        }
-    });
-
-    let has_editable_queued_command =
-        crate::utils::message_queue_manager::get_command_queue_snapshot()
-            .iter()
-            .any(crate::utils::message_queue_manager::is_queued_command_editable);
-    hooks.use_propagated_terminal_events(move |event| {
-        if !has_editable_queued_command || local_command_ui_active || prompt_dialog_active {
-            return;
-        }
-        let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
-            return;
-        };
-        if *kind == KeyEventKind::Release || !matches!(code, KeyCode::Esc) {
-            return;
-        }
-        let current_input = input.read().clone();
-        if let Some(result) = crate::utils::message_queue_manager::pop_all_editable(
-            &current_input,
-            cursor_offset.get(),
-        ) {
-            input.set(result.text);
-            cursor_offset.set(result.cursor_offset);
-            input_mode.set(PromptInputMode::Prompt);
-            if !result.images.is_empty() {
-                let mut restored = pasted_contents.read().clone();
-                for image in result.images {
-                    restored.insert(image.id(), image);
-                }
-                pasted_contents.set(restored);
-            }
-            event.stop_propagation();
-        }
-    });
+    };
+    let vim_input = use_vim_input(
+        &mut hooks,
+        UseVimInputProps {
+            mode: vim_mode,
+            refs: props.vim_refs,
+            on_undo: Handler::from(move |()| handle_undo()),
+            on_help_toggle: Handler::from(move |()| {
+                let mut help_open = help_open;
+                help_open.set(!help_open.get());
+            }),
+        },
+    );
+    // In CC the text input, while it has focus, sees a key before
+    // PromptInput's own handlers, and stops none. Here those come first: in
+    // vim mode they let an Escape they acted on through to it, which leaves
+    // INSERT or drops a half-typed command and then stops the key. Not while
+    // an agent is being selected or viewed, where the text input leaves
+    // Escape to the REPL.
+    let escape_goes_on_to_vim = vim_enabled
+        && !local_command_ui_active
+        && !prompt_dialog_active
+        && raw_footer_selection.is_none()
+        && view_selection_mode == crate::state::app_state_store::ViewSelectionMode::None;
 
     // Exit shell mode from an empty input before TextInput handles the key.
     // This is official view-local mode behavior rather than a configurable
@@ -1611,12 +1398,10 @@ pub fn PromptInput<'a>(
             return;
         }
         if matches!(code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc) {
+            // CC PromptInput.tsx:2456-2463 changes mode without returning:
+            // the same Escape still reaches doublePressEscFromEmpty below,
+            // and every one of these keys the text input.
             input_mode.set(PromptInputMode::Prompt);
-            // CC PromptInput.tsx:2459-2465 changes mode without returning:
-            // the same Escape still reaches doublePressEscFromEmpty below.
-            if !matches!(code, KeyCode::Esc) {
-                event.stop_propagation();
-            }
         }
     });
 
@@ -1670,7 +1455,7 @@ pub fn PromptInput<'a>(
         move || help_open.get(),
         move || {
             help_open.set(false);
-            true
+            !escape_goes_on_to_vim
         },
     );
     // Maps to: CC `PromptInput.tsx:2226-2238`. The picker owns ctrl+r only
@@ -2319,7 +2104,6 @@ pub fn PromptInput<'a>(
         },
     );
     let history_search_active = history_search.is_active();
-    is_searching_history.set(history_search_active);
     // CC `:1238-1243`: the history search hint goes when a search starts.
     hooks.use_effect(
         {
@@ -2535,9 +2319,53 @@ pub fn PromptInput<'a>(
             // synchronous producers stay quiet until it changes.
             typeahead_dismiss.handle_autocomplete_dismiss();
             autocomplete_dismissed_input.set(Some(input.read().clone()));
-            true
+            !escape_goes_on_to_vim
         },
     );
+    // Maps to: CC `:2503-2508`: Escape takes the editable queued commands
+    // back into the input, unless it closed the help (`:2490-2494`) or the
+    // autocomplete, whose keybinding does not let it get here.
+    let has_editable_queued_command =
+        crate::utils::message_queue_manager::get_command_queue_snapshot()
+            .iter()
+            .any(crate::utils::message_queue_manager::is_queued_command_editable);
+    let escape_takes_queue_back = has_editable_queued_command
+        && prompt_actions_active
+        && !help_open.get()
+        && !has_suggestions;
+    let vim_input_for_queue = vim_input.clone();
+    hooks.use_propagated_terminal_events(move |event| {
+        if !escape_takes_queue_back {
+            return;
+        }
+        let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
+            return;
+        };
+        if *kind == KeyEventKind::Release || !matches!(code, KeyCode::Esc) {
+            return;
+        }
+        let current_input = input.read().clone();
+        if let Some(result) = crate::utils::message_queue_manager::pop_all_editable(
+            &current_input,
+            cursor_offset.get(),
+        ) {
+            input.set(result.text);
+            cursor_offset.set(result.cursor_offset);
+            input_mode.set(PromptInputMode::Prompt);
+            if !result.images.is_empty() {
+                let mut restored = pasted_contents.read().clone();
+                for image in result.images {
+                    restored.insert(image.id(), image);
+                }
+                pasted_contents.set(restored);
+            }
+            if escape_goes_on_to_vim {
+                vim_input_for_queue.keep_cursor();
+            } else {
+                event.stop_propagation();
+            }
+        }
+    });
     // Maps to: CC `:1319-1490` `onSubmit(inputParam, isSubmittingSlashCommand)`,
     // the one body every submit path calls, run at the key as CC's is: the
     // text input's Enter (`onSubmit`), the typeahead's Enter
@@ -2786,16 +2614,20 @@ pub fn PromptInput<'a>(
                     // CC `:2515-2517`: Enter closes the help and is not
                     // stopped, so it still reaches the submit.
                     help_open.set(false);
-                } else if help_open.get() && matches!(code, KeyCode::Backspace | KeyCode::Delete)
+                } else if help_open.get()
+                    && matches!(code, KeyCode::Backspace | KeyCode::Delete)
+                    && cursor_offset.get() == 0
                 {
+                    // CC `:2456-2468`, and not stopped: the key is the text
+                    // input's as well.
                     help_open.set(false);
-                    event.stop_propagation();
-                    return;
                 }
 
+                // In vim's NORMAL mode the key is the vim input's.
                 if modifiers.is_empty()
                     && matches!(code, KeyCode::Char('?'))
                     && input.read().is_empty()
+                    && !(vim_enabled && vim_mode.get() == VimMode::Normal)
                 {
                     help_open.set(!help_open.get());
                     event.stop_propagation();
@@ -3203,6 +3035,8 @@ pub fn PromptInput<'a>(
             select_navigation_passthrough: false,
             arrow_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),
+            input_filter: Some(lazy_space_input_filter),
+            vim: vim_enabled.then(|| vim_input.clone()),
             value: text_box_value,
             cursor_offset,
             inline_ghost_text: typeahead_inline_ghost_text.clone(),
@@ -3232,16 +3066,9 @@ pub fn PromptInput<'a>(
     // Deferred actions observe the input state after TextInput has processed
     // the same terminal-event batch. This avoids action handlers racing ahead
     // of character edits on iocraft's independent event subscriptions.
-    // CC `:1716-1725` `handleUndo`: only when `canUndo`.
     if should_undo.get() {
         should_undo.set(false);
-        if input_buffer.can_undo() {
-            if let Some(previous_state) = input_buffer.undo() {
-                input.set(previous_state.text);
-                cursor_offset.set(previous_state.cursor_offset);
-                pasted_contents.set(previous_state.pasted_contents);
-            }
-        }
+        handle_undo();
     }
     // Both blocks below take something back into the input from the REPL.
     // @cometix offset: not while a history search or a dialog is open, as
@@ -3506,6 +3333,11 @@ pub fn PromptInput<'a>(
         || is_external_editor_active.get();
     if input_child_unmounted && text_input.escape.is_pending() {
         text_input.escape.clear();
+    }
+    // The vim refs are the same child's, and it is another one with vim mode
+    // off (`:2968-2976`).
+    if input_child_unmounted || !vim_enabled {
+        vim_input.reset();
     }
 
     // iocraft needs one hook sequence on every render, so the input's hooks
@@ -4329,23 +4161,14 @@ pub fn PromptInput<'a>(
                 #(if vim_enabled {
                     element! {
                         VimTextInput(
-                            // CC `VimTextInput.tsx:21-49` hands `useVimInput`
-                            // no `inlineGhostText`, so vim mode shows no ghost.
-                            managed_input_state: Some(BaseInputState {
-                                inline_ghost_text: None,
-                                ..base_input_state.clone()
-                            }),
-                            value: Some(text_box_value),
-                            cursor_offset: Some(cursor_offset),
+                            input_state: base_input_state,
+                            value: text_box_value.to_string(),
+                            cursor_offset: cursor_offset.get(),
                             focus: text_input_focused,
-                            multiline: true,
-                            columns: text_input_columns,
                             show_cursor: text_input_show_cursor,
-                            placeholder: placeholder.clone(),
-                            highlights: input_highlights.clone(),
+                            placeholder: placeholder,
+                            highlights: input_highlights,
                             argument_hint: typeahead_argument_hint.clone(),
-                            initial_mode: Some(vim_mode.get()),
-                            current_mode: vim_mode.get(),
                         )
                     }.into_any()
                 } else {

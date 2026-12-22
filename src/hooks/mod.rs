@@ -56,5 +56,6 @@ pub mod use_text_input;
 pub mod use_turn_diffs;
 pub mod use_typeahead;
 pub mod use_update_notification;
+pub mod use_vim_input;
 
 pub mod use_manage_plugins;

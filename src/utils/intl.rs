@@ -114,13 +114,10 @@ pub fn get_grapheme_segmenter() -> &'static Segmenter {
 
 /// Maps to: CC `utils/intl.ts:26-31` firstGrapheme.
 pub fn first_grapheme(text: &str) -> &str {
-    if text.is_empty() {
-        return "";
-    }
-    get_grapheme_segmenter()
-        .segment(text)
-        .first()
-        .map_or("", |segment| segment.segment)
+    // Only the first boundary past the start, as CC takes the first segment
+    // of a lazy iterator.
+    let end = GraphemeClusterSegmenter::new().segment_str(text).nth(1);
+    &text[..end.unwrap_or(text.len())]
 }
 
 /// Maps to: CC `utils/intl.ts:37-44` lastGrapheme.

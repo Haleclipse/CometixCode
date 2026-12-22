@@ -6453,6 +6453,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // CC `PromptInput.tsx:2535-2546`'s effort notification effect, held here
     // for the same reason: it fires on CC's mount and on a change only.
     let mut prompt_effort_notification_applied = hooks.use_ref(|| Option::<Option<String>>::None);
+    // CC `useVimInput.ts:35-40`'s refs, held here for the same reason: vim's
+    // register and last change last as long as CC's mount.
+    let mut prompt_vim_refs = hooks.use_ref(crate::hooks::use_vim_input::VimRefs::default);
     // Maps to: CC REPL-owned controlled `input`; PromptInput may unmount while
     // a local command panel is shown, but unsent text survives remount.
     let prompt_input_snapshot = hooks.use_state(String::new);
@@ -7396,10 +7399,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         || show_bashes_dialog.get();
     // Maps to: CC `REPL.tsx:2049` `vimMode`, which outlives PromptInput's
     // unmounts, and its reader in the cancel gates.
-    let vim_mode = hooks.use_state(crate::components::vim_text_input::VimMode::default);
+    let vim_mode = hooks.use_state(crate::types::text_input_types::VimMode::default);
     let cancel_request_is_vim_insert_mode: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(move || {
-            vim_mode.get() == crate::components::vim_text_input::VimMode::Insert
+            vim_mode.get() == crate::types::text_input_types::VimMode::Insert
                 && crate::components::prompt_input::utils::is_vim_mode_enabled()
         });
     // CC's `inputMode` and `inputValue`, as PromptInput echoes them.
@@ -11656,7 +11659,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             .as_ref()
             .is_none_or(|active| !active.should_hide_prompt_input);
     // CC unmounts PromptInput here, dropping its paste id counter, its
-    // search hint flag and its effects' last values.
+    // search hint flag, its effects' last values and vim's refs.
     if !should_render_prompt_input {
         if prompt_next_paste_id.get().is_some() {
             prompt_next_paste_id.set(None);
@@ -11668,6 +11671,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         if effort_applied {
             prompt_effort_notification_applied.set(None);
         }
+        prompt_vim_refs.set(Default::default());
     }
     let is_local_command_ui_active_for_prompt = active_local_command_ui_snapshot
         .as_ref()
@@ -12634,6 +12638,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         submit_count: submit_count.get(),
                         // Maps to: CC `REPL.tsx:6850-6851`.
                         vim_mode: Some(vim_mode),
+                        vim_refs: Some(prompt_vim_refs),
                         // An immediate command is done at its `onDone`,
                         // which closes its UI (`REPL.tsx:4336-4399`).
                         held_stash: (!immediate_command_ui_open).then_some(held_stash),
