@@ -1926,6 +1926,7 @@ pub(crate) fn tool_error_result(request: &PermissionRequest, content: String) ->
 /// CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`), and
 /// otherwise what the call threw — an MCP tool's `call` returns only its
 /// content, every failure is thrown (`services/mcp/client.ts:1908-1968`).
+/// Neither is there for a call aborted before its request went out.
 async fn dynamic_mcp_tool_result(
     request: &PermissionRequest,
     context: &crate::tool::ToolUseContext,
@@ -2010,7 +2011,20 @@ async fn dynamic_mcp_tool_result(
         }
     };
     match call_result {
-        Ok(value) => {
+        // CC `data: undefined`: the call returned, with nothing to show or
+        // to give PostToolUse; the model's result gets the empty-content
+        // marker.
+        Ok(None) => Some((
+            RenderableMessage::user_tool_result(
+                uuid::Uuid::new_v4().to_string(),
+                request.tool_use_id.clone(),
+                String::new(),
+                false,
+            ),
+            None,
+            None,
+        )),
+        Ok(Some(value)) => {
             if value
                 .get("isError")
                 .and_then(|value| value.as_bool())
@@ -2053,7 +2067,7 @@ async fn dynamic_mcp_tool_result(
                 return Some((
                     tool_error_result(request, error_details),
                     None,
-                    Some(crate::tool::ThrownError::Error),
+                    Some(crate::tool::ThrownError::McpToolError),
                 ));
             }
 
@@ -2075,7 +2089,7 @@ async fn dynamic_mcp_tool_result(
                     return Some((
                         tool_error_result(request, error.to_string()),
                         None,
-                        Some(crate::tool::ThrownError::Error),
+                        Some(crate::tool::ThrownError::McpToolError),
                     ));
                 }
             };
@@ -2091,7 +2105,7 @@ async fn dynamic_mcp_tool_result(
                 Some(auth_error) => crate::tool::ThrownError::McpAuthError {
                     server_name: auth_error.server_name.clone(),
                 },
-                None => crate::tool::ThrownError::Error,
+                None => crate::tool::ThrownError::McpToolError,
             };
             Some((
                 tool_error_result(request, error.to_string()),
@@ -2136,11 +2150,12 @@ fn mcp_tool_result_message(
 }
 
 /// CC's `error instanceof AbortError` (`toolExecution.ts:1694`) for what a
-/// tool call threw. A `ShellError` or an `McpAuthError` never is one. Every
-/// `AbortError` that reaches the catch is thrown right after a signal check
-/// (`bashPermissions.ts:1900`/`:1946`/`:2400`, `TaskOutputTool.tsx:146`,
-/// `WebFetchTool/utils.ts:519`, `runAgent.ts:809`, `AgentTool.tsx:1612`), so
-/// any other error counts as one when the controller is aborted. Deviation:
+/// tool call threw. A `ShellError` never is one, nor is anything an MCP
+/// tool's call threw. Every `AbortError` that reaches the catch is thrown
+/// right after a signal check (`bashPermissions.ts:1900`/`:1946`/`:2400`,
+/// `TaskOutputTool.tsx:146`, `WebFetchTool/utils.ts:519`, `runAgent.ts:809`,
+/// `AgentTool.tsx:1612`), so any other error counts as one when the
+/// controller is aborted. Deviation:
 /// CC keys on the error's identity, so a plain error thrown while the signal
 /// happens to be set is still `isInterrupt: false`; telling them apart needs
 /// [`crate::tool::ThrownError`] to carry an abort.
@@ -2217,9 +2232,9 @@ async fn tool_call_threw_result(
         // (`utils/errors.ts:58`), anything else's text.
         let error_message = match &thrown {
             crate::tool::ThrownError::ShellError => "Shell command failed",
-            crate::tool::ThrownError::McpAuthError { .. } | crate::tool::ThrownError::Error => {
-                error
-            }
+            crate::tool::ThrownError::McpAuthError { .. }
+            | crate::tool::ThrownError::McpToolError
+            | crate::tool::ThrownError::Error => error,
         };
         crate::utils::debug::log_for_debugging(&format!(
             "{} tool error ({duration_ms}ms): {}",
@@ -2231,7 +2246,7 @@ async fn tool_call_threw_result(
             crate::tool::ThrownError::McpAuthError { .. } => crate::utils::log::log_error(
                 crate::utils::log::LogError::named("McpAuthError", error.to_string()),
             ),
-            crate::tool::ThrownError::Error => {
+            crate::tool::ThrownError::McpToolError | crate::tool::ThrownError::Error => {
                 crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()))
             }
         }

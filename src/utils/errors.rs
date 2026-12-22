@@ -296,11 +296,12 @@ impl std::error::Error for TelemetrySafeError {}
 /// `Error`.
 ///
 /// - The MCP SDK's `McpError` is named `McpError` and says `MCP error
-///   ${code}: ${message}` (`@modelcontextprotocol/sdk` `types.js:2029-2035`;
+///   ${code}: ${message}` (`@modelcontextprotocol/sdk` `types.js:2016-2022`;
 ///   its `UrlElicitationRequiredError` subclass keeps the name). It is also
-///   what the SDK rejects a timed-out request (-32001, `Request timed out`)
-///   and a closed connection (-32000, `Connection closed`) with
-///   (`shared/protocol.js` `timeoutHandler`, `_onclose`).
+///   what the SDK rejects a timed-out request (-32001, `Request timed out`),
+///   an aborted one (-32001, `String(signal.reason)`) and a closed
+///   connection (-32000, `Connection closed`) with (`shared/protocol.js`
+///   `timeoutHandler`, `cancel`, `_onclose`).
 /// - [`TelemetrySafeError`], `ImageResizeError` (`imageResizer.ts:37-42`),
 ///   and the MCP client's `McpAuthError` and `McpSessionExpiredError`
 ///   (`services/mcp/client.ts:152-170`) set their own names.
@@ -326,7 +327,7 @@ pub fn js_error_string(error: &anyhow::Error) -> String {
 }
 
 /// The message of the MCP SDK's `McpError` an rmcp error stands for, the
-/// three cases listed on [`js_error_string`]; `None` for any other error.
+/// four cases listed on [`js_error_string`]; `None` for any other error.
 pub fn mcp_error_message(error: &anyhow::Error) -> Option<String> {
     use rmcp::service::ServiceError;
     if let Some(error) = error.downcast_ref::<rmcp::ErrorData>() {
@@ -337,6 +338,10 @@ pub fn mcp_error_message(error: &anyhow::Error) -> Option<String> {
             Some(format!("MCP error {}: {}", error.code.0, error.message))
         }
         ServiceError::Timeout { .. } => Some("MCP error -32001: Request timed out".to_string()),
+        ServiceError::Cancelled { reason } => Some(format!(
+            "MCP error -32001: {}",
+            reason.as_deref().unwrap_or_default()
+        )),
         ServiceError::TransportClosed => Some("MCP error -32000: Connection closed".to_string()),
         _ => None,
     }

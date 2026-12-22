@@ -14,7 +14,7 @@
 
 use super::super::shared::transport::{FetchLike, create_fetch_with_init};
 use super::auth::{
-    AuthOptions, AuthResult, OAuthClientProvider, UnauthorizedError, auth,
+    AuthResult, OAuthClientProvider, UnauthorizedError, auth_to_its_end,
     extract_www_authenticate_params,
 };
 use futures::stream::BoxStream;
@@ -461,20 +461,17 @@ impl AuthorizedHttpClient {
 
     /// `auth()` against the server with the transport's discovery hints;
     /// anything but `AUTHORIZED` is an `UnauthorizedError`.
-    async fn authorize(&self, fetch: &dyn FetchLike) -> Result<(), AuthorizedHttpError> {
+    async fn authorize(&self, fetch: Arc<dyn FetchLike>) -> Result<(), AuthorizedHttpError> {
         let (resource_metadata_url, scope) = {
             let state = self.state();
             (state.resource_metadata_url.clone(), state.scope.clone())
         };
-        let result = auth(
-            self.provider.as_ref(),
-            AuthOptions {
-                server_url: self.server_url.clone(),
-                authorization_code: None,
-                scope,
-                resource_metadata_url,
-                fetch,
-            },
+        let result = auth_to_its_end(
+            Arc::clone(&self.provider),
+            self.server_url.clone(),
+            scope,
+            resource_metadata_url,
+            fetch,
         )
         .await
         .map_err(AuthorizedHttpError::Auth)?;
@@ -505,7 +502,7 @@ impl AuthorizedHttpClient {
             state.resource_metadata_url = params.resource_metadata_url;
             state.scope = params.scope;
         }
-        self.authorize(self.fetch_with_init.as_ref()).await?;
+        self.authorize(Arc::clone(&self.fetch_with_init)).await?;
         // Mark that we completed auth flow
         self.state().has_completed_auth_flow = true;
         Ok(())
@@ -545,7 +542,7 @@ impl AuthorizedHttpClient {
             // Mark that upscoping was tried.
             state.last_upscoping_header = Some(www_authenticate.to_string());
         }
-        self.authorize(self.fetch.as_ref()).await
+        self.authorize(Arc::clone(&self.fetch)).await
     }
 
     /// A GET's or DELETE's error, which the SDK does not authorize; its 403
@@ -808,7 +805,7 @@ impl StreamableHttpClient for AuthorizedHttpClient {
                 // the SDK reopens after every authorization that succeeds,
                 // without end against a server that keeps answering 401.
                 Err(error) if !authorized && unauthorized_challenge(&error).is_some() => {
-                    self.authorize(self.fetch_with_init.as_ref())
+                    self.authorize(Arc::clone(&self.fetch_with_init))
                         .await
                         .map_err(client_error)?;
                     authorized = true;

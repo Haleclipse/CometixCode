@@ -2919,7 +2919,8 @@ mod tests {
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
-                .expect("the call succeeds");
+                .expect("the call succeeds")
+                .expect("nothing aborted the call");
                 assert_eq!(value["content"][0]["text"].as_str(), Some("ok:s1"));
                 assert_eq!(
                     fixture.log(),

@@ -16,7 +16,7 @@
 
 use super::super::shared::transport::{FetchLike, FetchRequest, create_fetch_with_init};
 use super::auth::{
-    AuthOptions, AuthResult, OAuthClientProvider, UnauthorizedError, auth,
+    AuthResult, OAuthClientProvider, UnauthorizedError, auth_to_its_end,
     extract_www_authenticate_params,
 };
 use futures::future::BoxFuture;
@@ -137,20 +137,17 @@ impl Shared {
 
     /// `auth()` against the server with the transport's discovery hints;
     /// anything but `AUTHORIZED` is an `UnauthorizedError`.
-    async fn authorize(&self, provider: &dyn OAuthClientProvider) -> anyhow::Result<()> {
+    async fn authorize(&self, provider: &Arc<dyn OAuthClientProvider>) -> anyhow::Result<()> {
         let (resource_metadata_url, scope) = {
             let state = self.state();
             (state.resource_metadata_url.clone(), state.scope.clone())
         };
-        let result = auth(
-            provider,
-            AuthOptions {
-                server_url: self.url.clone(),
-                authorization_code: None,
-                scope,
-                resource_metadata_url,
-                fetch: self.fetch_with_init.as_ref(),
-            },
+        let result = auth_to_its_end(
+            Arc::clone(provider),
+            self.url.clone(),
+            scope,
+            resource_metadata_url,
+            Arc::clone(&self.fetch_with_init),
         )
         .await?;
         if result != AuthResult::Authorized {
@@ -216,7 +213,7 @@ impl Shared {
                     state.resource_metadata_url = params.resource_metadata_url;
                     state.scope = params.scope;
                 }
-                self.authorize(provider.as_ref()).await?;
+                self.authorize(provider).await?;
                 // Purposely _not_ awaited, so we don't call onerror twice
                 continue;
             }
@@ -346,7 +343,7 @@ impl SseClientTransport {
                 if status == 401
                     && let Some(provider) = &shared.provider
                 {
-                    shared.authorize(provider.as_ref()).await?;
+                    shared.authorize(provider).await?;
                     continue;
                 }
                 return Err(SseError {

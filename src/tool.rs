@@ -2115,6 +2115,11 @@ pub enum ThrownError {
     /// CC `services/mcp/client.ts` `McpAuthError`: an MCP tool call refused
     /// for authentication, with its `serverName`.
     McpAuthError { server_name: String },
+    /// Anything else an MCP tool's `call` threw. Never an `AbortError`:
+    /// `callMCPTool` answers that one itself, with no content
+    /// (`services/mcp/client.ts:3234-3238`), and a request aborted while it
+    /// is out rejects with the SDK's `McpError`.
+    McpToolError,
     /// Any other `Error`.
     Error,
 }

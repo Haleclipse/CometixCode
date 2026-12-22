@@ -727,8 +727,8 @@ impl std::error::Error for McpAuthError {}
 /// Maps to: CC `callMCPTool`'s catch line (`client.ts:3187-3191`) for what
 /// its try threw: the request's failure, the `isError` result's
 /// `McpToolCallError`, or `processMCPResult`'s — the port checks the latter
-/// two after [`call_mcp_tool`] returns. Never for an `AbortError`; no MCP
-/// request here takes a signal.
+/// two after [`call_mcp_tool`] returns. Never for an `AbortError`, nor for
+/// an abort's string reason, which is no `Error`.
 pub fn log_mcp_tool_call_failed(
     server_name: &str,
     tool_name: &str,
@@ -972,7 +972,9 @@ mod runtime {
     /// runs on (1.29) does not have: `resources/read` and the `*/list`
     /// helpers answer from it while a server's `ttlMs` lasts, and fall back
     /// to a stale entry when a refetch fails. CC sends every request and
-    /// surfaces every failure, so the cache is off for every connection.
+    /// surfaces every failure, so the cache is off for every connection
+    /// ([`request_with_options`] goes past those helpers, and so past the
+    /// cache, already).
     async fn serve_client<T, E, A>(
         handler: CometixMcpClientHandler,
         transport: T,
@@ -1200,22 +1202,31 @@ mod runtime {
                 })
         }
 
-        /// Maps to: SDK `Client.callTool(params, undefined, { timeout })`: the
-        /// raw `tools/call` request, without `callMCPTool`'s handling.
+        /// Maps to: SDK `Client.callTool` with a `timeout` and, if given, a
+        /// `signal`: the raw `tools/call` request, without `callMCPTool`'s
+        /// handling. Under an aborted `signal` nothing is sent and the error
+        /// is [`abort_reason_error`]'s; the SDK's own timeout and an abort
+        /// while the request is out reject with an `McpError`.
         pub(crate) async fn call_tool(
             &self,
             params: CallToolRequestParams,
             timeout: Duration,
+            signal: Option<&crate::tool::AbortController>,
         ) -> anyhow::Result<CallToolResult> {
-            match tokio::time::timeout(timeout, self.peer()?.call_tool(params)).await {
-                // The SDK's own timeout rejects with an `McpError`.
-                Err(_) => Err(request_failed(
-                    self,
-                    anyhow::Error::new(ServiceError::Timeout { timeout }),
-                )),
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(error)) => Err(request_failed(self, anyhow::Error::new(error))),
+            let peer = self.peer()?;
+            // `signal.throwIfAborted()` (`shared/protocol.js:628`).
+            if let Some(signal) = signal.filter(|signal| signal.is_aborted()) {
+                return Err(abort_reason_error(signal));
             }
+            let request = rmcp::model::ClientRequest::CallToolRequest(
+                rmcp::model::CallToolRequest::new(params),
+            );
+            let error = match request_with_options(self, peer, request, timeout, signal).await {
+                Ok(rmcp::model::ServerResult::CallToolResult(result)) => return Ok(result),
+                Ok(_) => ServiceError::UnexpectedResponse,
+                Err(error) => error,
+            };
+            Err(request_failed(self, anyhow::Error::new(error)))
         }
 
         /// The connection's cancellation token, for the first of whoever
@@ -2745,8 +2756,9 @@ mod runtime {
     /// request's error can carry: the `StreamableHTTPError`'s HTTP status
     /// (`streamableHttp.js:12-16`), and the `McpError`'s JSON-RPC code —
     /// a server's error response, the -32000 of a closed connection, the
-    /// -32001 of a timed-out request (`protocol.js:259`, `:705`). Node's own
-    /// errors carry string codes, which no numeric test matches.
+    /// -32001 of a timed-out or an aborted request (`protocol.js:259`,
+    /// `:705`, `:677`). Node's own errors carry string codes, which no
+    /// numeric test matches.
     fn error_code(error: &anyhow::Error) -> Option<i64> {
         match (authorized_http_error(error), fetch_http_error(error)) {
             (Some(AuthorizedHttpError::Status { status, .. }), _)
@@ -2766,7 +2778,7 @@ mod runtime {
         }
         match error.downcast_ref::<ServiceError>()? {
             ServiceError::TransportClosed => Some(-32000),
-            ServiceError::Timeout { .. } => Some(-32001),
+            ServiceError::Timeout { .. } | ServiceError::Cancelled { .. } => Some(-32001),
             _ => None,
         }
     }
@@ -3050,19 +3062,100 @@ mod runtime {
         FETCH_COMMANDS_FOR_CLIENT.cache.delete(name);
     }
 
-    /// Maps to: MCP SDK `Protocol.request` (`shared/protocol.js:612-730`)
-    /// without options, as the `fetch*ForClient` calls make it: after
-    /// `DEFAULT_REQUEST_TIMEOUT_MSEC` the request is cancelled with
-    /// `notifications/cancelled` and fails.
+    /// What a plain `abort()` leaves as the signal's reason: the message of
+    /// the `AbortError` Node makes for it.
+    const ABORT_ERROR_MESSAGE: &str = "This operation was aborted";
+
+    /// The string an aborted `signal` was given as its reason, `None` for a
+    /// plain `abort()`: [`crate::tool::AbortController`] keeps that one as
+    /// `"abort"`, a string CC passes nowhere.
+    fn string_abort_reason(signal: &crate::tool::AbortController) -> Option<String> {
+        signal.reason().filter(|reason| reason != "abort")
+    }
+
+    /// A string CC passed to `abort(reason)`, thrown as it is: no `Error`, so
+    /// none of the checks on one apply to it.
+    #[derive(Debug)]
+    struct ThrownAbortReason(String);
+
+    impl fmt::Display for ThrownAbortReason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for ThrownAbortReason {}
+
+    /// What `signal.throwIfAborted()` throws once `signal` is aborted: the
+    /// string it was aborted with, or an `AbortError`.
+    fn abort_reason_error(signal: &crate::tool::AbortController) -> anyhow::Error {
+        match string_abort_reason(signal) {
+            Some(reason) => ThrownAbortReason(reason).into(),
+            None => crate::utils::errors::AbortError::new(ABORT_ERROR_MESSAGE).into(),
+        }
+    }
+
+    /// Maps to: MCP SDK `Protocol.request` with a `signal` and a `timeout`
+    /// (`shared/protocol.js:604-741`), past its `signal.throwIfAborted()`,
+    /// which is the caller's. An abort or the timeout rejects at once and
+    /// tells the server with `notifications/cancelled`, whose sending nothing
+    /// waits for (`cancel`, `:662-679`); a response that still comes is
+    /// dropped (the SDK also hands `onerror` one, a debug line in CC).
+    async fn request_with_options(
+        client: &McpClient,
+        peer: &Peer<RoleClient>,
+        request: rmcp::model::ClientRequest,
+        timeout: Duration,
+        signal: Option<&crate::tool::AbortController>,
+    ) -> Result<rmcp::model::ServerResult, ServiceError> {
+        let options = rmcp::service::PeerRequestOptions::no_options();
+        let mut handle = peer.send_request_with_option(request, options).await?;
+        let mut abort_signal = signal.map(crate::tool::AbortController::signal);
+        let aborted = async {
+            match abort_signal.as_mut() {
+                Some(abort_signal) => abort_signal.aborted().await,
+                None => std::future::pending().await,
+            }
+        };
+        // `String(reason)`, and what the request rejects with.
+        let (reason, error) = tokio::select! {
+            // A response the abort came before has no handler any more
+            // (`:663`, `:456-459`).
+            biased;
+            () = aborted => {
+                let reason = signal
+                    .and_then(string_abort_reason)
+                    .unwrap_or_else(|| format!("AbortError: {ABORT_ERROR_MESSAGE}"));
+                (reason.clone(), ServiceError::Cancelled { reason: Some(reason) })
+            }
+            response = &mut handle.rx => {
+                return response.unwrap_or(Err(ServiceError::TransportClosed));
+            }
+            () = tokio::time::sleep(timeout) => (
+                "McpError: MCP error -32001: Request timed out".to_string(),
+                ServiceError::Timeout { timeout },
+            ),
+        };
+        let client = client.clone();
+        crate::utils::process_runtime::runtime_handle_for_detached_work()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+            .spawn(async move {
+                // A failed send reaches the connection's `onerror`.
+                if let Err(error) = handle.cancel(Some(reason)).await {
+                    close_on_expired_session(&client, &anyhow::Error::new(error));
+                }
+            });
+        Err(error)
+    }
+
+    /// [`request_with_options`] without any, as the `fetch*ForClient` calls
+    /// make it: `DEFAULT_REQUEST_TIMEOUT_MSEC` applies.
     async fn request_with_default_timeout(
+        client: &McpClient,
         peer: &Peer<RoleClient>,
         request: rmcp::model::ClientRequest,
     ) -> Result<rmcp::model::ServerResult, ServiceError> {
-        let options = rmcp::service::PeerRequestOptions::with_timeout(MCP_REQUEST_TIMEOUT);
-        peer.send_request_with_option(request, options)
-            .await?
-            .await_response()
-            .await
+        request_with_options(client, peer, request, MCP_REQUEST_TIMEOUT, None).await
     }
 
     /// Maps to: CC `client.ts:1743-1998` `fetchToolsForClient`'s request: one
@@ -3081,7 +3174,7 @@ mod runtime {
             params: None,
             extensions: Default::default(),
         });
-        match request_with_default_timeout(peer, request).await {
+        match request_with_default_timeout(&client, peer, request).await {
             Ok(rmcp::model::ServerResult::ListToolsResult(result)) => {
                 mcp_tools_from_server_tools(&connected, result.tools)
             }
@@ -3116,7 +3209,7 @@ mod runtime {
                 params: None,
                 extensions: Default::default(),
             });
-        match request_with_default_timeout(peer, request).await {
+        match request_with_default_timeout(&client, peer, request).await {
             Ok(rmcp::model::ServerResult::ListResourcesResult(result)) => result
                 .resources
                 .into_iter()
@@ -3152,7 +3245,7 @@ mod runtime {
                 params: None,
                 extensions: Default::default(),
             });
-        match request_with_default_timeout(peer, request).await {
+        match request_with_default_timeout(&client, peer, request).await {
             Ok(rmcp::model::ServerResult::ListPromptsResult(result)) => result
                 .prompts
                 .into_iter()
@@ -3938,10 +4031,11 @@ mod runtime {
 
     /// A request on `client` failed (a notification is `McpClient::notification`'s
     /// own): the connection's `onerror` sees the error first. The SDK reports
-    /// a JSON-RPC error, a closed connection and a timed-out request as
-    /// `McpError`s, `MCP error <code>: <message>` (`types.js:2016-2022`,
-    /// `protocol.js:259`, `:705`), which CC's tools throw with that message;
-    /// rmcp's own wording is put behind it, still there to downcast.
+    /// a JSON-RPC error, a closed connection and a timed-out or an aborted
+    /// request as `McpError`s, `MCP error <code>: <message>`
+    /// (`types.js:2016-2022`, `protocol.js:259`, `:705`, `:677`), which CC's
+    /// tools throw with that message; rmcp's own wording is put behind it,
+    /// still there to downcast.
     fn request_failed(client: &McpClient, error: anyhow::Error) -> anyhow::Error {
         // The close rejects every pending request with the connection's
         // `Connection closed` (`protocol.js:259-263`) before the send's own
@@ -3964,22 +4058,31 @@ mod runtime {
         tool_name: &str,
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
+        signal: &crate::tool::AbortController,
     ) -> anyhow::Result<Value> {
         let timeout_ms = super::get_mcp_tool_timeout_ms();
         let timeout = Duration::from_millis(timeout_ms);
         let params = call_tool_request_params(tool_name, args, meta);
-        let call_result = tokio::time::timeout(timeout, client.peer()?.call_tool(params)).await;
-        let result = match call_result {
-            // CC `client.ts:3074-3081`.
-            Err(_) => anyhow::bail!(
-                "MCP server \"{}\" tool \"{tool_name}\" timed out after {}s",
-                client.name(),
-                timeout_ms / 1000
-            ),
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => return Err(request_failed(client, anyhow::Error::new(error))),
-        };
-        Ok(serde_json::to_value(result)?)
+        match client.call_tool(params, timeout, Some(signal)).await {
+            Ok(result) => Ok(serde_json::to_value(result)?),
+            // CC `client.ts:3074-3081` races the call with a timeout of its
+            // own, as long as the SDK's and started before it: that one's
+            // error is what is thrown, and the SDK's still cancels the
+            // request.
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ServiceError>(),
+                    Some(ServiceError::Timeout { .. })
+                ) =>
+            {
+                anyhow::bail!(
+                    "MCP server \"{}\" tool \"{tool_name}\" timed out after {}s",
+                    client.name(),
+                    timeout_ms / 1000
+                )
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Maps to: CC `client.ts:3223-3231`: the expired session's connection
@@ -4016,18 +4119,23 @@ mod runtime {
     /// needs-auth; an expired session clears the connection and throws
     /// `McpSessionExpiredError`. A 401 the transport can authorize itself it
     /// does, as the SDK's do. The result is the raw `CallToolResult`;
-    /// `isError` and `processMCPResult` are the caller's.
+    /// `isError` and `processMCPResult` are the caller's. `None` is CC's
+    /// `{ content: undefined }`, what a plain `abort()` before the request
+    /// went out answers with (`:3234-3238`); a string reason is thrown.
     pub async fn call_mcp_tool(
         client: &McpClient,
         tool_name: &str,
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
-    ) -> anyhow::Result<Value> {
+        signal: &crate::tool::AbortController,
+    ) -> anyhow::Result<Option<Value>> {
         let server_name = client.name();
         let config = client.config();
         let tool_start_time = std::time::Instant::now();
-        let error = match call_mcp_tool_once(client, tool_name, args, meta).await {
-            Ok(value) => return Ok(value),
+        let error = match call_mcp_tool_once(client, tool_name, args, meta, signal).await {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) if error.is::<crate::utils::errors::AbortError>() => return Ok(None),
+            Err(error) if error.is::<ThrownAbortReason>() => return Err(error),
             Err(error) => error,
         };
         super::log_mcp_tool_call_failed(
@@ -4073,10 +4181,11 @@ mod runtime {
         signal: &crate::tool::AbortController,
         set_app_state: &crate::tool::AppStoreRef,
         handle_elicitation: crate::tool::HandleElicitationCallback,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<Option<Value>> {
         let mut url_elicitation_attempt = 0usize;
         loop {
-            let error = match call_mcp_tool(client, tool_name, args.clone(), meta.clone()).await {
+            let call = call_mcp_tool(client, tool_name, args.clone(), meta.clone(), signal);
+            let error = match call.await {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
@@ -4099,7 +4208,7 @@ mod runtime {
             )
             .await
             {
-                return Ok(result);
+                return Ok(Some(result));
             }
             url_elicitation_attempt += 1;
         }
@@ -4114,7 +4223,13 @@ mod runtime {
         client: &ConnectedMcpServer,
     ) -> anyhow::Result<Value> {
         let tool_start_time = std::time::Instant::now();
-        let result = call_mcp_tool(&client.client, tool_name, args, None).await?;
+        // `createAbortController().signal` (`:2125`): nothing aborts it, so
+        // the call always has a result or throws.
+        let signal = crate::tool::AbortController::default();
+        let Some(result) = call_mcp_tool(&client.client, tool_name, args, None, &signal).await?
+        else {
+            return Ok(Value::Null);
+        };
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             // A non-empty `content` decides, even when its first block has
             // no text; only without one does the legacy `error` field count.
@@ -4164,7 +4279,7 @@ mod runtime {
         let request = rmcp::model::ClientRequest::GetPromptRequest(
             rmcp::model::GetPromptRequest::new(params),
         );
-        let result = match request_with_default_timeout(client.peer()?, request).await {
+        let result = match request_with_default_timeout(client, client.peer()?, request).await {
             Ok(rmcp::model::ServerResult::GetPromptResult(result)) => result,
             Ok(_) => {
                 return Err(request_failed(
@@ -4223,14 +4338,18 @@ mod runtime {
         {
             anyhow::bail!("Server \"{}\" does not support resources", client.name());
         }
-        let result = match peer
-            .read_resource(ReadResourceRequestParams::new(uri.to_string()))
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => return Err(request_failed(client, anyhow::Error::new(error))),
+        let request = rmcp::model::ClientRequest::ReadResourceRequest(
+            rmcp::model::ReadResourceRequest::new(ReadResourceRequestParams::new(uri.to_string())),
+        );
+        // Neither call passes options: the SDK's default timeout applies.
+        let error = match request_with_default_timeout(client, peer, request).await {
+            Ok(rmcp::model::ServerResult::ReadResourceResult(result)) => {
+                return Ok(serde_json::to_value(result)?);
+            }
+            Ok(_) => ServiceError::UnexpectedResponse,
+            Err(error) => error,
         };
-        Ok(serde_json::to_value(result)?)
+        Err(request_failed(client, anyhow::Error::new(error)))
     }
 }
 
@@ -4347,6 +4466,19 @@ rl.on('line', line => {
 
 #[cfg(test)]
 pub(crate) use runtime::memoized_connection_ids;
+
+/// [`call_mcp_tool`] under a controller nothing aborts, so the call has a
+/// result or throws.
+#[cfg(test)]
+async fn call_mcp_tool_unaborted(
+    client: &McpClient,
+    tool_name: &str,
+    args: Map<String, Value>,
+) -> anyhow::Result<Value> {
+    let signal = crate::tool::AbortController::default();
+    let result = runtime::call_mcp_tool(client, tool_name, args, None, &signal).await?;
+    Ok(result.expect("nothing aborted the call"))
+}
 
 /// A streamable HTTP MCP server that gives every `initialize` a new session
 /// (`s1`, `s2`, ...) and answers 404 to the requests `expires` picks.
@@ -6176,7 +6308,11 @@ rl.on('line', line => {
                 // (`client.ts:3195-3198`); the elicitation's "401" and
                 // "Unauthorized" text is no auth failure, which would have
                 // thrown `McpAuthError` instead of reaching the retry.
-                let value = call.await.unwrap().expect("tool call should retry");
+                let value = call
+                    .await
+                    .unwrap()
+                    .expect("tool call should retry")
+                    .expect("nothing aborted the call");
                 assert_eq!(
                     value["content"][0]["text"].as_str(),
                     Some("retried after url")
@@ -6376,7 +6512,7 @@ rl.on('line', line => {
 
             // The fixture answers a `complete` call with the notification.
             let client = &connected.as_connected().expect("a connected record").client;
-            runtime::call_mcp_tool(client, "complete", Map::new(), None)
+            call_mcp_tool_unaborted(client, "complete", Map::new())
                 .await
                 .expect("tool call");
             until_state(&store, "the queued elicitation to complete", |state| {
@@ -6559,7 +6695,7 @@ rl.on('line', line => {
             // client's answer, or `error:<code>`.
             async fn call(client: &McpClient, tool: &str) -> Option<String> {
                 eprintln!("elicitation fixture: waiting for the {tool} call");
-                let value = runtime::call_mcp_tool(client, tool, Map::new(), None)
+                let value = call_mcp_tool_unaborted(client, tool, Map::new())
                     .await
                     .expect("tool call");
                 value["content"][0]["text"].as_str().map(str::to_owned)
@@ -6798,11 +6934,10 @@ rl.on('line', line => {
                         content: result.get("content").cloned(),
                     });
                 }
-                let value = runtime::call_mcp_tool(
+                let value = call_mcp_tool_unaborted(
                     &client,
                     "ask",
                     record["params"].as_object().unwrap().clone(),
-                    None,
                 )
                 .await
                 .expect("tool call");
@@ -6868,7 +7003,7 @@ rl.on('line', line => {
 
             // Any tool call makes the fixture exit.
             let client = &first.as_connected().expect("a connected record").client;
-            let _ = runtime::call_mcp_tool(client, "lookup_1", Map::new(), None).await;
+            let _ = call_mcp_tool_unaborted(client, "lookup_1", Map::new()).await;
             fixture
                 .until("the closed connection to leave the memo", |_| {
                     memoized_connection_ids(SERVER).is_empty()
@@ -6937,7 +7072,7 @@ rl.on('line', line => {
             let silenced = &silenced.as_connected().expect("connected").client;
             assign_onclose(silenced, "silenced");
             silenced.clear_onclose();
-            let _ = runtime::call_mcp_tool(silenced, "lookup", Map::new(), None).await;
+            let _ = call_mcp_tool_unaborted(silenced, "lookup", Map::new()).await;
             fixture
                 .until("the silenced connection to leave the memo", |_| {
                     !memoized_connection_ids(SERVER).contains(&silenced.connection_id())
@@ -6959,7 +7094,7 @@ rl.on('line', line => {
             let exiting = runtime::connect_to_server(SERVER, &fixture.config(&["exiting"])).await;
             let exiting = &exiting.as_connected().expect("connected").client;
             assign_onclose(exiting, "exiting");
-            let _ = runtime::call_mcp_tool(exiting, "lookup", Map::new(), None).await;
+            let _ = call_mcp_tool_unaborted(exiting, "lookup", Map::new()).await;
             // The first `onclose` to run is the exited connection's. Any
             // other would have run when its own connection ended, which was
             // well before; `try_recv` then only sees nothing has run since.
@@ -7029,7 +7164,7 @@ rl.on('line', line => {
             assert!(inline.onclose().is_none());
 
             // Any tool call makes the fixture exit.
-            let _ = runtime::call_mcp_tool(session, "lookup", Map::new(), None).await;
+            let _ = call_mcp_tool_unaborted(session, "lookup", Map::new()).await;
             until_state(
                 &store,
                 "the session's record to be marked failed",
@@ -7283,7 +7418,8 @@ rl.on('line', line => {
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
-                .expect("the call succeeds");
+                .expect("the call succeeds")
+                .expect("nothing aborted the call");
                 (connected.client, value)
             }
 
@@ -7673,7 +7809,7 @@ rl.on('line', line => {
                 .await;
 
                 // Any tool call makes the fixture announce a changed list.
-                runtime::call_mcp_tool(&client, "first", Map::new(), None)
+                call_mcp_tool_unaborted(&client, "first", Map::new())
                     .await
                     .expect("the tool call");
                 until_state(&store, "the refetched tools", |state| {
@@ -8019,7 +8155,7 @@ rl.on('line', line => {
 
                 // The fixture announces a changed list named by the tool
                 // called.
-                runtime::call_mcp_tool(&client, "prompts", Map::new(), None)
+                call_mcp_tool_unaborted(&client, "prompts", Map::new())
                     .await
                     .expect("the tool call");
                 let second_prompt = mcp_prompt_command_name(SERVER, "second_prompt");
@@ -8035,7 +8171,7 @@ rl.on('line', line => {
                 assert_eq!(commands.len(), 1);
                 assert_eq!(commands[0].arg_names, vec!["topic"]);
 
-                runtime::call_mcp_tool(&client, "resources", Map::new(), None)
+                call_mcp_tool_unaborted(&client, "resources", Map::new())
                     .await
                     .expect("the tool call");
                 until_state(&store, "the refetched resources", |state| {
@@ -9120,7 +9256,8 @@ rl.on('line', line => {
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
-                .expect("HTTP MCP tool call should succeed");
+                .expect("HTTP MCP tool call should succeed")
+                .expect("nothing aborted the call");
                 assert_eq!(
                     value["content"][0]["text"].as_str(),
                     Some("lookup:manual:toolu_http")
@@ -10386,7 +10523,7 @@ mod phase_tp_e_tests {
             .server
             .as_connected()
             .unwrap_or_else(|| panic!("connected: {:?}", discovery.server));
-        runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+        call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
             .await
             .expect_err("the call fails")
     }
@@ -10875,7 +11012,7 @@ mod phase_rs_b_tests {
             let connected = client
                 .as_connected()
                 .unwrap_or_else(|| panic!("connected: {client:?}"));
-            let result = runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+            let result = call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
                 .await
                 .expect("the call goes through on the retry");
             assert_eq!(result["content"][0]["text"], "ok", "{result}");
@@ -11062,7 +11199,7 @@ mod phase_rs_b_tests {
             let connected = client
                 .as_connected()
                 .unwrap_or_else(|| panic!("connected: {client:?}"));
-            runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+            call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
                 .await
                 .expect_err("the call fails");
             runtime::clear_server_cache(SERVER, None).await;
@@ -11181,7 +11318,7 @@ mod phase_rs_b_tests {
             let connected = client
                 .as_connected()
                 .unwrap_or_else(|| panic!("connected: {client:?}"));
-            let error = runtime::call_mcp_tool(&connected.client, "lookup", Map::new(), None)
+            let error = call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
                 .await
                 .expect_err("the call is refused");
             let auth = error
