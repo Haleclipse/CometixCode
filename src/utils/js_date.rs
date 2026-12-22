@@ -3,6 +3,8 @@
 //! (`services/mcp/xaaIdpLogin.ts:483`, `commands/mcp/xaaIdpCommand.ts:183`).
 //! The time value comes from outside (a JWT's `exp`), so it can be past what
 //! chrono represents, and JS's range and year format are what is written.
+//! Also the short time zone name `Intl` puts in an en-US date text
+//! (`components/mcp/ElicitationDialog.tsx:91-99`).
 
 /// `new Date(ms).toISOString()`: a time value outside ±8.64e15 ms is a
 /// `RangeError: Invalid time value`; years past 9999 or before 0 are
@@ -41,6 +43,160 @@ pub(crate) fn date_to_iso_string(ms: f64) -> anyhow::Result<String> {
         ms_of_day / 1000 % 60,
         ms_of_day % 1000
     ))
+}
+
+/// `new Date(text)` for the numeric forms: `YYYY[-MM[-DD]]`, which is UTC, or
+/// one of them with a time, local unless an offset follows. A day the month
+/// does not have runs on into the next, up to a 31st. V8 and JavaScriptCore
+/// agree on these; the looser forms their legacy parsers take as well
+/// (`march 5`, `2024-3-5`) are `None` here.
+pub(crate) fn parse_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{NaiveDate, TimeDelta, TimeZone as _};
+
+    static DATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?",
+            r"(?:[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?",
+            r"([Zz]|[+-][0-9]{2}:?[0-9]{2})?)?$",
+        ))
+        .expect("date pattern")
+    });
+    let captures = DATE.captures(text)?;
+    let field = |index: usize, default: i64| {
+        captures
+            .get(index)
+            .map_or(Some(default), |digits| digits.as_str().parse::<i64>().ok())
+    };
+    let (month, day) = (field(2, 1)?, field(3, 1)?);
+    let (hour, minute, second) = (field(4, 0)?, field(5, 0)?, field(6, 0)?);
+    let millisecond = captures.get(7).map_or(0, |fraction| {
+        format!("{:0<3}", fraction.as_str())[..3]
+            .parse::<i64>()
+            .unwrap_or(0)
+    });
+    if !(1..=31).contains(&day)
+        || minute > 59
+        || second > 59
+        || hour > 24
+        || hour == 24 && (minute, second, millisecond) != (0, 0, 0)
+    {
+        return None;
+    }
+    let date_time = NaiveDate::from_ymd_opt(
+        i32::try_from(field(1, 0)?).ok()?,
+        u32::try_from(month).ok()?,
+        1,
+    )?
+    .and_hms_opt(0, 0, 0)?
+        + TimeDelta::days(day - 1)
+        + TimeDelta::hours(hour)
+        + TimeDelta::minutes(minute)
+        + TimeDelta::seconds(second)
+        + TimeDelta::milliseconds(millisecond);
+
+    if captures.get(4).is_none() {
+        return Some(date_time.and_utc());
+    }
+    let Some(zone) = captures.get(8) else {
+        // Of a time that comes twice, the first; one the clocks skip is an
+        // hour later.
+        let local = chrono::Local
+            .from_local_datetime(&date_time)
+            .earliest()
+            .or_else(|| {
+                chrono::Local
+                    .from_local_datetime(&(date_time + TimeDelta::hours(1)))
+                    .earliest()
+            })?;
+        return Some(local.to_utc());
+    };
+    let zone = zone.as_str();
+    if zone.eq_ignore_ascii_case("z") {
+        return Some(date_time.and_utc());
+    }
+    let digits = zone[1..].replace(':', "");
+    let (hours, minutes) = (
+        digits[..2].parse::<i64>().ok()?,
+        digits[2..].parse::<i64>().ok()?,
+    );
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let offset = TimeDelta::minutes(hours * 60 + minutes);
+    let utc = if zone.starts_with('-') {
+        date_time + offset
+    } else {
+        date_time - offset
+    };
+    Some(utc.and_utc())
+}
+
+/// The `timeZoneName: 'short'` part of an en-US `Intl` date text at a local
+/// time. en-US names the North American zones (`PST`, `EDT`) and writes any
+/// other as its offset, `GMT+8`, `GMT-3:30`. The system's abbreviation tells
+/// a named zone from one that shares its offset, and the offset a
+/// `CST` in Chicago from one in Shanghai; without an abbreviation (Windows)
+/// every zone is written as its offset. Five zones whose abbreviation and
+/// offset are another's read as that one: Adak as Honolulu, and Dawson,
+/// Whitehorse, Hermosillo and Mazatlan (`GMT-7` in `Intl`) as Phoenix.
+pub(crate) fn short_time_zone_name(time: &chrono::DateTime<chrono::Local>) -> String {
+    /// The names en-US has, with the offset each stands for, in minutes.
+    const NAMED: [(&str, i32); 13] = [
+        ("HST", -600),
+        ("AKST", -540),
+        ("AKDT", -480),
+        ("PST", -480),
+        ("PDT", -420),
+        ("MST", -420),
+        ("MDT", -360),
+        ("CST", -360),
+        ("CDT", -300),
+        ("EST", -300),
+        ("EDT", -240),
+        ("AST", -240),
+        ("ADT", -180),
+    ];
+    let offset = time.offset().local_minus_utc() / 60;
+    let abbreviation = time_zone_abbreviation(time.timestamp()).unwrap_or_default();
+    if abbreviation == "UTC" && offset == 0 || NAMED.contains(&(abbreviation.as_str(), offset)) {
+        return abbreviation;
+    }
+    if offset == 0 {
+        return "GMT".to_string();
+    }
+    let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
+    let sign = if offset < 0 { '-' } else { '+' };
+    if minutes == 0 {
+        format!("GMT{sign}{hours}")
+    } else {
+        format!("GMT{sign}{hours}:{minutes:02}")
+    }
+}
+
+/// The local zone's abbreviation at `timestamp`, `tm_zone`.
+#[cfg(unix)]
+fn time_zone_abbreviation(timestamp: i64) -> Option<String> {
+    let timestamp = libc::time_t::try_from(timestamp).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: both pointers are valid for the call, and a non-null return
+    // means `local` was filled in; its `tm_zone` then points at the C
+    // library's own zone name.
+    unsafe {
+        if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        let zone = local.assume_init().tm_zone;
+        (!zone.is_null()).then(|| {
+            std::ffi::CStr::from_ptr(zone)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+}
+
+#[cfg(not(unix))]
+fn time_zone_abbreviation(_timestamp: i64) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

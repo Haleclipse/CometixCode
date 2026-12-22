@@ -688,7 +688,7 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
 /// 58-185`): the character typed, the key's name under Ctrl (its letter;
 /// `space` becomes ' '), and '' for the keys Ink names (Enter, Tab, Escape,
 /// the arrows and the rest of `nonAlphanumericKeys`).
-fn ink_input_for_key(code: &KeyCode, modifiers: &KeyModifiers) -> String {
+pub(crate) fn ink_input_for_key(code: &KeyCode, modifiers: &KeyModifiers) -> String {
     match code {
         KeyCode::Char(character) if modifiers.contains(KeyModifiers::CONTROL) => {
             character.to_ascii_lowercase().to_string()

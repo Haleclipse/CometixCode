@@ -1,21 +1,32 @@
 //! Maps to: CC `components/mcp/ElicitationDialog.tsx`.
-//!
-//! Intentional safety divergence: the official URL dialog calls `openBrowser`
-//! when the user accepts/reopens a URL. Cometix does not launch external
-//! browsers from this component; it emits the same accept/retry/dismiss actions
-//! and leaves any future safe browser-opening policy to the MCP service/runtime
-//! boundary.
 
+use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
+use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::text_input::TextInput;
 use crate::constants::figures;
+use crate::context::overlay_context::OverlayRegistration;
+use crate::hooks::use_text_input::ink_input_for_key;
 use crate::services::mcp::elicitation_handler::{
     ElicitationAction, ElicitationRequestEvent, ElicitationRequestParams, ElicitationResult,
     ElicitationWaitingDismissAction,
 };
-use crate::utils::mcp::elicitation_validation::get_format_hint;
+use crate::tool::AbortController;
+use crate::utils::js_date::{parse_date, short_time_zone_name};
+use crate::utils::mcp::elicitation_validation::{
+    get_enum_label, get_enum_values, get_multi_select_label, get_multi_select_values,
+    is_date_time_schema, is_enum_schema, is_multi_select_enum_schema, validate_elicitation_input,
+    validate_elicitation_input_async,
+};
+use crate::utils::string_utils::{JsTrim, plural};
 use crate::utils::theme::Theme;
+use crate::utils::zod::{js_string, js_to_boolean};
 use iocraft::prelude::*;
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElicitationButton {
@@ -86,66 +97,888 @@ pub fn split_url_for_display(url: &str) -> UrlParts {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct FormFieldView {
-    name: String,
-    title: String,
-    description: Option<String>,
-    is_required: bool,
-    value: Option<Value>,
-    schema: Value,
+/// CC `:45-46` `isTextField`. A string enum counts too; the callers that mean
+/// a field typed into ask `isEnumSchema` as well.
+fn is_text_field(schema: &Value) -> bool {
+    matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("string" | "number" | "integer")
+    )
 }
 
-fn schema_required_names(schema: &Value) -> Vec<String> {
-    schema
+/// CC `:48-49` `RESOLVING_SPINNER_CHARS`.
+const RESOLVING_SPINNER_CHARS: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Maps to: CC `:62-79` `ResolvingSpinner`: the glyph of a field being read
+/// as a date, one column wide like the marks it stands in for, with a timer
+/// of its own.
+#[component]
+fn ResolvingSpinner(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<Theme>();
+    let warning = theme.warning;
+    let mut frame = hooks.use_state(|| 0usize);
+    hooks.use_interval(
+        move || frame.set((frame.get() + 1) % RESOLVING_SPINNER_CHARS.len()),
+        Some(Duration::from_millis(80)),
+    );
+    element! {
+        Text(content: RESOLVING_SPINNER_CHARS[frame.get()], color: warning)
+    }
+}
+
+/// Maps to: CC `:82-120` `formatDateDisplay`: a date for reading, the ISO text
+/// staying what is submitted. The words are Node's; Bun writes ` at ` for the
+/// comma before the time.
+///
+/// Text that is no date reads back as it is. `new Date` decides, not zod, so a
+/// field marked invalid can show a date too; the oldest forms it takes
+/// (`march 5`) read back here, as [`parse_date`] does not take them.
+fn format_date_display(iso_value: &str, schema: &Value) -> String {
+    let Some(date) = parse_date(iso_value) else {
+        return iso_value.to_string();
+    };
+    if schema.get("format").and_then(Value::as_str) == Some("date-time") {
+        let local = date.with_timezone(&chrono::Local);
+        return format!(
+            "{} {}",
+            local.format("%a, %b %-d, %Y, %-I:%M %p"),
+            short_time_zone_name(&local)
+        );
+    }
+    // date-only: parse as local date to avoid timezone shift
+    let parts = iso_value.split('-').collect::<Vec<_>>();
+    let [year, month, day] = parts.as_slice() else {
+        return iso_value.to_string();
+    };
+    // `Number('15T14:30')` is NaN, and the date it makes says so.
+    let (Ok(year), Ok(month), Ok(day)) = (year.parse(), month.parse(), day.parse::<u64>()) else {
+        return "Invalid Date".to_string();
+    };
+    chrono::NaiveDate::from_ymd_opt(year, month, 1)
+        .and_then(|first| first.checked_add_days(chrono::Days::new(day.saturating_sub(1))))
+        .map_or_else(
+            || iso_value.to_string(),
+            |local| local.format("%a, %b %-d, %Y").to_string(),
+        )
+}
+
+/// An element of CC's `schemaFields` (`:211-218`).
+#[derive(Clone, Debug, PartialEq)]
+struct SchemaField {
+    name: String,
+    schema: Value,
+    is_required: bool,
+}
+
+/// CC `requestedSchema.required ?? []`.
+fn required_fields(requested_schema: &Value) -> Vec<String> {
+    requested_schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
 }
 
-fn form_fields_from_schema(schema: &Value) -> Vec<FormFieldView> {
-    let required = schema_required_names(schema);
-    schema
+/// CC `:211-218` `schemaFields`, in `Object.entries` order.
+fn schema_fields(requested_schema: &Value) -> Vec<SchemaField> {
+    let required = required_fields(requested_schema);
+    let Some(properties) = requested_schema
         .get("properties")
         .and_then(Value::as_object)
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(name, prop_schema)| FormFieldView {
-                    name: name.clone(),
-                    title: prop_schema
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(name)
-                        .to_string(),
-                    description: prop_schema
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    is_required: required.iter().any(|candidate| candidate == name),
-                    value: prop_schema.get("default").cloned(),
-                    schema: prop_schema.clone(),
-                })
-                .collect()
+    else {
+        return Vec::new();
+    };
+    crate::utils::process_env::ecmascript_object_entries(properties)
+        .into_iter()
+        .map(|(name, schema)| SchemaField {
+            is_required: required.iter().any(|required| required == name),
+            name: name.to_string(),
+            schema: schema.clone(),
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-fn default_form_content(fields: &[FormFieldView]) -> Option<Value> {
-    let mut content = Map::new();
-    for field in fields {
-        if let Some(value) = &field.value {
-            content.insert(field.name.clone(), value.clone());
+/// CC `:154-171`: the fields' defaults.
+fn initial_form_values(schema_fields: &[SchemaField]) -> Map<String, Value> {
+    schema_fields
+        .iter()
+        .filter_map(|field| Some((field.name.clone(), field.schema.get("default")?.clone())))
+        .collect()
+}
+
+/// CC `:173-191`: what is wrong with the defaults.
+fn initial_validation_errors(schema_fields: &[SchemaField]) -> HashMap<String, String> {
+    schema_fields
+        .iter()
+        .filter(|field| is_text_field(&field.schema))
+        .filter_map(|field| {
+            let default = js_string(field.schema.get("default")?);
+            let error = validate_elicitation_input(&default, &field.schema).error?;
+            (!error.is_empty()).then(|| (field.name.clone(), error))
+        })
+        .collect()
+}
+
+/// CC `:413` and `:774`, the error a value clears.
+const REQUIRED_ERROR: &str = "This field is required";
+
+/// CC `:318-337`, `:664-682`: the message for a multi-select with too few or
+/// too many values. `minItems` does not hold for an optional field left
+/// empty.
+fn multi_select_error(schema: &Value, selected: usize, is_required: bool) -> Option<String> {
+    let bound = |key: &str| schema.get(key).and_then(Value::as_u64);
+    if let Some(min) = bound("minItems")
+        && (selected as u64) < min
+        && (selected > 0 || is_required)
+    {
+        return Some(format!(
+            "Select at least {min} {}",
+            plural(min as usize, "item", None)
+        ));
+    }
+    if let Some(max) = bound("maxItems")
+        && selected as u64 > max
+    {
+        return Some(format!(
+            "Select at most {max} {}",
+            plural(max as usize, "item", None)
+        ));
+    }
+    None
+}
+
+/// The strings of a multi-select's value.
+fn selected_values(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// CC `resolveAbortRef` (`:248`) with the cleanup that aborts what is still
+/// running when the dialog goes (`:254-272`; its timers go with the
+/// component's hooks): iocraft has no unmount effect, the hook holding it
+/// drops with the component.
+#[derive(Clone, Default)]
+struct ResolveAborts(Arc<Mutex<HashMap<String, AbortController>>>);
+
+impl ResolveAborts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AbortController>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct ResolveAbortsCleanup(ResolveAborts);
+
+impl Hook for ResolveAbortsCleanup {}
+
+impl Drop for ResolveAbortsCleanup {
+    fn drop(&mut self) {
+        for (_, controller) in self.0.lock().drain() {
+            controller.abort();
         }
     }
-    (!content.is_empty()).then(|| Value::Object(content))
+}
+
+/// A date being read as natural language.
+struct ResolveRequest {
+    field_name: String,
+    schema: Value,
+    raw_value: String,
+    controller: AbortController,
+}
+
+/// CC `:340` `direction`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+}
+
+/// The dialog's `useState`s and refs (CC `:151-252`). Each is a handle, so a
+/// handler sees what the key before it left; CC's handlers see their own
+/// render's values, and where that shows they say so.
+#[derive(Clone, Copy)]
+struct FormState {
+    /// `None` while a field has the focus.
+    focused_button: State<Option<ElicitationButton>>,
+    form_values: State<Map<String, Value>>,
+    validation_errors: State<HashMap<String, String>>,
+    current_field_index: State<Option<usize>>,
+    text_input_value: State<String>,
+    text_input_cursor_offset: State<usize>,
+    resolving_fields: State<HashSet<String>>,
+    expanded_accordion: State<Option<String>>,
+    accordion_option_index: State<usize>,
+    /// CC `dateDebounceRef`: the timer that may still fire. Clearing it moves
+    /// on to the next number.
+    date_debounce: Ref<u64>,
+    /// CC `enumTypeaheadRef`: the letters typed and when the last one was;
+    /// the timer that would empty them is the next letter's look at the time.
+    enum_typeahead: Ref<(String, Option<Instant>)>,
+    /// The key being handled edited the text. TextInput takes a key first, so
+    /// this tells a Backspace that emptied the field from one on an empty
+    /// field.
+    text_edited: Ref<bool>,
+}
+
+impl FormState {
+    /// CC `:397-417` `setField`.
+    fn set_field(mut self, field_name: &str, value: Option<Value>) {
+        let has_value = value.is_some();
+        {
+            let mut form_values = self.form_values.write();
+            match value {
+                Some(value) => {
+                    form_values.insert(field_name.to_string(), value);
+                }
+                None => {
+                    form_values.shift_remove(field_name);
+                }
+            }
+        }
+        // Clear "required" error when a value is provided
+        let is_required_error = self
+            .validation_errors
+            .read()
+            .get(field_name)
+            .is_some_and(|error| error == REQUIRED_ERROR);
+        if has_value && is_required_error {
+            self.update_validation_error(field_name, None);
+        }
+    }
+
+    /// CC `:419-429` `updateValidationError`.
+    fn update_validation_error(mut self, field_name: &str, error: Option<String>) {
+        let error = error.filter(|error| !error.is_empty());
+        if self.validation_errors.read().get(field_name) == error.as_ref() {
+            return;
+        }
+        let mut validation_errors = self.validation_errors.write();
+        match error {
+            Some(error) => {
+                validation_errors.insert(field_name.to_string(), error);
+            }
+            None => {
+                validation_errors.remove(field_name);
+            }
+        }
+    }
+
+    /// CC `:431-437` `unsetField`.
+    fn unset_field(mut self, field_name: &str) {
+        self.set_field(field_name, None);
+        self.update_validation_error(field_name, None);
+        self.text_input_value.set(String::new());
+        self.text_input_cursor_offset.set(0);
+    }
+
+    /// CC `:439-470` `commitTextField`.
+    fn commit_text_field(self, field_name: &str, schema: &Value, value: &str) {
+        if value.js_trim().is_empty() {
+            let is_plain_string = schema.get("type").and_then(Value::as_str) == Some("string")
+                && schema.get("format").is_none();
+            if !is_plain_string {
+                // Empty input for non-plain-string types means unset
+                self.unset_field(field_name);
+            } else if self.form_values.read().contains_key(field_name) {
+                // Empty plain string — keep or unset depending on whether it was set
+                self.set_field(field_name, Some(Value::String(String::new())));
+            }
+            return;
+        }
+
+        let validation = validate_elicitation_input(value, schema);
+        let committed = validation
+            .value
+            .unwrap_or_else(|| Value::String(value.to_string()));
+        self.set_field(field_name, Some(committed));
+        self.update_validation_error(field_name, validation.error);
+    }
+
+    /// CC `:576-587` `runTypeahead`: the first label the letters typed within
+    /// two seconds of each other begin.
+    fn run_typeahead(mut self, input: &str, labels: &[String]) -> Option<usize> {
+        let mut typeahead = self.enum_typeahead.write();
+        let (buffer, last_key) = &mut *typeahead;
+        if last_key.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            buffer.clear();
+        }
+        *last_key = Some(Instant::now());
+        buffer.push_str(&input.to_lowercase());
+        labels
+            .iter()
+            .position(|label| label.starts_with(buffer.as_str()))
+    }
+
+    /// CC `clearTimeout(dateDebounceRef.current)`, and the number a new timer
+    /// answers to.
+    fn next_date_debounce(mut self) -> u64 {
+        let next = self.date_debounce.get().wrapping_add(1);
+        self.date_debounce.set(next);
+        next
+    }
+
+    /// CC `:472-531` `resolveFieldAsync`: starts `resolve`, which runs
+    /// [`Self::finish_resolving`].
+    fn resolve_field_async(
+        mut self,
+        aborts: &ResolveAborts,
+        resolve: &Handler<ResolveRequest>,
+        field: &SchemaField,
+        raw_value: String,
+    ) {
+        let controller = AbortController::default();
+        // Abort any existing resolution for this field
+        let existing = aborts.lock().insert(field.name.clone(), controller.clone());
+        if let Some(existing) = existing {
+            existing.abort();
+        }
+        self.resolving_fields.write().insert(field.name.clone());
+        resolve(ResolveRequest {
+            field_name: field.name.clone(),
+            schema: field.schema.clone(),
+            raw_value,
+            controller,
+        });
+    }
+
+    /// `validateElicitationInputAsync`, and what its answer changes.
+    async fn finish_resolving(mut self, request: ResolveRequest, aborts: ResolveAborts) {
+        let ResolveRequest {
+            field_name,
+            schema,
+            raw_value,
+            controller,
+        } = request;
+        let result = match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            Some(runtime) => {
+                let (raw_value, controller) = (raw_value.clone(), controller.clone());
+                runtime
+                    .spawn(async move {
+                        validate_elicitation_input_async(&raw_value, &schema, &controller).await
+                    })
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        // By name, as CC: the end of a resolution that a newer one aborted
+        // takes the newer one's entry and spinner with it.
+        aborts.lock().remove(&field_name);
+        self.resolving_fields.write().remove(&field_name);
+        let Some(result) = result else {
+            return;
+        };
+        if controller.is_aborted() {
+            return;
+        }
+
+        if let Some(value) = result.value.filter(|_| result.is_valid) {
+            let iso_text = js_string(&value);
+            self.set_field(&field_name, Some(value));
+            self.update_validation_error(&field_name, None);
+            // Only replace if the field is still showing the raw input
+            let shows_raw_value = *self.text_input_value.read() == raw_value;
+            if shows_raw_value {
+                self.text_input_cursor_offset.set(iso_text.len());
+                self.text_input_value.set(iso_text);
+            }
+        } else {
+            // Keep raw text, show validation error
+            self.update_validation_error(&field_name, result.error);
+        }
+    }
+}
+
+/// The scope CC's handlers close over (`:140-286`): the fields, the state,
+/// and what a handler starts or answers with.
+#[derive(Clone)]
+struct FormDialog {
+    requested_schema: Arc<Value>,
+    schema_fields: Arc<Vec<SchemaField>>,
+    state: FormState,
+    aborts: ResolveAborts,
+    /// Runs [`FormState::finish_resolving`].
+    resolve: Handler<ResolveRequest>,
+    /// CC's 2 s `setTimeout` (`:551-562`): its number, field and text.
+    debounce_date: Handler<(u64, SchemaField, String)>,
+    /// The answer, given on the render that follows: the dialog takes no key
+    /// after it, as CC's has unmounted.
+    pending_response: State<Option<ElicitationResult>>,
+}
+
+impl FormDialog {
+    /// CC `:276-279` `currentField`.
+    fn current_field(&self) -> Option<&SchemaField> {
+        self.schema_fields
+            .get(self.state.current_field_index.get()?)
+    }
+
+    /// CC `:280-286` `isEditingTextField`: a text field with the focus is
+    /// being edited, with no Enter to begin.
+    fn is_editing_text_field(&self) -> bool {
+        self.state.focused_button.get().is_none()
+            && self
+                .current_field()
+                .is_some_and(|field| is_text_field(&field.schema) && !is_enum_schema(&field.schema))
+    }
+
+    /// The first answer stands: a later key of the same read cannot change it.
+    fn respond(&self, response: ElicitationResult) {
+        let mut pending_response = self.pending_response;
+        let has_answered = pending_response.read().is_some();
+        if !has_answered {
+            pending_response.set(Some(response));
+        }
+    }
+
+    /// CC `:292-308` `syncTextInput`.
+    fn sync_text_input(&self, field_index: usize) {
+        let mut state = self.state;
+        let Some(field) = self.schema_fields.get(field_index) else {
+            return;
+        };
+        if is_text_field(&field.schema) && !is_enum_schema(&field.schema) {
+            let text = state
+                .form_values
+                .read()
+                .get(&field.name)
+                .map(js_string)
+                .unwrap_or_default();
+            state.text_input_cursor_offset.set(text.len());
+            state.text_input_value.set(text);
+        }
+    }
+
+    /// CC `:310-338` `validateMultiSelect`.
+    fn validate_multi_select(&self, field: &SchemaField) {
+        let selected = selected_values(self.state.form_values.read().get(&field.name)).len();
+        self.state.update_validation_error(
+            &field.name,
+            multi_select_error(&field.schema, selected, field.is_required),
+        );
+    }
+
+    /// CC `:340-395` `handleNavigation`, over the fields, Accept and Decline.
+    fn handle_navigation(&self, direction: Direction) {
+        let mut state = self.state;
+        // Collapse accordion and validate on navigate away
+        if let Some(field) = self.current_field() {
+            if is_multi_select_enum_schema(&field.schema) {
+                self.validate_multi_select(field);
+                state.expanded_accordion.set(None);
+            } else if is_enum_schema(&field.schema) {
+                state.expanded_accordion.set(None);
+            }
+        }
+
+        // Commit current text field before navigating away
+        if self.is_editing_text_field()
+            && let Some(field) = self.current_field()
+        {
+            // CC's handler still has the errors from before this commit.
+            let had_error = self.has_validation_error(&field.name);
+            let text = state.text_input_value.read().clone();
+            state.commit_text_field(&field.name, &field.schema, &text);
+
+            // Cancel any pending debounce — we're resolving now on navigate-away
+            state.next_date_debounce();
+
+            // For date/datetime fields that failed sync validation, try async NL parsing
+            if is_date_time_schema(&field.schema) && !text.js_trim().is_empty() && had_error {
+                state.resolve_field_async(&self.aborts, &self.resolve, field, text);
+            }
+        }
+
+        // Fields + accept + decline
+        let field_count = self.schema_fields.len();
+        let item_count = field_count + 2;
+        let index = state
+            .current_field_index
+            .get()
+            .or(match state.focused_button.get() {
+                Some(ElicitationButton::Accept) => Some(field_count),
+                Some(ElicitationButton::Decline) => Some(field_count + 1),
+                _ => None,
+            });
+        let next_index = index.map_or(0, |index| {
+            let step = match direction {
+                Direction::Up => item_count - 1,
+                Direction::Down => 1,
+            };
+            (index + step) % item_count
+        });
+        if next_index < field_count {
+            state.current_field_index.set(Some(next_index));
+            state.focused_button.set(None);
+            self.sync_text_input(next_index);
+        } else {
+            state.current_field_index.set(None);
+            state.focused_button.set(Some(if next_index == field_count {
+                ElicitationButton::Accept
+            } else {
+                ElicitationButton::Decline
+            }));
+            state.text_input_value.set(String::new());
+        }
+    }
+
+    fn has_validation_error(&self, field_name: &str) -> bool {
+        self.state.validation_errors.read().contains_key(field_name)
+    }
+
+    /// CC `:533-565` `handleTextInputChange`; the input has set its text.
+    fn handle_text_input_change(&self, new_value: String) {
+        let mut state = self.state;
+        state.text_edited.set(true);
+        let Some(field) = self.current_field() else {
+            return;
+        };
+        // Commit immediately on each keystroke (sync validation)
+        //
+        // CC's handler still has the errors the last keystroke left, so the
+        // first character of a date starts no timer.
+        let had_error = self.has_validation_error(&field.name);
+        state.commit_text_field(&field.name, &field.schema, &new_value);
+
+        // For date/datetime fields, debounce async NL parsing after 2s of inactivity
+        let timer = state.next_date_debounce();
+        if is_date_time_schema(&field.schema) && !new_value.js_trim().is_empty() && had_error {
+            (self.debounce_date)((timer, field.clone(), new_value));
+        }
+    }
+
+    /// CC `:895-907` `validateRequired`.
+    fn validate_required(&self) -> bool {
+        let form_values = self.state.form_values.read();
+        required_fields(&self.requested_schema)
+            .iter()
+            .all(|field_name| match form_values.get(field_name) {
+                None | Some(Value::Null) => false,
+                Some(Value::String(text)) => !text.is_empty(),
+                Some(Value::Array(values)) => !values.is_empty(),
+                Some(_) => true,
+            })
+    }
+
+    /// CC `:766-790`, Enter on Accept.
+    fn accept(&self) {
+        let mut state = self.state;
+        let is_valid = self.validate_required() && state.validation_errors.read().is_empty();
+        if is_valid {
+            // As `JSON.stringify` writes an object's keys.
+            let content =
+                crate::utils::process_env::ecmascript_object_entries(&*state.form_values.read())
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect::<Map<_, _>>();
+            self.respond(ElicitationResult {
+                action: ElicitationAction::Accept,
+                content: Some(Value::Object(content)),
+            });
+            return;
+        }
+        // Show "required" validation errors on missing fields
+        let missing = {
+            let form_values = state.form_values.read();
+            required_fields(&self.requested_schema)
+                .into_iter()
+                .filter(|field_name| !form_values.contains_key(field_name))
+                .collect::<Vec<_>>()
+        };
+        let first_bad_index = self.schema_fields.iter().position(|field| {
+            missing.contains(&field.name) || self.has_validation_error(&field.name)
+        });
+        for field_name in &missing {
+            state.update_validation_error(field_name, Some(REQUIRED_ERROR.to_string()));
+        }
+        if let Some(index) = first_bad_index {
+            state.current_field_index.set(Some(index));
+            state.focused_button.set(None);
+            self.sync_text_input(index);
+        }
+    }
+
+    /// CC `:638-656`, `:719-735`: the option with the focus moves, and past
+    /// either end the list closes. `false` for a key that is no movement.
+    fn move_in_accordion(&self, code: KeyCode, option_count: usize) -> bool {
+        let mut state = self.state;
+        let index = state.accordion_option_index.get();
+        match code {
+            KeyCode::Up if index == 0 => state.expanded_accordion.set(None),
+            KeyCode::Up => state.accordion_option_index.set(index - 1),
+            KeyCode::Down if index + 1 >= option_count => {
+                state.expanded_accordion.set(None);
+                self.handle_navigation(Direction::Down);
+            }
+            KeyCode::Down => state.accordion_option_index.set(index + 1),
+            _ => return false,
+        }
+        true
+    }
+
+    /// CC `:623-704`, an expanded multi-select.
+    fn multi_select_accordion_input(
+        &self,
+        field: &SchemaField,
+        code: KeyCode,
+        input: &str,
+    ) -> bool {
+        let mut state = self.state;
+        let values = get_multi_select_values(&field.schema);
+        let selected = selected_values(state.form_values.read().get(&field.name));
+        let focused = values.get(state.accordion_option_index.get()).cloned();
+        let collapses = matches!(code, KeyCode::Left | KeyCode::Esc)
+            || code == KeyCode::Up && state.accordion_option_index.get() == 0;
+        if collapses {
+            state.expanded_accordion.set(None);
+            self.validate_multi_select(field);
+            return true;
+        }
+        if self.move_in_accordion(code, values.len()) {
+            return true;
+        }
+        if input == " " {
+            if let Some(option_value) = focused {
+                let new_selected = if selected.contains(&option_value) {
+                    selected
+                        .into_iter()
+                        .filter(|value| *value != option_value)
+                        .collect::<Vec<_>>()
+                } else {
+                    [selected, vec![option_value]].concat()
+                };
+                let count = new_selected.len();
+                state.set_field(&field.name, (count > 0).then(|| Value::from(new_selected)));
+                state.update_validation_error(
+                    &field.name,
+                    multi_select_error(&field.schema, count, field.is_required),
+                );
+            }
+            return true;
+        }
+        if code == KeyCode::Enter {
+            // Check (not toggle) the focused item, then collapse and advance
+            //
+            // CC sets the value first, but the count its navigation validates
+            // is still its own render's: the item just checked does not count,
+            // so a required field answered this way reads `Select at least 1
+            // item`. Navigating before setting gives the same.
+            state.expanded_accordion.set(None);
+            self.handle_navigation(Direction::Down);
+            if let Some(option_value) = focused.filter(|value| !selected.contains(value)) {
+                state.set_field(
+                    &field.name,
+                    Some(Value::from([selected, vec![option_value]].concat())),
+                );
+            }
+            return true;
+        }
+        if input.is_empty() {
+            return false;
+        }
+        let labels = values
+            .iter()
+            .map(|value| get_multi_select_label(&field.schema, value).to_lowercase())
+            .collect::<Vec<_>>();
+        if let Some(index) = state.run_typeahead(input, &labels) {
+            state.accordion_option_index.set(index);
+        }
+        true
+    }
+
+    /// CC `:706-763`, an expanded single-select.
+    fn enum_accordion_input(&self, field: &SchemaField, code: KeyCode, input: &str) -> bool {
+        let mut state = self.state;
+        let values = get_enum_values(&field.schema);
+        if matches!(code, KeyCode::Left | KeyCode::Esc) {
+            state.expanded_accordion.set(None);
+            return true;
+        }
+        if self.move_in_accordion(code, values.len()) {
+            return true;
+        }
+        // Space: select and collapse. Enter also moves to the next field.
+        if input == " " || code == KeyCode::Enter {
+            if let Some(option_value) = values.get(state.accordion_option_index.get()) {
+                state.set_field(&field.name, Some(Value::String(option_value.clone())));
+            }
+            state.expanded_accordion.set(None);
+            if code == KeyCode::Enter {
+                self.handle_navigation(Direction::Down);
+            }
+            return true;
+        }
+        if input.is_empty() {
+            return false;
+        }
+        let labels = values
+            .iter()
+            .map(|value| get_enum_label(&field.schema, value).to_lowercase())
+            .collect::<Vec<_>>();
+        if let Some(index) = state.run_typeahead(input, &labels) {
+            state.accordion_option_index.set(index);
+        }
+        true
+    }
+
+    /// CC `:609-893`, the dialog's `useInput`: `input` is what the key types.
+    /// Returns whether the key did anything here.
+    fn handle_input(&self, code: KeyCode, input: &str) -> bool {
+        let mut state = self.state;
+        let text_edited = state.text_edited.get();
+        state.text_edited.set(false);
+
+        // Text fields handle their own character input; we only intercept
+        // navigation keys and backspace-on-empty here.
+        let is_editing_text_field = self.is_editing_text_field();
+        if is_editing_text_field
+            && !matches!(
+                code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Backspace
+            )
+        {
+            return false;
+        }
+
+        let is_expanded = state.expanded_accordion.read().is_some();
+        if is_expanded && let Some(field) = self.current_field() {
+            if is_multi_select_enum_schema(&field.schema) {
+                return self.multi_select_accordion_input(field, code, input);
+            }
+            if is_enum_schema(&field.schema) {
+                return self.enum_accordion_input(field, code, input);
+            }
+        }
+
+        // Accept / Decline buttons
+        match (code, state.focused_button.get()) {
+            (KeyCode::Enter, Some(ElicitationButton::Accept)) => {
+                self.accept();
+                return true;
+            }
+            (KeyCode::Enter, Some(ElicitationButton::Decline)) => {
+                self.respond(ElicitationResult::new(ElicitationAction::Decline));
+                return true;
+            }
+            _ => {}
+        }
+
+        // Up/Down navigation
+        if matches!(code, KeyCode::Up | KeyCode::Down) {
+            // Reset enum typeahead when leaving a field
+            state.enum_typeahead.set((String::new(), None));
+            self.handle_navigation(if code == KeyCode::Up {
+                Direction::Up
+            } else {
+                Direction::Down
+            });
+            return true;
+        }
+
+        // Left/Right to switch between Accept and Decline buttons
+        if let Some(focused) = state.focused_button.get()
+            && matches!(code, KeyCode::Left | KeyCode::Right)
+        {
+            state
+                .focused_button
+                .set(Some(if focused == ElicitationButton::Accept {
+                    ElicitationButton::Decline
+                } else {
+                    ElicitationButton::Accept
+                }));
+            return true;
+        }
+
+        let Some(field) = self.current_field() else {
+            return false;
+        };
+        let value = state.form_values.read().get(&field.name).cloned();
+
+        // Boolean: Space to toggle, Enter to move on
+        if field.schema.get("type").and_then(Value::as_str) == Some("boolean") {
+            if input == " " {
+                let toggled = value.is_none_or(|value| !js_to_boolean(&value));
+                state.set_field(&field.name, Some(Value::Bool(toggled)));
+            } else if code == KeyCode::Enter {
+                self.handle_navigation(Direction::Down);
+            } else if code == KeyCode::Backspace && value.is_some() {
+                state.unset_field(&field.name);
+            } else if !input.is_empty() {
+                // y/n typeahead
+                let labels = ["yes".to_string(), "no".to_string()];
+                if let Some(index) = state.run_typeahead(input, &labels) {
+                    state.set_field(&field.name, Some(Value::Bool(index == 0)));
+                }
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        // Enum or multi-select (collapsed) — accordion style
+        let is_enum = is_enum_schema(&field.schema);
+        if is_enum || is_multi_select_enum_schema(&field.schema) {
+            // Single-select focuses on the current value; multi-select starts at 0.
+            let (labels, start_index) = if is_enum {
+                let values = get_enum_values(&field.schema);
+                let start_index = value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(|value| values.iter().position(|option| option == value))
+                    .unwrap_or(0);
+                let labels = values
+                    .iter()
+                    .map(|value| get_enum_label(&field.schema, value).to_lowercase())
+                    .collect::<Vec<_>>();
+                (labels, start_index)
+            } else {
+                let labels = get_multi_select_values(&field.schema)
+                    .iter()
+                    .map(|value| get_multi_select_label(&field.schema, value).to_lowercase())
+                    .collect::<Vec<_>>();
+                (labels, 0)
+            };
+            if code == KeyCode::Enter {
+                self.handle_navigation(Direction::Down);
+            } else if code == KeyCode::Backspace && value.is_some() {
+                state.unset_field(&field.name);
+            } else if code == KeyCode::Right {
+                state.expanded_accordion.set(Some(field.name.clone()));
+                state.accordion_option_index.set(start_index);
+            } else if !input.is_empty() {
+                // Typeahead: expand and jump to matching option
+                if let Some(index) = state.run_typeahead(input, &labels) {
+                    state.expanded_accordion.set(Some(field.name.clone()));
+                    state.accordion_option_index.set(index);
+                }
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        // Backspace: text fields when empty
+        if code == KeyCode::Backspace && is_editing_text_field && !text_edited {
+            let is_empty = state.text_input_value.read().is_empty();
+            if is_empty {
+                state.unset_field(&field.name);
+                return true;
+            }
+        }
+
+        // Text field Enter is handled by TextInput's onSubmit
+        false
+    }
 }
 
 #[derive(Default, Props)]
@@ -243,67 +1076,469 @@ struct ElicitationFormDialogProps {
     on_response: Handler<ElicitationResult>,
 }
 
-/// Maps to: CC `ElicitationFormDialog(...)` rendering and accept/decline flow.
+/// CC `:925-937` `scrollWindow`: the fields shown, around the one with the
+/// focus. With the buttons focused, pin to end.
+fn scroll_window(
+    total: usize,
+    max_visible_fields: usize,
+    current_field_index: Option<usize>,
+) -> (usize, usize) {
+    if total <= max_visible_fields {
+        return (0, total);
+    }
+    let focus_index = current_field_index.unwrap_or(total - 1);
+    let start = focus_index.saturating_sub(max_visible_fields / 2);
+    let end = (start + max_visible_fields).min(total);
+    // Adjust start if we hit the bottom
+    (end.saturating_sub(max_visible_fields), end)
+}
+
+fn styled(text: impl ToString, color: Option<Color>, bold: bool) -> StyledSegment {
+    let mut segment = StyledSegment::new(text);
+    segment.styles.color = color;
+    segment.styles.bold = bold.then_some(true);
+    segment
+}
+
+/// CC's `<Text dimColor italic>not set</Text>`.
+fn not_set(theme: &Theme) -> StyledSegment {
+    let mut segment = styled("not set", Some(theme.inactive), false);
+    segment.styles.italic = Some(true);
+    segment
+}
+
+/// A dialog button (CC `:1266-1287`): its pointer, then its name, bold in the
+/// button's colour with the focus and dim without. The buttons are one text
+/// here, so a narrow terminal wraps between them; CC's texts shrink one by
+/// one.
+fn button(name: &str, is_focused: bool, color: Color, theme: &Theme) -> [StyledSegment; 2] {
+    let pointer = if is_focused {
+        figures::get().pointer
+    } else {
+        " "
+    };
+    let name_color = if is_focused { color } else { theme.inactive };
+    [
+        styled(pointer, Some(color), false),
+        styled(name, Some(name_color), is_focused),
+    ]
+}
+
+/// CC `:1266-1287`, `:1521-1542`: the two buttons that answer a request.
+fn accept_or_decline(focused: Option<ElicitationButton>, theme: &Theme) -> Vec<StyledSegment> {
+    [
+        button(
+            " Accept  ",
+            focused == Some(ElicitationButton::Accept),
+            theme.success,
+            theme,
+        ),
+        button(
+            " Decline",
+            focused == Some(ElicitationButton::Decline),
+            theme.error,
+            theme,
+        ),
+    ]
+    .concat()
+}
+
+impl FormDialog {
+    /// One field of CC `:942-1219` `renderFormFields`.
+    fn render_field(&self, index: usize, columns: usize, theme: &Theme) -> AnyElement<'static> {
+        let state = self.state;
+        let figures = figures::get();
+        let field = &self.schema_fields[index];
+        let SchemaField {
+            name,
+            schema,
+            is_required,
+        } = field;
+        let is_active =
+            state.current_field_index.get() == Some(index) && state.focused_button.get().is_none();
+        let value = state.form_values.read().get(name).cloned();
+        let has_value = value
+            .as_ref()
+            .is_some_and(|value| value.as_array().is_none_or(|values| !values.is_empty()));
+        let error = state.validation_errors.read().get(name).cloned();
+        let is_resolving = state.resolving_fields.read().contains(name);
+
+        // Checkbox: spinner → ⚠ error → ✔ set → * required → space
+        let checkbox = if is_resolving {
+            element! { ResolvingSpinner }.into_any()
+        } else {
+            let (mark, color) = if error.is_some() {
+                (figures.warning, Some(theme.error))
+            } else if has_value && is_active {
+                (figures.tick, Some(theme.success))
+            } else if has_value {
+                (figures.tick, Some(theme.inactive))
+            } else if *is_required {
+                ("*", Some(theme.error))
+            } else {
+                (" ", None)
+            };
+            element! { Text(content: mark, color: color) }.into_any()
+        };
+
+        // Selection color matches field status
+        let selection_color = if error.is_some() {
+            theme.error
+        } else if has_value {
+            theme.success
+        } else if *is_required {
+            theme.error
+        } else {
+            theme.suggestion
+        };
+        let active_color = is_active.then_some(selection_color);
+
+        let title = schema
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(name);
+
+        // The value portion, and the open list's options: mark, its colour, label
+        let is_multi_select = is_multi_select_enum_schema(schema);
+        let is_enum = !is_multi_select && is_enum_schema(schema);
+        let is_expanded =
+            is_active && state.expanded_accordion.read().as_deref() == Some(name.as_str());
+        let mut options = Vec::<(&'static str, bool, String)>::new();
+        let mut value_segments = Vec::new();
+        if is_multi_select || is_enum {
+            let selected = if is_multi_select {
+                selected_values(value.as_ref())
+            } else {
+                value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect()
+            };
+            let label_of = |value: &str| {
+                if is_multi_select {
+                    get_multi_select_label(schema, value)
+                } else {
+                    get_enum_label(schema, value)
+                }
+            };
+            if is_expanded {
+                value_segments.push(styled(
+                    figures.triangle_down_small,
+                    Some(theme.inactive),
+                    false,
+                ));
+                let values = if is_multi_select {
+                    get_multi_select_values(schema)
+                } else {
+                    get_enum_values(schema)
+                };
+                options.extend(values.iter().map(|value| {
+                    let is_selected = selected.contains(value);
+                    let mark = match (is_multi_select, is_selected) {
+                        (true, true) => figures.checkbox_on,
+                        (true, false) => figures.checkbox_off,
+                        (false, true) => figures.radio_on,
+                        (false, false) => figures.radio_off,
+                    };
+                    (mark, is_selected, label_of(value))
+                }));
+            } else {
+                // Collapsed: ▸ arrow then the selected labels
+                if is_active {
+                    value_segments.push(styled(
+                        format!("{} ", figures.triangle_right_small),
+                        Some(theme.inactive),
+                        false,
+                    ));
+                }
+                value_segments.push(if has_value {
+                    let labels = selected
+                        .iter()
+                        .map(|value| label_of(value))
+                        .collect::<Vec<_>>();
+                    styled(labels.join(", "), active_color, is_active)
+                } else {
+                    not_set(theme)
+                });
+            }
+        } else if schema.get("type").and_then(Value::as_str) == Some("boolean") {
+            let checkbox = if value.as_ref().is_some_and(js_to_boolean) {
+                figures.checkbox_on
+            } else {
+                figures.checkbox_off
+            };
+            value_segments.push(match (is_active, has_value) {
+                (true, true) => styled(checkbox, active_color, true),
+                (true, false) => styled(checkbox, Some(theme.inactive), false),
+                (false, true) => styled(checkbox, None, false),
+                (false, false) => not_set(theme),
+            });
+        } else {
+            let text = value.as_ref().map(js_string).unwrap_or_default();
+            value_segments.push(if !has_value {
+                not_set(theme)
+            } else if is_date_time_schema(schema) {
+                styled(format_date_display(&text, schema), None, false)
+            } else {
+                styled(text, None, false)
+            });
+        }
+
+        let value_content = if is_active && self.is_editing_text_field() {
+            let on_change = {
+                let dialog = self.clone();
+                move |new_value: String| dialog.handle_text_input_change(new_value)
+            };
+            // CC `:567-569` `handleTextInputSubmit`.
+            let on_submit = {
+                let dialog = self.clone();
+                move |_: String| dialog.handle_navigation(Direction::Down)
+            };
+            element! {
+                TextInput(
+                    value: Some(state.text_input_value),
+                    cursor_offset: Some(state.text_input_cursor_offset),
+                    on_change: on_change,
+                    on_submit: on_submit,
+                    placeholder: Some("Type something…".to_string()),
+                    columns: columns.saturating_sub(20).clamp(1, 60),
+                    focus: true,
+                    show_cursor: true,
+                    // The dialog takes ↑, ↓ and Esc, which CC's input leaves
+                    // to it.
+                    select_navigation_passthrough: true,
+                )
+            }
+            .into_any()
+        } else {
+            element! { Text(segments: Some(value_segments)) }.into_any()
+        };
+
+        let focused_option = state.accordion_option_index.get();
+        let accordion_content = (!options.is_empty()).then(|| {
+            element! {
+                View(flex_direction: FlexDirection::Column, margin_left: 6u32) {
+                    #(options.into_iter().enumerate().map(|(option_index, (mark, is_selected, label))| {
+                        let is_focused = option_index == focused_option;
+                        element! {
+                            View(gap: 1u32) {
+                                View(flex_shrink: 0.0f32) {
+                                    Text(content: if is_focused { figures.pointer } else { " " }, color: theme.suggestion)
+                                }
+                                View(flex_shrink: 0.0f32) {
+                                    Text(content: mark, color: is_selected.then_some(theme.success))
+                                }
+                                Text(
+                                    content: label,
+                                    color: is_focused.then_some(theme.suggestion),
+                                    weight: if is_focused { Weight::Bold } else { Weight::Normal },
+                                )
+                            }
+                        }
+                    }))
+                }
+            }
+        });
+        let description = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+            .map(str::to_string);
+        let label = vec![
+            styled(title, active_color, is_active),
+            styled(": ", active_color, false),
+        ];
+
+        // Only the value shrinks in the row (PORTING `Ink row box holding
+        // wrapping text`); the marks and the label keep their width. The key
+        // gives each text field an input of its own as the window scrolls.
+        element! {
+            View(key: name.clone(), flex_direction: FlexDirection::Column) {
+                View(gap: 1u32) {
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: if is_active { figures.pointer } else { " " }, color: selection_color)
+                    }
+                    View(flex_shrink: 0.0f32) {
+                        #(checkbox)
+                    }
+                    View {
+                        View(flex_shrink: 0.0f32) {
+                            Text(segments: Some(label))
+                        }
+                        #(value_content)
+                    }
+                }
+                #(accordion_content)
+                #(description.map(|description| element! {
+                    View(margin_left: 6u32) {
+                        Text(content: description, color: theme.inactive)
+                    }
+                }))
+                View(margin_left: 6u32, height: 1u32) {
+                    #(match error {
+                        Some(error) => element! { Text(content: error, color: theme.error, italic: true) },
+                        None => element! { Text(content: " ") },
+                    })
+                }
+            }
+        }
+        .into_any()
+    }
+}
+
+/// Maps to: CC `:140-1291` `ElicitationFormDialog`.
 #[component]
 fn ElicitationFormDialog(
     props: &mut ElicitationFormDialogProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
+    let theme = *hooks.use_context::<Theme>();
     let Some(event) = props.event.clone() else {
         return element!(View(width: 0u32, height: 0u32)).into_any();
     };
-    let focused_button = hooks.use_state(|| ElicitationButton::Accept);
-    let mut pending_response = hooks.use_state(|| Option::<ElicitationResult>::None);
-
-    let (message, fields) = match &event.params {
+    let (message, requested_schema) = match &event.params {
         ElicitationRequestParams::Form {
             message,
             requested_schema,
-        } => (message.clone(), form_fields_from_schema(requested_schema)),
-        _ => (String::new(), Vec::new()),
+        } => (message.clone(), requested_schema.clone()),
+        _ => (String::new(), Value::Null),
+    };
+    let schema_fields = Arc::new(schema_fields(&requested_schema));
+    let has_fields = !schema_fields.is_empty();
+    // CC `:223-232`: the text starts from the first field's value if it's a text field
+    let initial_text = schema_fields
+        .first()
+        .filter(|field| is_text_field(&field.schema))
+        .and_then(|field| field.schema.get("default"))
+        .map(js_string)
+        .unwrap_or_default();
+
+    let state = FormState {
+        focused_button: hooks.use_state(|| (!has_fields).then_some(ElicitationButton::Accept)),
+        form_values: hooks.use_state(|| initial_form_values(&schema_fields)),
+        validation_errors: hooks.use_state(|| initial_validation_errors(&schema_fields)),
+        current_field_index: hooks.use_state(|| has_fields.then_some(0)),
+        text_input_cursor_offset: hooks.use_state(|| initial_text.len()),
+        text_input_value: hooks.use_state(|| initial_text),
+        resolving_fields: hooks.use_state(HashSet::new),
+        expanded_accordion: hooks.use_state(|| None),
+        accordion_option_index: hooks.use_state(|| 0),
+        date_debounce: hooks.use_ref(|| 0),
+        enum_typeahead: hooks.use_ref(|| (String::new(), None)),
+        text_edited: hooks.use_ref(|| false),
+    };
+    // An edit no key came through for (a paste, Ctrl+C clearing the text) has
+    // had its render.
+    let mut text_edited = state.text_edited;
+    text_edited.set(false);
+    let mut pending_response = hooks.use_state(|| Option::<ElicitationResult>::None);
+
+    let aborts = hooks
+        .use_hook(|| ResolveAbortsCleanup(ResolveAborts::default()))
+        .0
+        .clone();
+    let resolve = hooks.use_async_handler({
+        let aborts = aborts.clone();
+        move |request: ResolveRequest| state.finish_resolving(request, aborts.clone())
+    });
+    let debounce_date = hooks.use_async_handler({
+        let (aborts, resolve) = (aborts.clone(), resolve.clone());
+        move |(timer, field, new_value): (u64, SchemaField, String)| {
+            let (aborts, resolve) = (aborts.clone(), resolve.clone());
+            async move {
+                futures_timer::Delay::new(Duration::from_secs(2)).await;
+                if state.date_debounce.get() == timer {
+                    state.resolve_field_async(&aborts, &resolve, &field, new_value);
+                }
+            }
+        }
+    });
+    let dialog = FormDialog {
+        requested_schema: Arc::new(requested_schema),
+        schema_fields,
+        state,
+        aborts,
+        resolve,
+        debounce_date,
+        pending_response,
     };
 
-    hooks.use_terminal_events({
-        let mut focused_button = focused_button;
-        let mut pending_response = pending_response;
-        let fields = fields.clone();
+    // CC `:288` `useRegisterOverlay('elicitation')`.
+    let overlay_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let _overlay = hooks.use_state(move || {
+        overlay_store.map(|store| OverlayRegistration::register(store, "elicitation"))
+    });
+
+    // CC `:589-607`: Esc while a field is focused cancels the dialog. It uses
+    // the Settings context (escape-only, no 'n' key), Dialog's
+    // Confirmation-context cancel being suppressed when a field is focused.
+    let keybinding_runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    crate::keybindings::use_keybinding::use_keybinding(
+        &mut hooks,
+        keybinding_runtime,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Settings,
+        move || {
+            state.current_field_index.get().is_some()
+                && state.focused_button.get().is_none()
+                && state.expanded_accordion.read().is_none()
+        },
+        {
+            let dialog = dialog.clone();
+            move || {
+                // For text fields, revert uncommitted changes first
+                if dialog.is_editing_text_field()
+                    && let Some(index) = state.current_field_index.get()
+                {
+                    dialog.sync_text_input(index);
+                    let mut cursor_offset = state.text_input_cursor_offset;
+                    cursor_offset.set(0);
+                }
+                dialog.respond(ElicitationResult::new(ElicitationAction::Cancel));
+                true
+            }
+        },
+    );
+
+    hooks.use_propagated_terminal_events({
+        let dialog = dialog.clone();
         move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
+            let (code, input, modifiers) = match event.event() {
+                TerminalEvent::Key(KeyEvent {
+                    code,
+                    kind,
+                    modifiers,
+                    ..
+                }) if *kind != KeyEventKind::Release => {
+                    (*code, ink_input_for_key(code, modifiers), *modifiers)
+                }
+                // `useInput` gets a paste as its text. A text field's input
+                // has taken it before it comes here.
+                TerminalEvent::Paste(text) => (KeyCode::Null, text.clone(), KeyModifiers::NONE),
+                _ => return,
             };
-            if kind == KeyEventKind::Release {
+            let has_answered = dialog.pending_response.read().is_some();
+            if has_answered {
                 return;
             }
-            match code {
-                KeyCode::Left | KeyCode::Right => {
-                    focused_button.set(if focused_button.get() == ElicitationButton::Accept {
-                        ElicitationButton::Decline
-                    } else {
-                        ElicitationButton::Accept
-                    });
-                }
-                KeyCode::Enter => {
-                    let action = if focused_button.get() == ElicitationButton::Accept {
-                        ElicitationAction::Accept
-                    } else {
-                        ElicitationAction::Decline
-                    };
-                    pending_response.set(Some(ElicitationResult {
-                        action,
-                        content: (action == ElicitationAction::Accept)
-                            .then(|| default_form_content(&fields))
-                            .flatten(),
-                    }));
-                }
-                _ => {}
+            let handled = dialog.handle_input(code, &input);
+            // A key with Ctrl or Alt may also be a binding of the screen's.
+            if handled && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                event.stop_propagation();
             }
         }
     });
 
     // CC `:193-209`: the request's signal aborting answers it with a cancel.
     if use_signal_abort(&mut hooks, &event.signal) {
-        pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel)));
+        dialog.respond(ElicitationResult::new(ElicitationAction::Cancel));
     }
 
     let response = { pending_response.read().clone() };
@@ -312,77 +1547,72 @@ fn ElicitationFormDialog(
         (props.on_response)(response);
     }
 
-    let rows = fields
-        .iter()
-        .enumerate()
-        .flat_map(|(index, field)| {
-            let has_value = field.value.is_some();
-            let marker = if has_value {
-                figures::get().tick.to_string()
-            } else if field.is_required {
-                "*".to_string()
-            } else {
-                " ".to_string()
-            };
-            let value = field
-                .value
-                .as_ref()
-                .map(|value| match value {
-                    Value::String(value) => value.clone(),
-                    _ => value.to_string(),
-                })
-                .or_else(|| get_format_hint(&field.schema))
-                .unwrap_or_else(|| "not set".to_string());
-            let pointer = if index == 0 { figures::get().pointer } else { " " };
-            // CC `:1179-1196`: the label, value and description Texts take
-            // Ink's default `wrap`. Only the value shrinks in the row (PORTING
-            // `Ink row box holding wrapping text`); the label keeps its width.
-            let mut out = vec![
-                element! {
-                    View(gap: 1u32) {
-                        Text(content: pointer.to_string(), color: theme.suggestion, wrap: TextWrap::NoWrap)
-                        Text(content: marker, color: if has_value { theme.success } else if field.is_required { theme.error } else { theme.text }, wrap: TextWrap::NoWrap)
-                        View(flex_shrink: 0.0f32) {
-                            Text(content: format!("{}: ", field.title), weight: if index == 0 { Weight::Bold } else { Weight::Normal })
-                        }
-                        Text(content: value, color: field.value.is_none().then_some(theme.inactive), italic: field.value.is_none(), wrap: TextWrap::Wrap)
-                    }
-                }
-                .into_any(),
-            ];
-            if let Some(description) = &field.description {
-                out.push(
-                    element! {
-                        View(margin_left: 6u32) {
-                            Text(content: description.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
-                        }
-                    }
-                    .into_any(),
-                );
+    let (columns, rows) = hooks.use_terminal_size();
+    // CC `:909-923`: each field takes about three lines, the dialog's frame,
+    // buttons and footer fourteen.
+    const LINES_PER_FIELD: usize = 3;
+    const DIALOG_OVERHEAD: usize = 14;
+    let max_visible_fields =
+        (usize::from(rows).saturating_sub(DIALOG_OVERHEAD) / LINES_PER_FIELD).max(2);
+    let total = dialog.schema_fields.len();
+    let (start, end) = scroll_window(total, max_visible_fields, state.current_field_index.get());
+    let more = |figure: &str, count: usize, direction: &str| {
+        element! {
+            View(margin_left: 2u32) {
+                Text(content: format!("{figure} {count} more {direction}"), color: theme.inactive)
             }
-            out
-        })
+        }
+    };
+    let fields = (start..end)
+        .map(|index| dialog.render_field(index, usize::from(columns), &theme))
         .collect::<Vec<_>>();
 
-    let accept_focused = focused_button.get() == ElicitationButton::Accept;
-    let decline_focused = focused_button.get() == ElicitationButton::Decline;
+    let focused_button = state.focused_button.get();
+    let is_expanded = state.expanded_accordion.read().is_some();
+    let current_schema = dialog.current_field().map(|field| &field.schema);
+    let is_field = |matches: fn(&Value) -> bool| current_schema.is_some_and(matches);
+    let is_boolean =
+        is_field(|schema| schema.get("type").and_then(Value::as_str) == Some("boolean"));
+    let is_enum = is_field(is_enum_schema);
+    let is_multi_select = is_field(is_multi_select_enum_schema);
+    let hint = |shortcut: &str, action: &str| {
+        element! {
+            KeyboardShortcutHint(shortcut: shortcut.to_string(), action: action.to_string())
+        }
+    };
+    let on_cancel = {
+        let dialog = dialog.clone();
+        move |_: ()| dialog.respond(ElicitationResult::new(ElicitationAction::Cancel))
+    };
 
     element! {
         Dialog(
             title: format!("MCP server “{}” requests your input", event.server_name),
             subtitle: Some(format!("\n{message}")),
             color: Some(theme.permission),
-            on_cancel: move |_| pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel))),
-            input_guide: Some("Esc to cancel · ↑↓ to navigate · ←→ to switch".to_string()),
+            on_cancel: on_cancel,
+            is_cancel_active: Some((current_schema.is_none() || focused_button.is_some()) && !is_expanded),
+            input_guide_children: vec![element! {
+                Byline {
+                    ConfigurableShortcutHint(
+                        action: "confirm:no".to_string(),
+                        context: "Confirmation".to_string(),
+                        fallback: "Esc".to_string(),
+                        description: "cancel".to_string(),
+                    )
+                    #(hint("↑↓", "navigate"))
+                    #(current_schema.map(|_| hint("Backspace", "unset")))
+                    #(is_boolean.then(|| hint("Space", "toggle")))
+                    #(is_enum.then(|| if is_expanded { hint("Space", "select") } else { hint("→", "expand") }))
+                    #(is_multi_select.then(|| if is_expanded { hint("Space", "toggle") } else { hint("→", "expand") }))
+                }
+            }.into_any()],
         ) {
             View(flex_direction: FlexDirection::Column) {
-                #(rows)
-                View {
-                    Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                    Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.inactive }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                }
+                #((start > 0).then(|| more(figures::get().arrow_up, start, "above")))
+                #(fields)
+                #((end < total).then(|| more(figures::get().arrow_down, total - end, "below")))
+                Text(segments: Some(accept_or_decline(focused_button, &theme)))
             }
         }
     }
@@ -394,6 +1624,15 @@ struct ElicitationURLDialogProps {
     event: Option<ElicitationRequestEvent>,
     on_response: Handler<ElicitationResult>,
     on_waiting_dismiss: Handler<ElicitationWaitingDismissAction>,
+}
+
+/// CC `void openBrowser(url)`.
+fn open_url(url: String) {
+    if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        runtime.spawn(async move {
+            let _ = crate::utils::browser::open_browser(&url).await;
+        });
+    }
 }
 
 /// Maps to: CC `ElicitationURLDialog(...)` prompt/waiting phases.
@@ -422,6 +1661,14 @@ fn ElicitationURLDialog(
         .as_ref()
         .is_some_and(|state| state.show_cancel);
 
+    // CC `:1316` `useRegisterOverlay('elicitation-url')`.
+    let overlay_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let _overlay = hooks.use_state(move || {
+        overlay_store.map(|store| OverlayRegistration::register(store, "elicitation-url"))
+    });
+
     hooks.use_terminal_events({
         let mut phase = phase;
         let mut focused_button = focused_button;
@@ -444,6 +1691,8 @@ fn ElicitationURLDialog(
                 }
                 (UrlDialogPhase::Prompt, KeyCode::Enter) => {
                     if focused_button.get() == ElicitationButton::Accept {
+                        // CC `:1360-1366` `handleAccept`.
+                        open_url(url.clone());
                         pending_response
                             .set(Some(ElicitationResult::new(ElicitationAction::Accept)));
                         phase.set(UrlDialogPhase::Waiting);
@@ -454,16 +1703,26 @@ fn ElicitationURLDialog(
                     }
                 }
                 (UrlDialogPhase::Waiting, KeyCode::Left | KeyCode::Right) => {
-                    let next = match (focused_button.get(), show_cancel) {
-                        (ElicitationButton::Open, _) => ElicitationButton::Action,
-                        (ElicitationButton::Action, true) => ElicitationButton::Cancel,
-                        (ElicitationButton::Action, false) => ElicitationButton::Open,
-                        (ElicitationButton::Cancel, _) => ElicitationButton::Open,
-                        _ => ElicitationButton::Open,
+                    // waiting phase — cycle through buttons
+                    let waiting_buttons: &[ElicitationButton] = if show_cancel {
+                        &[
+                            ElicitationButton::Open,
+                            ElicitationButton::Action,
+                            ElicitationButton::Cancel,
+                        ]
+                    } else {
+                        &[ElicitationButton::Open, ElicitationButton::Action]
                     };
-                    focused_button.set(next);
+                    let count = waiting_buttons.len();
+                    let index = waiting_buttons
+                        .iter()
+                        .position(|button| *button == focused_button.get())
+                        .unwrap_or(0);
+                    let step = if code == KeyCode::Right { 1 } else { count - 1 };
+                    focused_button.set(waiting_buttons[(index + step) % count]);
                 }
                 (UrlDialogPhase::Waiting, KeyCode::Enter) => match focused_button.get() {
+                    ElicitationButton::Open => open_url(url.clone()),
                     ElicitationButton::Cancel => {
                         pending_waiting_dismiss.set(Some(ElicitationWaitingDismissAction::Cancel))
                     }
@@ -512,9 +1771,31 @@ fn ElicitationURLDialog(
             .as_ref()
             .map(|state| state.action_label.clone())
             .unwrap_or_else(|| "Continue without waiting".to_string());
-        let open_focused = focused_button.get() == ElicitationButton::Open;
-        let action_focused = focused_button.get() == ElicitationButton::Action;
-        let cancel_focused = focused_button.get() == ElicitationButton::Cancel;
+        let focused = focused_button.get();
+        let mut buttons = [
+            button(
+                " Reopen URL  ",
+                focused == ElicitationButton::Open,
+                theme.success,
+                &theme,
+            ),
+            button(
+                &format!(" {action_label}"),
+                focused == ElicitationButton::Action,
+                theme.success,
+                &theme,
+            ),
+        ]
+        .concat();
+        if show_cancel {
+            buttons.push(StyledSegment::new(" "));
+            buttons.extend(button(
+                " Cancel",
+                focused == ElicitationButton::Cancel,
+                theme.error,
+                &theme,
+            ));
+        }
         return element! {
             Dialog(
                 title: format!("MCP server “{}” — waiting for completion", event.server_name),
@@ -544,27 +1825,13 @@ fn ElicitationURLDialog(
                     View(margin_bottom: 1u32) {
                         Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::Wrap)
                     }
-                    View {
-                        Text(content: if open_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                        Text(content: " Reopen URL  ".to_string(), color: if open_focused { theme.success } else { theme.inactive }, weight: if open_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        Text(content: if action_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                        Text(content: format!(" {action_label}"), color: if action_focused { theme.success } else { theme.inactive }, weight: if action_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        #(if show_cancel { Some(element! {
-                            Fragment {
-                                Text(content: " ".to_string(), wrap: TextWrap::NoWrap)
-                                Text(content: if cancel_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                                Text(content: " Cancel".to_string(), color: if cancel_focused { theme.error } else { theme.inactive }, weight: if cancel_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                            }
-                        }) } else { None })
-                    }
+                    Text(segments: Some(buttons))
                 }
             }
         }
         .into_any();
     }
 
-    let accept_focused = focused_button.get() == ElicitationButton::Accept;
-    let decline_focused = focused_button.get() == ElicitationButton::Decline;
     element! {
         Dialog(
             title: format!("MCP server “{}” wants to open a URL", event.server_name),
@@ -590,12 +1857,7 @@ fn ElicitationURLDialog(
                         wrap: TextWrap::Wrap,
                     )
                 }
-                View {
-                    Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
-                    Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                    Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
-                    Text(content: " Decline".to_string(), color: if decline_focused { theme.error } else { theme.inactive }, weight: if decline_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                }
+                Text(segments: Some(accept_or_decline(Some(focused_button.get()), &theme)))
             }
         }
     }
@@ -605,6 +1867,7 @@ fn ElicitationURLDialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::store::AppStore;
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
@@ -780,11 +2043,14 @@ mod tests {
     fn elicitation_form_cancels_when_its_signal_aborts_on_another_thread() {
         let answers = Arc::new(Mutex::new(Vec::new()));
         let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                AnswersHost(
-                    event: Some(form_event_with_signal(crate::tool::AbortController::default())),
-                    answers: Some(Arc::clone(&answers)),
-                )
+            // The form's text input adds to AppState's notifications.
+            ContextProvider(value: Context::owned(AppStore::new(Default::default(), None))) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    AnswersHost(
+                        event: Some(form_event_with_signal(crate::tool::AbortController::default())),
+                        answers: Some(Arc::clone(&answers)),
+                    )
+                }
             }
         }
         .into_any();
@@ -856,14 +2122,16 @@ mod tests {
     ) -> Vec<ElicitationAction> {
         let responses = Arc::new(Mutex::new(Vec::<ElicitationAction>::new()));
         let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                View(flex_direction: FlexDirection::Column) {
-                    SameKeyHost(
-                        events: vec![form_event_with_signal(first.clone()), form_event_with_signal(second.clone())],
-                        responses: Some(Arc::clone(&responses)),
-                        first_signal: Some(first),
-                    )
-                    AbortOnKey(signal: Some(second))
+            ContextProvider(value: Context::owned(AppStore::new(Default::default(), None))) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    View(flex_direction: FlexDirection::Column) {
+                        SameKeyHost(
+                            events: vec![form_event_with_signal(first.clone()), form_event_with_signal(second.clone())],
+                            responses: Some(Arc::clone(&responses)),
+                            first_signal: Some(first),
+                        )
+                        AbortOnKey(signal: Some(second))
+                    }
                 }
             }
         }
@@ -900,6 +2168,8 @@ mod tests {
             crate::tool::AbortController::default(),
             crate::tool::AbortController::default(),
             KeyBatch::each(vec![
+                // From the field to Accept, then Accept.
+                key(KeyCode::Enter),
                 key(KeyCode::Enter),
                 key(NEXT_REQUEST_KEY),
                 key(ABORT_FIRST_KEY),
