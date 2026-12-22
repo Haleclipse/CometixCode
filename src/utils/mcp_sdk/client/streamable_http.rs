@@ -24,6 +24,7 @@ use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// How the authorized client fails, besides rmcp's own errors.
@@ -138,10 +139,19 @@ impl std::error::Error for FetchHttpError {
 /// (`transport/common/reqwest/streamable_http_client.rs`, rmcp 3.5.1). The
 /// SDK sends no DELETE CC reaches: `close()` aborts (`:280-287`), and CC
 /// never calls `terminateSession`; rmcp's worker sends one as it exits.
+///
+/// The SDK opens the GET stream a server pushes on for every server, once it
+/// answers `notifications/initialized` with 202 (`:370-377`). rmcp opens it
+/// for a server with a session, whatever that answer: a server that gives no
+/// session id has [`NO_SESSION_ID`] in rmcp's eyes, which never goes out, and
+/// without the 202 a GET that resumes nothing answers that there is no such
+/// stream.
 #[derive(Clone)]
 pub(crate) struct FetchHttpClient {
     inner: reqwest::Client,
     request_timeout: std::time::Duration,
+    /// Whether `notifications/initialized` was answered with 202.
+    initialized_accepted: Arc<AtomicBool>,
 }
 
 impl FetchHttpClient {
@@ -149,6 +159,7 @@ impl FetchHttpClient {
         Self {
             inner,
             request_timeout,
+            initialized_accepted: Arc::default(),
         }
     }
 
@@ -179,6 +190,16 @@ impl FetchHttpClient {
 
 /// The SDK transport's `accept` on a POST (`:298`).
 const STREAMABLE_HTTP_ACCEPT: &str = "application/json, text/event-stream";
+
+/// The session id rmcp is given for a server that sent none: no header's
+/// value holds a line break, so no server's id is this one. There is nothing
+/// to DELETE under it.
+pub(crate) const NO_SESSION_ID: &str = "\n";
+
+/// The session id to send, `None` for a server that gave none.
+fn sent_session_id(session_id: Option<Arc<str>>) -> Option<Arc<str>> {
+    session_id.filter(|session_id| **session_id != *NO_SESSION_ID)
+}
 
 /// A response header as `Headers.get` reads it: each value's bytes as
 /// Latin-1, several values joined with `, `.
@@ -248,13 +269,13 @@ impl StreamableHttpClient for FetchHttpClient {
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         use futures::StreamExt;
         use reqwest::header::{ACCEPT, CONTENT_TYPE};
-        use rmcp::model::ServerJsonRpcMessage;
+        use rmcp::model::{ClientNotification, ClientRequest, ServerJsonRpcMessage};
         let fetch_error = |error| StreamableHttpError::Client(FetchHttpError::Fetch(error));
         let mut request = self.inner.post(uri.as_ref());
         if let Some(token) = auth_header {
             request = request.bearer_auth(token);
         }
-        if let Some(session_id) = &session_id {
+        if let Some(session_id) = sent_session_id(session_id) {
             request = request.header("mcp-session-id", session_id.as_ref());
         }
         let mut request = request.json(&message).build().map_err(fetch_error)?;
@@ -266,10 +287,17 @@ impl StreamableHttpClient for FetchHttpClient {
         headers.insert(ACCEPT, HeaderValue::from_static(STREAMABLE_HTTP_ACCEPT));
         let response = self.fetch(request).await?;
         let status = response.status();
+        let is_initialize = matches!(
+            &message,
+            ClientJsonRpcMessage::Request(request)
+                if matches!(request.request, ClientRequest::InitializeRequest(_))
+        );
         let session_id = response
             .headers()
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .or(is_initialize.then_some(NO_SESSION_ID))
             .map(str::to_string);
         if !status.is_success() {
             let www_authenticate = header_text(response.headers(), "www-authenticate");
@@ -283,6 +311,11 @@ impl StreamableHttpClient for FetchHttpClient {
         }
         // If the response is 202 Accepted, there's no body to process
         if status == reqwest::StatusCode::ACCEPTED {
+            if let ClientJsonRpcMessage::Notification(message) = &message
+                && let ClientNotification::InitializedNotification(_) = &message.notification
+            {
+                self.initialized_accepted.store(true, Ordering::Release);
+            }
             return Ok(StreamableHttpPostResponse::Accepted);
         }
         if !matches!(message, ClientJsonRpcMessage::Request(_)) {
@@ -326,6 +359,9 @@ impl StreamableHttpClient for FetchHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
+        if *session_id == *NO_SESSION_ID {
+            return Ok(());
+        }
         self.inner
             .delete_session(uri, session_id, auth_header, custom_headers)
             .await
@@ -366,17 +402,29 @@ impl StreamableHttpClient for FetchHttpClient {
         BoxStream<'static, Result<sse_stream::Sse, SseError>>,
         StreamableHttpError<Self::Error>,
     > {
-        self.inner
+        use futures::StreamExt;
+        if last_event_id.is_none() && !self.initialized_accepted.load(Ordering::Acquire) {
+            return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        let stream = self
+            .inner
             .get_stream_with_max_sse_event_size(
                 uri,
-                session_id,
+                sent_session_id(session_id),
                 last_event_id,
                 auth_header,
                 custom_headers,
                 usize::MAX,
             )
             .await
-            .map_err(from_reqwest)
+            .map_err(from_reqwest)?;
+        // A stream that breaks ends here: rmcp waits a second before it opens
+        // one that ended again, as the SDK does after either (`:217-246`), but
+        // not after an error — and a line it cannot read, such as a JSON
+        // body's, is one, where the SDK skips the line.
+        Ok(stream
+            .take_while(|event| std::future::ready(event.is_ok()))
+            .boxed())
     }
 }
 
@@ -739,6 +787,10 @@ impl StreamableHttpClient for AuthorizedHttpClient {
         _auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
+        // Before the tokens are asked for: that may refresh them.
+        if *session_id == *NO_SESSION_ID {
+            return Ok(());
+        }
         let authorization = self
             .authorization(&custom_headers)
             .await
@@ -955,8 +1007,10 @@ mod tests {
         )
         .await;
 
+        let client = fetch_client();
+        client.initialized_accepted.store(true, Ordering::Release);
         let started = tokio::time::Instant::now();
-        let streamed = fetch_client()
+        let streamed = client
             .get_stream(uri, Some("session".into()), None, None, HashMap::new())
             .await;
         assert!(streamed.is_ok(), "{:?}", streamed.err());

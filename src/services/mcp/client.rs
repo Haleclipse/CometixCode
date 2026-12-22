@@ -2772,6 +2772,9 @@ mod runtime {
             _auth_header: Option<String>,
             custom_headers: HashMap<HeaderName, HeaderValue>,
         ) -> ProxyHttpResult<()> {
+            if *session_id == *crate::utils::mcp_sdk::client::streamable_http::NO_SESSION_ID {
+                return Ok(());
+            }
             let token = match &self.token {
                 ClaudeAiProxyToken::ClaudeAi => crate::utils::auth::get_claude_ai_oauth_tokens()
                     .map(|tokens| tokens.access_token),
@@ -9393,6 +9396,15 @@ rl.on('line', line => {
                             }
                         }
                         let raw = String::from_utf8_lossy(&buffer).to_string();
+                        if raw.starts_with("GET ") {
+                            socket
+                                .write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await
+                                .expect("refuse the event stream");
+                            continue;
+                        }
                         requests.push(raw.clone());
                         let body = raw
                             .split("\r\n\r\n")
@@ -10047,6 +10059,15 @@ rl.on('line', line => {
                     for _ in 0..8 {
                         let (mut socket, _) = listener.accept().await.expect("accept request");
                         let raw = read_http_request(&mut socket).await;
+                        if raw.starts_with("GET ") {
+                            socket
+                                .write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await
+                                .expect("refuse the event stream");
+                            continue;
+                        }
                         let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
                         let message: serde_json::Value =
                             serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
@@ -10940,12 +10961,23 @@ rl.on('line', line => {
             Some("Bearer ingress-token")
         );
 
+        // The first POST from `before` on: the last connection's GET stream
+        // may still be on its way.
+        let first_post = |before: usize| {
+            let requests = server.requests();
+            let post = requests[before..]
+                .iter()
+                .find(|request| request.method == "POST")
+                .cloned();
+            post.expect("a POST")
+        };
+
         // Stored tokens: the provider's, not the ingress token.
         store_tokens(&server, &config(&server));
         let before = server.requests().len();
         connect(config(&server));
         assert_eq!(
-            server.requests()[before].header("authorization"),
+            first_post(before).header("authorization"),
             Some("Bearer mcp-old")
         );
 
@@ -10957,7 +10989,7 @@ rl.on('line', line => {
         store_tokens(&server, &own);
         let before = server.requests().len();
         connect(own);
-        let sent = &server.requests()[before];
+        let sent = first_post(before);
         assert_eq!(
             sent.headers
                 .iter()
@@ -11952,8 +11984,7 @@ mod phase_rs_b_tests {
         let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "token-a");
         let server = FakeOAuthServer::start();
         let (config, path) = proxy_connector("stream");
-        // With a session id the transport opens its GET stream after the
-        // handshake.
+        // The transport opens its GET stream after the handshake.
         server.respond_with(&format!("POST {path}"), |request| {
             answer(request, Some("phase-session"))
         });
