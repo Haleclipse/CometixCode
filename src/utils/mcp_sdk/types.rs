@@ -2,14 +2,146 @@
 //!
 //! rmcp carries the protocol's types; what is here is what the carrier reads
 //! that rmcp does not have: the protocol version the OAuth discovery
-//! requests carry, the result schema the SDK `Client` validates a handler's
-//! answer against, and the message `McpError` builds.
+//! requests carry, the schemas the SDK `Client` validates an elicitation and
+//! its handler's answer against, and the message `McpError` builds.
 
-use crate::utils::zod::{self, Schema};
+use crate::utils::zod::{self, ObjectField, Schema};
+use serde_json::json;
 
 /// Maps to: `:2` `LATEST_PROTOCOL_VERSION`, the `MCP-Protocol-Version` OAuth
 /// discovery requests carry.
 pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Maps to: `PrimitiveSchemaDefinitionSchema` (`:1714`) with the schemas it
+/// unites (`:1605-1710`): what a form's field may be. A field comes out with
+/// the keys of the first of them it fits.
+fn primitive_schema_definition_schema() -> Schema {
+    let string = || zod::string().optional();
+    let number = || zod::number().optional();
+    let strings = || zod::array(zod::string());
+    let field = |r#type: Schema, rest: Vec<ObjectField>| {
+        let mut fields = vec![
+            ("type", r#type),
+            ("title", string()),
+            ("description", string()),
+        ];
+        fields.extend(rest);
+        zod::object(fields)
+    };
+    let titled_options = || {
+        zod::array(zod::object(vec![
+            ("const", zod::string()),
+            ("title", zod::string()),
+        ]))
+    };
+    let single_select = |options: Vec<ObjectField>| {
+        let mut rest = options;
+        rest.push(("default", string()));
+        field(zod::literal(json!("string")), rest)
+    };
+    let multi_select = |items: Vec<ObjectField>| {
+        field(
+            zod::literal(json!("array")),
+            vec![
+                ("minItems", number()),
+                ("maxItems", number()),
+                ("items", zod::object(items)),
+                ("default", strings().optional()),
+            ],
+        )
+    };
+    zod::union(vec![
+        // `EnumSchemaSchema` (`:1710`).
+        zod::union(vec![
+            single_select(vec![
+                ("enum", strings()),
+                ("enumNames", strings().optional()),
+            ]),
+            zod::union(vec![
+                single_select(vec![("enum", strings())]),
+                single_select(vec![("oneOf", titled_options())]),
+            ]),
+            zod::union(vec![
+                multi_select(vec![
+                    ("type", zod::literal(json!("string"))),
+                    ("enum", strings()),
+                ]),
+                multi_select(vec![("anyOf", titled_options())]),
+            ]),
+        ]),
+        field(
+            zod::literal(json!("boolean")),
+            vec![("default", zod::boolean().optional())],
+        ),
+        field(
+            zod::literal(json!("string")),
+            vec![
+                ("minLength", number()),
+                ("maxLength", number()),
+                (
+                    "format",
+                    zod::enumeration(vec!["email", "uri", "date", "date-time"]).optional(),
+                ),
+                ("default", string()),
+            ],
+        ),
+        field(
+            zod::enumeration(vec!["number", "integer"]),
+            vec![
+                ("minimum", number()),
+                ("maximum", number()),
+                ("default", number()),
+            ],
+        ),
+    ])
+}
+
+/// Maps to: `ElicitRequestSchema` (`:1770-1773`) over
+/// `ElicitRequestParamsSchema` (`:1718-1764`). `_meta` is left out: rmcp has
+/// taken it off the params by the time they are here.
+pub(crate) fn elicit_request_schema() -> &'static Schema {
+    static SCHEMA: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let params = |rest: Vec<ObjectField>| {
+            // `TaskAugmentedRequestParamsSchema` (`:68-78`).
+            let mut fields = vec![(
+                "task",
+                zod::object(vec![("ttl", zod::number().optional())]).optional(),
+            )];
+            fields.extend(rest);
+            zod::object(fields)
+        };
+        zod::object(vec![
+            ("method", zod::literal(json!("elicitation/create"))),
+            (
+                "params",
+                zod::union(vec![
+                    params(vec![
+                        ("mode", zod::literal(json!("form")).optional()),
+                        ("message", zod::string()),
+                        (
+                            "requestedSchema",
+                            zod::object(vec![
+                                ("type", zod::literal(json!("object"))),
+                                (
+                                    "properties",
+                                    zod::record(primitive_schema_definition_schema()),
+                                ),
+                                ("required", zod::array(zod::string()).optional()),
+                            ]),
+                        ),
+                    ]),
+                    params(vec![
+                        ("mode", zod::literal(json!("url"))),
+                        ("message", zod::string()),
+                        ("elicitationId", zod::string()),
+                        ("url", zod::string().url()),
+                    ]),
+                ]),
+            ),
+        ])
+    })
+}
 
 /// Maps to: `ElicitResultSchema` (`:1797-1812`), `ResultSchema.extend(…)`:
 /// an action, and a content whose values are strings, numbers, booleans or

@@ -1698,8 +1698,8 @@ fn register_elicitation_handlers(
     use crate::services::mcp::elicitation_handler::{
         ELICITATION_COMPLETE_NOTIFICATION_METHOD, ElicitationAction, ElicitationRequestParams,
         ElicitationResult, elicitation_complete_notification_message, elicitation_request_json,
-        elicitation_result_json, get_elicitation_mode, rmcp_elicitation_params_to_event_params,
-        run_elicitation_hooks, run_elicitation_result_hooks, spawn_elicitation_notification_hooks,
+        elicitation_result_json, get_elicitation_mode, run_elicitation_hooks,
+        run_elicitation_result_hooks, spawn_elicitation_notification_hooks,
     };
     use futures::FutureExt as _;
     let mut registered = registered
@@ -1723,7 +1723,7 @@ fn register_elicitation_handlers(
                 (server_name.clone(), handle_elicitation.clone());
             connected
                 .client
-                .set_elicitation_handler(move |request, _request_id, signal| {
+                .set_elicitation_handler(move |params, _request_id, signal| {
                     let (server_name, handle_elicitation) =
                         (server_name.clone(), handle_elicitation.clone());
                     async move {
@@ -1731,12 +1731,12 @@ fn register_elicitation_handlers(
                             &server_name,
                             &format!(
                                 "Elicitation request received in print mode: {}",
-                                elicitation_request_json(&request)
+                                elicitation_request_json(&params)
                             ),
                         );
                         // `:1294-1309`: the hooks run under `extra.signal`.
                         if let Some(hook_response) =
-                            run_elicitation_hooks(&server_name, &request, &signal).await
+                            run_elicitation_hooks(&server_name, &params, &signal).await
                         {
                             crate::utils::log::log_mcp_debug(
                                 &server_name,
@@ -1747,7 +1747,6 @@ fn register_elicitation_handlers(
                             );
                             return hook_response;
                         }
-                        let params = rmcp_elicitation_params_to_event_params(&request);
                         let mode = get_elicitation_mode(&params);
                         let elicitation_id = match &params {
                             ElicitationRequestParams::Url { elicitation_id, .. } => {
@@ -6504,13 +6503,13 @@ mod tests {
         })
     }
 
-    fn form_elicit_request(message: &str) -> rmcp::model::ElicitRequestParams {
-        serde_json::from_value(serde_json::json!({
-            "mode": "form",
-            "message": message,
-            "requestedSchema": {"type": "object", "properties": {}},
-        }))
-        .expect("form params")
+    fn form_elicit_request(
+        message: &str,
+    ) -> crate::services::mcp::elicitation_handler::ElicitationRequestParams {
+        crate::services::mcp::elicitation_handler::ElicitationRequestParams::Form {
+            message: message.to_string(),
+            requested_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
     }
 
     /// CC `print.ts:1262-1385`: only a connected, non-SDK client gets the

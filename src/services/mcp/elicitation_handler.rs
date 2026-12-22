@@ -1,20 +1,20 @@
 //! MCP elicitation service boundary.
 //! Maps to: CC `services/mcp/elicitationHandler.ts`.
 //!
-//! This module owns the data model of MCP elicitation requests, the handlers
-//! `registerElicitationHandler` puts on a connection, and the elicitation
-//! hooks. The terminal UI lives in `components/mcp/elicitation_dialog.rs`;
-//! the SDK side (dispatch to a connection's handler, the default handler, the
-//! URL-mode refusal) and the tool call's -32042 retry stay in
-//! `services/mcp/client.rs`, as in CC. A queued event carries its producer's
-//! callbacks (`respond`, and the retry's `onWaitingDismiss`), as CC's does.
-//! The hooks run and their results are reduced in `services/hooks/elicitation.rs`
-//! (CC `utils/hooks.ts`); what they mean for the request is decided here.
+//! This module owns the data model of MCP elicitation requests and how one is
+//! read off the wire, the handlers `registerElicitationHandler` puts on a
+//! connection, and the elicitation hooks. The terminal UI lives in
+//! `components/mcp/elicitation_dialog.rs`; the rest of the SDK side (dispatch
+//! to a connection's handler, the default handler, the URL-mode refusal) and
+//! the tool call's -32042 retry stay in `services/mcp/client.rs`, as in CC. A
+//! queued event carries its producer's callbacks (`respond`, and the retry's
+//! `onWaitingDismiss`), as CC's does. The hooks run and their results are
+//! reduced in `services/hooks/elicitation.rs` (CC `utils/hooks.ts`); what they
+//! mean for the request is decided here.
 
 use super::client::McpClient;
 use crate::services::hooks::HookElicitationResponse;
-use rmcp::model::ElicitRequestParams as RmcpElicitRequestParams;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::oneshot;
 
 /// Maps to: CC `ElicitationWaitingState`.
@@ -244,36 +244,48 @@ fn hook_response_to_result(response: &HookElicitationResponse) -> ElicitationRes
 pub(crate) const ELICITATION_COMPLETE_NOTIFICATION_METHOD: &str =
     "notifications/elicitation/complete";
 
-/// CC `ElicitationRequestEvent.params`, which is the SDK request params.
-pub(crate) fn rmcp_elicitation_params_to_event_params(
-    params: &RmcpElicitRequestParams,
-) -> ElicitationRequestParams {
-    match params {
-        RmcpElicitRequestParams::FormElicitationParams {
-            message,
-            requested_schema,
-            ..
-        } => ElicitationRequestParams::Form {
-            message: message.clone(),
-            requested_schema: serde_json::to_value(requested_schema)
-                .unwrap_or_else(|_| Value::Object(Map::new())),
-        },
-        RmcpElicitRequestParams::UrlElicitationParams {
-            message,
-            url,
-            elicitation_id,
-            ..
-        } => ElicitationRequestParams::Url {
-            message: message.clone(),
-            url: url.clone(),
-            elicitation_id: Some(elicitation_id.clone()),
-        },
-        _ => ElicitationRequestParams::Form {
-            // Safe fallback for future rmcp variants; current MCP variants
-            // map above and match CC `getElicitationMode(...)`.
-            message: "Unsupported MCP elicitation request".to_string(),
-            requested_schema: Value::Object(Map::new()),
-        },
+/// An `elicitation/create`'s params as its handler gets them: read by the
+/// SDK's `ElicitRequestSchema` (`setRequestHandler`, `shared/protocol.js:
+/// 881-883`), which drops the keys it does not know, and with JavaScript's
+/// numbers, for which a `10.0` is `10`.
+pub(crate) fn parse_elicit_request(
+    params: Option<Value>,
+) -> Result<ElicitationRequestParams, crate::utils::zod::ZodError> {
+    let mut request = serde_json::json!({ "method": "elicitation/create" });
+    if let Some(params) = params {
+        request["params"] = params;
+    }
+    let mut request = crate::utils::zod::safe_parse(
+        crate::utils::mcp_sdk::types::elicit_request_schema(),
+        &request,
+    )?;
+    let params = &mut request["params"];
+    as_javascript_numbers(params);
+    let string = |key: &str| params[key].as_str().unwrap_or_default().to_string();
+    Ok(if params["mode"] == "url" {
+        ElicitationRequestParams::Url {
+            message: string("message"),
+            url: string("url"),
+            elicitation_id: Some(string("elicitationId")),
+        }
+    } else {
+        ElicitationRequestParams::Form {
+            message: string("message"),
+            requested_schema: params["requestedSchema"].take(),
+        }
+    })
+}
+
+fn as_javascript_numbers(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(number) = number.as_f64() {
+                *value = crate::utils::zod::js_number_to_json(number);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(as_javascript_numbers),
+        Value::Object(fields) => fields.values_mut().for_each(as_javascript_numbers),
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
     }
 }
 
@@ -360,7 +372,7 @@ pub(super) fn register_elicitation_handler(
 /// (`elicitationHandler.ts:77-171`).
 async fn queue_elicitation_request(
     server_name: String,
-    request: RmcpElicitRequestParams,
+    params: ElicitationRequestParams,
     request_id: String,
     signal: crate::tool::AbortController,
     store: crate::state::store::AppStore,
@@ -369,11 +381,11 @@ async fn queue_elicitation_request(
         &server_name,
         &format!(
             "Received elicitation request: {}",
-            elicitation_request_json(&request)
+            elicitation_request_json(&params)
         ),
     );
     // `:91-95`: the hooks run under the request's `extra.signal`.
-    if let Some(hook_response) = run_elicitation_hooks(&server_name, &request, &signal).await {
+    if let Some(hook_response) = run_elicitation_hooks(&server_name, &params, &signal).await {
         crate::utils::log::log_mcp_debug(
             &server_name,
             &format!(
@@ -384,7 +396,6 @@ async fn queue_elicitation_request(
         return hook_response;
     }
 
-    let params = rmcp_elicitation_params_to_event_params(&request);
     // `:83` and `:109-112`.
     let mode = get_elicitation_mode(&params);
     let elicitation_id = match &params {
@@ -466,10 +477,27 @@ async fn queue_elicitation_request(
     .await
 }
 
-/// CC `jsonStringify(request)` of an `elicitation/create` request; the
+/// CC `jsonStringify(request)` of an `elicitation/create` request, without
+/// the `_meta`, the `task` and the `mode: "form"` a server may send; the
 /// default handler in client.rs logs the same.
-pub(crate) fn elicitation_request_json(request: &RmcpElicitRequestParams) -> Value {
-    serde_json::json!({ "method": "elicitation/create", "params": request })
+pub(crate) fn elicitation_request_json(params: &ElicitationRequestParams) -> Value {
+    let params = match params {
+        ElicitationRequestParams::Form {
+            message,
+            requested_schema,
+        } => serde_json::json!({ "message": message, "requestedSchema": requested_schema }),
+        ElicitationRequestParams::Url {
+            message,
+            url,
+            elicitation_id,
+        } => serde_json::json!({
+            "mode": "url",
+            "message": message,
+            "elicitationId": elicitation_id,
+            "url": url,
+        }),
+    };
+    serde_json::json!({ "method": "elicitation/create", "params": params })
 }
 
 /// CC `jsonStringify(result)` of an `ElicitResult`.
@@ -479,54 +507,6 @@ pub(crate) fn elicitation_result_json(result: &ElicitationResult) -> Value {
         json["content"] = content.clone();
     }
     json
-}
-
-/// The hook inputs CC reads off the request params inline: message, schema,
-/// mode, URL and elicitation id (`elicitationHandler.ts:220-234`).
-fn rmcp_elicitation_hook_details(
-    params: &RmcpElicitRequestParams,
-) -> (
-    String,
-    Option<Value>,
-    &'static str,
-    Option<String>,
-    Option<String>,
-) {
-    match params {
-        RmcpElicitRequestParams::FormElicitationParams {
-            message,
-            requested_schema,
-            ..
-        } => (
-            message.clone(),
-            Some(
-                serde_json::to_value(requested_schema)
-                    .unwrap_or_else(|_| Value::Object(Map::new())),
-            ),
-            "form",
-            None,
-            None,
-        ),
-        RmcpElicitRequestParams::UrlElicitationParams {
-            message,
-            url,
-            elicitation_id,
-            ..
-        } => (
-            message.clone(),
-            None,
-            "url",
-            Some(url.clone()),
-            Some(elicitation_id.clone()),
-        ),
-        _ => (
-            "Unsupported MCP elicitation request".to_string(),
-            None,
-            "form",
-            None,
-            None,
-        ),
-    }
 }
 
 /// Stands in for the hook lookup `executeHooksOutsideREPL` does
@@ -558,21 +538,31 @@ fn load_mcp_elicitation_hooks_config_and_env() -> Option<(
 /// signal; a blocking error is a decline, a hook's response the answer.
 pub(crate) async fn run_elicitation_hooks(
     server_name: &str,
-    request: &RmcpElicitRequestParams,
+    params: &ElicitationRequestParams,
     signal: &crate::tool::AbortController,
 ) -> Option<ElicitationResult> {
     let (config, hook_context, base_env) = load_mcp_elicitation_hooks_config_and_env()?;
-    let (message, requested_schema, mode, url, elicitation_id) =
-        rmcp_elicitation_hook_details(request);
+    // `:220-234`.
+    let (message, requested_schema, url, elicitation_id) = match params {
+        ElicitationRequestParams::Form {
+            message,
+            requested_schema,
+        } => (message, Some(requested_schema.clone()), None, None),
+        ElicitationRequestParams::Url {
+            message,
+            url,
+            elicitation_id,
+        } => (message, None, Some(url.as_str()), elicitation_id.as_deref()),
+    };
     let hook_result = crate::services::hooks::elicitation::execute_elicitation_hooks(
         &config,
         &hook_context,
         server_name,
-        &message,
+        message,
         requested_schema,
-        Some(mode),
-        url.as_deref(),
-        elicitation_id.as_deref(),
+        Some(get_elicitation_mode(params).as_str()),
+        url,
+        elicitation_id,
         base_env,
         Some(signal),
     )
@@ -719,13 +709,11 @@ mod tests {
 
     use test_support::with_elicitation_hooks;
 
-    fn form_request() -> RmcpElicitRequestParams {
-        serde_json::from_value(serde_json::json!({
-            "mode": "form",
-            "message": "Pick one",
-            "requestedSchema": {"type": "object", "properties": {}}
-        }))
-        .unwrap()
+    fn form_request() -> ElicitationRequestParams {
+        ElicitationRequestParams::Form {
+            message: "Pick one".to_string(),
+            requested_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
     }
 
     /// CC `elicitationHandler.ts:91-95`, `:159-165`, over

@@ -12,9 +12,9 @@
 //! components and slash commands must not instantiate transports directly.
 
 use super::elicitation_handler::{
-    ElicitationAction, ElicitationMode, ElicitationRequestEvent, ElicitationResult,
-    ElicitationWaitingDismissAction, ElicitationWaitingState, elicitation_request_json,
-    elicitation_result_json, rmcp_elicitation_params_to_event_params, run_elicitation_hooks,
+    ElicitationAction, ElicitationMode, ElicitationRequestEvent, ElicitationRequestParams,
+    ElicitationResult, ElicitationWaitingDismissAction, ElicitationWaitingState,
+    elicitation_request_json, elicitation_result_json, parse_elicit_request, run_elicitation_hooks,
     run_elicitation_result_hooks,
 };
 use super::types::{
@@ -919,14 +919,14 @@ mod runtime {
     use rmcp::handler::client::ClientHandler;
     use rmcp::model::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientJsonRpcMessage,
-        ClientNotification, CustomNotification, ElicitRequestParams as RmcpElicitRequestParams,
-        ElicitResult as RmcpElicitResult, ElicitationAction as RmcpElicitationAction,
-        ElicitationCapability, ErrorCode, GetPromptRequestParams, Implementation,
-        InitializeRequestParams, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
-        RootsCapabilities,
+        ClientNotification, CustomNotification, CustomRequest, CustomResult,
+        ElicitRequestParams as RmcpElicitRequestParams, ElicitResult as RmcpElicitResult,
+        ElicitationAction as RmcpElicitationAction, ElicitationCapability, ErrorCode,
+        GetPromptRequestParams, Implementation, InitializeRequestParams, ProtocolVersion,
+        ReadResourceRequestParams, RequestMetaObject, RootsCapabilities,
     };
     use sse_stream::Sse;
-    // SEP-2577 deprecates roots in the 2026-07-28 draft; CC's SDK (1.29)
+    // SEP-2577 deprecates roots in the 2026-07-28 draft; CC's SDK (1.27.1)
     // still serves `roots/list`, on the 2025-11-25 protocol Cometix speaks.
     #[allow(deprecated)]
     use rmcp::model::{ListRootsResult, Root};
@@ -969,7 +969,7 @@ mod runtime {
     /// CC `client.connect(transport)`: the `initialize` handshake.
     ///
     /// rmcp's client also keeps a response cache (SEP-2549) that the SDK CC
-    /// runs on (1.29) does not have: `resources/read` and the `*/list`
+    /// runs on (1.27.1) does not have: `resources/read` and the `*/list`
     /// helpers answer from it while a server's `ttlMs` lasts, and fall back
     /// to a stale entry when a refetch fails. CC sends every request and
     /// surfaces every failure, so the cache is off for every connection
@@ -1106,7 +1106,7 @@ mod runtime {
     /// the request is cancelled — and answers the request.
     pub(crate) type ElicitationHandler = Arc<
         dyn Fn(
-                RmcpElicitRequestParams,
+                ElicitationRequestParams,
                 String,
                 crate::tool::AbortController,
             ) -> futures::future::BoxFuture<'static, ElicitationResult>
@@ -1320,12 +1320,12 @@ mod runtime {
 
         /// Maps to: SDK `Client.setRequestHandler(ElicitRequestSchema,
         /// handler)` (`client/index.js:169-279`, over
-        /// `shared/protocol.js:886-893`), replacing the handler registered
+        /// `shared/protocol.js:878-885`), replacing the handler registered
         /// before.
         pub(crate) fn set_elicitation_handler(
             &self,
             handler: impl Fn(
-                RmcpElicitRequestParams,
+                ElicitationRequestParams,
                 String,
                 crate::tool::AbortController,
             ) -> futures::future::BoxFuture<'static, ElicitationResult>
@@ -1478,6 +1478,102 @@ mod runtime {
         fn registered_handler(&self, method: &str) -> Option<NotificationHandler> {
             McpClient(self.client.get()?.upgrade()?).notification_handler(method)
         }
+
+        /// Answers an `elicitation/create`, whichever way rmcp read it. What
+        /// its own types turn down, an integer field's `10.0` among it, comes
+        /// as a custom request with the params as sent. What they take comes
+        /// as they left it, and they take some requests the SDK refuses or
+        /// reads otherwise (docs/TODO.md): an optional key that is `null`,
+        /// a `mode` that is neither `form` nor `url`, a field with both
+        /// `enum` and `oneOf`, a `task`.
+        fn answer_elicitation(
+            &self,
+            params: Option<Value>,
+            context: RequestContext<RoleClient>,
+        ) -> impl Future<Output = Result<ElicitationResult, McpError>> + Send + '_ {
+            let server_name = self.server_name.clone();
+            let handler = self
+                .client
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|client| McpClient(client).elicitation_handler());
+            let request_id = context.id.to_string();
+            let ct = context.ct.clone();
+            async move {
+                // `Protocol.setRequestHandler` parses the request before any
+                // handler (`shared/protocol.js:881-883`); the `ZodError` it
+                // throws has no code of its own (`:390-398`).
+                let params = parse_elicit_request(params).map_err(|error| {
+                    McpError::new(ErrorCode::INTERNAL_ERROR, error.message(), None)
+                })?;
+                // SDK `Client.setRequestHandler`'s elicitation wrapper
+                // (`client/index.js:191-207`): the client declares an empty
+                // `elicitation: {}` (`get_info` below, CC `client.ts:999`),
+                // which `getSupportedElicitationModes` (`:60-70`) reads as
+                // form mode only, so a URL-mode request is refused before any
+                // handler sees it.
+                if matches!(params, ElicitationRequestParams::Url { .. }) {
+                    return Err(crate::utils::mcp_sdk::types::mcp_error(
+                        ErrorCode::INVALID_PARAMS,
+                        "Client does not support URL-mode elicitation requests",
+                    ));
+                }
+                let result = match handler {
+                    // `Protocol._onrequest` (`shared/protocol.js:310-316`)
+                    // hands the handler `extra.signal`, which `_oncancel`
+                    // (`:169-177`) aborts when the server cancels the
+                    // request; the handler runs on to its answer. The SDK
+                    // also aborts it the moment the transport closes
+                    // (`_onclose`, `:254-258`); rmcp cancels the request's
+                    // token only once its service ends, after up to five
+                    // seconds of draining (registered in docs/TODO.md).
+                    Some(handler) => {
+                        let signal = crate::tool::AbortController::default();
+                        let answered = handler(params, request_id, signal.clone());
+                        let aborted = async {
+                            ct.cancelled().await;
+                            signal.abort();
+                        };
+                        tokio::pin!(answered, aborted);
+                        tokio::select! {
+                            biased;
+                            () = &mut aborted => answered.await,
+                            result = &mut answered => result,
+                        }
+                    }
+                    // Maps to: CC the default handler `connectToServer`
+                    // registers (`client.ts:1188-1197`), until
+                    // `onConnectionAttempt` registers the real one.
+                    None => {
+                        crate::utils::log::log_mcp_debug(
+                            &server_name,
+                            &format!(
+                                "Elicitation request received during initialization: {}",
+                                elicitation_request_json(&params)
+                            ),
+                        );
+                        ElicitationResult::new(ElicitationAction::Cancel)
+                    }
+                };
+                // The wrapper's `safeParse(ElicitResultSchema, result)`
+                // (`:220-226`): what fails it is answered with an
+                // InvalidParams error, and what passes is sent as the schema
+                // left it — a `null` content dropped.
+                match crate::utils::zod::safe_parse(
+                    crate::utils::mcp_sdk::types::elicit_result_schema(),
+                    &elicitation_result_json(&result),
+                ) {
+                    Ok(data) => Ok(ElicitationResult {
+                        content: data.get("content").cloned(),
+                        ..result
+                    }),
+                    Err(error) => Err(crate::utils::mcp_sdk::types::mcp_error(
+                        ErrorCode::INVALID_PARAMS,
+                        &format!("Invalid elicitation result: {}", error.message()),
+                    )),
+                }
+            }
+        }
     }
 
     fn elicitation_result_to_rmcp(result: ElicitationResult) -> RmcpElicitResult {
@@ -1491,6 +1587,12 @@ mod runtime {
             out.content = Some(content);
         }
         out
+    }
+
+    /// `Protocol._onrequest` without a handler for the method
+    /// (`shared/protocol.js:286-294`).
+    fn method_not_found() -> McpError {
+        McpError::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None)
     }
 
     impl ClientHandler for CometixMcpClientHandler {
@@ -1533,89 +1635,38 @@ mod runtime {
             }
         }
 
+        #[allow(deprecated)]
+        fn create_message(
+            &self,
+            _params: rmcp::model::CreateMessageRequestParams,
+            _context: RequestContext<RoleClient>,
+        ) -> impl Future<Output = Result<rmcp::model::CreateMessageResult, McpError>> + Send + '_
+        {
+            std::future::ready(Err(method_not_found()))
+        }
+
         fn create_elicitation(
             &self,
             request: RmcpElicitRequestParams,
             context: RequestContext<RoleClient>,
         ) -> impl Future<Output = Result<RmcpElicitResult, McpError>> + Send + '_ {
-            let server_name = self.server_name.clone();
-            let handler = self
-                .client
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .and_then(|client| McpClient(client).elicitation_handler());
-            let request_id = context.id.to_string();
-            let ct = context.ct.clone();
+            let answered = self.answer_elicitation(serde_json::to_value(request).ok(), context);
+            async move { answered.await.map(elicitation_result_to_rmcp) }
+        }
+
+        fn on_custom_request(
+            &self,
+            request: CustomRequest,
+            context: RequestContext<RoleClient>,
+        ) -> impl Future<Output = Result<CustomResult, McpError>> + Send + '_ {
+            use rmcp::model::ConstString as _;
             async move {
-                // SDK `Client.setRequestHandler`'s elicitation wrapper
-                // (`client/index.js:191-207`): the client declares an empty
-                // `elicitation: {}` (`get_info` above, CC `client.ts:999`),
-                // which `getSupportedElicitationModes` (`:60-70`) reads as
-                // form mode only, so a URL-mode request is refused before any
-                // handler sees it.
-                if matches!(
-                    request,
-                    RmcpElicitRequestParams::UrlElicitationParams { .. }
-                ) {
-                    return Err(crate::utils::mcp_sdk::types::mcp_error(
-                        rmcp::model::ErrorCode::INVALID_PARAMS,
-                        "Client does not support URL-mode elicitation requests",
-                    ));
+                if request.method != rmcp::model::ElicitationCreateRequestMethod::VALUE {
+                    return Err(method_not_found());
                 }
-                let result = match handler {
-                    // `Protocol._onrequest` (`shared/protocol.js:310-316`)
-                    // hands the handler `extra.signal`, which `_oncancel`
-                    // (`:169-177`) aborts when the server cancels the
-                    // request; the handler runs on to its answer. The SDK
-                    // also aborts it the moment the transport closes
-                    // (`_onclose`, `:254-258`); rmcp cancels the request's
-                    // token only once its service ends, after up to five
-                    // seconds of draining (registered in docs/TODO.md).
-                    Some(handler) => {
-                        let signal = crate::tool::AbortController::default();
-                        let answered = handler(request, request_id, signal.clone());
-                        let aborted = async {
-                            ct.cancelled().await;
-                            signal.abort();
-                        };
-                        tokio::pin!(answered, aborted);
-                        tokio::select! {
-                            biased;
-                            () = &mut aborted => answered.await,
-                            result = &mut answered => result,
-                        }
-                    }
-                    // Maps to: CC the default handler `connectToServer`
-                    // registers (`client.ts:1188-1197`), until
-                    // `onConnectionAttempt` registers the real one.
-                    None => {
-                        crate::utils::log::log_mcp_debug(
-                            &server_name,
-                            &format!(
-                                "Elicitation request received during initialization: {}",
-                                elicitation_request_json(&request)
-                            ),
-                        );
-                        ElicitationResult::new(ElicitationAction::Cancel)
-                    }
-                };
-                // The wrapper's `safeParse(ElicitResultSchema, result)`
-                // (`:220-226`): what fails it is answered with an
-                // InvalidParams error, and what passes is sent as the schema
-                // left it — a `null` content dropped.
-                match crate::utils::zod::safe_parse(
-                    crate::utils::mcp_sdk::types::elicit_result_schema(),
-                    &elicitation_result_json(&result),
-                ) {
-                    Ok(data) => Ok(elicitation_result_to_rmcp(ElicitationResult {
-                        content: data.get("content").cloned(),
-                        ..result
-                    })),
-                    Err(error) => Err(crate::utils::mcp_sdk::types::mcp_error(
-                        rmcp::model::ErrorCode::INVALID_PARAMS,
-                        &format!("Invalid elicitation result: {}", error.message()),
-                    )),
-                }
+                self.answer_elicitation(request.params, context)
+                    .await
+                    .map(|result| CustomResult(elicitation_result_json(&result)))
             }
         }
 
@@ -2867,7 +2918,7 @@ mod runtime {
 
     pub(super) fn url_elicitations_from_error(
         error: &anyhow::Error,
-    ) -> Vec<RmcpElicitRequestParams> {
+    ) -> Vec<ElicitationRequestParams> {
         // Maps to: CC validation of `error.data.elicitations` elements in
         // `callMCPToolWithUrlElicitationRetry(...)`.
         let Some(error) = mcp_error_from_anyhow(error) else {
@@ -2894,11 +2945,10 @@ mod runtime {
                     .and_then(Value::as_str)?
                     .to_string();
                 let message = object.get("message").and_then(Value::as_str)?.to_string();
-                Some(RmcpElicitRequestParams::UrlElicitationParams {
-                    meta: None,
+                Some(ElicitationRequestParams::Url {
                     message,
                     url,
-                    elicitation_id,
+                    elicitation_id: Some(elicitation_id),
                 })
             })
             .collect()
@@ -3335,15 +3385,16 @@ mod runtime {
     /// its `setAppState` is in CC (`forkedAgent.ts:410`).
     async fn wait_for_url_elicitation_retry(
         server_name: &str,
-        request: &RmcpElicitRequestParams,
+        request: &ElicitationRequestParams,
         signal: &crate::tool::AbortController,
         set_app_state: &crate::tool::AppStoreRef,
     ) -> ElicitationResult {
-        let elicitation_id = match request {
-            RmcpElicitRequestParams::UrlElicitationParams { elicitation_id, .. } => {
-                elicitation_id.clone()
-            }
-            _ => return ElicitationResult::new(ElicitationAction::Cancel),
+        let ElicitationRequestParams::Url {
+            elicitation_id: Some(elicitation_id),
+            ..
+        } = request
+        else {
+            return ElicitationResult::new(ElicitationAction::Cancel);
         };
         if signal.is_aborted() {
             return ElicitationResult::new(ElicitationAction::Cancel);
@@ -3391,7 +3442,7 @@ mod runtime {
         let mut event = ElicitationRequestEvent::new(
             server_name.to_string(),
             format!("error-elicit-{elicitation_id}"),
-            rmcp_elicitation_params_to_event_params(request),
+            request.clone(),
             signal.clone(),
             respond,
         );
@@ -3434,7 +3485,7 @@ mod runtime {
     pub(super) async fn process_url_elicitation_required(
         server_name: &str,
         tool: &str,
-        elicitations: Vec<RmcpElicitRequestParams>,
+        elicitations: Vec<ElicitationRequestParams>,
         signal: &crate::tool::AbortController,
         set_app_state: &crate::tool::AppStoreRef,
         handle_elicitation: crate::tool::HandleElicitationCallback,
@@ -3460,21 +3511,14 @@ mod runtime {
             // CC client.ts:2944-2947, the callback taking the tool call's
             // signal.
             let user_result = if let Some(handler) = handle_elicitation.get() {
-                handler(
-                    server_name.to_string(),
-                    rmcp_elicitation_params_to_event_params(&elicitation),
-                    signal.clone(),
-                )
-                .await
+                handler(server_name.to_string(), elicitation.clone(), signal.clone()).await
             } else {
                 wait_for_url_elicitation_retry(server_name, &elicitation, signal, set_app_state)
                     .await
             };
             let elicitation_id = match &elicitation {
-                RmcpElicitRequestParams::UrlElicitationParams { elicitation_id, .. } => {
-                    Some(elicitation_id.as_str())
-                }
-                _ => None,
+                ElicitationRequestParams::Url { elicitation_id, .. } => elicitation_id.as_deref(),
+                ElicitationRequestParams::Form { .. } => None,
             };
             // `client.ts:3000-3006`: `runElicitationResultHooks(serverName,
             // userResult, signal, 'url', elicitationId)`.
@@ -5787,17 +5831,16 @@ rl.on('line', line => {
         let elicitations = runtime::url_elicitations_from_error(&error);
         assert_eq!(elicitations.len(), 1);
         match &elicitations[0] {
-            rmcp::model::ElicitRequestParams::UrlElicitationParams {
+            ElicitationRequestParams::Url {
                 message,
                 url,
                 elicitation_id,
-                ..
             } => {
                 assert_eq!(message, "Authorize");
                 assert_eq!(url, "https://example.com/auth");
-                assert_eq!(elicitation_id, "elicit-1");
+                assert_eq!(elicitation_id.as_deref(), Some("elicit-1"));
             }
-            _ => panic!("expected URL elicitation"),
+            ElicitationRequestParams::Form { .. } => panic!("expected URL elicitation"),
         }
     }
 
@@ -5814,13 +5857,11 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let elicitation =
-                    |id: &str| rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                        meta: None,
-                        message: "Authorize".to_string(),
-                        url: "https://example.com/auth".to_string(),
-                        elicitation_id: id.to_string(),
-                    };
+                let elicitation = |id: &str| ElicitationRequestParams::Url {
+                    message: "Authorize".to_string(),
+                    url: "https://example.com/auth".to_string(),
+                    elicitation_id: Some(id.to_string()),
+                };
 
                 let store = crate::state::store::AppStore::new(
                     crate::state::app_state_store::AppState::default(),
@@ -5898,8 +5939,7 @@ rl.on('line', line => {
                     None,
                 );
                 let signal = crate::tool::AbortController::default();
-                let call = |server: &'static str,
-                            request: rmcp::model::ElicitRequestParams| {
+                let call = |server: &'static str, request: ElicitationRequestParams| {
                     let (signal, store) =
                         (signal.clone(), crate::tool::AppStoreRef::new(store.clone()));
                     tokio::spawn(async move {
@@ -5916,11 +5956,10 @@ rl.on('line', line => {
                 };
 
                 const SERVER_ACCEPT: &str = "docs-url-elicit-accept";
-                let accept = rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                    meta: None,
+                let accept = ElicitationRequestParams::Url {
                     message: "Authorize".to_string(),
                     url: "https://example.com/auth".to_string(),
-                    elicitation_id: "elicit-accept".to_string(),
+                    elicitation_id: Some("elicit-accept".to_string()),
                 };
                 let accept_handle = call(SERVER_ACCEPT, accept);
                 until_state(&store, "the accept request's queued event", |state| {
@@ -5955,11 +5994,10 @@ rl.on('line', line => {
                         ElicitationWaitingDismissAction::Dismiss,
                     ),
                 ] {
-                    let request = rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                        meta: None,
+                    let request = ElicitationRequestParams::Url {
                         message: "Authorize".to_string(),
                         url: "https://example.com/auth".to_string(),
-                        elicitation_id: server.to_string(),
+                        elicitation_id: Some(server.to_string()),
                     };
                     store.replace_with(|app| app.elicitation = Default::default());
                     let handle = call(server, request);
@@ -5986,11 +6024,10 @@ rl.on('line', line => {
 
                 // `:2977-2983`: a decline in phase 1 resolves the retry.
                 const SERVER_DECLINE: &str = "docs-url-elicit-decline";
-                let decline = rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                    meta: None,
+                let decline = ElicitationRequestParams::Url {
                     message: "Authorize".to_string(),
                     url: "https://example.com/auth".to_string(),
-                    elicitation_id: "elicit-decline".to_string(),
+                    elicitation_id: Some("elicit-decline".to_string()),
                 };
                 let decline_handle = call(SERVER_DECLINE, decline);
                 until_state(&store, "the decline request's queued event", |state| {
@@ -6045,11 +6082,10 @@ rl.on('line', line => {
                     runtime::process_url_elicitation_required(
                         "docs",
                         "login",
-                        vec![rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                            meta: None,
+                        vec![ElicitationRequestParams::Url {
                             message: "Authorize".to_string(),
                             url: "https://example.com/auth".to_string(),
-                            elicitation_id: "e1".to_string(),
+                            elicitation_id: Some("e1".to_string()),
                         }],
                         &signal,
                         &crate::tool::AppStoreRef::new(store),
@@ -6092,11 +6128,10 @@ rl.on('line', line => {
                     crate::state::app_state_store::AppState::default(),
                     None,
                 );
-                let request = |id: &str| rmcp::model::ElicitRequestParams::UrlElicitationParams {
-                    meta: None,
+                let request = |id: &str| ElicitationRequestParams::Url {
                     message: "Authorize".to_string(),
                     url: "https://example.com/auth".to_string(),
-                    elicitation_id: id.to_string(),
+                    elicitation_id: Some(id.to_string()),
                 };
                 let canceled = |result: Option<Value>| {
                     result.expect("a cancel resolves the tool call")["content"][0]["text"]

@@ -153,6 +153,17 @@ fn format_num(value: f64, is_integer_schema: bool) -> String {
     }
 }
 
+/// CC's `${bound} ${plural(bound, word)}`: a schema's length and item limits
+/// may be any number, a fraction included.
+pub(crate) fn counted(bound: f64, word: &str) -> String {
+    let number = if bound == 1.0 { 1 } else { 2 };
+    format!(
+        "{} {}",
+        javascript_number_to_string(bound),
+        plural(number, word, None)
+    )
+}
+
 fn number_range_message(schema: &Value, is_integer_schema: bool) -> String {
     let type_label = if is_integer_schema {
         "an integer"
@@ -237,22 +248,16 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
             // runs every check, and a failure is every issue's message joined
             // with '; ' (`:239-242`). `.url()` (format `uri`) rewrites the
             // value to its `href`, which is what `parseResult.data` returns.
-            let length = string_value.encode_utf16().count() as u64;
+            let length = string_value.encode_utf16().count() as f64;
             let mut issues = Vec::new();
-            if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+            if let Some(min) = schema.get("minLength").and_then(Value::as_f64) {
                 if length < min {
-                    issues.push(format!(
-                        "Must be at least {min} {}",
-                        plural(min as usize, "character", None)
-                    ));
+                    issues.push(format!("Must be at least {}", counted(min, "character")));
                 }
             }
-            if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+            if let Some(max) = schema.get("maxLength").and_then(Value::as_f64) {
                 if length > max {
-                    issues.push(format!(
-                        "Must be at most {max} {}",
-                        plural(max as usize, "character", None)
-                    ));
+                    issues.push(format!("Must be at most {}", counted(max, "character")));
                 }
             }
             let mut value = string_value.to_string();

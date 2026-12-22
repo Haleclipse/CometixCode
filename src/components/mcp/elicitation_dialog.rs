@@ -16,11 +16,11 @@ use crate::services::mcp::elicitation_handler::{
 use crate::tool::AbortController;
 use crate::utils::js_date::{parse_date, short_time_zone_name};
 use crate::utils::mcp::elicitation_validation::{
-    get_enum_label, get_enum_values, get_multi_select_label, get_multi_select_values,
+    counted, get_enum_label, get_enum_values, get_multi_select_label, get_multi_select_values,
     is_date_time_schema, is_enum_schema, is_multi_select_enum_schema, validate_elicitation_input,
     validate_elicitation_input_async,
 };
-use crate::utils::string_utils::{JsTrim, plural};
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use crate::utils::zod::{js_string, js_to_boolean};
 use iocraft::prelude::*;
@@ -230,23 +230,17 @@ const REQUIRED_ERROR: &str = "This field is required";
 /// too many values. `minItems` does not hold for an optional field left
 /// empty.
 fn multi_select_error(schema: &Value, selected: usize, is_required: bool) -> Option<String> {
-    let bound = |key: &str| schema.get(key).and_then(Value::as_u64);
+    let bound = |key: &str| schema.get(key).and_then(Value::as_f64);
     if let Some(min) = bound("minItems")
-        && (selected as u64) < min
+        && (selected as f64) < min
         && (selected > 0 || is_required)
     {
-        return Some(format!(
-            "Select at least {min} {}",
-            plural(min as usize, "item", None)
-        ));
+        return Some(format!("Select at least {}", counted(min, "item")));
     }
     if let Some(max) = bound("maxItems")
-        && selected as u64 > max
+        && selected as f64 > max
     {
-        return Some(format!(
-            "Select at most {max} {}",
-            plural(max as usize, "item", None)
-        ));
+        return Some(format!("Select at most {}", counted(max, "item")));
     }
     None
 }
