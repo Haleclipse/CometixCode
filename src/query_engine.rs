@@ -3268,15 +3268,9 @@ async fn insert_input_attachments(
 ) -> Result<(), String> {
     use crate::constants::query_source::QuerySource;
     use crate::utils::attachments::{
-        Attachment, append_submitted_input_attachments, submitted_input_text,
+        command_permissions_position, get_submitted_input_attachments, submitted_input_text,
     };
-    let command_permissions = submitted.iter().position(|message| {
-        matches!(
-            message,
-            Message::Attachment(attachment)
-                if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
-        )
-    });
+    let command_permissions = command_permissions_position(submitted);
     let at = command_permissions.unwrap_or(1).min(submitted.len());
     let Some(text) = submitted_input_text(input, &submitted[..at], preceding_blocks) else {
         return Ok(());
@@ -3291,19 +3285,14 @@ async fn insert_input_attachments(
     let context_messages = std::mem::take(&mut tool_use_context.messages);
     let mut context = tool_use_context.clone();
     tool_use_context.messages = context_messages;
-    let mut messages = history.to_vec();
+    let history = history.to_vec();
     let read = tokio::task::spawn_blocking(move || {
         async_context.sync_scope(|| {
             crate::utils::process_runtime::block_on_from_sync(async move {
-                let before = messages.len();
-                append_submitted_input_attachments(
-                    &text,
-                    &mut context,
-                    &mut messages,
-                    &query_source,
-                )
-                .await;
-                (context, messages.split_off(before))
+                let attachments =
+                    get_submitted_input_attachments(&text, &mut context, &history, &query_source)
+                        .await;
+                (context, attachments)
             })
         })
     })

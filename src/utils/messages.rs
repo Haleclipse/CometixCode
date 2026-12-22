@@ -1104,6 +1104,22 @@ pub fn get_messages_after_compact_boundary_with_options(
     }
 }
 
+/// Maps to: CC `utils/messages.ts:4679-4685` `isThinkingMessage` — an
+/// assistant message of thinking blocks alone. The message's identity is not
+/// one of its blocks.
+pub fn is_thinking_message(message: &crate::types::message::Message) -> bool {
+    use crate::types::message::{AssistantContent, Message};
+    matches!(
+        message,
+        Message::Assistant(assistant) if assistant.content.iter().all(|block| matches!(
+            block,
+            AssistantContent::Thinking(_)
+                | AssistantContent::RedactedThinking { .. }
+                | AssistantContent::MessageIdentity(_)
+        ))
+    )
+}
+
 /// Maps to: CC `utils/messages.ts:2795-2840` `filterUnresolvedToolUses` —
 /// drops an assistant row only when ALL of its tool_use blocks lack a
 /// tool_result anywhere in the transcript (`every`); rows without tool_use

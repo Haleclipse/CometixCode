@@ -39,7 +39,8 @@ const MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE: &str = "Output token limit hit. Resume
 /// Parameters passed to the query seam.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryParams {
-    /// Stable ID for the submitted prompt/command.
+    /// Stable ID for the submitted prompt/command: the id of its message. A
+    /// query CC starts without `processUserInput` has an id no message carries.
     pub turn_id: String,
     /// User-visible input or demo command name that seeded this query.
     pub input: String,
@@ -723,20 +724,29 @@ where
     // first tool batch. Read state updates flow back into the loop context.
     // CC collects them in `processUserInput`, before the query; the REPL
     // leaves that to here, and the headless engine, whose source is `sdk`,
-    // has done it as it submitted the input.
-    let attachment_input =
-        crate::utils::attachments::submitted_input_text(&params.input, &model_messages, 0);
-    if let (QuerySource::Prompt, Some(attachment_input)) = (&params.query_source, attachment_input)
-    {
-        let submitted = model_messages.len();
-        crate::utils::attachments::append_submitted_input_attachments(
+    // has done it as it submitted the input. A query CC starts without
+    // `processUserInput` has none: no message carries its turn id.
+    let prompt = matches!(params.query_source, QuerySource::Prompt)
+        .then(|| {
+            model_messages
+                .iter()
+                .rposition(|message| message.uuid() == params.turn_id)
+        })
+        .flatten();
+    let attachment_input = prompt.and_then(|prompt| {
+        let submitted = &model_messages[prompt..];
+        let end = crate::utils::attachments::command_permissions_position(submitted).unwrap_or(1);
+        crate::utils::attachments::submitted_input_text(&params.input, &submitted[..end], 0)
+    });
+    if let (Some(prompt), Some(attachment_input)) = (prompt, attachment_input) {
+        let attachments = crate::utils::attachments::get_submitted_input_attachments(
             &attachment_input,
             &mut params.tool_use_context,
-            &mut model_messages,
+            &model_messages[..prompt],
             &params.query_source,
         )
         .await;
-        for attachment in &model_messages[submitted..] {
+        for attachment in attachments {
             // One whole `Message` per attachment; the REPL's normalize
             // projection derives the row from the typed model value.
             if event_tx
@@ -746,6 +756,7 @@ where
             {
                 return Ok(transitions::Terminal::new("aborted_streaming"));
             }
+            model_messages.push(attachment);
         }
     }
     // CC `query.ts:280`: `feature('TOKEN_BUDGET') ? createBudgetTracker() :
@@ -6716,24 +6727,37 @@ mod tests {
             // CC processSlashCommand.tsx:1212-1226: the complete prompt's text
             // drives attachment extraction even after UI normalization splits its
             // image and multiple text blocks into separate rows.
+            // The command's own message, which has the turn's id, comes before
+            // the expanded prompt, and `command_permissions` after it.
             let (input, messages, model_messages) = if with_image_prompt {
-                let row = RenderableMessage::user_blocks(
-                    "meta-init-mention",
+                let commands = crate::commands::declared_commands_for_tests();
+                let init = crate::commands::find_command("init", &commands).unwrap();
+                let submitted = crate::utils::process_user_input::process_slash_command::prompt_slash_command_messages(
+                    init,
+                    "",
                     vec![
-                        UserContent::MetaImage {
-                            media_type: "image/png".into(),
-                            data: "aW1hZ2U=".into(),
-                        },
-                        UserContent::MetaText("inspect @note.txt#L2".into()),
-                        UserContent::MetaText(
-                            "keep the reference from the first text block".into(),
-                        ),
+                        UserContent::Text("inspect @note.txt#L2".into()),
+                        UserContent::Text("keep the reference from the first text block".into()),
                     ],
+                    None,
+                    vec![UserContent::Image {
+                        media_type: "image/png".into(),
+                        data: "aW1hZ2U=".into(),
+                    }],
+                    Vec::new(),
+                    Some("turn-at-mention".to_string()),
                 );
-                let RenderableMessageKind::User { message } = row.kind else {
-                    unreachable!()
-                };
-                let model_messages = vec![Message::User(message)];
+                let model_messages = submitted
+                    .messages
+                    .into_iter()
+                    .map(|row| match row.kind {
+                        RenderableMessageKind::User { message } => Message::User(message),
+                        RenderableMessageKind::Attachment(attachment) => Message::Attachment(
+                            crate::types::message::AttachmentMessage::new(attachment),
+                        ),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>();
                 let entries = model_messages
                     .iter()
                     .cloned()
@@ -6748,7 +6772,7 @@ mod tests {
                 (
                     "inspect @note.txt#L2".to_string(),
                     vec![RenderableMessage::user(
-                        "user-at-mention",
+                        "turn-at-mention",
                         "inspect @note.txt#L2",
                     )],
                     Vec::new(),

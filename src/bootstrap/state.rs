@@ -340,6 +340,8 @@ static NEEDS_AUTO_MODE_EXIT_ATTACHMENT: LazyLock<RwLock<bool>> =
 /// section from a cached section whose computed value is `null`/`None`.
 static SYSTEM_PROMPT_SECTION_CACHE: LazyLock<RwLock<HashMap<String, Option<String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Maps to: CC `bootstrap/state.ts:205` `lastEmittedDate`.
+static LAST_EMITTED_DATE: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
 /// Maps to CC `bootstrap/state.ts:1501-1563` invoked-skill preservation state.
 static INVOKED_SKILLS: LazyLock<RwLock<Vec<(String, InvokedSkillInfo)>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
@@ -1543,6 +1545,21 @@ pub fn handle_auto_mode_transition(from_mode: &str, to_mode: &str) {
     if from_is_auto && !to_is_auto {
         set_needs_auto_mode_exit_attachment(true);
     }
+}
+
+/// Maps to: CC `bootstrap/state.ts:1658-1660` `getLastEmittedDate()`.
+pub fn get_last_emitted_date() -> Option<String> {
+    LAST_EMITTED_DATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:1662-1664` `setLastEmittedDate(date)`.
+pub fn set_last_emitted_date(date: Option<String>) {
+    *LAST_EMITTED_DATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = date;
 }
 
 /// Return additional directories from the explicit `--add-dir` flag.

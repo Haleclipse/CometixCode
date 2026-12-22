@@ -328,9 +328,10 @@ pub enum Attachment {
     /// CC inline member (utils/attachments.ts:623-628).
     #[serde(rename = "token_usage", rename_all = "camelCase")]
     TokenUsage {
-        used: u64,
-        total: u64,
-        remaining: u64,
+        used: i64,
+        total: i64,
+        /// Below zero once the context is past the window.
+        remaining: i64,
     },
     /// CC inline member (utils/attachments.ts:629-634). Dollar amounts are
     /// floats; `serde_json::Number` keeps `Eq` derivable.
@@ -1364,6 +1365,21 @@ pub(crate) async fn process_user_input_attachments(
         .collect()
 }
 
+/// Where a prompt command's `command_permissions` is among the `messages` of
+/// the input. The command's own message and its expanded body come before it,
+/// and so do its attachments (`processSlashCommand.tsx:1236-1252`). Any other
+/// input has none: its attachments follow its first message
+/// (`processTextPrompt.ts:83-99`).
+pub(crate) fn command_permissions_position(messages: &[Message]) -> Option<usize> {
+    messages.iter().position(|message| {
+        matches!(
+            message,
+            Message::Attachment(attachment)
+                if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
+        )
+    })
+}
+
 /// What CC reads the attachments of a submitted `input` from, `None` if it
 /// has none: the input itself (`processUserInput.ts:495-513`), but the
 /// expanded body of a prompt command (`processSlashCommand.tsx:1222-1235`).
@@ -1404,28 +1420,33 @@ pub(crate) fn submitted_input_text(
 }
 
 /// Maps to: CC `getAttachmentMessages(input, …, [], messages, querySource)`
-/// for a submitted prompt, whose attachments are appended to `messages`:
-/// what `input` mentions first, then the changed files, nested memory, skill
-/// listing and the rest of the shared phase. No queued commands: they are
+/// for a submitted prompt: what `input` mentions, then the changed files,
+/// nested memory, skill listing and the rest of the shared phase. `messages`
+/// is the history before the prompt, as CC passes it: the reminders that come
+/// back every few turns count the turns in it. No queued commands: they are
 /// "handled by query.ts for mid-turn attachments"
 /// (`processUserInput.ts:508`, `processSlashCommand.tsx:1230`).
-pub(crate) async fn append_submitted_input_attachments(
+pub(crate) async fn get_submitted_input_attachments(
     input: &str,
     tool_use_context: &mut ToolUseContext,
-    messages: &mut Vec<Message>,
+    messages: &[Message],
     query_source: &QuerySource,
-) {
-    let mentioned = process_user_input_attachments(input, tool_use_context).await;
-    messages.extend(mentioned.into_iter().map(|item| item.model_message));
-    let shared = get_attachments(GetAttachmentMessagesParams {
-        tool_use_context,
-        messages,
-        query_source,
-        queued_commands: Vec::new(),
-        input: Some(input),
-    })
-    .await;
-    messages.extend(shared.into_iter().map(|item| item.model_message));
+) -> Vec<Message> {
+    let mut attachments = process_user_input_attachments(input, tool_use_context).await;
+    attachments.extend(
+        get_attachments(GetAttachmentMessagesParams {
+            tool_use_context,
+            messages,
+            query_source,
+            queued_commands: Vec::new(),
+            input: Some(input),
+        })
+        .await,
+    );
+    attachments
+        .into_iter()
+        .map(|attachment| attachment.model_message)
+        .collect()
 }
 
 /// The condition of CC `getAttachments`' early return
@@ -1461,6 +1482,29 @@ fn announced_agent_types(messages: &[Message]) -> std::collections::HashSet<Stri
         }
     }
     announced
+}
+
+/// Maps to: CC `utils/attachments.ts:1415-1444` `getDateChangeAttachments` —
+/// the new local date, once it has changed since the last turn. The first turn
+/// only records it. The user context keeps the old one, as its cache does.
+///
+/// `sessionTranscript`'s flush (`:1437-1441`) is under `feature('KAIROS')`,
+/// off in the production build.
+fn get_date_change_attachments() -> Vec<AttachmentContinuation> {
+    let current_date = crate::constants::common::get_local_iso_date();
+    let last_date = crate::bootstrap::state::get_last_emitted_date();
+    if last_date.as_ref() == Some(&current_date) {
+        return Vec::new();
+    }
+    crate::bootstrap::state::set_last_emitted_date(Some(current_date.clone()));
+    if last_date.is_none() {
+        return Vec::new();
+    }
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::DateChange {
+            new_date: current_date,
+        },
+    ))]
 }
 
 /// Maps to: CC `utils/attachments.ts:1446-1452`
@@ -1780,15 +1824,6 @@ fn attachment_payload_type(message: &Message) -> Option<&str> {
     }
 }
 
-fn is_human_turn(message: &Message) -> bool {
-    matches!(
-        message,
-        Message::User(user)
-            if user.content.iter().any(|content| matches!(content, crate::types::message::UserContent::Text(_)))
-                && !user.content.iter().any(|content| matches!(content, crate::types::message::UserContent::ToolResult(_)))
-    )
-}
-
 /// Maps to: CC `utils/attachments.ts:1186-1247` `getPlanModeAttachments`.
 /// Its turn-count helpers remain inline with this source owner.
 fn get_plan_mode_attachments(
@@ -1807,7 +1842,7 @@ fn get_plan_mode_attachments(
     let mut turns_since_last_attachment = 0usize;
     let mut found_plan_attachment = false;
     for message in messages.iter().rev() {
-        if is_human_turn(message) {
+        if crate::utils::message_predicates::is_human_turn(message) {
             turns_since_last_attachment = turns_since_last_attachment.saturating_add(1);
         } else if matches!(
             attachment_payload_type(message),
@@ -1886,6 +1921,270 @@ fn get_plan_mode_exit_attachment(tool_use_context: &ToolUseContext) -> Vec<Attac
             "planFilePath": plan_file_path,
             "planExists": plan_exists,
         }),
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:1335-1374` `getAutoModeAttachments`,
+/// with its two counts (`:1275-1333`): the auto mode instructions, in plan
+/// mode too while auto is active there, again every fifth human turn, in full
+/// every fifth time. An `auto_mode_exit` starts both counts over.
+fn get_auto_mode_attachments(
+    messages: &[Message],
+    tool_use_context: &ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::types::permissions::PermissionMode;
+    const TURNS_BETWEEN_ATTACHMENTS: usize = 5;
+    const FULL_REMINDER_EVERY_N_ATTACHMENTS: usize = 5;
+
+    let mode = tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .mode;
+    if mode != PermissionMode::Auto
+        && !(mode == PermissionMode::Plan
+            && crate::utils::permissions::auto_mode_state::is_auto_mode_active())
+    {
+        return Vec::new();
+    }
+
+    let since_exit = || {
+        messages
+            .iter()
+            .rev()
+            .take_while(|message| attachment_payload_type(message) != Some("auto_mode_exit"))
+    };
+    let is_auto_mode = |message: &&Message| attachment_payload_type(message) == Some("auto_mode");
+    let prior_count = since_exit().filter(is_auto_mode).count();
+    let turns_since_last = since_exit()
+        .take_while(|message| !is_auto_mode(message))
+        .filter(|message| crate::utils::message_predicates::is_human_turn(message))
+        .count();
+    if prior_count > 0 && turns_since_last < TURNS_BETWEEN_ATTACHMENTS {
+        return Vec::new();
+    }
+    let reminder_type = if (prior_count + 1) % FULL_REMINDER_EVERY_N_ATTACHMENTS == 1 {
+        "full"
+    } else {
+        "sparse"
+    };
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::AutoMode {
+            reminder_type: reminder_type.to_string(),
+        },
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:1380-1400` `getAutoModeExitAttachment` —
+/// once after auto mode was left, unless it is active again by then.
+fn get_auto_mode_exit_attachment(tool_use_context: &ToolUseContext) -> Vec<AttachmentContinuation> {
+    if !crate::bootstrap::state::needs_auto_mode_exit_attachment() {
+        return Vec::new();
+    }
+    crate::bootstrap::state::set_needs_auto_mode_exit_attachment(false);
+    if tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .mode
+        == crate::types::permissions::PermissionMode::Auto
+        || crate::utils::permissions::auto_mode_state::is_auto_mode_active()
+    {
+        return Vec::new();
+    }
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::AutoModeExit,
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:3212-3264` `getTodoReminderTurnCounts`
+/// and `:3319-3373` `getTaskReminderTurnCounts`, which differ in the tools and
+/// the attachment they look for: the assistant messages since the last call of
+/// one of `tool_names`, and since the last `reminder` attachment. Thinking
+/// messages do not count.
+fn get_reminder_turn_counts(
+    messages: &[Message],
+    tool_names: &[&str],
+    reminder: &str,
+) -> (usize, usize) {
+    use crate::types::message::AssistantContent;
+    let (mut since_use, mut since_reminder) = (0, 0);
+    let (mut found_use, mut found_reminder) = (false, false);
+    for message in messages.iter().rev() {
+        if let Message::Assistant(assistant) = message {
+            if crate::utils::messages::is_thinking_message(message) {
+                continue;
+            }
+            found_use = found_use
+                || assistant.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        AssistantContent::ToolUse(call) if tool_names.contains(&call.name.as_str())
+                    )
+                });
+            since_use += usize::from(!found_use);
+            since_reminder += usize::from(!found_reminder);
+        } else if attachment_payload_type(message) == Some(reminder) {
+            found_reminder = true;
+        }
+        if found_use && found_reminder {
+            break;
+        }
+    }
+    (since_use, since_reminder)
+}
+
+/// CC `TODO_REMINDER_CONFIG` (`utils/attachments.ts:254-257`), for the todo
+/// and the task reminder alike: due ten assistant messages after both the last
+/// use of the tools and the last reminder.
+fn is_reminder_due(messages: &[Message], tool_names: &[&str], reminder: &str) -> bool {
+    const TURNS_SINCE_WRITE: usize = 10;
+    const TURNS_BETWEEN_REMINDERS: usize = 10;
+    let (since_use, since_reminder) = get_reminder_turn_counts(messages, tool_names, reminder);
+    since_use >= TURNS_SINCE_WRITE && since_reminder >= TURNS_BETWEEN_REMINDERS
+}
+
+/// CC `utils/attachments.ts:200-205`, `:3284-3289`, `:3392-3397`: with
+/// SendUserMessage among the tools the model is told to use it always, and is
+/// not nagged about its todos.
+fn has_brief_tool(tools: &[crate::types::tools::Tool]) -> bool {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    (feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief))
+        && tools
+            .iter()
+            .any(|tool| tool_matches_name(tool, crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME))
+}
+
+/// Maps to: CC `utils/attachments.ts:3266-3317` `getTodoReminderAttachments`.
+fn get_todo_reminder_attachments(
+    messages: &[Message],
+    tool_use_context: &ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::tools::todo_write_tool::constants::TODO_WRITE_TOOL_NAME;
+    let tools = &tool_use_context.tools;
+    if !tools
+        .iter()
+        .any(|tool| tool_matches_name(tool, TODO_WRITE_TOOL_NAME))
+        || has_brief_tool(tools)
+        || !is_reminder_due(messages, &[TODO_WRITE_TOOL_NAME], "todo_reminder")
+    {
+        return Vec::new();
+    }
+    let todo_key = tool_use_context
+        .agent_id
+        .clone()
+        .unwrap_or_else(crate::bootstrap::state::get_session_id);
+    let content = tool_use_context
+        .get_app_state()
+        .todos
+        .get(&todo_key)
+        .cloned()
+        .unwrap_or_default();
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::TodoReminder {
+            item_count: content.len(),
+            content,
+        },
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:3375-3432` `getTaskReminderAttachments`,
+/// which the internal audience does not get (`:3384`).
+fn get_task_reminder_attachments(
+    messages: &[Message],
+    tool_use_context: &ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::tools::task_create_tool::prompt::TASK_CREATE_TOOL_NAME;
+    use crate::tools::task_update_tool::prompt::TASK_UPDATE_TOOL_NAME;
+    use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+    let tools = &tool_use_context.tools;
+    if has_internal_capability(InternalCapability::Prompts)
+        || has_brief_tool(tools)
+        || !tools
+            .iter()
+            .any(|tool| tool_matches_name(tool, TASK_UPDATE_TOOL_NAME))
+        || !is_reminder_due(
+            messages,
+            &[TASK_CREATE_TOOL_NAME, TASK_UPDATE_TOOL_NAME],
+            "task_reminder",
+        )
+    {
+        return Vec::new();
+    }
+    let content = crate::utils::tasks::list_tasks(&crate::utils::tasks::get_task_list_id());
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::TaskReminder {
+            item_count: content.len(),
+            content,
+        },
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:1597-1612` `getOutputStyleAttachment` —
+/// the output style in the settings, when one is chosen.
+fn get_output_style_attachment() -> Vec<AttachmentContinuation> {
+    crate::utils::settings::get_initial_settings()
+        .output_style
+        .filter(|style| !style.is_empty() && style != "default")
+        .map(|style| {
+            attachment_continuation(AttachmentMessage::new(Attachment::OutputStyle { style }))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Maps to: CC `utils/attachments.ts:3439-3462` `getUnifiedTaskAttachments`.
+/// `generateTaskAttachments` never makes one: what is left of it is that the
+/// tasks that ended and were notified leave the store.
+fn get_unified_task_attachments(tool_use_context: &ToolUseContext) -> Vec<AttachmentContinuation> {
+    use crate::utils::task::framework::{
+        apply_task_offsets_and_evictions, generate_task_attachments,
+    };
+    let evicted_task_ids = generate_task_attachments(&tool_use_context.get_app_state());
+    apply_task_offsets_and_evictions(&tool_use_context.app_store, &evicted_task_ids);
+    Vec::new()
+}
+
+/// Maps to: CC `utils/attachments.ts:3807-3826` `getTokenUsageAttachment`.
+fn get_token_usage_attachment(messages: &[Message], model: &str) -> Vec<AttachmentContinuation> {
+    if !crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT").as_deref(),
+    ) {
+        return Vec::new();
+    }
+    let total = crate::services::compact::auto_compact::get_effective_context_window_size(model);
+    let used = crate::utils::tokens::token_count_from_last_api_response(messages);
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::TokenUsage {
+            used,
+            total,
+            remaining: total - used,
+        },
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:3846-3862` `getMaxBudgetUsdAttachment`.
+/// An infinite budget, which CC reports as `$Infinity`, has no JSON number and
+/// is not reported.
+fn get_max_budget_usd_attachment(max_budget_usd: Option<f64>) -> Vec<AttachmentContinuation> {
+    let Some(total) = max_budget_usd else {
+        return Vec::new();
+    };
+    let number = |value: f64| {
+        crate::utils::zod::js_number_to_json(value)
+            .as_number()
+            .cloned()
+    };
+    let used = crate::bootstrap::state::get_total_cost_usd();
+    let (Some(used), Some(total), Some(remaining)) =
+        (number(used), number(total), number(total - used))
+    else {
+        return Vec::new();
+    };
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::BudgetUsd {
+            used,
+            total,
+            remaining,
+        },
     ))]
 }
 
@@ -1973,7 +2272,7 @@ pub async fn get_attachments(
 
     let mut attachments = Vec::new();
     attachments.extend(get_queued_command_attachments(&queued_commands));
-    // CC `:833-835`, after date_change (not ported).
+    attachments.extend(get_date_change_attachments());
     attachments.extend(
         get_ultrathink_effort_attachment(input)
             .into_iter()
@@ -2005,6 +2304,18 @@ pub async fn get_attachments(
     attachments.extend(get_skill_listing_attachments(tool_use_context));
     attachments.extend(get_plan_mode_attachments(messages, tool_use_context));
     attachments.extend(get_plan_mode_exit_attachment(tool_use_context));
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    ) {
+        attachments.extend(get_auto_mode_attachments(messages, tool_use_context));
+        attachments.extend(get_auto_mode_exit_attachment(tool_use_context));
+    }
+    // `:893-897` `todo_reminders`.
+    attachments.extend(if crate::utils::tasks::is_todo_v2_enabled() {
+        get_task_reminder_attachments(messages, tool_use_context)
+    } else {
+        get_todo_reminder_attachments(messages, tool_use_context)
+    });
     // CC `:898-914`: the swarm attachments. The session-memory fork shares
     // the lead's `teamContext`, so it would resolve as the lead and read and
     // mark the lead's messages as ephemeral attachments; it skips the
@@ -2021,15 +2332,24 @@ pub async fn get_attachments(
     // the two are parallel chains, not an either/or on query source.
     attachments.extend(get_agent_pending_message_attachments(tool_use_context));
     attachments.extend(get_critical_system_reminder_attachments(tool_use_context));
+    // The main thread's own (`isMainThread = !agentId`, `:770`, `:944-987`).
+    // `verify_plan_reminder` waits on `pendingPlanVerification`, not ported.
+    let is_main_thread = tool_use_context.agent_id.is_none();
+    if is_main_thread {
+        attachments.extend(get_output_style_attachment());
+    }
     attachments.extend(ide_diagnostics);
     attachments.extend(get_lsp_diagnostic_attachments(
         tool_use_context,
         query_source,
     ));
-    // CC `:964-966`, among the main thread's (`isMainThread = !agentId`,
-    // `:770`), after `unified_tasks` (not ported).
-    if tool_use_context.agent_id.is_none() {
+    if is_main_thread {
+        attachments.extend(get_unified_task_attachments(tool_use_context));
         attachments.extend(get_async_hook_response_attachments().await);
+        attachments.extend(get_token_usage_attachment(messages, &model));
+        attachments.extend(get_max_budget_usd_attachment(
+            tool_use_context.max_budget_usd,
+        ));
     }
     attachments
 }

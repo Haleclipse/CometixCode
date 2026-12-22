@@ -337,11 +337,14 @@ impl HandlePromptSubmit {
             &context.abort_controller,
         )
         .await?;
+        // The command's own message, which comes first.
+        let turn_id = processed
+            .messages
+            .first()
+            .map(|message| message.uuid.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         Ok(Self::into_deferred_query(
-            hook_input,
-            Uuid::new_v4().to_string(),
-            processed,
-            context,
+            hook_input, turn_id, processed, context,
         ))
     }
 
@@ -441,7 +444,9 @@ impl HandlePromptSubmit {
     /// user message and calls `onQuery` without `processUserInput` at all, so
     /// no hook sees it there either; running `process_user_input_base` here is
     /// the port's (TaskList #45, `docs/QUERY_GUARD_CENSUS.md`). The name is
-    /// deliberately loud so it cannot be mistaken for the user path.
+    /// deliberately loud so it cannot be mistaken for the user path. For the
+    /// same reason the message has no attachments: its turn's id is not its
+    /// own ([`QueryParams::turn_id`]).
     pub fn submit_prompt_deferred_query_with_context_skipping_hooks(
         &self,
         input: String,
@@ -454,7 +459,7 @@ impl HandlePromptSubmit {
             super::process_user_input::process_user_input_base(ProcessUserInputParams {
                 input: super::process_user_input::PromptValue::Text(input.clone()),
                 image_metadata_texts: Vec::new(),
-                uuid: Some(turn_id.clone()),
+                uuid: None,
                 mode: ProcessInputMode::Prompt,
                 pre_expansion_input: None,
                 skip_slash_commands: false,
@@ -482,10 +487,6 @@ impl HandlePromptSubmit {
         commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
         tool_use_context: crate::tool::ToolUseContext,
     ) -> Result<HandlePromptSubmitResult, String> {
-        let inputs = commands
-            .iter()
-            .map(|command| command.value.clone())
-            .collect::<Vec<_>>();
         let mut aggregate = HandlePromptSubmitResult {
             messages: Vec::new(),
             pending: Vec::new(),
@@ -570,11 +571,10 @@ impl HandlePromptSubmit {
                 aggregate.model = result.model.clone();
                 aggregate.effort = result.effort.clone();
                 if result.should_query {
-                    let mut current =
+                    // The attachments are the first command's too: the others
+                    // run with `skipAttachments` (`:495`).
+                    let current =
                         Self::into_deferred_query(input, turn_id, result, tool_use_context.clone());
-                    if let Some(params) = current.query_params.as_mut() {
-                        params.input = inputs.join("\n");
-                    }
                     aggregate.pending.extend(current.pending);
                     aggregate.query_params = current.query_params;
                 }

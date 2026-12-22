@@ -36,7 +36,8 @@ pub fn clear_session_caches(preserved_agent_ids: &HashSet<String>) {
     // Clear system prompt injection (cache breaker).
     crate::context::set_system_prompt_injection(None);
 
-    // CC: setLastEmittedDate(null) — bootstrap date emit tracking not ported.
+    // Clear last emitted date so it's re-detected on next turn.
+    crate::bootstrap::state::set_last_emitted_date(None);
 
     crate::services::compact::post_compact_cleanup::run_post_compact_cleanup(None);
 

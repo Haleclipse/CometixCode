@@ -177,6 +177,62 @@ pub fn get_running_tasks(
         .filter(|task| task.status() == "running")
 }
 
+/// Maps to: CC `utils/task/framework.ts:158-206` `generateTaskAttachments`,
+/// whose attachments are always none: what it leaves to
+/// [`apply_task_offsets_and_evictions`] is the tasks that ended and were
+/// notified. CC also reads each running task's new output there, only to move
+/// its `outputOffset`, which nothing else reads; neither is ported.
+pub fn generate_task_attachments(state: &crate::state::app_state_store::AppState) -> Vec<String> {
+    state
+        .tasks
+        .values()
+        .filter(|task| task_notified(task) && is_terminal_task_status(task))
+        .map(|task| task.id().to_string())
+        .collect()
+}
+
+/// Maps to: CC `utils/task/framework.ts:213-249` `applyTaskOffsetsAndEvictions`,
+/// in one store write. Each task is judged again as it is now: a resume may
+/// have replaced it (`:236-240`), and a local agent still has its panel grace
+/// (`:241-243`).
+pub fn apply_task_offsets_and_evictions(
+    app_store: &crate::tool::AppStoreRef,
+    evicted_task_ids: &[String],
+) {
+    if evicted_task_ids.is_empty() {
+        return;
+    }
+    app_store.set_app_state_decided(|prev| {
+        let now = now_ms();
+        let evicted = evicted_task_ids
+            .iter()
+            .filter(|id| {
+                prev.tasks.get(*id).is_some_and(|task| {
+                    is_terminal_task_status(task)
+                        && task_notified(task)
+                        && !matches!(
+                            task.as_ref(),
+                            TaskState::LocalAgent(agent)
+                                if agent.evict_after.is_none_or(|deadline| deadline > now)
+                        )
+                })
+            })
+            .collect::<Vec<_>>();
+        if evicted.is_empty() {
+            return UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        let tasks = Arc::make_mut(&mut next.tasks);
+        for id in evicted {
+            tasks.remove(id);
+        }
+        UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: (),
+        }
+    });
+}
+
 /// Unconditional removal of `task_id` from `AppState.tasks` — no CC framework
 /// counterpart symbol; it carries CC's inline
 /// `const {[taskId]: removed, ...rest} = prev.tasks` updater for the
