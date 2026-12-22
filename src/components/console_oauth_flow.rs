@@ -151,6 +151,7 @@ async fn start_oauth(
     login_with_claude_ai: bool,
     mode: ConsoleOAuthMode,
     org_uuid: Option<String>,
+    terminal: TerminalNotificationHandle,
 ) {
     let set_status = |status| {
         let _ = updates.try_send(FlowUpdate::Status(status));
@@ -214,10 +215,14 @@ async fn start_oauth(
             }
 
             set_status(OAuthStatus::Success { token: None });
-            // CC `void sendNotification({ message: 'Claude Code login
-            // successful', notificationType: 'auth_success' }, terminal)`:
-            // services/notifier.ts's send (notification hooks, the terminal
-            // channel) is not ported.
+            crate::services::notifier::spawn_send_notification(
+                crate::services::notifier::NotificationOptions {
+                    message: "Claude Code login successful".to_string(),
+                    title: None,
+                    notification_type: "auth_success",
+                },
+                terminal,
+            );
         }
         Ok(())
     }
@@ -497,6 +502,8 @@ pub(crate) fn ConsoleOAuthFlow(
         }
     });
 
+    // CC `:62`.
+    let terminal = crate::utils::terminal_notification::use_terminal_notification(&mut hooks);
     // CC `:278-298`: start the flow on the next tick once ready. Nothing runs
     // between this effect and the spawn, so `pendingOAuthStartRef` has
     // nothing to guard.
@@ -524,6 +531,7 @@ pub(crate) fn ConsoleOAuthFlow(
                     login_with_claude_ai_now,
                     mode,
                     org_uuid,
+                    terminal,
                 );
                 match async_context {
                     Some(async_context) => runtime.spawn(async_context.scope(flow)),

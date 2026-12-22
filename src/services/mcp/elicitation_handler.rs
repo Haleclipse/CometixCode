@@ -530,15 +530,16 @@ fn rmcp_elicitation_hook_details(
 }
 
 /// Stands in for the hook lookup `executeHooksOutsideREPL` does
-/// (`utils/hooks.ts:3003-3046`), with a narrower source: settings only, no
-/// plugin or session hooks, and a `permission_mode` CC does not send.
+/// (`utils/hooks.ts:3003-3046`): the settings' and the registered (plugin)
+/// hooks, not the session's, since none of these events passes a
+/// `getAppState` (`:1541`). It also carries a `permission_mode` CC does not
+/// send.
 fn load_mcp_elicitation_hooks_config_and_env() -> Option<(
     crate::services::hooks::RegisteredHooks,
     crate::services::hooks::HookContext,
     Vec<(String, String)>,
 )> {
-    let loaded_hooks =
-        crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    let loaded_hooks = crate::services::hooks::load_hooks_config();
     let config = loaded_hooks.config;
     if config.is_empty() {
         return None;

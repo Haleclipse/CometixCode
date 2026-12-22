@@ -16,6 +16,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod mcp_server_approval;
 pub mod mock_rate_limits;
+pub mod notifier;
 pub mod oauth;
 pub mod policy_limits;
 pub mod prompt_suggestion;

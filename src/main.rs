@@ -1138,6 +1138,38 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .use_context_mut::<SystemContext>()
         .set_keyboard_enhancement_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
 
+    // Maps to: CC `ink/ink.tsx:536`: an interaction recorded since the last
+    // render reads the clock now, before this one.
+    bootstrap::state::flush_interaction_time();
+    // Maps to: CC `ink/components/App.tsx:545-560`: the central input handler
+    // updates the interaction time for notification timeout tracking. The
+    // terminal's focus reports are keys to CC's parser too; its query
+    // responses are automated, not user input. Mode-1003 no-button motion is
+    // also excluded: passive cursor drift is not engagement.
+    hooks.use_terminal_events_for(
+        TerminalEventInterest::KEY
+            | TerminalEventInterest::PASTE
+            | TerminalEventInterest::FOCUS
+            | TerminalEventInterest::MOUSE,
+        |event| {
+            let is_interaction = match &event {
+                // Only crossterm's Windows input reports a release.
+                TerminalEvent::Key(key) => key.kind != KeyEventKind::Release,
+                TerminalEvent::Paste(_) => true,
+                TerminalEvent::FocusGained | TerminalEvent::FocusLost => true,
+                TerminalEvent::FullscreenMouse(mouse) => mouse.kind != MouseEventKind::Moved,
+                _ => false,
+            };
+            if is_interaction {
+                bootstrap::state::update_last_interaction_time(false);
+            }
+        },
+    );
+    // Maps to: CC `ink/ink.tsx:1684` `<TerminalWriteProvider
+    // value={this.writeRaw}>`: the root's writer, which outlives whatever
+    // dialog sends a notification.
+    let terminal_notification = hooks.use_terminal_notification();
+
     let mut setup_complete = hooks.use_state(|| false);
     let mut plugin_hooks_loaded = hooks.use_state(|| false);
     // CC `main.tsx:3486` `hooksPromise`, kicked once.
@@ -1533,7 +1565,9 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 // Node process.exitCode representation: reuse the existing
                 // process-owned status consumed after the render loop.
                 ContextProvider(value: Context::owned(props.exit_code.clone())) {
-                    #(phase)
+                    ContextProvider(value: Context::owned(terminal_notification)) {
+                        #(phase)
+                    }
                 }
             }
         }
@@ -1560,8 +1594,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 /// argument is an option and which is a value either.
 ///
 /// `stdout_is_tty` is a parameter rather than a read of the real handle so a
-/// test can drive this exact function; same shape as
-/// `utils/terminal_notification.rs#terminal_progress_environment_snapshot_from_env`.
+/// test can drive this exact function.
 pub fn compute_is_non_interactive(cli_args: &[String], stdout_is_tty: bool) -> bool {
     let has_print_flag = cli_args.iter().any(|arg| arg == "-p" || arg == "--print");
     let has_init_only_flag = cli_args.iter().any(|arg| arg == "--init-only");

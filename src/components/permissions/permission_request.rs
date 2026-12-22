@@ -4,7 +4,7 @@ use super::ask_user_question_permission_request::AskUserQuestionPermissionReques
 use super::bash_permission_request::BashPermissionRequest;
 use super::enter_plan_mode_permission_request::EnterPlanModePermissionRequest;
 use super::exit_plan_mode_permission_request::ExitPlanModePermissionRequest;
-use super::fallback_permission_request::FallbackPermissionRequest;
+use super::fallback_permission_request::{FallbackPermissionRequest, request_user_facing_name};
 use super::file_edit_permission_request::FileEditPermissionRequest;
 use super::file_write_permission_request::FileWritePermissionRequest;
 use super::filesystem_permission_request::FilesystemPermissionRequest;
@@ -77,6 +77,32 @@ pub struct PermissionRequestProps {
     /// [`crate::types::permissions::ToolUseConfirm::assistant_message_usage`],
     /// which the plan approval reads (`ExitPlanModePermissionRequest.tsx:230`).
     pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
+}
+
+/// Maps to: CC `getNotificationMessage` (`:168-193`), without the review
+/// artifact's message (`feature('REVIEW_ARTIFACT')`, off in the published
+/// build; the port has no such tool). `mcp_tool` is the session's tool for an
+/// MCP request.
+fn get_notification_message(
+    request: &PermissionRequestData,
+    mcp_tool: Option<&crate::types::tools::Tool>,
+) -> String {
+    use crate::tools::enter_plan_mode_tool::constants::ENTER_PLAN_MODE_TOOL_NAME;
+    use crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME;
+    use crate::utils::string_utils::JsTrim;
+
+    if request.tool_name == EXIT_PLAN_MODE_V2_TOOL_NAME {
+        return "Claude Code needs your approval for the plan".to_string();
+    }
+    if request.tool_name == ENTER_PLAN_MODE_TOOL_NAME {
+        return "Claude Code wants to enter plan mode".to_string();
+    }
+
+    let tool_name = request_user_facing_name(request, mcp_tool);
+    if tool_name.js_trim().is_empty() {
+        return "Claude Code needs your attention".to_string();
+    }
+    format!("Claude needs your permission to use {tool_name}")
 }
 
 #[component]
@@ -158,6 +184,26 @@ pub fn PermissionRequest(
                 true
             }
         },
+    );
+
+    // CC `:216-217`.
+    let notification_message = {
+        let app_state = hooks
+            .try_use_context::<crate::state::store::AppStore>()
+            .map(|store| store.get());
+        let mcp_tool = app_state.as_deref().and_then(|state| {
+            state
+                .mcp
+                .tools
+                .iter()
+                .find(|tool| tool.is_mcp && tool.name == request.tool_name)
+        });
+        get_notification_message(&request, mcp_tool)
+    };
+    crate::hooks::use_notify_after_timeout::use_notify_after_timeout(
+        &mut hooks,
+        notification_message,
+        "permission_prompt",
     );
 
     // Every dialog answers the row itself (CC `toolUseConfirm.onAllow` /

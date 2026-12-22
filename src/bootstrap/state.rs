@@ -1004,6 +1004,51 @@ pub fn set_last_api_completion_timestamp(timestamp: i64) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timestamp);
 }
 
+/// CC `lastInteractionTime: number` (`:62`, `:291`): `Date.now()` of the last
+/// input, or of the start of the session before any.
+static LAST_INTERACTION_TIME: LazyLock<std::sync::atomic::AtomicU64> =
+    LazyLock::new(|| std::sync::atomic::AtomicU64::new(crate::utils::task::framework::now_ms()));
+
+/// CC `interactionTimeDirty` (`:665`).
+static INTERACTION_TIME_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Maps to: CC `bootstrap/state.ts:653-673` `updateLastInteractionTime`: marks
+/// that an interaction occurred. The clock is read at the next render
+/// ([`flush_interaction_time`]), or now with `immediate`, for code that runs
+/// after the render's flush: without it the timestamp stays stale until the
+/// next render, which may never come while the user is idle.
+pub fn update_last_interaction_time(immediate: bool) {
+    if immediate {
+        flush_interaction_time_inner();
+    } else {
+        INTERACTION_TIME_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Maps to: CC `bootstrap/state.ts:675-684` `flushInteractionTime`, called
+/// before each render: an interaction recorded since the last one updates the
+/// timestamp now.
+pub fn flush_interaction_time() {
+    if INTERACTION_TIME_DIRTY.load(std::sync::atomic::Ordering::SeqCst) {
+        flush_interaction_time_inner();
+    }
+}
+
+/// Maps to: CC `bootstrap/state.ts:686-689` `flushInteractionTime_inner`.
+fn flush_interaction_time_inner() {
+    LAST_INTERACTION_TIME.store(
+        crate::utils::task::framework::now_ms(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    INTERACTION_TIME_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Maps to: CC `bootstrap/state.ts:783-785` `getLastInteractionTime`.
+pub fn get_last_interaction_time() -> u64 {
+    LAST_INTERACTION_TIME.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// CC `thinkingClearLatched: boolean | null` (`:242`): set once an agentic
 /// query finds the last API completion more than an hour old, so the thinking
 /// context management keeps one turn from then on; `null` until then and

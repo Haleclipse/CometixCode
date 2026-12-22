@@ -7,6 +7,7 @@ use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHi
 use crate::components::text_input::TextInput;
 use crate::constants::figures;
 use crate::context::overlay_context::OverlayRegistration;
+use crate::hooks::use_notify_after_timeout::use_notify_after_timeout;
 use crate::hooks::use_text_input::ink_input_for_key;
 use crate::services::mcp::elicitation_handler::{
     ElicitationAction, ElicitationRequestEvent, ElicitationRequestParams, ElicitationResult,
@@ -1473,6 +1474,12 @@ fn ElicitationFormDialog(
     let _overlay = hooks.use_state(move || {
         overlay_store.map(|store| OverlayRegistration::register(store, "elicitation"))
     });
+    // CC `:289`.
+    use_notify_after_timeout(
+        &mut hooks,
+        "Claude Code needs your input",
+        "elicitation_dialog",
+    );
 
     // CC `:589-607`: Esc while a field is focused cancels the dialog. It uses
     // the Settings context (escape-only, no 'n' key), Dialog's
@@ -1661,6 +1668,12 @@ fn ElicitationURLDialog(
         .as_ref()
         .is_some_and(|state| state.show_cancel);
 
+    // CC `:1312-1315`.
+    use_notify_after_timeout(
+        &mut hooks,
+        "Claude Code needs your input",
+        "elicitation_url_dialog",
+    );
     // CC `:1316` `useRegisterOverlay('elicitation-url')`.
     let overlay_store = hooks
         .try_use_context::<crate::state::store::AppStore>()

@@ -1869,6 +1869,68 @@ struct MessagesMemoKey {
     theme: ThemeName,
 }
 
+/// Clears the terminal's progress when `Messages` unmounts (CC
+/// `Messages.tsx:788-790`).
+struct ClearProgressOnUnmount(TerminalNotificationHandle);
+
+impl Hook for ClearProgressOnUnmount {}
+
+impl Drop for ClearProgressOnUnmount {
+    fn drop(&mut self) {
+        self.0.progress(None, None);
+    }
+}
+
+/// Maps to: CC `Messages.tsx:771-790`: reports progress to terminals that
+/// support OSC 9;4. `proactiveModule` is null without its build feature.
+fn use_terminal_progress(hooks: &mut Hooks, has_tools_in_progress: bool) {
+    let terminal = crate::utils::terminal_notification::use_terminal_notification(hooks);
+    // CC reads the config on every render, a reference in memory; here a read
+    // copies it, so it is read again when this process saved it or the tools
+    // started or stopped.
+    let progress_bar_enabled = hooks.use_memo(
+        || {
+            crate::utils::config::load_global_config()
+                .terminal_progress_bar_enabled
+                .unwrap_or(true)
+        },
+        (
+            has_tools_in_progress,
+            crate::utils::config::get_global_config_write_count(),
+        ),
+    );
+    let progress_enabled = progress_bar_enabled && !crate::bootstrap::state::get_is_remote_mode();
+    let state = progress_enabled.then_some(if has_tools_in_progress {
+        TerminalProgressState::Indeterminate
+    } else {
+        TerminalProgressState::Completed
+    });
+    let prev_progress_state = hooks.use_ref(|| Option::<TerminalProgressState>::None);
+    // React runs the unmounted list's cleanup before the new one's effect,
+    // while iocraft drops the old component after the new one's effects have
+    // run; reporting from a task puts this after that drop, so switching
+    // screens does not end on the old list's clear.
+    let report = hooks.use_async_handler({
+        let terminal = terminal.clone();
+        move |state: Option<TerminalProgressState>| {
+            let terminal = terminal.clone();
+            async move { terminal.progress(state, None) }
+        }
+    });
+    hooks.use_effect(
+        move || {
+            let mut prev_progress_state = prev_progress_state;
+            if prev_progress_state.get() == state {
+                return;
+            }
+            prev_progress_state.set(state);
+            report(state);
+        },
+        (progress_enabled, has_tools_in_progress),
+    );
+    hooks.use_hook(move || ClearProgressOnUnmount(terminal));
+}
+
 #[derive(Default)]
 /// Maps to: CC `components/Messages.tsx#MessagesImpl` retained render body.
 struct MessagesImpl {
@@ -1912,6 +1974,7 @@ impl Component for MessagesImpl {
                 crate::keybindings::types::ContextName::Transcript,
                 "Ctrl+E",
             );
+        use_terminal_progress(&mut hooks, !props.in_progress_tool_use_ids.is_empty());
         // CC's expensive-transform useMemo lists `isTranscriptMode`,
         // `shouldTruncate`, and therefore `showAllInTranscript` in its deps
         // (`Messages.tsx:553-555,656-668`). The raw transcript cap lives in

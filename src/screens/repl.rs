@@ -843,7 +843,8 @@ fn try_start_query(
 /// Maps to CC `onQueryImpl` returning at `!shouldQuery` (`REPL.tsx:3657-3671`)
 /// and `onQuery`'s finally (`:3945-3954`), for a turn `try_start_query`
 /// admitted that does not query: the loading state resets, and again once
-/// the guard is released if this turn still owned it. The finally's turn
+/// the guard is released if this turn still owned it, which also takes the
+/// completion time (`:3949`). The finally's turn
 /// duration (`:4001-4030`) never fires here while there is no token budget:
 /// admission restarted the turn clock (`:3900`) a moment ago, in this same
 /// synchronous step, so the turn cannot have run past 30s. A budget would
@@ -852,10 +853,12 @@ fn try_start_query(
 fn end_query_without_querying(
     query_guard: &crate::utils::query_guard::QueryGuard,
     reset_loading_state: &(dyn Fn() + Send + Sync),
+    mut last_query_completion_time: iocraft::hooks::State<u64>,
     generation: u64,
 ) {
     reset_loading_state();
     if query_guard.end(generation) {
+        last_query_completion_time.set(crate::utils::task::framework::now_ms());
         reset_loading_state();
     }
 }
@@ -884,16 +887,19 @@ fn run_query(
 /// Stops reading every running query, for the paths that drop the
 /// conversation's queries (`/clear`, `/exit`, resume, exit). Their last
 /// events will not be read, so each ends here as its `onQuery` finally would
-/// (`REPL.tsx:3948`); only the newest can still own the guard.
+/// (`REPL.tsx:3948-3949`); only the newest can still own the guard.
 fn drop_running_queries(
     active_query: &mut iocraft::hooks::State<Option<QueryHandle>>,
     running_queries: &mut iocraft::hooks::Ref<Vec<RunningQuery>>,
     query_guard: &crate::utils::query_guard::QueryGuard,
+    mut last_query_completion_time: iocraft::hooks::State<u64>,
 ) {
     active_query.set(None);
     let dropped = std::mem::take(&mut *running_queries.write());
     for query in dropped {
-        query_guard.end(query.generation);
+        if query_guard.end(query.generation) {
+            last_query_completion_time.set(crate::utils::task::framework::now_ms());
+        }
     }
 }
 
@@ -5375,6 +5381,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // runs twice a turn and only the first call picks a tip. Cleared when a
     // submit processes now (`:4528`).
     let tip_picked_this_turn_ref = hooks.use_ref(|| false);
+    // Maps to CC `REPL.tsx:1945` `submitCount`: the submits that processed
+    // now (`:4526`), not the queued ones.
+    let submit_count = hooks.use_state(|| 0u64);
+    // Maps to CC `REPL.tsx:2005` `lastQueryCompletionTime`: 0 until a turn
+    // has ended.
+    let last_query_completion_time = hooks.use_state(|| 0u64);
     // Maps to CC `REPL.tsx:2077-2104` `pickNewSpinnerTip`. CC `void`s
     // `getTipToShowOnSpinner(...)` because the registry's `isRelevant` checks
     // are async; the port's registry has none, so the pick runs to its end
@@ -6438,6 +6450,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             &mut active_query,
                             &mut running_queries,
                             &query_guard_for_resume,
+                            last_query_completion_time,
                         );
                         in_progress_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
                         let next_id = conversation_id.read().wrapping_add(1);
@@ -7579,6 +7592,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 // that still owns the guard resets again and
                                 // completes the turn.
                                 if query_guard_for_pump.end(ended.generation) {
+                                    let mut last_query_completion_time = last_query_completion_time;
+                                    last_query_completion_time
+                                        .set(crate::utils::task::framework::now_ms());
                                     reset_loading_state();
                                     record_turn_duration(
                                         ended.handle.abort_controller.is_aborted(),
@@ -8416,6 +8432,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             end_query_without_querying(
                                 &query_guard_for_submit,
                                 &*reset_loading_state,
+                                last_query_completion_time,
                                 generation,
                             );
                             // `onQueryImpl`'s `!shouldQuery` branch clears
@@ -8607,6 +8624,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 end_query_without_querying(
                                     &query_guard_for_submit,
                                     &*reset_loading_state,
+                                    last_query_completion_time,
                                     generation,
                                 );
                             }
@@ -8675,6 +8693,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &mut active_query,
                         &mut running_queries,
                         &query_guard_for_submit,
+                        last_query_completion_time,
                     );
                     permission_queue.set(Vec::new());
                     // The command's own messages are appended after
@@ -8711,6 +8730,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         end_query_without_querying(
                             &query_guard_for_submit,
                             &*reset_loading_state,
+                            last_query_completion_time,
                             generation,
                         );
                     }
@@ -9008,6 +9028,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             &mut active_query,
                             &mut running_queries,
                             &query_guard_for_submit,
+                            last_query_completion_time,
                         );
                         permission_queue.set(Vec::new());
                         active_local_command_ui.set(None);
@@ -9214,6 +9235,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             end_query_without_querying(
                                 &query_guard_for_submit,
                                 &*reset_loading_state,
+                                last_query_completion_time,
                                 generation,
                             );
                         }
@@ -9252,6 +9274,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             query_guard: Arc::clone(&query_guard),
         },
     );
+    // Maps to: CC `REPL.tsx:5199-5204`: the interaction time follows the
+    // input's text and the submits, a change no key made included. Immediate:
+    // effects run after the render's flush. `activityManager` is not ported.
+    hooks.use_effect(
+        || crate::bootstrap::state::update_last_interaction_time(true),
+        (prompt_input_snapshot.read().as_str(), submit_count.get()),
+    );
 
     // Maps to: CC REPL.tsx onSubmit -> handlePromptSubmit.
     // Repl owns UI state and executes typed local command UI actions returned
@@ -9265,6 +9294,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mut user_input_baseline_ref_for_submit = user_input_baseline_ref;
     let ide_selection_for_submit = ide_selection;
     let mut tip_picked_this_turn_ref_for_submit = tip_picked_this_turn_ref;
+    let mut submit_count_for_submit = submit_count;
     let has_interruptible_tool_in_progress_for_submit =
         Arc::clone(&has_interruptible_tool_in_progress);
     let pending_responses_for_submit = pending_responses;
@@ -9279,8 +9309,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // runs when it did not complete. Accepting forces `submitsNow`
         // (`:4506-4508` → `:4525`).
         if let Some(accept) = submission.speculation_accept.clone() {
-            // `:4524-4528`: `setIDESelection(undefined)`, `clearBuffer()` (the
-            // remount, as on every submit here) and `tipPickedThisTurnRef`.
+            // `:4524-4528`: `setIDESelection(undefined)`, `setSubmitCount`,
+            // `clearBuffer()` (the remount, as on every submit here) and
+            // `tipPickedThisTurnRef`.
             let mut ide_selection = ide_selection_for_submit;
             if ide_selection.read().is_some() {
                 ide_selection.set(None);
@@ -9288,6 +9319,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             restored_input_for_submit.set(None);
             prompt_input_generation_for_submit
                 .set(prompt_input_generation_for_submit.get().wrapping_add(1));
+            submit_count_for_submit.set(submit_count_for_submit.get() + 1);
             tip_picked_this_turn_ref_for_submit.set(false);
             classifier_approvals.set(ClassifierApprovalsState::default());
             streaming_text_preview.set(None);
@@ -9411,6 +9443,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // Under the port's permission-queue term alone CC would submit
             // now, but the input of a queued one could outlive it: a queue
             // cleared before its turn never runs the finally that clears it.
+            // It counts as the submit CC would have made (`:4526`).
+            if !query_guard_for_on_submit.is_active() && !external_loading {
+                submit_count_for_submit.set(submit_count_for_submit.get() + 1);
+            }
             return;
         }
         restored_input_for_submit.set(None);
@@ -9442,7 +9478,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // after the SessionStart hooks and with the guard reserved
             // (`processBashCommand.tsx:58`).
             clear_ide_selection_for_submit();
-            // `:4528`.
+            // `:4526`, `:4528`.
+            submit_count_for_submit.set(submit_count_for_submit.get() + 1);
             tip_picked_this_turn_ref_for_submit.set(false);
             let command = command.to_string();
             // CC `handlePromptSubmit.ts:359-366`: the typed input as one
@@ -9464,9 +9501,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             || !pending_responses.read().is_empty();
         // Everything but the immediate local-jsx path (`REPL.tsx:4302-4430`)
         // processes now and clears here, before the SessionStart wait and
-        // whatever the submit then does (`:4525`, `:4528`).
+        // whatever the submit then does (`:4525-4528`).
         if !immediate_local_ui {
             clear_ide_selection_for_submit();
+            submit_count_for_submit.set(submit_count_for_submit.get() + 1);
             tip_picked_this_turn_ref_for_submit.set(false);
         }
         classifier_approvals.set(ClassifierApprovalsState::default());
@@ -9639,6 +9677,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 end_query_without_querying(
                     &query_guard_for_inbox,
                     &*reset_loading_state,
+                    last_query_completion_time,
                     generation,
                 );
                 let _ = mock_pump_tx_for_inbox.try_send(());
@@ -9763,6 +9802,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &mut active_query,
             &mut running_queries,
             &query_guard_for_exit,
+            last_query_completion_time,
         );
         permission_queue.set(Vec::new());
         active_local_command_ui.set(None);
@@ -10852,11 +10892,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .is_none_or(|active| active.should_continue_animation)
         && active_prompt_shell_command_snapshot.is_none();
     // Maps to: CC REPL.tsx:2765 `const focusedInputDialog =
-    // getFocusedInputDialog()`. CC's `focusedInputDialogRef` (:2778) is not
-    // ported: its one reader, the idle-notification effect (:5213-5266), is
-    // not wired in the REPL (only its gate,
-    // `repl_idle_prompt_notification_request`, exists); the inbox poller takes
-    // this render's value.
+    // getFocusedInputDialog()`.
     let focused_input_dialog = get_focused_input_dialog(&FocusedInputDialogInput {
         is_exiting: should_exit.get(),
         exit_flow: exit_flow_active_snapshot,
@@ -10871,6 +10907,79 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         has_hint_recommendation: hint_recommendation_snapshot.is_some(),
         show_desktop_upsell_startup: show_desktop_upsell_startup.get(),
     });
+    // CC `:2777-2778` `focusedInputDialogRef`, for the idle notification's
+    // timer, which outlives this render.
+    let mut focused_input_dialog_ref = hooks.use_ref(|| Option::<FocusedInputDialog>::None);
+    focused_input_dialog_ref.set(focused_input_dialog);
+    // Maps to: CC `REPL.tsx:5212-5267`: the `idle_prompt` notification when
+    // Claude is done responding and the user has not touched the terminal
+    // since. CC's cleanup clears the last timer; here a timer that finds a
+    // newer one in the ref does nothing.
+    let terminal = crate::utils::terminal_notification::use_terminal_notification(&mut hooks);
+    let idle_notification_timer = hooks.use_ref(|| 0u64);
+    let notify_when_idle = hooks.use_async_handler(move |args: (u64, u64, u64)| {
+        let (timer, completed_at, delay_ms) = args;
+        let terminal = terminal.clone();
+        async move {
+            futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
+            if idle_notification_timer.get() != timer {
+                return;
+            }
+            // The user has interacted since Claude finished: they're not
+            // idle, don't notify.
+            if crate::bootstrap::state::get_last_interaction_time() > completed_at {
+                return;
+            }
+            let idle_time_since_response =
+                crate::utils::task::framework::now_ms().saturating_sub(completed_at);
+            // The ref has the current dialog; `isLoading` and `toolJSX` are
+            // the ones of the effect below.
+            if focused_input_dialog_ref.get().is_none()
+                && idle_time_since_response
+                    >= crate::utils::config::load_global_config().message_idle_notif_threshold_ms()
+            {
+                crate::services::notifier::spawn_send_notification(
+                    crate::services::notifier::NotificationOptions {
+                        message: "Claude is waiting for your input".to_string(),
+                        title: None,
+                        notification_type: "idle_prompt",
+                    },
+                    terminal,
+                );
+            }
+        }
+    });
+    // CC `toolJSX`: a command's panel or the `!` command's progress. The rest
+    // of what CC puts there shows only while loading.
+    let has_tool_ui = active_local_command_ui_snapshot.is_some()
+        || active_prompt_shell_command_snapshot.is_some();
+    hooks.use_effect(
+        {
+            let submit_count = submit_count.get();
+            let last_query_completion_time = last_query_completion_time.get();
+            move || {
+                let mut idle_notification_timer = idle_notification_timer;
+                let timer = idle_notification_timer.get().wrapping_add(1);
+                idle_notification_timer.set(timer);
+                // Busy; no new interaction in this session yet; no query has
+                // completed yet. Under a tool's UI CC's timer runs and sends
+                // nothing (`:5244`).
+                if is_loading || submit_count == 0 || last_query_completion_time == 0 || has_tool_ui
+                {
+                    return;
+                }
+                let delay_ms =
+                    crate::utils::config::load_global_config().message_idle_notif_threshold_ms();
+                notify_when_idle((timer, last_query_completion_time, delay_ms));
+            }
+        },
+        (
+            is_loading,
+            has_tool_ui,
+            submit_count.get(),
+            last_query_completion_time.get(),
+        ),
+    );
     // Maps to: CC `REPL.tsx:5390-5395` `useInboxPoller({ enabled:
     // isAgentSwarmsEnabled(), isLoading, focusedInputDialog, onSubmitMessage:
     // handleIncomingPrompt })`, given this render's values.

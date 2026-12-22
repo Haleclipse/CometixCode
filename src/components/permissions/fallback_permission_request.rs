@@ -150,11 +150,9 @@ fn original_cwd_for_label() -> String {
         .to_string()
 }
 
-/// Maps to: CC `FallbackPermissionRequest.tsx:30-35`.
-///
-/// CC reads `toolUseConfirm.tool.userFacingName(toolUseConfirm.input)` — the
-/// tool's OWN method, evaluated at render time against the live input — then
-/// strips one trailing `" (MCP)"`, returning `(stripped, was_mcp)`.
+/// CC `toolUseConfirm.tool.userFacingName(toolUseConfirm.input)`: the tool's
+/// OWN method, evaluated at render time against the live input. Empty for the
+/// tools whose method answers `''` (AskUserQuestion, plan mode).
 ///
 /// The Rust analogue of `toolUseConfirm.tool` is the runtime registry
 /// (`find_tool_call`, the same lookup `fill_tool_description` uses one step
@@ -172,20 +170,15 @@ fn original_cwd_for_label() -> String {
 /// worker's, or a server since gone) still has its `mcp_info`
 /// (`Tool.mcpInfo`, `client.ts:1774`), read through
 /// `services::mcp::client::mcp_tool_user_facing_name` with the raw tool name.
-///
-/// This used to be derived from `request.title`, a field whose only producer
-/// fabricated `"Claude wants to use {tool}"` — a string that does not exist
-/// anywhere in CC. It fed BOTH the body line and the always-allow option label.
-pub fn fallback_user_facing_names(
+pub(super) fn request_user_facing_name(
     request: &PermissionRequestData,
     mcp_tool: Option<&crate::types::tools::Tool>,
-) -> (String, bool) {
-    let original = mcp_tool
+) -> String {
+    mcp_tool
         .and_then(crate::types::tools::Tool::mcp_user_facing_name)
         .or_else(|| {
             crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
                 .map(|tool| tool.user_facing_name(Some(&request.input)))
-                .filter(|name| !name.is_empty())
         })
         .or_else(|| {
             request.mcp_info.as_ref().map(|info| {
@@ -195,7 +188,24 @@ pub fn fallback_user_facing_names(
                 )
             })
         })
-        .unwrap_or_else(|| request.tool_name.clone());
+        .unwrap_or_else(|| request.tool_name.clone())
+}
+
+/// Maps to: CC `FallbackPermissionRequest.tsx:30-35`: the tool's name
+/// ([`request_user_facing_name`]) with one trailing `" (MCP)"` stripped,
+/// returned as `(stripped, was_mcp)`.
+///
+/// This used to be derived from `request.title`, a field whose only producer
+/// fabricated `"Claude wants to use {tool}"` — a string that does not exist
+/// anywhere in CC. It fed BOTH the body line and the always-allow option label.
+pub fn fallback_user_facing_names(
+    request: &PermissionRequestData,
+    mcp_tool: Option<&crate::types::tools::Tool>,
+) -> (String, bool) {
+    let mut original = request_user_facing_name(request, mcp_tool);
+    if original.is_empty() {
+        original = request.tool_name.clone();
+    }
     match original.strip_suffix(" (MCP)") {
         Some(stripped) => (stripped.to_string(), true),
         None => (original, false),

@@ -14,6 +14,7 @@
 //! processed, the sandbox ask's pending indicator — survives.
 
 use crate::constants::xml::TEAMMATE_MESSAGE_TAG;
+use crate::services::notifier::{NotificationOptions, spawn_send_notification};
 use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
 use crate::types::permissions::{
@@ -356,6 +357,9 @@ pub struct InboxPollOutcome {
     /// `:628` a plan approval's response), for the caller to run off the
     /// render thread; [`poll_inbox_once`] runs them in place.
     pub deferred_writes: Vec<DeferredMailboxWrite>,
+    /// The desktop notifications CC `void`s (`:356-362`, `:454-460`), for the
+    /// caller, which has the terminal, to send.
+    pub notifications: Vec<NotificationOptions>,
 }
 
 /// A mailbox write [`process_unread_messages`] leaves to its caller, as CC
@@ -487,13 +491,26 @@ pub fn process_unread_messages(
     let is_team_lead = team_context
         .is_some_and(|context| crate::utils::teammate::is_team_lead(Some(&context.lead_agent_id)));
 
-    handle_permission_requests(
-        &current_app_state,
-        &groups.permission_requests,
-        is_team_lead,
+    let mut notifications = Vec::new();
+    // CC's `!isLoading && !focusedInputDialog` (`:355`, `:453`).
+    let should_notify = !config.is_loading && config.focused_input_dialog.is_none();
+    notifications.extend(
+        handle_permission_requests(
+            &current_app_state,
+            &groups.permission_requests,
+            is_team_lead,
+        )
+        .filter(|_| should_notify),
     );
     handle_permission_responses(&groups.permission_responses, is_teammate);
-    handle_sandbox_permission_requests(store, &groups.sandbox_permission_requests, is_team_lead);
+    notifications.extend(
+        handle_sandbox_permission_requests(
+            store,
+            &groups.sandbox_permission_requests,
+            is_team_lead,
+        )
+        .filter(|_| should_notify),
+    );
     handle_sandbox_permission_responses(store, &groups.sandbox_permission_responses, is_teammate);
     handle_team_permission_updates(store, &groups.team_permission_updates, is_teammate);
     handle_mode_set_requests(store, team_name, &groups.mode_set_requests, is_teammate);
@@ -534,6 +551,7 @@ pub fn process_unread_messages(
         team_permission_update_count: groups.team_permission_updates.len(),
         mode_set_request_count: groups.mode_set_requests.len(),
         deferred_writes,
+        notifications,
         ..InboxPollOutcome::default()
     };
 
@@ -758,6 +776,8 @@ pub fn use_inbox_poller(hooks: &mut iocraft::Hooks, props: UseInboxPollerProps) 
             });
         })
     };
+    // `:137`.
+    let terminal = crate::utils::terminal_notification::use_terminal_notification(hooks);
     hooks.use_future({
         let store = store.clone();
         async move {
@@ -769,6 +789,9 @@ pub fn use_inbox_poller(hooks: &mut iocraft::Hooks, props: UseInboxPollerProps) 
                     &polled.read,
                     polled.unread,
                 );
+                for notif in outcome.notifications {
+                    spawn_send_notification(notif, terminal.clone());
+                }
                 for kill in outcome.pane_kills {
                     crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
                         kill.backend_type.as_deref(),
@@ -901,15 +924,15 @@ fn handle_plan_approval_responses(store: &AppStore, unread: &[TeammateMessage], 
 /// Maps to: CC `useInboxPoller.ts:250-363`: a worker's permission request
 /// becomes a row of the leader's dialog queue, through the queue setter the
 /// REPL registered (`getLeaderToolUseConfirmQueue()`, `:259`); with none, the
-/// request is dropped (`:346-350`). The tmux worker's desktop notification
-/// (`:353-362`) is not ported.
+/// request is dropped (`:346-350`). Returns the desktop notification for the
+/// first request (`:353-362`), which the caller's idle check gates.
 fn handle_permission_requests(
     current_app_state: &AppState,
     messages: &[TeammateMessage],
     is_team_lead: bool,
-) {
+) -> Option<NotificationOptions> {
     if !is_team_lead {
-        return;
+        return None;
     }
     let set_tool_use_confirm_queue =
         crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue();
@@ -980,18 +1003,36 @@ fn handle_permission_requests(
             queue
         }));
     }
+
+    let first_parsed = is_permission_request(&messages.first()?.text)?;
+    let field = |name: &str| {
+        first_parsed
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("undefined")
+    };
+    Some(NotificationOptions {
+        message: format!(
+            "{} needs permission for {}",
+            field("agent_id"),
+            field("tool_name")
+        ),
+        title: None,
+        notification_type: "worker_permission_prompt",
+    })
 }
 
 /// Maps to: CC `useInboxPoller.ts:399-462`: a worker's sandbox network
 /// request joins the leader's worker sandbox queue, appended to `prev`
-/// (`:440-449`). The desktop notification (`:451-460`) is not ported.
+/// (`:440-449`). Returns the desktop notification for the first new request
+/// (`:451-460`), which the caller's idle check gates.
 fn handle_sandbox_permission_requests(
     store: &AppStore,
     messages: &[TeammateMessage],
     is_team_lead: bool,
-) {
+) -> Option<NotificationOptions> {
     if !is_team_lead {
-        return;
+        return None;
     }
     let mut new_sandbox_requests = Vec::new();
     for message in messages {
@@ -1025,13 +1066,21 @@ fn handle_sandbox_permission_requests(
                 .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0)),
         });
     }
-    if !new_sandbox_requests.is_empty() {
-        store.replace_with(|state| {
-            std::sync::Arc::make_mut(&mut state.worker_sandbox_permissions)
-                .queue
-                .extend(new_sandbox_requests);
-        });
-    }
+    let first_request = new_sandbox_requests.first()?;
+    let notification = NotificationOptions {
+        message: format!(
+            "{} needs network access to {}",
+            first_request.worker_name, first_request.host
+        ),
+        title: None,
+        notification_type: "worker_permission_prompt",
+    };
+    store.replace_with(|state| {
+        std::sync::Arc::make_mut(&mut state.worker_sandbox_permissions)
+            .queue
+            .extend(new_sandbox_requests);
+    });
+    Some(notification)
 }
 
 /// Maps to: CC useInboxPoller permission_response branch —
