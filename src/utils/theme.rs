@@ -848,7 +848,7 @@ pub static LIGHT_DALTONIZED: Theme = Theme {
 // Theme name + selection
 // ══════════════════════════════════════════════════════════════════
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeName {
     /// CC `DEFAULT_THEME` (`ThemeProvider.tsx:28`).
     #[default]

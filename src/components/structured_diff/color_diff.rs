@@ -8,7 +8,7 @@ use crate::utils::theme::Theme;
 use iocraft::Color;
 use std::{collections::HashMap, sync::OnceLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SyntaxHighlightTheme {
     Dark,
     Light,
@@ -164,7 +164,7 @@ fn is_ansi_theme(theme: Theme) -> bool {
 // The syntax scope colors stay with the syntect themes above.
 
 /// Maps to: CC `index.ts:78` `ColorMode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorMode {
     Truecolor,
     Color256,

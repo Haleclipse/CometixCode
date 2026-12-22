@@ -499,16 +499,125 @@ pub fn render_hunks_with_syntax(
             rendered.push(ToolRenderLine::new("...", ToolRenderTone::Inactive));
         }
         rendered.extend(
-            ColorDiff::new(
-                hunk.clone(),
-                syntax.first_line.clone(),
-                syntax.file_path.clone().unwrap_or_default(),
-                syntax.prefix_content.clone(),
-            )
-            .render(syntax.theme, syntax.theme_name, safe_width, dim),
+            render_color_diff(hunk, &syntax, safe_width, dim)
+                .iter()
+                .cloned(),
         );
     }
     rendered
+}
+
+/// CC's cache key beside the patch (`StructuredDiff.tsx:80`), without the
+/// gutter width only fullscreen sets, and with two inputs CC leaves out: the
+/// file content, which its renderer ignores (`native-ts/color-diff/index.ts:
+/// 866-868`) and `warm_prefix` here reads, and the color mode, which comes
+/// from the environment as the rows are made.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RenderKey {
+    theme_name: ThemeName,
+    syntax_theme: SyntaxHighlightTheme,
+    color_mode: ColorMode,
+    width: usize,
+    dim: bool,
+    first_line: Option<String>,
+    file_path: Option<String>,
+    /// The file content's length and hash.
+    prefix_content: Option<(usize, u64)>,
+}
+
+type RenderedRows = std::sync::Arc<Vec<ToolRenderLine>>;
+
+/// Rows kept over all hunks. CC's `WeakMap` drops a hunk's rows with the
+/// hunk; a value has no such end, so the least recently drawn hunks go once
+/// the total is over this.
+const RENDER_CACHE_MAX_ROWS: usize = 20_000;
+
+/// Maps to: CC `StructuredDiff.tsx:41-44` `RENDER_CACHE`, hunks in the order
+/// they were last drawn.
+#[derive(Default)]
+struct RenderCache {
+    hunks: indexmap::IndexMap<StructuredDiffHunk, HashMap<RenderKey, RenderedRows>>,
+    rows: usize,
+}
+
+static RENDER_CACHE: std::sync::LazyLock<std::sync::Mutex<RenderCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl RenderCache {
+    fn get(&mut self, hunk: &StructuredDiffHunk, key: &RenderKey) -> Option<RenderedRows> {
+        let index = self.hunks.get_index_of(hunk)?;
+        let rows = self.hunks[index].get(key).cloned()?;
+        self.hunks.move_index(index, self.hunks.len() - 1);
+        Some(rows)
+    }
+
+    fn insert(&mut self, hunk: &StructuredDiffHunk, key: RenderKey, rows: RenderedRows) {
+        let mut per_hunk = self.hunks.shift_remove(hunk).unwrap_or_default();
+        self.rows -= per_hunk.values().map(|rows| rows.len()).sum::<usize>();
+        // `:109-113`: two widths, dim or not, cover the steady state; past
+        // that the terminal is being resized and the old widths are stale.
+        if per_hunk.len() >= 4 {
+            per_hunk.clear();
+        }
+        per_hunk.insert(key, rows);
+        self.rows += per_hunk.values().map(|rows| rows.len()).sum::<usize>();
+        self.hunks.insert(hunk.clone(), per_hunk);
+        while self.rows > RENDER_CACHE_MAX_ROWS && self.hunks.len() > 1 {
+            let Some((_, oldest)) = self.hunks.shift_remove_index(0) else {
+                break;
+            };
+            self.rows -= oldest.values().map(|rows| rows.len()).sum::<usize>();
+        }
+    }
+}
+
+/// Maps to: CC `StructuredDiff.tsx:58-116` `renderColorDiff`: a hunk's rows,
+/// highlighted once per key. The message tree is remounted when the
+/// transcript screen opens or closes (`:21-31`). Here, unlike under CC's
+/// `memo` (`:118`), a permission dialog's diff also runs again each time the
+/// dialog does.
+fn render_color_diff(
+    hunk: &StructuredDiffHunk,
+    syntax: &SyntaxHighlightOptions,
+    width: usize,
+    dim: bool,
+) -> RenderedRows {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let key = RenderKey {
+        theme_name: syntax.theme_name,
+        syntax_theme: syntax.theme,
+        color_mode: ColorMode::detect(syntax.theme_name.setting_value()),
+        width,
+        dim,
+        first_line: syntax.first_line.clone(),
+        file_path: syntax.file_path.clone(),
+        prefix_content: syntax.prefix_content.as_ref().map(|content| {
+            let mut hasher = DefaultHasher::new();
+            content.hash(&mut hasher);
+            (content.len(), hasher.finish())
+        }),
+    };
+    let cached = RENDER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(hunk, &key);
+    if let Some(rows) = cached {
+        return rows;
+    }
+    let rows = std::sync::Arc::new(
+        ColorDiff::new(
+            hunk.clone(),
+            syntax.first_line.clone(),
+            syntax.file_path.clone().unwrap_or_default(),
+            syntax.prefix_content.clone(),
+        )
+        .render(syntax.theme, syntax.theme_name, width, dim),
+    );
+    RENDER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hunk, key, std::sync::Arc::clone(&rows));
+    rows
 }
 
 pub fn render_preformatted_lines(lines: &[String], dim: bool, width: usize) -> Vec<ToolRenderLine> {

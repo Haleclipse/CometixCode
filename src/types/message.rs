@@ -1902,7 +1902,7 @@ pub enum ReadResultKind {
     FileUnchanged,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StructuredDiffHunk {
     pub old_start: usize,
     pub old_lines: usize,
