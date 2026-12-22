@@ -934,7 +934,7 @@ mod runtime {
     };
     use crate::utils::mcp_sdk::client::streamable_http::{
         AuthorizedHttpClient, AuthorizedHttpError, FetchHttpClient, FetchHttpError,
-        unauthorized_challenge,
+        ReportingHttpClient, unauthorized_challenge,
     };
     use crate::utils::mcp_sdk::shared::transport::{
         FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
@@ -975,7 +975,7 @@ mod runtime {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, OnceLock};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::process::Command;
@@ -1203,6 +1203,14 @@ mod runtime {
         /// never goes through `onConnectionAttempt` — an agent's, one
         /// `ensureConnectedClient` makes — has none.
         onclose: std::sync::Mutex<Option<OncloseHandler>>,
+        /// Whether `client.onclose` was ever assigned or cleared: it is then
+        /// no longer `connectToServer`'s own.
+        onclose_replaced: AtomicBool,
+        /// `connectionStartTime`, `hasErrorOccurred` and
+        /// `consecutiveConnectionErrors` (`client.ts:1217-1227`).
+        connection_start_time: std::time::Instant,
+        has_error_occurred: AtomicBool,
+        consecutive_connection_errors: std::sync::atomic::AtomicU32,
         /// SDK `Client.setNotificationHandler`'s handlers, by method.
         notification_handlers: std::sync::Mutex<HashMap<String, NotificationHandler>>,
         /// SDK `Client.setRequestHandler(ElicitRequestSchema, ..)`'s handler.
@@ -1287,6 +1295,10 @@ mod runtime {
                 exit_cleanup: std::sync::Mutex::new(None),
                 ending: std::sync::Mutex::new(None),
                 onclose: std::sync::Mutex::new(None),
+                onclose_replaced: AtomicBool::new(false),
+                connection_start_time: std::time::Instant::now(),
+                has_error_occurred: AtomicBool::new(false),
+                consecutive_connection_errors: Default::default(),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
                 progress_handlers: std::sync::Mutex::new(HashMap::new()),
@@ -1309,6 +1321,10 @@ mod runtime {
                 exit_cleanup: std::sync::Mutex::new(None),
                 ending: std::sync::Mutex::new(None),
                 onclose: std::sync::Mutex::new(None),
+                onclose_replaced: AtomicBool::new(false),
+                connection_start_time: std::time::Instant::now(),
+                has_error_occurred: AtomicBool::new(false),
+                consecutive_connection_errors: Default::default(),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
                 progress_handlers: std::sync::Mutex::new(HashMap::new()),
@@ -1348,7 +1364,7 @@ mod runtime {
                 .await
                 .map_err(|error| {
                     let error = anyhow::Error::new(error);
-                    close_on_expired_session(self, &error);
+                    on_connection_error(self, &error);
                     match error.downcast_ref::<ServiceError>() {
                         Some(ServiceError::TransportClosed) => error.context("Not connected"),
                         _ => error,
@@ -1487,6 +1503,7 @@ mod runtime {
             use futures::FutureExt as _;
             let Some(pid) = self.0.stdio_pid else {
                 token.cancel();
+                self.log_closed();
                 return std::future::ready(()).boxed().shared();
             };
             let (ended, end) = oneshot::channel::<()>();
@@ -1505,10 +1522,35 @@ mod runtime {
             std::thread::spawn(move || {
                 terminate_stdio_server(client.name(), pid);
                 token.cancel();
+                client.log_closed();
                 client.unregister_exit_cleanup();
                 let _ = ended.send(());
             });
             end
+        }
+
+        /// The debug lines of `connectToServer`'s `onclose`
+        /// (`client.ts:1374-1397`), unless another has taken its place; an
+        /// SDK server's client has none. A stdio server is `UNKNOWN` to CC
+        /// there when its config has no `type`, which is not known here.
+        fn log_closed(&self) {
+            if self.0.onclose_replaced.load(Ordering::Acquire)
+                || self.config().transport == Transport::Sdk
+            {
+                return;
+            }
+            let log = |line: &str| crate::utils::log::log_mcp_debug(self.name(), line);
+            log(&format!(
+                "{} connection closed after {}s ({})",
+                self.config().transport.as_str().to_uppercase(),
+                self.0.connection_start_time.elapsed().as_secs(),
+                if self.0.has_error_occurred.load(Ordering::Acquire) {
+                    "with errors"
+                } else {
+                    "cleanly"
+                }
+            ));
+            log("Cleared connection cache for reconnection");
         }
 
         /// Maps to: CC `registerCleanup(cleanup)` (`client.ts:1572-1574`), for
@@ -1561,11 +1603,13 @@ mod runtime {
         }
 
         /// CC `client.onclose = handler`: replaces the one assigned before.
-        /// Its close watcher runs it if the connection ends on its own.
+        /// It runs if the connection ends on its own, or is closed because
+        /// its transport gave up ([`close_transport_and_reconnect`]).
         pub(crate) fn set_onclose(
             &self,
             handler: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
         ) {
+            self.0.onclose_replaced.store(true, Ordering::Release);
             *self
                 .0
                 .onclose
@@ -1575,6 +1619,7 @@ mod runtime {
 
         /// CC `client.onclose = undefined`.
         pub(crate) fn clear_onclose(&self) {
+            self.0.onclose_replaced.store(true, Ordering::Release);
             *self
                 .0
                 .onclose
@@ -2934,8 +2979,10 @@ mod runtime {
             .custom_headers(header_map_from_strings(headers)?)
             .reinit_on_expired_session(false)
             .control_request_timeout(Duration::MAX);
+        let handler = CometixMcpClientHandler::new(name);
+        let client = ReportingHttpClient::new(client, event_stream_onerror(&handler));
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        let connect = serve_client(CometixMcpClientHandler::new(name), transport);
+        let connect = serve_client(handler, transport);
         connect_within_timeout(name, Transport::Http, Some(url), connect).await
     }
 
@@ -3000,9 +3047,11 @@ mod runtime {
             inner: streamable_http_fetch()?,
             token,
         };
+        let handler = CometixMcpClientHandler::new(name);
+        let client = ReportingHttpClient::new(client, event_stream_onerror(&handler));
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         crate::utils::log::log_mcp_debug(name, "claude.ai proxy transport created successfully");
-        let connect = serve_client(CometixMcpClientHandler::new(name), transport);
+        let connect = serve_client(handler, transport);
         connect_within_timeout(name, Transport::ClaudeAiProxy, Some(proxy_url), connect).await
     }
 
@@ -3388,26 +3437,165 @@ mod runtime {
             && matches!(config.transport, Transport::Http | Transport::ClaudeAiProxy)
     }
 
-    /// Maps to: CC the connection's `onerror` session-expiry branch
-    /// (`client.ts:1313-1327`): an `http` or `claudeai-proxy` request that
-    /// failed on an expired session closes its transport, whose `onclose`
-    /// drops the connection from the memo and the fetch caches — whatever the
-    /// request was, so the next `ensureConnectedClient` reconnects.
-    /// Whether it closed the connection.
-    fn close_on_expired_session(client: &McpClient, error: &anyhow::Error) -> bool {
-        if matches!(
-            client.config().transport,
-            Transport::Http | Transport::ClaudeAiProxy
-        ) && is_mcp_session_expired_error(error)
-        {
-            crate::utils::log::log_mcp_debug(
-                client.name(),
+    /// The connection's `onerror` for a request or a notification that failed
+    /// with `error`: what the SDK's transports report is what a send throws,
+    /// not a JSON-RPC error or a timeout. Whether it closed the connection.
+    fn on_connection_error(client: &McpClient, error: &anyhow::Error) -> bool {
+        let Some(thrown) = transport_error(error) else {
+            return false;
+        };
+        let pipe_error = thrown.error.downcast_ref::<std::io::Error>();
+        let message = match pipe_error.and_then(crate::utils::errors::io_errno_code) {
+            Some(code) => format!("write {code}"),
+            None => send_rejection(error)
+                .map(|(_, message)| message)
+                .unwrap_or_default(),
+        };
+        report_connection_error(client, &message, is_mcp_session_expired_error(error))
+    }
+
+    /// Maps to: CC `connectToServer`'s `onerror` (`client.ts:1249-1371`) on an
+    /// error of `message`. Whether it closed the connection.
+    ///
+    /// An expired session's close takes the connection from the memo and the
+    /// fetch caches, whatever the request was, so the next
+    /// `ensureConnectedClient` reconnects.
+    fn report_connection_error(
+        client: &McpClient,
+        message: &str,
+        is_session_expired: bool,
+    ) -> bool {
+        const MAX_ERRORS_BEFORE_RECONNECT: u32 = 3;
+        let transport = client.config().transport;
+        if transport == Transport::Sdk {
+            return false;
+        }
+        // reqwest's errors name the URL, `fetch`'s do not; nothing in it is to
+        // pass for one of the words looked for below.
+        let message = &match message.split_once(" for url (") {
+            Some((before, after)) => {
+                let after = after.split_once(')').map_or("", |(_url, after)| after);
+                format!("{before}{after}")
+            }
+            None => message.to_owned(),
+        };
+        let log = |line: &str| crate::utils::log::log_mcp_debug(client.name(), line);
+        client.0.has_error_occurred.store(true, Ordering::Release);
+        log(&format!(
+            "{} connection dropped after {}s uptime",
+            transport.as_str().to_uppercase(),
+            client.0.connection_start_time.elapsed().as_secs()
+        ));
+        let known = [
+            (
+                "ECONNRESET",
+                "Connection reset - server may have crashed or restarted",
+            ),
+            (
+                "ETIMEDOUT",
+                "Connection timeout - network issue or server unresponsive",
+            ),
+            ("ECONNREFUSED", "Connection refused - server may be down"),
+            (
+                "EPIPE",
+                "Broken pipe - server closed connection unexpectedly",
+            ),
+            (
+                "EHOSTUNREACH",
+                "Host unreachable - network connectivity issue",
+            ),
+            (
+                "ESRCH",
+                "Process not found - stdio server process terminated",
+            ),
+            (
+                "spawn",
+                "Failed to spawn process - check command and permissions",
+            ),
+        ];
+        match known.iter().find(|(part, _)| message.contains(part)) {
+            Some((_, line)) => log(line),
+            None if message.is_empty() => {}
+            None => log(&format!("Connection error: {message}")),
+        }
+
+        if is_session_expired && matches!(transport, Transport::Http | Transport::ClaudeAiProxy) {
+            log(
                 "MCP session expired (server returned 404 with session-not-found), triggering reconnection",
             );
-            close_connection(client);
+            close_connection(client, Some("session expired"));
             return true;
         }
-        false
+        if !matches!(
+            transport,
+            Transport::Sse | Transport::Http | Transport::ClaudeAiProxy
+        ) {
+            return false;
+        }
+        // The transport gave up on its event stream.
+        if message.contains("Maximum reconnection attempts") {
+            close_transport_and_reconnect(client, "SSE reconnection exhausted");
+            return true;
+        }
+        let errors = &client.0.consecutive_connection_errors;
+        // `isTerminalConnectionError` (`:1249-1263`).
+        let is_terminal = [
+            "ECONNRESET",
+            "ETIMEDOUT",
+            "EPIPE",
+            "EHOSTUNREACH",
+            "ECONNREFUSED",
+            "Body Timeout Error",
+            "terminated",
+            "SSE stream disconnected",
+            "Failed to reconnect SSE stream",
+        ]
+        .iter()
+        .any(|part| message.contains(part));
+        if !is_terminal {
+            errors.store(0, Ordering::Release);
+            return false;
+        }
+        let count = errors.fetch_add(1, Ordering::AcqRel) + 1;
+        log(&format!(
+            "Terminal connection error {count}/{MAX_ERRORS_BEFORE_RECONNECT}"
+        ));
+        if count < MAX_ERRORS_BEFORE_RECONNECT {
+            return false;
+        }
+        errors.store(0, Ordering::Release);
+        close_transport_and_reconnect(client, "max consecutive terminal errors");
+        true
+    }
+
+    /// Maps to: CC `closeTransportAndRejectPending(reason)`
+    /// (`client.ts:1230-1247`): `close_connection`, and the `onclose` runs
+    /// as for a connection that ended on its own, which in a session
+    /// reconnects.
+    fn close_transport_and_reconnect(client: &McpClient, reason: &str) {
+        // Whoever closed it before did what follows.
+        if !close_connection(client, Some(reason)) {
+            return;
+        }
+        let client = client.clone();
+        crate::utils::process_runtime::runtime_handle_for_detached_work()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+            .spawn(async move { run_onclose(&client).await });
+    }
+
+    /// What `onerror` hears of the event stream of the connection `handler`
+    /// is for. CC wraps `onerror` once connected; an earlier error reaches
+    /// nothing.
+    fn event_stream_onerror(
+        handler: &CometixMcpClientHandler,
+    ) -> impl Fn(&str) + Send + Sync + 'static + use<> {
+        let client = Arc::clone(&handler.client);
+        move |message| {
+            let client = client.get().and_then(std::sync::Weak::upgrade);
+            if let Some(client) = client.map(McpClient).filter(|client| !client.is_closed()) {
+                report_connection_error(&client, message, false);
+            }
+        }
     }
 
     fn mcp_error_from_anyhow(error: &anyhow::Error) -> Option<&McpError> {
@@ -3709,7 +3897,7 @@ mod runtime {
             .spawn(async move {
                 // A failed send reaches the connection's `onerror`.
                 if let Err(error) = handle.cancel(Some(reason)).await {
-                    close_on_expired_session(&client, &anyhow::Error::new(error));
+                    on_connection_error(&client, &anyhow::Error::new(error));
                 }
             });
         Err(error)
@@ -3751,7 +3939,7 @@ mod runtime {
             }
             Err(error) => {
                 let error = anyhow::Error::new(error);
-                close_on_expired_session(&client, &error);
+                on_connection_error(&client, &error);
                 tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP tools");
                 Vec::new()
             }
@@ -3788,7 +3976,7 @@ mod runtime {
             }
             Err(error) => {
                 let error = anyhow::Error::new(error);
-                close_on_expired_session(&client, &error);
+                on_connection_error(&client, &error);
                 tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP resources");
                 Vec::new()
             }
@@ -3824,7 +4012,7 @@ mod runtime {
             }
             Err(error) => {
                 let error = anyhow::Error::new(error);
-                close_on_expired_session(&client, &error);
+                on_connection_error(&client, &error);
                 tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP prompts");
                 Vec::new()
             }
@@ -4172,7 +4360,8 @@ mod runtime {
     ///
     /// CC's `onclose` fires on every close, `cleanup()` and an expired
     /// session's close included. Here it fires only for a connection that
-    /// ended on its own: one closed on purpose (`cleanup`, an expired
+    /// ended on its own, or whose transport gave up
+    /// ([`close_transport_and_reconnect`]): one closed on purpose (`cleanup`, an expired
     /// session, `clearServerCache`) does not, so a manual reconnect does not
     /// also start an automatic one.
     fn spawn_service_close_watcher(
@@ -4192,18 +4381,24 @@ mod runtime {
             // caches with it and leaves the memo.
             delete_fetch_caches(client.name());
             delete_memoized_connection(client.name(), client.connection_id());
-            // `onConnectionAttempt` queues the result and assigns `onclose`
-            // in one store turn, as CC does both in one JS turn (`:322`
-            // through `:333`); reading it in a turn too means a close cannot
-            // fall between them and leave the connected record behind.
-            let onclose = {
-                let _turn = crate::state::store::enter_store_turn_segment();
-                client.onclose()
-            };
-            if let Some(onclose) = onclose {
-                onclose().await;
-            }
+            client.log_closed();
+            run_onclose(&client).await;
         });
+    }
+
+    /// Runs the `onclose` assigned to `client`, if any.
+    async fn run_onclose(client: &McpClient) {
+        // `onConnectionAttempt` queues the result and assigns `onclose` in
+        // one store turn, as CC does both in one JS turn (`:322` through
+        // `:333`); reading it in a turn too means a close cannot fall between
+        // them and leave the connected record behind.
+        let onclose = {
+            let _turn = crate::state::store::enter_store_turn_segment();
+            client.onclose()
+        };
+        if let Some(onclose) = onclose {
+            onclose().await;
+        }
     }
 
     /// Watches a connection just made for its close — the rest of CC's
@@ -4245,7 +4440,7 @@ mod runtime {
     /// memo and the name's fetch caches; that happens here at once, as CC's
     /// close has run it by the time `cleanup()` resolves.
     pub fn cleanup_connection(client: &McpClient) {
-        close_connection(client);
+        close_connection(client, None);
     }
 
     /// Closes `client`'s connection and does at once what its `onclose`
@@ -4255,13 +4450,21 @@ mod runtime {
     ///
     /// The memo entry goes before the connection does, so no caller is handed
     /// the connection as it closes.
-    fn close_connection(client: &McpClient) {
+    ///
+    /// `reason` is `closeTransportAndRejectPending`'s, whose line it is
+    /// logged in. Whether this closed it.
+    fn close_connection(client: &McpClient, reason: Option<&str>) -> bool {
         let Some(token) = client.take_cancellation_token() else {
-            return;
+            return false;
         };
+        if let Some(reason) = reason {
+            let line = format!("Closing transport ({reason})");
+            crate::utils::log::log_mcp_debug(client.name(), &line);
+        }
         delete_memoized_connection(client.name(), client.connection_id());
         delete_fetch_caches(client.name());
         drop(client.end(token));
+        true
     }
 
     /// `cleanup()`s the connection `connect_to_server(name, config)` is
@@ -4791,7 +4994,7 @@ mod runtime {
         // The close rejects every pending request with the connection's
         // `Connection closed` (`protocol.js:259-263`) before the send's own
         // rejection lands, so the request sees that, not the 404.
-        let error = if close_on_expired_session(client, &error) {
+        let error = if on_connection_error(client, &error) {
             anyhow::Error::new(ServiceError::TransportClosed)
         } else {
             error
@@ -5018,7 +5221,7 @@ mod runtime {
             ),
         );
         crate::services::analytics::log_event("tengu_mcp_session_expired", serde_json::json!({}));
-        close_connection(client);
+        close_connection(client, None);
         super::McpSessionExpiredError::new(client.name())
     }
 

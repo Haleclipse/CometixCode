@@ -177,6 +177,7 @@ fn errno_code_for_kind(kind: std::io::ErrorKind) -> Option<&'static str> {
         std::io::ErrorKind::NotADirectory => "ENOTDIR",
         std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
         std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::BrokenPipe => "EPIPE",
         _ => return None,
     })
 }

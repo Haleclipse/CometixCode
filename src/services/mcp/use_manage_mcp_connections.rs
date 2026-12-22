@@ -343,8 +343,8 @@ pub(crate) async fn handle_mcp_server_closed_event(
     // (`:333`) replaced `connectToServer`'s own `onclose` wrapper
     // (`client.ts:1374`), so for the REPL's connections that call is what
     // deletes the closed connection's memo entry and the name's fetch caches.
-    // The close watcher running this `onclose` has already done both for
-    // exactly that connection; clearing the key again here could only close a
+    // Whoever runs this `onclose` has already done both for exactly that
+    // connection; clearing the key again here could only close a
     // newer connection made under it since.
     match closed_server_reconnect_decision(config.transport, is_mcp_server_disabled(&name)) {
         ClosedServerReconnectDecision::SkipDisabled => {

@@ -9,8 +9,10 @@
 //! rmcp's Streamable HTTP transport carries the rest of
 //! `StreamableHTTPClientTransport`; this is the client it sends with:
 //! [`FetchHttpClient`], `send`'s POST and what it makes of the answer
-//! (`:288-416`) over the fetch CC gives the transport, and
-//! [`AuthorizedHttpClient`] around it, which authorizes.
+//! (`:288-416`) over the fetch CC gives the transport,
+//! [`AuthorizedHttpClient`] around it, which authorizes, and
+//! [`ReportingHttpClient`] around either, which tells `onerror` what becomes
+//! of the event streams.
 
 use super::super::shared::transport::{FetchLike, create_fetch_with_init};
 use super::auth::{
@@ -402,12 +404,10 @@ impl StreamableHttpClient for FetchHttpClient {
         BoxStream<'static, Result<sse_stream::Sse, SseError>>,
         StreamableHttpError<Self::Error>,
     > {
-        use futures::StreamExt;
         if last_event_id.is_none() && !self.initialized_accepted.load(Ordering::Acquire) {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
-        let stream = self
-            .inner
+        self.inner
             .get_stream_with_max_sse_event_size(
                 uri,
                 sent_session_id(session_id),
@@ -417,13 +417,237 @@ impl StreamableHttpClient for FetchHttpClient {
                 usize::MAX,
             )
             .await
-            .map_err(from_reqwest)?;
+            .map_err(from_reqwest)
+    }
+}
+
+/// `DEFAULT_STREAMABLE_HTTP_RECONNECTION_OPTIONS.maxRetries` (`:6-11`).
+const MAX_RETRIES: u32 = 2;
+
+/// Where the event streams are in `_scheduleReconnection`'s attempts.
+#[derive(Default)]
+struct EventStreams {
+    /// Whether the one a server pushes on has been open.
+    push_stream_opened: bool,
+    /// Each stream's `attemptCount`: the attempts that have failed since it
+    /// was open, by the last event's id, which it keeps meanwhile. rmcp
+    /// resumes a POST's answer through a GET too.
+    failed_attempts: HashMap<Option<String>, u32>,
+}
+
+/// `C`, telling `onerror` what the SDK's transport tells it of its event
+/// streams (`:78-157`, `:231-239`): one that breaks, one that cannot be
+/// opened, and, the second time it cannot be opened again, that this was the
+/// last attempt. rmcp, which opens it again itself, goes on without end:
+/// whoever hears that closes the connection, as CC does. A POST's own answer
+/// that breaks is not reported.
+#[derive(Clone)]
+pub(crate) struct ReportingHttpClient<C> {
+    inner: C,
+    onerror: Arc<dyn Fn(&str) + Send + Sync>,
+    event_streams: Arc<Mutex<EventStreams>>,
+}
+
+impl<C: StreamableHttpClient> ReportingHttpClient<C> {
+    pub(crate) fn new(inner: C, onerror: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self {
+            inner,
+            onerror: Arc::new(onerror),
+            event_streams: Arc::default(),
+        }
+    }
+
+    fn event_streams(&self) -> std::sync::MutexGuard<'_, EventStreams> {
+        self.event_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `_startOrAuthSse` failed with `error`: `onerror` hears it, then again
+    /// from the caller — as it is from `send`'s (`:376`), which tries once,
+    /// and in `_scheduleReconnection`'s words from that (`:151-155`).
+    fn event_stream_not_opened(
+        &self,
+        last_event_id: Option<String>,
+        error: &StreamableHttpError<C::Error>,
+    ) {
+        let status_text = match error {
+            StreamableHttpError::Client(error) => {
+                response_status(error).map(|status| status.canonical_reason().unwrap_or_default())
+            }
+            StreamableHttpError::AuthRequired(_) => Some("Unauthorized"),
+            StreamableHttpError::InsufficientScope(_) => Some("Forbidden"),
+            _ => None,
+        };
+        let message = match (status_text, error) {
+            (Some(status_text), _) => {
+                format!("Streamable HTTP error: Failed to open SSE stream: {status_text}")
+            }
+            (None, StreamableHttpError::Client(error)) => error.to_string(),
+            (None, error) => error.to_string(),
+        };
+        (self.onerror)(&message);
+        let failed_attempts = {
+            let mut streams = self.event_streams();
+            if last_event_id.is_none() && !streams.push_stream_opened {
+                None
+            } else {
+                let failed = streams.failed_attempts.entry(last_event_id).or_default();
+                *failed += 1;
+                Some(*failed)
+            }
+        };
+        let Some(failed_attempts) = failed_attempts else {
+            (self.onerror)(&message);
+            return;
+        };
+        (self.onerror)(&format!("Failed to reconnect SSE stream: {message}"));
+        if failed_attempts == MAX_RETRIES {
+            (self.onerror)(&format!(
+                "Maximum reconnection attempts ({MAX_RETRIES}) exceeded."
+            ));
+        }
+    }
+}
+
+/// The status of the response `error` is about, if it is about one.
+fn response_status(error: &(dyn std::error::Error + 'static)) -> Option<reqwest::StatusCode> {
+    let mut error = Some(error);
+    while let Some(current) = error {
+        if let Some(error) = current.downcast_ref::<reqwest::Error>() {
+            return error.status();
+        }
+        error = current.source();
+    }
+    None
+}
+
+impl<C: StreamableHttpClient + Sync> StreamableHttpClient for ReportingHttpClient<C> {
+    type Error = C::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.inner
+            .post_message(uri, message, session_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.inner
+            .post_message_with_max_sse_event_size(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                custom_headers,
+                max_sse_event_size,
+            )
+            .await
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.inner
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<
+        BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            usize::MAX,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<
+        BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        use futures::StreamExt;
+        let opened = self
+            .inner
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id.clone(),
+                auth_header,
+                custom_headers,
+                max_sse_event_size,
+            )
+            .await;
+        let stream = match opened {
+            Ok(stream) => stream,
+            // A 405, which "should not trigger an error" (`:100-104`), and an
+            // answer of another content type, which the SDK does not look at.
+            Err(
+                error @ (StreamableHttpError::ServerDoesNotSupportSse
+                | StreamableHttpError::UnexpectedContentType(_)),
+            ) => return Err(error),
+            Err(error) => {
+                self.event_stream_not_opened(last_event_id, &error);
+                return Err(error);
+            }
+        };
+        {
+            let mut streams = self.event_streams();
+            streams.failed_attempts.remove(&last_event_id);
+            streams.push_stream_opened |= last_event_id.is_none();
+        }
         // A stream that breaks ends here: rmcp waits a second before it opens
         // one that ended again, as the SDK does after either (`:217-246`), but
-        // not after an error — and a line it cannot read, such as a JSON
-        // body's, is one, where the SDK skips the line.
+        // not after an error. A line it cannot read, such as a JSON body's,
+        // is an error to rmcp too; the SDK skips the line, so `onerror` does
+        // not hear of it.
+        let onerror = Arc::clone(&self.onerror);
         Ok(stream
-            .take_while(|event| std::future::ready(event.is_ok()))
+            .take_while(move |event| {
+                if let Err(SseError::Body(error)) = event {
+                    onerror(&format!("SSE stream disconnected: {error}"));
+                }
+                std::future::ready(event.is_ok())
+            })
             .boxed())
     }
 }

@@ -11,8 +11,8 @@
 //! ends (`eventsource/src/EventSource.ts:410-423`), and CC's client closes
 //! only after three terminal errors (`services/mcp/client.ts:1216-1370`);
 //! here the stream ending ends the transport, and the client's own close
-//! handling reconnects. Porting the reconnect needs that error counting too
-//! (docs/research/legacy-sse-reconnect-scout-2026-12-15.md).
+//! handling reconnects. A port of the reconnect is to report to that error
+//! counting (docs/research/legacy-sse-reconnect-scout-2026-12-15.md).
 
 use super::super::shared::transport::{FetchLike, FetchRequest, create_fetch_with_init};
 use super::auth::{
