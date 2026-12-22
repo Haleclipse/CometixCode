@@ -1,12 +1,12 @@
 //! Width-aware truncation and wrapping.
 //! Maps to: CC `utils/truncate.ts`.
 
+use iocraft::string_width;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `utils/truncate.ts:16-53` `truncatePathMiddle`.
 pub fn truncate_path_middle(path: &str, max_length: usize) -> String {
-    if UnicodeWidthStr::width(path) <= max_length {
+    if string_width(path) <= max_length {
         return path.to_string();
     }
     if max_length == 0 {
@@ -19,7 +19,7 @@ pub fn truncate_path_middle(path: &str, max_length: usize) -> String {
     let last_slash = path.rfind('/');
     let filename = last_slash.map(|index| &path[index..]).unwrap_or(path);
     let directory = last_slash.map(|index| &path[..index]).unwrap_or("");
-    let filename_width = UnicodeWidthStr::width(filename);
+    let filename_width = string_width(filename);
     if filename_width >= max_length.saturating_sub(1) {
         return truncate_start_to_width(path, max_length);
     }
@@ -38,7 +38,7 @@ pub fn truncate_path_middle(path: &str, max_length: usize) -> String {
 
 /// Maps to: CC `utils/truncate.ts:63-75` `truncateToWidth`.
 pub fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
+    if string_width(text) <= max_width {
         return text.to_string();
     }
     if max_width <= 1 {
@@ -48,7 +48,7 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     let mut width = 0usize;
     let mut result = String::new();
     for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        let grapheme_width = string_width(grapheme);
         if width + grapheme_width > max_width - 1 {
             break;
         }
@@ -61,7 +61,7 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
 
 /// Maps to: CC `utils/truncate.ts:82-102` `truncateStartToWidth`.
 pub fn truncate_start_to_width(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
+    if string_width(text) <= max_width {
         return text.to_string();
     }
     if max_width <= 1 {
@@ -71,7 +71,7 @@ pub fn truncate_start_to_width(text: &str, max_width: usize) -> String {
     let mut width = 0usize;
     let mut kept = Vec::new();
     for grapheme in UnicodeSegmentation::graphemes(text, true).rev() {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        let grapheme_width = string_width(grapheme);
         if width + grapheme_width > max_width - 1 {
             break;
         }
@@ -84,7 +84,7 @@ pub fn truncate_start_to_width(text: &str, max_width: usize) -> String {
 
 /// Maps to: CC `utils/truncate.ts:108-128` `truncateToWidthNoEllipsis`.
 pub fn truncate_to_width_no_ellipsis(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
+    if string_width(text) <= max_width {
         return text.to_string();
     }
     if max_width == 0 {
@@ -94,7 +94,7 @@ pub fn truncate_to_width_no_ellipsis(text: &str, max_width: usize) -> String {
     let mut width = 0usize;
     let mut result = String::new();
     for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        let grapheme_width = string_width(grapheme);
         if width + grapheme_width > max_width {
             break;
         }
@@ -110,14 +110,14 @@ pub fn truncate(str_value: &str, max_width: usize, single_line: bool) -> String 
     if single_line {
         if let Some(first_newline) = str_value.find('\n') {
             result = &str_value[..first_newline];
-            if UnicodeWidthStr::width(result) + 1 > max_width {
+            if string_width(result) + 1 > max_width {
                 return truncate_to_width(result, max_width);
             }
             return format!("{result}…");
         }
     }
 
-    if UnicodeWidthStr::width(result) <= max_width {
+    if string_width(result) <= max_width {
         result.to_string()
     } else {
         truncate_to_width(result, max_width)
@@ -131,7 +131,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut current_width = 0usize;
 
     for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        let grapheme_width = string_width(grapheme);
         if current_width + grapheme_width <= width {
             current_line.push_str(grapheme);
             current_width += grapheme_width;

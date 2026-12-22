@@ -8,13 +8,20 @@ use super::types::ServerInfo;
 use super::utils::reconnect_helpers::{handle_reconnect_error, handle_reconnect_result};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    SelectInputOptionMeta, UseSelectInputOptions, UseSelectStateProps, use_select_input,
+    use_select_state,
+};
 use crate::components::design_system::byline::Byline;
 use crate::components::design_system::keyboard_shortcut_hint::{
     KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
 };
 use crate::components::spinner::Spinner;
+use crate::components::text_input::TextInput;
 use crate::constants::figures;
 use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
+use crate::keybindings::types::ContextName;
+use crate::keybindings::use_keybinding::use_keybinding;
 use crate::services::mcp::types::{McpServerConnectionType, Transport};
 use crate::services::mcp::utils::describe_mcp_config_file_path;
 use crate::utils::process_env::JsTruthy;
@@ -174,6 +181,22 @@ fn press_enter_segments(rest: &str) -> Vec<StyledSegment> {
     ]
 }
 
+/// The `<Text dimColor italic>` holding `ConfigurableShortcutHint(confirm:no)`
+/// under those lines (`:569-576`, `:614-621`, `:634-641`).
+fn back_hint(inactive: Color) -> AnyElement<'static> {
+    element! {
+        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: false, italic: true, color: Some(inactive) })) {
+            ConfigurableShortcutHint(
+                action: "confirm:no".to_string(),
+                context: "Confirmation".to_string(),
+                fallback: "Esc".to_string(),
+                description: "back".to_string(),
+            )
+        }
+    }
+    .into_any()
+}
+
 /// The `setAppState` both clear-auth paths make: the server's existing
 /// client takes the new type and keeps its other fields (`clients.map(c =>
 /// ... { ...c, type })`, never an append), and its tools, commands and
@@ -310,10 +333,9 @@ pub fn MCPRemoteServerMenu<'a>(
     };
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
+    let (terminal_columns, _) = hooks.use_terminal_size();
     let (stdout, _) = hooks.use_output();
-    let mut focused_index = hooks.use_state(|| 0usize);
     let actions = menu_actions_for_remote_server(&server);
-    let action_count = actions.len().max(1);
     let mut pending_action = hooks.use_state(|| Option::<RemoteServerMenuAction>::None);
     let mut pending_cancel = hooks.use_state(|| false);
     // Maps to: CC `MCPRemoteServerMenu.tsx:81,131,282` — the menu holds
@@ -324,10 +346,10 @@ pub fn MCPRemoteServerMenu<'a>(
         crate::services::mcp::mcp_connection_manager::use_mcp_reconnect(&mut hooks);
     let toggle_mcp_server =
         crate::services::mcp::mcp_connection_manager::use_mcp_toggle_enabled(&mut hooks);
-    let is_reconnecting = hooks.use_state(|| false);
+    let mut is_reconnecting = hooks.use_state(|| false);
     let mut is_authenticating = hooks.use_state(|| false);
-    let authorization_url = hooks.use_state(|| Option::<String>::None);
-    let mut manual_callback_submit =
+    let mut authorization_url = hooks.use_state(|| Option::<String>::None);
+    let manual_callback_submit =
         hooks.use_state(|| Option::<crate::services::mcp::auth::McpManualCallbackSubmit>::None);
     let mut auth_abort_handle =
         hooks.use_state(|| Option::<crate::services::mcp::auth::McpOAuthAbortHandle>::None);
@@ -336,6 +358,7 @@ pub fn MCPRemoteServerMenu<'a>(
         .handle
         .clone();
     let mut callback_url_input = hooks.use_state(String::new);
+    let callback_url_cursor_offset = hooks.use_state(|| 0usize);
     let mut is_claude_ai_authenticating = hooks.use_state(|| false);
     let mut claude_ai_auth_url = hooks.use_state(|| Option::<String>::None);
     let mut is_claude_ai_clearing_auth = hooks.use_state(|| false);
@@ -371,13 +394,12 @@ pub fn MCPRemoteServerMenu<'a>(
         let server = server.clone();
         let mut is_reconnecting = is_reconnecting;
         let mut is_authenticating = is_authenticating;
-        let mut authorization_url = authorization_url;
         let mut manual_callback_submit = manual_callback_submit;
         let mut auth_abort_handle = auth_abort_handle;
         let auth_abort_cleanup = auth_abort_cleanup.clone();
         let mut callback_url_input = callback_url_input;
-        let mut is_claude_ai_authenticating = is_claude_ai_authenticating;
         let mut is_claude_ai_clearing_auth = is_claude_ai_clearing_auth;
+        let mut claude_ai_clear_auth_url = claude_ai_clear_auth_url;
         let mut claude_ai_clear_auth_browser_opened = claude_ai_clear_auth_browser_opened;
         let mut auth_error = auth_error;
         let mut pending_runtime_result = pending_runtime_result;
@@ -466,9 +488,6 @@ pub fn MCPRemoteServerMenu<'a>(
                     }
                     RemoteServerMenuAction::Authenticate | RemoteServerMenuAction::ReAuthenticate => {
                         is_authenticating.set(true);
-                        authorization_url.set(None);
-                        manual_callback_submit.set(None);
-                        callback_url_input.set(String::new());
                         auth_error.set(None);
                         let abort_handle = crate::services::mcp::auth::McpOAuthAbortHandle::new();
                         auth_abort_handle.set(Some(abort_handle.clone()));
@@ -533,9 +552,8 @@ pub fn MCPRemoteServerMenu<'a>(
                         // is `await reconnectMcpServer(server.name)`; the state
                         // write is the manager's, not this menu's, and its
                         // not-found throw is caught into `handleReconnectError`
-                        // (`:152-154`).
-                        is_claude_ai_authenticating.set(false);
-                        is_reconnecting.set(true);
+                        // (`:152-154`). The states it sets before that
+                        // (`:134-136`) are set where Enter calls it.
                         let message = match reconnect_mcp_server.call(&server.name).await {
                             Some(updated)
                                 if updated.connection_type()
@@ -574,6 +592,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             app.mcp = std::sync::Arc::new(mcp);
                         });
                         is_claude_ai_clearing_auth.set(false);
+                        claude_ai_clear_auth_url.set(None);
                         claude_ai_clear_auth_browser_opened.set(false);
                         pending_runtime_result.set(Some(format!(
                             "Disconnected from {}.",
@@ -637,158 +656,142 @@ pub fn MCPRemoteServerMenu<'a>(
         }
     });
 
-    let runtime_action_for_events = runtime_action.clone();
-    let copy_url_action_for_events = copy_url_action.clone();
-    let open_browser_action_for_events = open_browser_action.clone();
-    hooks.use_propagated_terminal_events({
-        let actions = actions.clone();
-        let auth_abort_cleanup = auth_abort_cleanup.clone();
-        move |event| match event.event() {
-            TerminalEvent::Key(KeyEvent { code, kind, .. }) if *kind != KeyEventKind::Release => {
-                if is_authenticating.get() {
-                    match code {
-                        KeyCode::Enter => {
-                            let submit = { manual_callback_submit.read().clone() };
-                            // CC `MCPRemoteServerMenu.tsx:518-521`:
-                            // `manualCallbackSubmit(value.trim())`, then clear;
-                            // an empty value fails `new URL` and is ignored.
-                            let value = { callback_url_input.read().js_trim().to_owned() };
-                            if let Some(submit) = submit {
-                                submit.submit(value);
-                                callback_url_input.set(String::new());
-                            }
-                            event.stop_propagation();
-                        }
-                        KeyCode::Char('c') if !url_copied.get() => {
-                            if manual_callback_submit.read().is_none() {
-                                if let Some(url) = { authorization_url.read().clone() } {
-                                    copy_url_action_for_events(url);
-                                    event.stop_propagation();
-                                }
-                            }
-                        }
-                        KeyCode::Esc => {
-                            if let Some(handle) = { auth_abort_handle.read().clone() } {
-                                handle.abort();
-                            }
-                            if let Ok(mut cleanup_handle) = auth_abort_cleanup.lock() {
-                                cleanup_handle.take();
-                            }
-                            is_authenticating.set(false);
-                            manual_callback_submit.set(None);
-                            auth_abort_handle.set(None);
-                            callback_url_input.set(String::new());
-                            event.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                    return;
+    // CC `:200-239`: `confirm:no` cancels whichever of the three flows is on.
+    let keybinding_runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    use_keybinding(
+        &mut hooks,
+        keybinding_runtime.clone(),
+        "confirm:no",
+        ContextName::Confirmation,
+        move || is_authenticating.get(),
+        {
+            let auth_abort_cleanup = auth_abort_cleanup.clone();
+            let runtime = keybinding_runtime.clone();
+            move || {
+                // @cometix offset: a character typed into the callback field
+                // is the field's. In CC the menu's listener, registered
+                // first, takes `n` and cancels; a pasted URL is one input
+                // there and never matches. Where the terminal has no
+                // bracketed paste (crossterm on Windows) a paste comes here
+                // a key at a time, and its first `n` would cancel.
+                let field_shown =
+                    authorization_url.read().is_some() && manual_callback_submit.read().is_some();
+                let typed = runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.dispatching_keys())
+                    .is_some_and(|keys| {
+                        matches!(keys.as_slice(), [key] if key.key.chars().count() == 1
+                            && !(key.ctrl || key.alt || key.meta || key.super_key))
+                    });
+                if field_shown && typed {
+                    return false;
                 }
-
-                if is_claude_ai_authenticating.get() {
-                    match code {
-                        KeyCode::Enter => {
-                            runtime_action_for_events(RemoteServerMenuAction::ClaudeAiAuthenticate);
-                            event.stop_propagation();
-                        }
-                        KeyCode::Char('c') if !url_copied.get() => {
-                            if let Some(url) = { claude_ai_auth_url.read().clone() } {
-                                copy_url_action_for_events(url);
-                                event.stop_propagation();
-                            }
-                        }
-                        KeyCode::Esc => {
-                            is_claude_ai_authenticating.set(false);
-                            claude_ai_auth_url.set(None);
-                            event.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                    return;
+                // What the abort leaves — the callback field and its submit —
+                // goes when the flow ends (`:413-418`).
+                if let Some(handle) = { auth_abort_handle.read().clone() } {
+                    handle.abort();
                 }
-
-                if is_claude_ai_clearing_auth.get() {
-                    match code {
-                        KeyCode::Enter => {
-                            if claude_ai_clear_auth_browser_opened.get() {
-                                runtime_action_for_events(
-                                    RemoteServerMenuAction::ClaudeAiClearAuthentication,
-                                );
-                            } else {
-                                // Maps to: CC `components/mcp/MCPRemoteServerMenu.tsx:242-256`
-                                // clear-auth first-Enter connectors URL/browser branch.
-                                match crate::constants::oauth::get_oauth_config() {
-                                    Ok(oauth_config) => {
-                                        let connectors_url = format!(
-                                            "{}/settings/connectors",
-                                            oauth_config.claude_ai_origin
-                                        );
-                                        claude_ai_clear_auth_url.set(Some(connectors_url.clone()));
-                                        claude_ai_clear_auth_browser_opened.set(true);
-                                        open_browser_action_for_events(connectors_url);
-                                    }
-                                    Err(error) => auth_error.set(Some(error.to_string())),
-                                }
-                            }
-                            event.stop_propagation();
-                        }
-                        KeyCode::Char('c') if !url_copied.get() => {
-                            if let Some(url) = { claude_ai_clear_auth_url.read().clone() } {
-                                copy_url_action_for_events(url);
-                                event.stop_propagation();
-                            }
-                        }
-                        KeyCode::Esc => {
-                            is_claude_ai_clearing_auth.set(false);
-                            claude_ai_clear_auth_url.set(None);
-                            claude_ai_clear_auth_browser_opened.set(false);
-                            event.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                    return;
+                if let Ok(mut cleanup_handle) = auth_abort_cleanup.lock() {
+                    cleanup_handle.take();
                 }
-
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let current = focused_index.get();
-                        focused_index.set(if current == 0 {
-                            action_count - 1
-                        } else {
-                            current - 1
-                        });
-                        event.stop_propagation();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                        focused_index.set((focused_index.get() + 1) % action_count);
-                        event.stop_propagation();
-                    }
-                    KeyCode::Enter => {
-                        if let Some(action) = actions.get(focused_index.get()).copied() {
-                            pending_action.set(Some(action));
-                        }
-                        event.stop_propagation();
-                    }
-                    // CC `use-select-input.ts:255-281`: a number picks its row
-                    // (`onChange` only: the focus stays, the key goes on).
-                    KeyCode::Char(character) => {
-                        let index =
-                            crate::components::custom_select::use_select_input::normalize_digit(
-                                *character,
-                            )
-                            .and_then(|digit| (digit as usize).checked_sub(1));
-                        if let Some(action) = index.and_then(|index| actions.get(index).copied()) {
-                            pending_action.set(Some(action));
-                        }
-                    }
-                    KeyCode::Esc => {
-                        pending_cancel.set(true);
-                        event.stop_propagation();
-                    }
-                    _ => {}
-                }
+                auth_abort_handle.set(None);
+                is_authenticating.set(false);
+                authorization_url.set(None);
+                true
             }
-            _ => {}
+        },
+    );
+    use_keybinding(
+        &mut hooks,
+        keybinding_runtime.clone(),
+        "confirm:no",
+        ContextName::Confirmation,
+        move || is_claude_ai_authenticating.get(),
+        move || {
+            is_claude_ai_authenticating.set(false);
+            claude_ai_auth_url.set(None);
+            true
+        },
+    );
+    use_keybinding(
+        &mut hooks,
+        keybinding_runtime,
+        "confirm:no",
+        ContextName::Confirmation,
+        move || is_claude_ai_clearing_auth.get(),
+        move || {
+            is_claude_ai_clearing_auth.set(false);
+            claude_ai_clear_auth_url.set(None);
+            claude_ai_clear_auth_browser_opened.set(false);
+            true
+        },
+    );
+
+    // CC `:242-272` `useInput`: Enter moves the claude.ai flows on, and `c`
+    // copies whichever URL there is. Neither listener stops the key, so a
+    // `c` typed into the callback field is both copied on and typed.
+    //
+    // As CC's closure, this reads whether the browser was opened as of the
+    // render: two Enters in one read open it twice rather than clear at once.
+    let browser_opened = claude_ai_clear_auth_browser_opened.get();
+    hooks.use_terminal_events({
+        let runtime_action = runtime_action.clone();
+        move |event| {
+            let TerminalEvent::Key(KeyEvent {
+                code,
+                kind,
+                modifiers,
+                ..
+            }) = event
+            else {
+                return;
+            };
+            if kind == KeyEventKind::Release {
+                return;
+            }
+            match code {
+                // Once per read, where CC would reconnect for each Enter.
+                KeyCode::Enter if is_claude_ai_authenticating.get() => {
+                    is_claude_ai_authenticating.set(false);
+                    claude_ai_auth_url.set(None);
+                    is_reconnecting.set(true);
+                    runtime_action(RemoteServerMenuAction::ClaudeAiAuthenticate);
+                }
+                KeyCode::Enter if is_claude_ai_clearing_auth.get() => {
+                    if browser_opened {
+                        runtime_action(RemoteServerMenuAction::ClaudeAiClearAuthentication);
+                        return;
+                    }
+                    // First Enter: open the browser
+                    match crate::constants::oauth::get_oauth_config() {
+                        Ok(oauth_config) => {
+                            let connectors_url =
+                                format!("{}/settings/connectors", oauth_config.claude_ai_origin);
+                            claude_ai_clear_auth_url.set(Some(connectors_url.clone()));
+                            claude_ai_clear_auth_browser_opened.set(true);
+                            open_browser_action(connectors_url);
+                        }
+                        Err(error) => auth_error.set(Some(error.to_string())),
+                    }
+                }
+                // Ctrl+C never gets here in CC: the exit hook above has
+                // taken it.
+                KeyCode::Char('c') if modifiers != KeyModifiers::CONTROL && !url_copied.get() => {
+                    let url = [
+                        authorization_url,
+                        claude_ai_auth_url,
+                        claude_ai_clear_auth_url,
+                    ]
+                    .into_iter()
+                    .find_map(|url| url.read().clone());
+                    if let Some(url) = url {
+                        copy_url_action(url);
+                    }
+                }
+                _ => {}
+            }
         }
     });
 
@@ -885,9 +888,20 @@ pub fn MCPRemoteServerMenu<'a>(
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "URL > ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                                 TextInput(
-                                    value: callback_url_input.to_string(),
-                                    has_focus: true,
-                                    on_change: move |value| { let mut callback_url_input = callback_url_input; callback_url_input.set(value); },
+                                    value: callback_url_input,
+                                    cursor_offset: callback_url_cursor_offset,
+                                    columns: usize::from(terminal_columns).saturating_sub(8),
+                                    // Esc is the menu's `confirm:no`, whose
+                                    // listener in CC registered before this
+                                    // field's: nothing of it is seen here.
+                                    escape_event_passthrough: true,
+                                    disable_escape_double_press: true,
+                                    on_submit: move |value: String| {
+                                        if let Some(submit) = { manual_callback_submit.read().clone() } {
+                                            submit.submit(value.js_trim().to_owned());
+                                        }
+                                        callback_url_input.set(String::new());
+                                    },
                                 )
                             }
                         }
@@ -921,7 +935,7 @@ pub fn MCPRemoteServerMenu<'a>(
                 }.into_any()))
                 View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                     Text(segments: Some(press_enter_segments("after authenticating in your browser.")), color: theme.permission, wrap: TextWrap::Wrap)
-                    Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
+                    #(back_hint(theme.inactive))
                 }
             }
         }.into_any();
@@ -951,7 +965,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             }.into_any()))
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                                 Text(segments: Some(press_enter_segments("when done.")), color: theme.permission, wrap: TextWrap::Wrap)
-                                Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
+                                #(back_hint(theme.inactive))
                             }
                         }
                     }.into_any())
@@ -961,7 +975,7 @@ pub fn MCPRemoteServerMenu<'a>(
                             Text(content: "This will open claude.ai in the browser. Find the MCP server in the list and click \"Disconnect\".".to_string(), wrap: TextWrap::Wrap)
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
                                 Text(segments: Some(press_enter_segments("to open the browser.")), color: theme.permission, wrap: TextWrap::Wrap)
-                                Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
+                                #(back_hint(theme.inactive))
                             }
                         }
                     }.into_any())
@@ -1063,13 +1077,18 @@ pub fn MCPRemoteServerMenu<'a>(
                         }
                     }.into_any()))
                     View(margin_top: 1u32) {
-                        Select(
+                        MCPRemoteServerMenuSelect(
                             options: options,
-                            focused_index: focused_index.get().min(action_count - 1),
-                            visible_option_count: 5usize,
-                            // CC `MCPRemoteServerMenu.tsx` sets no
-                            // `hideIndexes`: rows are numbered.
-                            layout: SelectLayout::Compact,
+                            on_change: move |value: String| {
+                                let action = actions
+                                    .iter()
+                                    .copied()
+                                    .find(|action| format!("{action:?}") == value);
+                                if let Some(action) = action {
+                                    pending_action.set(Some(action));
+                                }
+                            },
+                            on_cancel: move |_| pending_cancel.set(true),
                         )
                     }
                 }
@@ -1103,6 +1122,71 @@ pub fn MCPRemoteServerMenu<'a>(
             }
         }
     }.into_any()
+}
+
+#[derive(Default, Props)]
+struct MCPRemoteServerMenuSelectProps<'a> {
+    options: Vec<SelectOptionData>,
+    on_change: HandlerMut<'a, String>,
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// Maps to CC `MCPRemoteServerMenu.tsx:816-870`, the menu's `<Select>`: the
+/// default five-row viewport, indexes and compact layout, `onChange` and
+/// `onCancel={onCancel}`. L1 (inline Select state carrier, PORTING.md): it is
+/// not mounted while authenticating, clearing or reconnecting (`:474-662`),
+/// so its focus starts over after, as CC's does.
+#[component]
+fn MCPRemoteServerMenuSelect<'a>(
+    props: &mut MCPRemoteServerMenuSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: props
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: props
+                .options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    if events.take_cancelled() {
+        (props.on_cancel)(());
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: props.options.clone(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+            layout: SelectLayout::Compact,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1285,17 +1369,14 @@ mod tests {
             .build()
             .unwrap();
         let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
-        // The keys in one read, as before; the cancel follows the awaited
+        // The third row, Disable, picked by its number (the harness has no
+        // keybindings for the arrows); the cancel follows the awaited
         // toggle, so the run waits for its count.
         runtime.block_on(crate::utils::test_render::play_keys_async(
             element! { RemoteToggleHarness(cancels: cancels_for_app) }.into_any(),
             (120, 24),
             vec![
-                crate::utils::test_render::KeyBatch::new(vec![
-                    press(KeyCode::Down),
-                    press(KeyCode::Down),
-                    press(KeyCode::Enter),
-                ]),
+                crate::utils::test_render::KeyBatch::new(vec![press(KeyCode::Char('3'))]),
                 crate::utils::test_render::KeyBatch::after("cancelled=1", Vec::new()),
             ],
         ));

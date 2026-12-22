@@ -12,10 +12,8 @@
 //!     collapsed to single spaces, truncated with `…`
 //!   - the row is `<Text wrap="truncate">`: one line, never wrapped
 //!
-//! All widths are terminal display widths, not byte or `char` counts. CC uses
-//! `ink/stringWidth.ts`; the Rust equivalent is `unicode_width`, which agrees
-//! with it on everything except ANSI-bearing strings (CC strips ANSI first).
-//! Suggestion text carries no ANSI, so `unicode_width` is exact here.
+//! All widths are terminal display widths, not byte or `char` counts: CC's
+//! `ink/stringWidth.ts`, whose port is `iocraft::string_width`.
 //!
 //! Unified aggregation is owned by `hooks/unified_suggestions.rs`; this file
 //! only renders the source-shaped row. Optional `tag` and `color` are carried
@@ -25,8 +23,8 @@ use crate::commands::Command;
 use crate::utils::suggestions::command_suggestions::generate_command_suggestions;
 use crate::utils::truncate::{truncate_path_middle, truncate_to_width};
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `PromptInputFooterSuggestions.tsx:9-16` `SuggestionItem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,10 +85,10 @@ fn suggestion_row_parts(
     // full width so descriptions line up.
     let mut display_text = item.display_text.clone();
     let reserved = display_text_width.saturating_sub(2);
-    if UnicodeWidthStr::width(display_text.as_str()) > reserved {
+    if string_width(display_text.as_str()) > reserved {
         display_text = truncate_to_width(&display_text, reserved);
     }
-    let padding = display_text_width.saturating_sub(UnicodeWidthStr::width(display_text.as_str()));
+    let padding = display_text_width.saturating_sub(string_width(display_text.as_str()));
     let padded_display_text = format!("{display_text}{}", " ".repeat(padding));
 
     // CC :147-152 — tags are permanently dim and consume their own width.
@@ -99,7 +97,7 @@ fn suggestion_row_parts(
         .as_deref()
         .map(|tag| format!("[{tag}] "))
         .unwrap_or_default();
-    let tag_width = UnicodeWidthStr::width(tag_text.as_str());
+    let tag_width = string_width(tag_text.as_str());
     let description_width = columns
         .saturating_sub(display_text_width)
         .saturating_sub(tag_width)
@@ -145,7 +143,7 @@ fn unified_suggestion_row_text(item: &SuggestionItem, columns: usize) -> String 
     let desc_reserve = if item.description.is_empty() {
         0
     } else {
-        20.min(UnicodeWidthStr::width(item.description.as_str()))
+        20.min(string_width(item.description.as_str()))
     };
     let display_width = columns
         .saturating_sub(2)
@@ -161,7 +159,7 @@ fn unified_suggestion_row_text(item: &SuggestionItem, columns: usize) -> String 
     };
     let available = columns
         .saturating_sub(2)
-        .saturating_sub(UnicodeWidthStr::width(display_text.as_str()))
+        .saturating_sub(string_width(display_text.as_str()))
         .saturating_sub(separator_width)
         .saturating_sub(4);
     if item.description.is_empty() {
@@ -216,7 +214,7 @@ fn visible_range(selected: usize, total: usize, max_visible: usize) -> (usize, u
 fn widest_name_column(items: &[SuggestionItem]) -> usize {
     items
         .iter()
-        .map(|item| UnicodeWidthStr::width(item.display_text.as_str()))
+        .map(|item| string_width(item.display_text.as_str()))
         .max()
         .unwrap_or(0)
         + 5
@@ -377,7 +375,7 @@ mod tests {
         );
         let (name, tag, description) = suggestion_row_parts(&it, 60, 20);
         let row = format!("{name}{tag}{description}");
-        assert!(UnicodeWidthStr::width(row.as_str()) <= 60);
+        assert!(string_width(row.as_str()) <= 60);
         assert!(row.ends_with('…'), "long descriptions are elided: {row}");
     }
 }

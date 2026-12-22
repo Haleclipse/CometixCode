@@ -106,8 +106,13 @@ pub struct UseTextInputOptions {
     /// Native BaseTextInput event transport: retain text-level Escape processing
     /// but let the same event continue to a source parent cancel listener.
     pub escape_event_passthrough: bool,
-    /// L1 Ink parent-before-input dispatch for CustomSelect navigation.
+    /// L1 Ink parent-before-input dispatch for CustomSelect navigation: ↑, ↓,
+    /// Ctrl+P and Ctrl+N.
     pub select_navigation_passthrough: bool,
+    /// The same for a parent that takes ↑ and ↓ only (the MCP form,
+    /// `ElicitationDialog.tsx:798-807`): Ctrl+P and Ctrl+N stay the input's
+    /// own (`useTextInput.ts:233-234`).
+    pub arrow_navigation_passthrough: bool,
     /// Native transport for CC listener registration order. Ink dispatches
     /// input to listeners in the order they registered and stops at
     /// `stopImmediatePropagation` (`ink/events/emitter.ts:29-34`); handlers in
@@ -255,11 +260,18 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                         ..
                     },
                 ) if *kind != KeyEventKind::Release => {
-                    if options.select_navigation_passthrough
-                        && (matches!(code, KeyCode::Up | KeyCode::Down)
-                            || modifiers.contains(KeyModifiers::CONTROL)
-                                && matches!(code, KeyCode::Char('p' | 'n')))
-                    {
+                    let left_to_parent = match code {
+                        KeyCode::Up | KeyCode::Down => {
+                            options.select_navigation_passthrough
+                                || options.arrow_navigation_passthrough
+                        }
+                        KeyCode::Char('p' | 'n') => {
+                            options.select_navigation_passthrough
+                                && modifiers.contains(KeyModifiers::CONTROL)
+                        }
+                        _ => false,
+                    };
+                    if left_to_parent {
                         return;
                     }
                     // Configurable actions mounted above TextInput must win
@@ -901,6 +913,7 @@ mod tests {
                 cancel_passthrough: false,
                 escape_event_passthrough: props.escape_event_passthrough,
                 select_navigation_passthrough: false,
+                arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
             },
         );
@@ -994,6 +1007,7 @@ mod tests {
                 cancel_passthrough: props.cancel_passthrough,
                 escape_event_passthrough: false,
                 select_navigation_passthrough: false,
+                arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
             },
         );
@@ -1068,6 +1082,7 @@ mod tests {
                 cancel_passthrough: false,
                 escape_event_passthrough: false,
                 select_navigation_passthrough: false,
+                arrow_navigation_passthrough: false,
                 preceding_keybinding_contexts: Vec::new(),
             },
         );

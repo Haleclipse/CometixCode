@@ -34,6 +34,9 @@ pub struct TextInputProps<'a> {
     /// This is not a CC TextInput prop and leaves other input/navigation alone.
     pub escape_event_passthrough: bool,
     pub select_navigation_passthrough: bool,
+    /// See `UseTextInputOptions::arrow_navigation_passthrough`; as with the
+    /// one above, Esc is left to the parent too.
+    pub arrow_navigation_passthrough: bool,
     /// Native transport for CC listener registration order; not a CC
     /// TextInput prop. See `UseTextInputOptions::preceding_keybinding_contexts`.
     pub preceding_keybinding_contexts: Vec<crate::keybindings::types::ContextName>,
@@ -101,9 +104,11 @@ pub fn TextInput<'a>(
             on_submit: None,
             on_paste: props.on_paste.clone(),
             on_image_paste: props.on_image_paste.clone(),
-            cancel_passthrough: props.select_navigation_passthrough,
+            cancel_passthrough: props.select_navigation_passthrough
+                || props.arrow_navigation_passthrough,
             escape_event_passthrough: props.escape_event_passthrough,
             select_navigation_passthrough: props.select_navigation_passthrough,
+            arrow_navigation_passthrough: props.arrow_navigation_passthrough,
             preceding_keybinding_contexts: props.preceding_keybinding_contexts.clone(),
             value,
             cursor_offset,

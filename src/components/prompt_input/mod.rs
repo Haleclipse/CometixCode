@@ -3201,6 +3201,7 @@ pub fn PromptInput<'a>(
             escape_event_passthrough: view_selection_mode
                 != crate::state::app_state_store::ViewSelectionMode::None,
             select_navigation_passthrough: false,
+            arrow_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),
             value: text_box_value,
             cursor_offset,

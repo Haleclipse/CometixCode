@@ -1310,7 +1310,7 @@ impl FormDialog {
                     show_cursor: true,
                     // The dialog takes ↑, ↓ and Esc, which CC's input leaves
                     // to it.
-                    select_navigation_passthrough: true,
+                    arrow_navigation_passthrough: true,
                 )
             }
             .into_any()

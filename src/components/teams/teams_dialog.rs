@@ -651,7 +651,7 @@ fn TeammateDetailView<'a>(
         .clone()
         .filter(|prompt| !prompt.is_empty())
         .map(|prompt| {
-            let long = unicode_width::UnicodeWidthStr::width(prompt.as_str()) > 80;
+            let long = iocraft::string_width(&prompt) > 80;
             let mut segments = vec![StyledSegment::new(if prompt_expanded.get() {
                 prompt.clone()
             } else {

@@ -67,7 +67,7 @@ pub(crate) fn format_commands_within_budget(
     commands: &[crate::commands::Command],
     context_window_tokens: i64,
 ) -> String {
-    use unicode_width::UnicodeWidthStr;
+    use iocraft::string_width;
 
     if commands.is_empty() {
         return String::new();
@@ -80,7 +80,7 @@ pub(crate) fn format_commands_within_budget(
         .collect::<Vec<_>>();
     let full_width = full
         .iter()
-        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .map(|line| string_width(line.as_str()))
         .sum::<usize>()
         .saturating_add(full.len().saturating_sub(1));
     if full_width <= budget {
@@ -98,7 +98,7 @@ pub(crate) fn format_commands_within_budget(
         .iter()
         .enumerate()
         .filter(|(index, _)| bundled.contains(index))
-        .map(|(_, line)| UnicodeWidthStr::width(line.as_str()).saturating_add(1))
+        .map(|(_, line)| string_width(line.as_str()).saturating_add(1))
         .sum::<usize>();
     let rest_count = commands.len().saturating_sub(bundled.len());
     if rest_count == 0 {
@@ -109,7 +109,7 @@ pub(crate) fn format_commands_within_budget(
         .iter()
         .enumerate()
         .filter(|(index, _)| !bundled.contains(index))
-        .map(|(_, command)| UnicodeWidthStr::width(command.name.as_ref()).saturating_add(4))
+        .map(|(_, command)| string_width(command.name.as_ref()).saturating_add(4))
         .sum::<usize>()
         .saturating_add(rest_count.saturating_sub(1));
     let max_description_width = budget
@@ -127,7 +127,7 @@ pub(crate) fn format_commands_within_budget(
                 return format!("- {}", command.name);
             }
             let description = get_command_description(command);
-            if UnicodeWidthStr::width(description.as_str()) <= max_description_width {
+            if string_width(description.as_str()) <= max_description_width {
                 format!("- {}: {description}", command.name)
             } else {
                 format!(

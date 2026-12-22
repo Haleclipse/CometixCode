@@ -122,6 +122,7 @@ pub fn VimTextInput<'a>(
             on_image_paste: None,
             escape_event_passthrough: false,
             select_navigation_passthrough: false,
+            arrow_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),
             cancel_passthrough: false,
             value,
