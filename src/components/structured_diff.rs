@@ -1445,7 +1445,7 @@ pub struct StructuredDiffProps {
 ///
 /// CC's native module returns ANSI rows and uses `RawAnsi`; the Rust port owns
 /// the color-diff implementation directly and projects its typed row/segment
-/// styles into iocraft `Text` leaves. The official safe-width and fallback
+/// styles into one segmented iocraft `Text` per row. The official safe-width and fallback
 /// behavior are preserved without crossing a NAPI boundary.
 #[component]
 pub fn StructuredDiff(
@@ -1514,24 +1514,21 @@ pub fn StructuredDiff(
                     }
                     .into_any()
                 } else {
+                    // One text per row, as CC's `RawAnsi` writes it: a tab in
+                    // the code reaches the next tab stop of the screen and
+                    // pushes the rest of the row along.
+                    let segments = line.segments.into_iter().map(|segment| {
+                        let mut styled = StyledSegment::new(segment.text);
+                        styled.styles.color = segment.foreground.or(line_color);
+                        styled.styles.background_color = segment
+                            .background
+                            .map(|background| component_background_color(*theme, background))
+                            .or(line_background);
+                        styled.styles.dim = Some(line_dim || segment.dim);
+                        styled
+                    }).collect::<Vec<_>>();
                     element! {
-                        View(flex_direction: FlexDirection::Row) {
-                            #(line.segments.into_iter().map(|segment| {
-                                let background = segment
-                                    .background
-                                    .map(|background| component_background_color(*theme, background))
-                                    .or(line_background);
-                                element! {
-                                    Text(
-                                        content: segment.text,
-                                        color: segment.foreground.or(line_color),
-                                        background_color: background,
-                                        dim: line_dim || segment.dim,
-                                        wrap: TextWrap::NoWrap,
-                                    )
-                                }
-                            }))
-                        }
+                        Text(segments: Some(segments), wrap: TextWrap::NoWrap)
                     }
                     .into_any()
                 }
@@ -1641,6 +1638,151 @@ mod tests {
                 .iter()
                 .any(|segment| segment.text.contains("let") && segment.foreground.is_some())
         );
+    }
+
+    /// The port's cache compares hunks by value and reads two inputs CC's key
+    /// (`StructuredDiff.tsx:80`) leaves out, so a key short of one of them
+    /// would show old rows: a hunk drawn again after one input changed gets
+    /// that input's rows, and its own once it changes back.
+    #[test]
+    fn a_cached_hunk_never_shows_another_inputs_rows() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _palette = EnvVarGuard::unset("COLORTERM");
+        let hunk = StructuredDiffHunk {
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 2,
+            lines: vec![
+                " let answer = 42; // a line long enough to wrap when narrow".to_string(),
+                "+still a comment */ let next = answer;".to_string(),
+            ],
+        };
+        let base = SyntaxHighlightOptions {
+            file_path: Some("a.rs".to_string()),
+            first_line: None,
+            theme: SyntaxHighlightTheme::Dark,
+            theme_name: ThemeName::Dark,
+            prefix_content: None,
+        };
+        let variants = [
+            (base.clone(), 80, false),
+            (base.clone(), 40, false),
+            (base.clone(), 80, true),
+            (
+                SyntaxHighlightOptions {
+                    theme: SyntaxHighlightTheme::Light,
+                    theme_name: ThemeName::Light,
+                    ..base.clone()
+                },
+                80,
+                false,
+            ),
+            (
+                SyntaxHighlightOptions {
+                    file_path: Some("script".to_string()),
+                    ..base.clone()
+                },
+                80,
+                false,
+            ),
+            (
+                SyntaxHighlightOptions {
+                    file_path: Some("script".to_string()),
+                    first_line: Some("#!/usr/bin/env node".to_string()),
+                    ..base.clone()
+                },
+                80,
+                false,
+            ),
+            (
+                SyntaxHighlightOptions {
+                    prefix_content: Some("/* opened above\n".to_string()),
+                    ..base
+                },
+                80,
+                false,
+            ),
+        ];
+        let rendered = |(options, width, dim): &(SyntaxHighlightOptions, usize, bool)| {
+            ColorDiff::new(
+                hunk.clone(),
+                options.first_line.clone(),
+                options.file_path.clone().unwrap(),
+                options.prefix_content.clone(),
+            )
+            .render(options.theme, options.theme_name, *width, *dim)
+        };
+        let drawn = |(options, width, dim): &(SyntaxHighlightOptions, usize, bool)| {
+            render_hunks_with_syntax(std::slice::from_ref(&hunk), *dim, *width, options.clone())
+        };
+        let uncached = variants.iter().map(rendered).collect::<Vec<_>>();
+        for (index, rows) in uncached.iter().enumerate() {
+            assert!(
+                !uncached[..index].contains(rows),
+                "variant {index} must draw rows of its own"
+            );
+        }
+        for changed in 1..variants.len() {
+            for index in [0, changed, 0] {
+                assert_eq!(drawn(&variants[index]), uncached[index], "variant {index}");
+            }
+        }
+
+        // The palette comes from the environment as the rows are made.
+        let _palette = EnvVarGuard::set("COLORTERM", "truecolor");
+        let truecolor = rendered(&variants[0]);
+        assert_ne!(truecolor, uncached[0]);
+        assert_eq!(drawn(&variants[0]), truecolor);
+    }
+
+    /// The bookkeeping around CC's cache: a hunk's fifth variant drops its
+    /// older ones (`StructuredDiff.tsx:109-113`), and past the row limit the
+    /// hunk drawn longest ago goes, where CC's `WeakMap` lets go of a hunk no
+    /// message holds.
+    #[test]
+    fn the_render_cache_drops_old_widths_and_the_hunk_drawn_longest_ago() {
+        let hunk = |start| StructuredDiffHunk {
+            old_start: start,
+            old_lines: 0,
+            new_start: start,
+            new_lines: 1,
+            lines: vec!["+x".to_string()],
+        };
+        let key = |width| RenderKey {
+            theme_name: ThemeName::Dark,
+            syntax_theme: SyntaxHighlightTheme::Dark,
+            color_mode: ColorMode::detect(ThemeName::Dark.setting_value()),
+            width,
+            dim: false,
+            first_line: None,
+            file_path: None,
+            prefix_content: None,
+        };
+        let rows = |count| {
+            std::sync::Arc::new(vec![
+                ToolRenderLine::new("x", ToolRenderTone::Normal);
+                count
+            ])
+        };
+        let mut cache = RenderCache::default();
+        for width in 1..=5 {
+            cache.insert(&hunk(1), key(width), rows(2));
+        }
+        assert!(cache.get(&hunk(1), &key(1)).is_none());
+        assert!(cache.get(&hunk(1), &key(5)).is_some());
+        assert_eq!(cache.rows, 2);
+
+        let half = RENDER_CACHE_MAX_ROWS / 2;
+        cache.insert(&hunk(2), key(1), rows(half));
+        // Drawn again, so the second hunk is now the older one.
+        assert!(cache.get(&hunk(1), &key(5)).is_some());
+        cache.insert(&hunk(3), key(1), rows(half));
+        assert!(cache.get(&hunk(2), &key(1)).is_none());
+        assert!(cache.get(&hunk(1), &key(5)).is_some());
+        assert!(cache.get(&hunk(3), &key(1)).is_some());
+        assert_eq!(cache.rows, half + 2);
     }
 
     #[test]

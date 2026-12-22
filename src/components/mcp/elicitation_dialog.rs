@@ -2081,6 +2081,68 @@ mod tests {
         );
     }
 
+    /// The form's keys end to end: text goes to the field in focus, Space
+    /// flips a boolean, Right opens a choice, and Enter picks from it and
+    /// moves on (CC `ElicitationDialog.tsx:745-754`), here to Accept. Accept
+    /// with a required field missing goes to that field instead
+    /// (`:766-790`), and the last Accept submits every value once.
+    #[test]
+    fn a_form_filled_with_the_keyboard_submits_its_values_once_like_official() {
+        let responses = Arc::new(Mutex::new(Vec::new()));
+        let mut event = form_event_with_signal(crate::tool::AbortController::default());
+        event.params = ElicitationRequestParams::Form {
+            message: "Tell us about yourself".to_string(),
+            requested_schema: serde_json::json!({
+                "type": "object",
+                "required": ["name", "level"],
+                "properties": {
+                    "name": {"type": "string", "title": "Name", "minLength": 2},
+                    "agree": {"type": "boolean", "title": "Agree"},
+                    "level": {"type": "string", "title": "Level",
+                        "enum": ["low", "medium", "high"]}
+                }
+            }),
+        };
+        let answered = Arc::clone(&responses);
+        let app = element! {
+            ContextProvider(value: Context::owned(AppStore::new(Default::default(), None))) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    ElicitationDialog(
+                        event: Some(event),
+                        on_response: move |response: ElicitationResult| {
+                            answered.lock().unwrap().push(response);
+                        },
+                    )
+                }
+            }
+        }
+        .into_any();
+        let keys = "Al"
+            .chars()
+            .map(|ch| key(KeyCode::Char(ch)))
+            .chain([
+                key(KeyCode::Down),
+                key(KeyCode::Char(' ')),
+                key(KeyCode::Down),
+                // Past the empty choice to Accept, which comes back to it.
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+                key(KeyCode::Right),
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+                key(KeyCode::Enter),
+            ])
+            .collect();
+        play_keys(app, (100, 40), KeyBatch::each(keys));
+        assert_eq!(
+            *responses.lock().unwrap(),
+            [ElicitationResult {
+                action: ElicitationAction::Accept,
+                content: Some(serde_json::json!({"name": "Al", "agree": true, "level": "medium"})),
+            }]
+        );
+    }
+
     /// Moves [`SameKeyHost`] to its next request.
     const NEXT_REQUEST_KEY: KeyCode = KeyCode::F(22);
     /// Aborts [`SameKeyHost`]'s first request's signal.

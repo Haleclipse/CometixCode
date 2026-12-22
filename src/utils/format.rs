@@ -219,10 +219,10 @@ pub fn format_relative_time_ago_millis(timestamp_ms: i64, now_ms: i64) -> String
 /// Maps to: CC `formatRelativeTimeAgo(date, { style: 'short' })` — the
 /// `formatLogMetadata` call (`utils/format.ts:210-218`).
 ///
-/// Every non-narrow style renders through the Intl `long` formatter — CC's
-/// own comment: "For days and longer, use long style regardless of the style
-/// parameter" (`utils/format.ts:174-176`) — so `short` yields "2 hours ago",
-/// not "2h ago".
+/// From one second up every non-narrow style renders through the Intl `long`
+/// formatter — CC's own comment: "For days and longer, use long style
+/// regardless of the style parameter" (`utils/format.ts:174-176`) — so
+/// `short` yields "2 hours ago", not "2h ago".
 pub fn format_relative_time_ago_short(time: std::time::SystemTime) -> String {
     fn millis(time: std::time::SystemTime) -> i64 {
         match time.duration_since(std::time::UNIX_EPOCH) {
@@ -260,9 +260,10 @@ pub fn format_relative_time_ago_short_millis(timestamp_ms: i64, now_ms: i64) -> 
         }
     }
 
-    // CC's sub-second branch calls `.format(0, 'second')`, which Intl with
-    // `numeric: 'always'` renders as "in 0 seconds" even for the past.
-    "in 0 seconds".to_string()
+    // CC's sub-second branch (`:183`) formats with the style as given, not
+    // `long`: `short` with `numeric: 'always'` renders 0 as this even for
+    // the past.
+    "in 0 sec.".to_string()
 }
 
 /// Maps to: CC `utils/format.ts:203-235` `formatLogMetadata`.
@@ -392,9 +393,6 @@ mod tests {
             format_relative_time_ago_short_millis(now + 2 * 3_600_000, now),
             "in 2 hours"
         );
-        assert_eq!(
-            format_relative_time_ago_short_millis(now, now),
-            "in 0 seconds"
-        );
+        assert_eq!(format_relative_time_ago_short_millis(now, now), "in 0 sec.");
     }
 }

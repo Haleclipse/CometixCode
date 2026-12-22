@@ -369,9 +369,7 @@ mod tests {
                 .replace("<CONFIG>", &config.display().to_string())
                 .replace("<TMP>", &base.display().to_string())
                 .replace("<CWD>", &project.path().display().to_string())
-                .replace("<SESSION>", &session)
-                // The registered `.log` deviation (`utils/debug.rs` module docs).
-                .replace(&format!("{session}.txt"), &format!("{session}.log"));
+                .replace("<SESSION>", &session);
             if *actual != expected {
                 missed.push(format!("{case}: {:#?}", differing_lines(actual, &expected)));
             }
@@ -429,8 +427,7 @@ mod tests {
             .unwrap()
             .replace("<CONFIG>", &config.display().to_string())
             .replace("<CWD>", &project.path().display().to_string())
-            .replace("<SESSION>", &session)
-            .replace(&format!("{session}.txt"), &format!("{session}.log"));
+            .replace("<SESSION>", &session);
         assert!(
             *actual == expected,
             "{:#?}",

@@ -185,6 +185,7 @@ pub(crate) fn create_in_process_can_use_tool(
                 }
                 crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
                     &mut request,
+                    Some(tool),
                 );
                 if abort_controller.is_aborted() {
                     return Ok(rejected(context));

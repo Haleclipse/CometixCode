@@ -437,6 +437,7 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
         forced_decision_to_can_use_tool_result(
             decision,
             tool_name,
+            params.tool.and_then(|tool| tool.mcp_info.as_ref()),
             params.tool_use,
             &params.context,
         )
@@ -479,6 +480,7 @@ pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResul
         forced_decision_to_can_use_tool_result(
             decision,
             tool_name,
+            params.tool.and_then(|tool| tool.mcp_info.as_ref()),
             params.tool_use,
             &params.context,
         )
@@ -561,6 +563,7 @@ fn cancelled_can_use_tool(
             content_blocks: Vec::new(),
         },
         tool_name,
+        params.tool.and_then(|tool| tool.mcp_info.as_ref()),
         params.tool_use,
         &params.context,
     )
@@ -680,6 +683,7 @@ fn settle_can_use_tool_result(
 fn forced_decision_to_can_use_tool_result(
     decision: PermissionDecision,
     tool_name: &str,
+    mcp_info: Option<&crate::types::tools::McpToolInfo>,
     tool_use: &ToolUsePermissionRequest,
     context: &ToolPermissionContext,
 ) -> CanUseToolResult {
@@ -768,7 +772,7 @@ fn forced_decision_to_can_use_tool_result(
             // `request.tool_use_id`.
             tool_use_id: _,
         } => {
-            let mut request = forced_permission_request(tool_name, tool_use, context);
+            let mut request = forced_permission_request(tool_name, mcp_info, tool_use, context);
             request.permission_result = Some(original_decision);
             request.message = message;
             request.decision_reason = Some(decision_reason);
@@ -801,7 +805,7 @@ fn forced_decision_to_can_use_tool_result(
             metadata,
             ..
         } => {
-            let mut request = forced_permission_request(tool_name, tool_use, context);
+            let mut request = forced_permission_request(tool_name, mcp_info, tool_use, context);
             // CC hands the ask's `updatedInput` to the dialog through
             // `toolUseConfirm.permissionResult`; this port's `PermissionRequest`
             // carries the input the dialog shows and executes on allow.
@@ -827,19 +831,25 @@ fn forced_decision_to_can_use_tool_result(
     }
 }
 
+/// `mcp_info` goes on the request as it does on a request the permission check
+/// makes: CC's `ToolUseConfirm` holds the tool itself, and a later recheck of
+/// the rules matches an unprefixed MCP tool by it.
 fn forced_permission_request(
     tool_name: &str,
+    mcp_info: Option<&crate::types::tools::McpToolInfo>,
     tool_use: &ToolUsePermissionRequest,
     context: &ToolPermissionContext,
 ) -> crate::types::permissions::PermissionRequest {
-    crate::utils::permissions::permissions::mock_permission_request_with_input(
+    let mut request = crate::utils::permissions::permissions::mock_permission_request_with_input(
         format!("perm-{}", tool_use.tool_use_id),
         tool_use.tool_use_id.clone(),
         tool_name.to_string(),
         tool_use.input_summary.clone(),
         tool_use.input.clone(),
         context.mode,
-    )
+    );
+    request.mcp_info = mcp_info.cloned();
+    request
 }
 
 pub fn check_can_use_tool(
@@ -916,6 +926,7 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
     let abort_controller = params
         .tool_use_context
         .map(|context| context.abort_controller.clone());
+    let tool = params.tool;
     let result = can_use_tool(params);
     // An already-resolved cancellation never enters interactiveHandler/queue.
     if abort_controller
@@ -927,6 +938,7 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
     if let CanUseToolResult::Ask(mut request) = result.clone() {
         crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
             &mut request,
+            tool,
         );
         if let Some(decision) =
             crate::hooks::tool_permission::handlers::swarm_worker_handler::try_resolve_swarm_worker_ask(
@@ -1052,6 +1064,7 @@ pub fn use_can_use_tool(
                     result => return result.into_decision(),
                 };
                 Ok(ask_through_the_repl_dialog(
+                    tool,
                     request,
                     input,
                     context,
@@ -1074,6 +1087,7 @@ pub fn use_can_use_tool(
 /// `handleInteractivePermission` (`:306-326`,
 /// `interactive_handler.rs#handle_interactive_permission`).
 async fn ask_through_the_repl_dialog(
+    tool: &Tool,
     mut request: crate::types::permissions::PermissionRequest,
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
@@ -1089,6 +1103,7 @@ async fn ask_through_the_repl_dialog(
     // `:138-143`: the description the dialog shows.
     crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
         &mut request,
+        Some(tool),
     );
     // `:190-216`: a background agent that may still prompt awaits its
     // automated checks first, and only an undecided ask interrupts the user.
@@ -1327,6 +1342,7 @@ pub(crate) async fn has_permissions_or_forced(
         return forced_decision_to_can_use_tool_result(
             decision,
             &tool.name,
+            tool.mcp_info.as_ref(),
             params.tool_use,
             &params.context,
         );
@@ -1568,6 +1584,71 @@ mod tests {
         ));
     }
 
+    /// CC `useCanUseTool.tsx:138-143` over an MCP tool's `description()`
+    /// (`services/mcp/client.ts:1786-1788`): the dialog shows what the server
+    /// says of the tool, which no registry of ours holds — also when a
+    /// PreToolUse hook forced the ask, and for an unprefixed tool that shares
+    /// a built-in's name.
+    #[test]
+    fn an_mcp_tools_ask_carries_its_servers_description_like_official() {
+        let hook_ask = PermissionDecision::Ask {
+            message: "check".to_string(),
+            updated_input: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
+        for (name, force_decision) in [
+            ("mcp__docs__search", None),
+            ("mcp__docs__search", Some(hook_ask.clone())),
+            ("Read", Some(hook_ask)),
+        ] {
+            let mcp_info = crate::types::tools::McpToolInfo {
+                server_name: "docs".to_string(),
+                tool_name: "search".to_string(),
+            };
+            let tool = Tool {
+                name: name.to_string(),
+                is_mcp: true,
+                mcp_info: Some(mcp_info.clone()),
+                mcp_description: "Search the docs".to_string(),
+                ..Tool::default()
+            };
+            let tool_use = ToolUsePermissionRequest {
+                tool_use_id: "toolu_mcp".to_string(),
+                tool_name: tool.name.clone(),
+                input_summary: String::new(),
+                input: serde_json::json!({ "query": "x" }),
+            };
+            let context = crate::tool::ToolUseContext::default();
+            let mut queue = Vec::new();
+
+            can_use_tool_or_queue_permission_for_params_with_store(
+                CanUseToolParams::from_tool_use_context(
+                    &context,
+                    Some(&tool),
+                    &tool_use,
+                    &tool_use.tool_use_id,
+                    None,
+                    force_decision,
+                ),
+                &mut queue,
+                None,
+            );
+
+            let request = &queue[0].request;
+            assert_eq!(
+                (request.description.as_str(), request.mcp_info.as_ref()),
+                ("Search the docs", Some(&mcp_info)),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn deny_rule_rejects_without_queueing_permission_prompt() {
         let mut ctx = ToolPermissionContext::default();
@@ -1643,6 +1724,7 @@ mod tests {
             let actual = forced_decision_to_can_use_tool_result(
                 decision.clone(),
                 "Bash",
+                None,
                 &tool_use,
                 &context,
             )

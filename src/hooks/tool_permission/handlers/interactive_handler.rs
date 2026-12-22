@@ -54,7 +54,8 @@ pub fn tool_use_confirm_for_request(
     let is_in_process_teammate = crate::utils::teammate_context::get_teammate_context()
         .is_some_and(|identity| identity.is_in_process);
     // CC useCanUseTool.tsx:138-143 computes description from ctx.input first.
-    fill_tool_description(&mut request);
+    // An asker with the tool in hand has filled it by now.
+    fill_tool_description(&mut request, None);
     // CC interactiveHandler.ts:84 vs inProcessRunner.ts:215-235: only the
     // interactive builder uses displayInput. Teammates retain original input.
     if !is_in_process_teammate {
@@ -716,12 +717,27 @@ pub async fn recheck_permission(
 /// before handing the request to the swarm relay and the dialog. An
 /// already-filled description stands (a hook or relay may have supplied one).
 ///
+/// `tool` is the tool being asked about, which the asker holds. An MCP tool
+/// answers with its server's description (`services/mcp/client.ts:1786-1788`);
+/// it is in no registry, so without `tool` its description stays empty rather
+/// than a built-in's of the same name.
+///
 /// The classifier no longer writes here: CC's denial-limit fallback returns
 /// `{...result, decisionReason}` (`permissions.ts:1050-1057`), leaving the
 /// dialog's `description` to be exactly `tool.description(...)`, and the warning
 /// reaches the user through `PermissionRuleExplanation`'s classifier arm.
-pub fn fill_tool_description(request: &mut PermissionRequest) {
+pub fn fill_tool_description(
+    request: &mut PermissionRequest,
+    tool: Option<&crate::types::tools::Tool>,
+) {
     if !request.description.is_empty() {
+        return;
+    }
+    if let Some(tool) = tool.filter(|tool| tool.mcp_info.is_some()) {
+        request.description = tool.mcp_description.clone();
+        return;
+    }
+    if request.mcp_info.is_some() {
         return;
     }
     let Some(tool) = crate::services::tools::tool_execution::find_tool_call(&request.tool_name)

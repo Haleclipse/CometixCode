@@ -329,28 +329,28 @@ pub fn MCPAgentServerMenu<'a>(
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Type: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: agent_server.transport.as_str().to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: agent_server.transport.as_str().to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 #(agent_server.url.as_ref().map(|url| element! {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "URL: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: url.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: url.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                 }))
                 #(agent_server.command.as_ref().map(|command| element! {
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Command: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: command.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: command.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                 }))
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Used by: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: agent_server.source_agents.join(", "), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: agent_server.source_agents.join(", "), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 View(margin_top: 1u32, flex_direction: FlexDirection::Row) {
                     Text(content: "Status: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                     Text(content: figures::get().radio_off.to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: " not connected (agent-only)".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " not connected (agent-only)".to_string(), wrap: TextWrap::Wrap)
                 }
                 #(if agent_server.needs_auth {
                     Some(element! {
@@ -363,7 +363,7 @@ pub fn MCPAgentServerMenu<'a>(
                             )
                             Text(
                                 content: if agent_server.is_authenticated { " authenticated".to_string() } else { " may need authentication".to_string() },
-                                wrap: TextWrap::NoWrap,
+                                wrap: TextWrap::Wrap,
                             )
                         }
                     }.into_any())

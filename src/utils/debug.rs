@@ -4,9 +4,8 @@
 //! [`crate::utils::debug_filter`] (CC `utils/debugFilter.ts`).
 //!
 //! Developer defaults (aligned with CC):
-//! - `--debug` / `-d` → write to `~/.claude/debug/{session}.log` (TUI-safe;
-//!   Cometix uses `.log`; CC uses `.txt`), or to `CLAUDE_CODE_DEBUG_LOGS_DIR`,
-//!   which names the file itself
+//! - `--debug` / `-d` → write to `~/.claude/debug/{session}.txt` (TUI-safe),
+//!   or to `CLAUDE_CODE_DEBUG_LOGS_DIR`, which names the file itself
 //! - `/debug` mid-session → [`enable_debug_logging`]
 //! - `--debug-to-stderr` / `-d2e` → stderr instead of file
 //! - `--debug-file <path>` → explicit file (implies debug mode)
@@ -78,7 +77,7 @@ pub fn get_debug_log_path() -> PathBuf {
     if let Some(path) = crate::utils::process_env::var_os("CLAUDE_CODE_DEBUG_LOGS_DIR") {
         return PathBuf::from(path);
     }
-    let file = format!("{}.log", crate::bootstrap::state::get_session_id());
+    let file = format!("{}.txt", crate::bootstrap::state::get_session_id());
     crate::utils::fs_operations::native::join_paths(&[
         crate::utils::env_utils::get_claude_config_home_dir().as_path(),
         Path::new("debug"),
@@ -546,7 +545,7 @@ mod tests {
         assert_eq!(
             get_debug_log_path(),
             PathBuf::from(format!(
-                "cfg/debug/{}.log",
+                "cfg/debug/{}.txt",
                 crate::bootstrap::state::get_session_id()
             ))
         );

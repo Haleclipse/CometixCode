@@ -534,7 +534,12 @@ mod tests {
         assert_eq!(progress.total_bytes, 28);
         assert_eq!(output.get_stdout(), "one\ntwo\nthree\nfour\nfive\nsix\n");
         assert!(output.output_file_redundant());
+        // CC `:119-125`, `:159-161`: an empty file is a tick, a file the
+        // command removed is none, so the last frame stays.
+        std::fs::write(output.path(), "").unwrap();
+        assert!(output.poll_progress().is_some());
         output.delete_output_file();
+        assert!(output.poll_progress().is_none());
     }
 
     #[cfg(unix)]

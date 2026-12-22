@@ -20377,6 +20377,230 @@ mod tests {
         drop(cancelled_events);
     }
 
+    /// Reads frames up to the first that `shows` what is waited for.
+    async fn read_frames_until(
+        frames: &mut (impl futures::Stream<Item = Canvas> + Unpin),
+        what: &str,
+        mut shows: impl FnMut(&Canvas) -> bool,
+    ) -> Canvas {
+        eprintln!("repl: waiting for {what}");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if shows(&frame) {
+                return frame;
+            }
+        }
+    }
+
+    /// What the input box holds: the last `❯` line, without the pointer.
+    fn prompt_text(canvas: &Canvas) -> String {
+        canvas_lines(canvas)
+            .iter()
+            .rev()
+            .find_map(|line| line.trim_start().strip_prefix('❯'))
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn typed_keys(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    /// CC `REPL.tsx:4041-4073`: a prompt interrupted before anything came
+    /// back leaves the history and returns to the input, once the aborted
+    /// query's own marker is in and the query has returned. A reply, or text
+    /// typed meanwhile, keeps it in the history.
+    #[tokio::test]
+    async fn escape_takes_back_only_an_unanswered_prompt_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        for (case, reply, typed, taken_back) in [
+            ("nothing came back", None, "", true),
+            ("a reply came", Some("partly done"), "", false),
+            ("typed meanwhile", None, "next", false),
+        ] {
+            eprintln!("case: {case}");
+            let (handle, query_events, _commands) = held_query_handle("interrupted-query");
+            let probe = ReplActiveQueryProbe {
+                start_active: false,
+                started_queries: Arc::new(Mutex::new(Vec::new())),
+                handle,
+                snapshot: Arc::new(Mutex::new(None)),
+                later_handles: Arc::default(),
+            };
+            let mut app = element! {
+                ContextProvider(value: Context::owned(probe.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl
+                    }
+                }
+            };
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let send = |events: Vec<TerminalEvent>| {
+                for event in events {
+                    keys.try_send(event).unwrap();
+                }
+            };
+            let snapshot = |read: &dyn Fn(&ReplActiveQuerySnapshot) -> bool| {
+                probe.snapshot.lock().unwrap().as_ref().is_some_and(read)
+            };
+            let user_prompts = || {
+                let snapshot = probe.snapshot.lock().unwrap();
+                snapshot
+                    .iter()
+                    .flat_map(|snapshot| &snapshot.model_messages)
+                    .filter_map(|message| match message {
+                        Message::User(user) => crate::utils::messages::get_user_message_text(user),
+                        _ => None,
+                    })
+                    .filter(|text| text == "take me back")
+                    .count()
+            };
+
+            read_frames_until(&mut frames, "the input box", |canvas| {
+                canvas_lines(canvas).iter().any(|line| line.contains('❯'))
+            })
+            .await;
+            send(text_input_events("take me back"));
+            read_frames_until(&mut frames, "the query", |_| {
+                snapshot(&|snapshot| snapshot.query_active && snapshot.query_id.is_some())
+            })
+            .await;
+            if let Some(reply) = reply {
+                query_events
+                    .send(QueryEvent::Message(Message::Assistant(
+                        crate::utils::messages::create_assistant_message(reply.to_string()),
+                    )))
+                    .await
+                    .unwrap();
+                read_frames_until(&mut frames, "the reply", |canvas| {
+                    canvas_lines(canvas).join("\n").contains(reply)
+                })
+                .await;
+            }
+            if !typed.is_empty() {
+                send(typed_keys(typed));
+                read_frames_until(&mut frames, "the typed text", |canvas| {
+                    prompt_text(canvas) == typed
+                })
+                .await;
+            }
+            send(vec![key(KeyCode::Esc)]);
+            read_frames_until(&mut frames, "the guard to go idle", |_| {
+                snapshot(&|snapshot| !snapshot.query_active)
+            })
+            .await;
+            assert_eq!(user_prompts(), 1, "{case}: the query has not returned");
+            query_events
+                .send(QueryEvent::Message(Message::User(
+                    crate::utils::messages::create_user_interruption_message(false),
+                )))
+                .await
+                .unwrap();
+            query_events
+                .send(QueryEvent::Terminal(
+                    crate::query::transitions::Terminal::new("aborted_streaming"),
+                ))
+                .await
+                .unwrap();
+            read_frames_until(&mut frames, "the query's return", |canvas| {
+                snapshot(&|snapshot| snapshot.query_id.is_none())
+                    && (!taken_back || prompt_text(canvas) == "take me back")
+            })
+            .await;
+            // A prompt taken back would show in front of the next key.
+            send(typed_keys("z"));
+            let frame = read_frames_until(&mut frames, "the next key", |canvas| {
+                prompt_text(canvas).ends_with('z')
+            })
+            .await;
+            let input = if taken_back { "take me back" } else { typed };
+            assert_eq!(prompt_text(&frame), format!("{input}z"), "{case}");
+            assert_eq!(user_prompts(), usize::from(!taken_back), "{case}");
+            assert_eq!(
+                snapshot(&|snapshot| has_interrupt_marker(&snapshot.model_messages)),
+                !taken_back,
+                "{case}"
+            );
+        }
+    }
+
+    /// CC `REPL.tsx:1873-1880`: the stashed draft is the REPL's, so it is
+    /// still there after the transcript screen took PromptInput down, and the
+    /// next prompt's submit puts it back in the input (`:4508-4513`).
+    #[tokio::test]
+    async fn a_stashed_draft_outlives_the_transcript_and_returns_on_submit_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let (handle, _query_events, _commands) = held_query_handle("after-stash-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let send = |events: Vec<TerminalEvent>| {
+            for event in events {
+                keys.try_send(event).unwrap();
+            }
+        };
+        let shows = |canvas: &Canvas, text: &str| {
+            canvas_lines(canvas).iter().any(|line| line.contains(text))
+        };
+
+        read_frames_until(&mut frames, "the input box", |canvas| shows(canvas, "❯")).await;
+        send(typed_keys("my draft"));
+        read_frames_until(&mut frames, "the draft", |canvas| {
+            prompt_text(canvas) == "my draft"
+        })
+        .await;
+        send(vec![ctrl_key('s')]);
+        read_frames_until(&mut frames, "the stash notice", |canvas| {
+            shows(canvas, "Stashed")
+        })
+        .await;
+        send(vec![ctrl_key('o')]);
+        read_frames_until(&mut frames, "the transcript", |canvas| {
+            shows(canvas, "Showing detailed transcript")
+        })
+        .await;
+        send(vec![ctrl_key('o')]);
+        read_frames_until(&mut frames, "the stash notice again", |canvas| {
+            shows(canvas, "Stashed")
+        })
+        .await;
+        send(text_input_events("ask this"));
+        read_frames_until(&mut frames, "the query and the draft", |canvas| {
+            !probe.started_queries.lock().unwrap().is_empty() && prompt_text(canvas) == "my draft"
+        })
+        .await;
+        assert_eq!(probe.started_queries.lock().unwrap()[0].input, "ask this");
+    }
+
     /// CC `useScheduledTasks.ts:71-82` with `handlePromptSubmit.ts:453-472`:
     /// a scheduled task's prompt, queued tagged `cron`, runs a turn in that
     /// workload — the query starts in its scope, so its requests carry

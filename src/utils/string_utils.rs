@@ -36,6 +36,16 @@ pub fn plural(n: usize, word: &str, plural_word: Option<&str>) -> String {
     }
 }
 
+/// Maps to: CC `utils/stringUtils.ts:229-235` `truncateToLines`. A newline at
+/// the end starts one more line, as `split('\n')` has it.
+pub fn truncate_to_lines(text: &str, max_lines: usize) -> String {
+    let lines = text.split('\n').collect::<Vec<_>>();
+    if lines.len() <= max_lines {
+        return text.to_string();
+    }
+    format!("{}…", lines[..max_lines].join("\n"))
+}
+
 /// Maps to CC `utils/stringUtils.ts#countCharInString` using JS UTF-16
 /// code-unit offsets and `indexOf(..., previous + 1)` overlap semantics.
 pub fn count_char_in_string(value: &str, needle: &str, start: usize) -> usize {

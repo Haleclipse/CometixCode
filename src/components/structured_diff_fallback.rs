@@ -79,27 +79,33 @@ pub fn StructuredDiffFallback(
         View(flex_direction: FlexDirection::Column, flex_grow: 1.0f32) {
             #(diff.into_iter().map(|line| {
                 let line_background = line.background;
+                // The gutter's text, then one text with the content's parts
+                // nested in it (`:349-368`, `:454-473`).
+                let mut segments = line
+                    .segments
+                    .into_iter()
+                    .map(|segment| {
+                        let mut styled = StyledSegment::new(segment.text);
+                        // ThemedText: `dimColor` wins over `color`
+                        // (`ThemedText.tsx:106-112`).
+                        styled.styles.color = Some(if segment.dim_color {
+                            theme.inactive
+                        } else {
+                            theme.text
+                        });
+                        styled.styles.background_color = segment
+                            .background
+                            .or(line_background)
+                            .map(|background| background.resolve(&theme));
+                        styled
+                    })
+                    .collect::<Vec<_>>();
+                let content = segments.split_off(1);
                 element! {
                     View {
                         View(flex_direction: FlexDirection::Row) {
-                            #(line.segments.into_iter().map(|segment| {
-                                let background = segment.background.or(line_background);
-                                element! {
-                                    Text(
-                                        content: segment.text,
-                                        // ThemedText: `dimColor` wins over
-                                        // `color` (`ThemedText.tsx:106-112`).
-                                        color: if segment.dim_color {
-                                            theme.inactive
-                                        } else {
-                                            theme.text
-                                        },
-                                        background_color: background
-                                            .map(|background| background.resolve(&theme)),
-                                        wrap: TextWrap::NoWrap,
-                                    )
-                                }
-                            }))
+                            Text(segments: Some(segments), wrap: TextWrap::NoWrap)
+                            Text(segments: Some(content), wrap: TextWrap::NoWrap)
                         }
                     }
                 }

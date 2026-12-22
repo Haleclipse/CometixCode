@@ -73,11 +73,11 @@ pub fn MCPToolDetailView<'a>(
             View(flex_direction: FlexDirection::Column) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Tool name: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: tool_name, color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: tool_name, color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "Full name: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: tool.name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: tool.name.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 #(tool.description.as_ref().filter(|description| !description.is_empty()).map(|description| element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
@@ -92,18 +92,19 @@ pub fn MCPToolDetailView<'a>(
                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                             Text(content: "Parameters:".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                             View(margin_left: 2u32, flex_direction: FlexDirection::Column) {
-                                #(tool.parameters.iter().map(|param| element! {
-                                    View(flex_direction: FlexDirection::Row) {
-                                        Text(content: format!("• {}", param.name), wrap: TextWrap::NoWrap)
-                                        #(if param.required {
-                                            Some(element! { Text(content: " (required)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap) })
-                                        } else { None })
-                                        Text(content: ": ".to_string(), wrap: TextWrap::NoWrap)
-                                        Text(content: param.type_name.clone(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                        #(param.description.as_ref().map(|description| element! {
-                                            Text(content: format!(" - {description}"), color: theme.inactive, wrap: TextWrap::Wrap)
-                                        }))
+                                #(tool.parameters.iter().map(|param| {
+                                    // CC `:119-134`: one text per parameter,
+                                    // wrapped as a whole.
+                                    let mut segments = vec![StyledSegment::new(format!("• {}", param.name))];
+                                    if param.required {
+                                        segments.push(annotation(" (required)", theme.inactive));
                                     }
+                                    segments.push(StyledSegment::new(": "));
+                                    segments.push(annotation(&param.type_name, theme.inactive));
+                                    if let Some(description) = &param.description {
+                                        segments.push(annotation(&format!(" - {description}"), theme.inactive));
+                                    }
+                                    element! { Text(segments: Some(segments), wrap: TextWrap::Wrap) }
                                 }))
                             }
                         }

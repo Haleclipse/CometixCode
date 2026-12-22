@@ -174,7 +174,7 @@ impl Hook for WidthOnlyHook {
 
 /// Maps to: CC `components/HighlightedCode.tsx#HighlightedCode` —
 /// Ink `<Ansi>{line}</Ansi>` over ColorFile output; Cometix projects the
-/// equivalent syntect segments onto colored `Text` nodes (same as
+/// equivalent syntect segments onto one segmented `Text` per line (same as
 /// `StructuredDiff`).
 #[component]
 pub fn HighlightedCode(
@@ -280,23 +280,21 @@ pub fn HighlightedCode(
                     }
                     .into_any()
                 } else {
+                    // One text per line, as CC's `<Ansi>`: a tab in the code
+                    // reaches the next tab stop of the screen and pushes the
+                    // rest of the line along.
+                    let segments = line.segments.into_iter().map(|segment| {
+                        let mut styled = StyledSegment::new(segment.text);
+                        styled.styles.color = if segment.dim_color {
+                            Some(inactive)
+                        } else {
+                            segment.foreground
+                        };
+                        styled.styles.dim = Some(line_dim || segment.dim);
+                        styled
+                    }).collect::<Vec<_>>();
                     element! {
-                        View(flex_direction: FlexDirection::Row) {
-                            #(line.segments.into_iter().map(|segment| {
-                                element! {
-                                    Text(
-                                        content: segment.text,
-                                        color: if segment.dim_color {
-                                            Some(inactive)
-                                        } else {
-                                            segment.foreground
-                                        },
-                                        dim: line_dim || segment.dim,
-                                        wrap: TextWrap::NoWrap,
-                                    )
-                                }
-                            }))
-                        }
+                        Text(segments: Some(segments), wrap: TextWrap::NoWrap)
                     }
                     .into_any()
                 }
@@ -304,4 +302,35 @@ pub fn HighlightedCode(
         }
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CC draws a line as one text and `ink/output.ts:663-676` takes a tab to
+    /// the screen's next multiple of eight, so what follows the tab, however
+    /// it is coloured, starts there. The gutter here is narrower than that.
+    #[test]
+    fn code_after_a_tab_starts_at_the_next_tab_stop_like_official() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _highlight = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_SYNTAX_HIGHLIGHT");
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                HighlightedCode(
+                    code: "\tlet x = 1;\nx\t= \"y\";".to_string(),
+                    file_path: "a.rs".to_string(),
+                    width: Some(40usize),
+                )
+            }
+        }
+        .render(Some(60));
+        let text = canvas.to_string();
+        let columns = text
+            .lines()
+            .zip(["let x = 1;", "= \"y\";"])
+            .map(|(line, code)| line.find(code))
+            .collect::<Vec<_>>();
+        assert_eq!(columns, [Some(8), Some(8)], "canvas=\n{text}");
+    }
 }

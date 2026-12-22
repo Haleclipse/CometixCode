@@ -451,6 +451,81 @@ mod tests {
         }
     }
 
+    /// zod 4's `email()`, `date()` and `datetime({ offset: true })`, which
+    /// CC's form runs on a field's text (`:155-181`): the verdicts Node 24
+    /// and Bun give.
+    #[test]
+    fn string_formats_accept_what_zod_accepts() {
+        let cases: [(&str, &[&str], &[&str]); 3] = [
+            (
+                "email",
+                &["a@b.co", "A.B+c@d-e.co", "o'x@b.co"],
+                &[
+                    "a@b",
+                    "a..b@c.co",
+                    ".a@b.co",
+                    "a.@b.co",
+                    "é@b.co",
+                    "a@b.c",
+                    "a@-b.co",
+                    "a@b_c.co",
+                    "a@b.co ",
+                    "a@@b.co",
+                    "a@1.2.3.4",
+                ],
+            ),
+            (
+                "date",
+                &["2024-03-15", "2024-02-29", "0000-01-01", "2000-02-29"],
+                &[
+                    "2023-02-29",
+                    "2024-02-30",
+                    "2024-3-5",
+                    "2024-13-01",
+                    "10000-01-01",
+                    "2024-04-31",
+                    "2024-03-15 ",
+                    "2100-02-29",
+                ],
+            ),
+            (
+                "date-time",
+                &[
+                    "2024-03-15T14:30:00Z",
+                    "2024-03-15T14:30Z",
+                    "2024-03-15T14:30:00+08:00",
+                    "2024-03-15T14:30:00.123456Z",
+                    "2024-03-15T14:30:00+24:00",
+                    "2024-03-15T14:30:00+14:60",
+                    "2024-03-15T14:30:00-00:00",
+                ],
+                &[
+                    "2024-03-15t14:30:00z",
+                    "2024-03-15 14:30:00Z",
+                    "2024-03-15T14:30:00",
+                    "2024-03-15T14:30:00+0800",
+                    "2024-03-15T14:30:00-07",
+                    "2024-03-15T24:00:00Z",
+                    "2024-03-15T23:59:60Z",
+                    "2024-02-30T00:00:00Z",
+                    "2024-03-15T14:30:00.Z",
+                ],
+            ),
+        ];
+        for (format, valid, invalid) in cases {
+            let schema = serde_json::json!({ "type": "string", "format": format });
+            for (texts, expected) in [(valid, true), (invalid, false)] {
+                for text in texts {
+                    assert_eq!(
+                        validate_elicitation_input(text, &schema).is_valid,
+                        expected,
+                        "{format} {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn validate_elicitation_input_matches_official_number_range_messages() {
         let number = serde_json::json!({ "type": "number", "minimum": 1, "maximum": 3 });

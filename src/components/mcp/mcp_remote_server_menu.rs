@@ -156,9 +156,22 @@ fn status_text(status: McpServerConnectionType) -> (&'static str, &'static str) 
 }
 
 /// Maps to CC `MCPRemoteServerMenu.tsx` auth URL copy hint shown next to
-/// fallback links.
+/// fallback links (`:496-502`): `(Copied!)`, or the parenthesized
+/// `KeyboardShortcutHint` for `c`.
 pub fn auth_url_copy_hint(copied: bool) -> &'static str {
-    if copied { "(Copied!)" } else { "(c copy)" }
+    if copied { "(Copied!)" } else { "(c to copy)" }
+}
+
+/// CC's `Press <Text bold>Enter</Text> …` lines (`:566-568`, `:611-613`,
+/// `:631-633`).
+fn press_enter_segments(rest: &str) -> Vec<StyledSegment> {
+    let mut enter = StyledSegment::new("Enter");
+    enter.styles.bold = Some(true);
+    vec![
+        StyledSegment::new("Press "),
+        enter,
+        StyledSegment::new(format!(" {rest}")),
+    ]
 }
 
 /// The `setAppState` both clear-auth paths make: the server's existing
@@ -837,7 +850,8 @@ pub fn MCPRemoteServerMenu<'a>(
                 .oauth
                 .as_ref()
                 .and_then(|oauth| oauth.get("xaa"))
-                .is_some()
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
         {
             " Authenticating via your identity provider"
         } else {
@@ -850,15 +864,15 @@ pub fn MCPRemoteServerMenu<'a>(
             authorization_url_value.is_some() && manual_callback_submit_value.is_some();
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
-                Text(content: format!("Authenticating with {}…", server.name), color: theme.claude, wrap: TextWrap::NoWrap)
+                Text(content: format!("Authenticating with {}…", server.name), color: theme.claude, wrap: TextWrap::Wrap)
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: auth_copy.to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: auth_copy.to_string(), wrap: TextWrap::Wrap)
                 }
                 #(authorization_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                             Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                         }
                         Link(url: url)
@@ -879,7 +893,9 @@ pub fn MCPRemoteServerMenu<'a>(
                         }
                     }.into_any())
                 } else { None })
-                Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                View(margin_left: 3u32) {
+                    Text(content: "Return here after authenticating in your browser. Press Esc to go back.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                }
             }
         }.into_any();
     }
@@ -889,22 +905,22 @@ pub fn MCPRemoteServerMenu<'a>(
         let url_copied_value = url_copied.get();
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
-                Text(content: format!("Authenticating with {}…", server.name), color: theme.claude, wrap: TextWrap::NoWrap)
+                Text(content: format!("Authenticating with {}…", server.name), color: theme.claude, wrap: TextWrap::Wrap)
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: " A browser window will open for authentication".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " A browser window will open for authentication".to_string(), wrap: TextWrap::Wrap)
                 }
                 #(claude_ai_auth_url_value.map(|url| element! {
                     View(flex_direction: FlexDirection::Column) {
                         View(flex_direction: FlexDirection::Row) {
-                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: "If your browser doesn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                             Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                         }
                         Link(url: url)
                     }
                 }.into_any()))
                 View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
-                    Text(content: "Press Enter after authenticating in your browser.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
+                    Text(segments: Some(press_enter_segments("after authenticating in your browser.")), color: theme.permission, wrap: TextWrap::Wrap)
                     Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                 }
             }
@@ -917,32 +933,34 @@ pub fn MCPRemoteServerMenu<'a>(
         let url_copied_value = url_copied.get();
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
-                Text(content: format!("Clear authentication for {}", server.name), color: theme.claude, wrap: TextWrap::NoWrap)
+                Text(content: format!("Clear authentication for {}", server.name), color: theme.claude, wrap: TextWrap::Wrap)
                 #(if browser_opened {
                     Some(element! {
-                        View(flex_direction: FlexDirection::Column) {
+                        // CC's fragment: its parts are the outer column's own
+                        // children, one row apart.
+                        View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                             Text(content: "Find the MCP server in the browser and click \"Disconnect\".".to_string(), wrap: TextWrap::Wrap)
                             #(clear_url_value.map(|url| element! {
                                 View(flex_direction: FlexDirection::Column) {
                                     View(flex_direction: FlexDirection::Row) {
-                                        Text(content: "If your browser didn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                        Text(content: "If your browser didn't open automatically, copy this URL manually ".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                                         Text(content: auth_url_copy_hint(url_copied_value).to_string(), color: if url_copied_value { theme.success } else { theme.inactive }, wrap: TextWrap::NoWrap)
                                     }
                                     Link(url: url)
                                 }
                             }.into_any()))
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
-                                Text(content: "Press Enter when done.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
+                                Text(segments: Some(press_enter_segments("when done.")), color: theme.permission, wrap: TextWrap::Wrap)
                                 Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                             }
                         }
                     }.into_any())
                 } else {
                     Some(element! {
-                        View(flex_direction: FlexDirection::Column) {
+                        View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                             Text(content: "This will open claude.ai in the browser. Find the MCP server in the list and click \"Disconnect\".".to_string(), wrap: TextWrap::Wrap)
                             View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
-                                Text(content: "Press Enter to open the browser.".to_string(), color: theme.permission, wrap: TextWrap::NoWrap)
+                                Text(segments: Some(press_enter_segments("to open the browser.")), color: theme.permission, wrap: TextWrap::Wrap)
                                 Text(content: "Esc to back".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::NoWrap)
                             }
                         }
@@ -953,18 +971,22 @@ pub fn MCPRemoteServerMenu<'a>(
     }
 
     if is_reconnecting.get() {
+        // CC `:652-654`: the first line is one `color="text"` text with the
+        // name bold inside it.
+        let mut name = StyledSegment::new(server.name.clone());
+        name.styles.bold = Some(true);
         return element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32, row_gap: 1u32) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: "Connecting to ".to_string(), wrap: TextWrap::NoWrap)
-                    Text(content: server.name.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                    Text(content: "…".to_string(), wrap: TextWrap::NoWrap)
-                }
+                Text(
+                    segments: Some(vec![StyledSegment::new("Connecting to "), name, StyledSegment::new("…")]),
+                    color: theme.text,
+                    wrap: TextWrap::Wrap,
+                )
                 View(flex_direction: FlexDirection::Row) {
                     Spinner
-                    Text(content: " Establishing connection to MCP server".to_string(), wrap: TextWrap::NoWrap)
+                    Text(content: " Establishing connection to MCP server".to_string(), wrap: TextWrap::Wrap)
                 }
-                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: "This may take a few moments.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
             }
         }.into_any();
     }
@@ -995,7 +1017,7 @@ pub fn MCPRemoteServerMenu<'a>(
                 padding_right: 1u32,
             ) {
                 View(margin_bottom: 1u32) {
-                    Text(content: format!("{capitalized} MCP Server"), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{capitalized} MCP Server"), weight: Weight::Bold, wrap: TextWrap::Wrap)
                 }
                 View(flex_direction: FlexDirection::Column) {
                     View(flex_direction: FlexDirection::Row) {
@@ -1012,11 +1034,11 @@ pub fn MCPRemoteServerMenu<'a>(
                     })})
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "URL: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: url, color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: url, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Config location: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     #(if server.official_client_type() == McpServerConnectionType::Connected {
                         Some(element! {
@@ -1031,7 +1053,7 @@ pub fn MCPRemoteServerMenu<'a>(
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Tools: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::Wrap)
                             }
                         }.into_any())
                     } else { None })

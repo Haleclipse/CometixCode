@@ -250,6 +250,8 @@ pub fn ShellDetailDialog<'a>(
         };
         pending.write().push(action);
     });
+    // CC `:233` `maxWidth={columns - 6}`.
+    let output_max_width = u32::from(hooks.use_terminal_size().0).saturating_sub(6);
     let theme = hooks.use_context::<Theme>();
     let output_ready = output.read().is_some();
     let output_value = output.read().clone().unwrap_or_default();
@@ -264,7 +266,7 @@ pub fn ShellDetailDialog<'a>(
         element! { Text(content: "No output available".to_string(), color: theme.inactive) }
             .into_any()
     } else {
-        element! { View(border_style: BorderStyle::Round, padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Column, height: 12u32) { #(rows) } }.into_any()
+        element! { View(border_style: BorderStyle::Round, padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Column, height: 12u32, max_width: output_max_width) { #(rows) } }.into_any()
     };
     let status_color = match shell.status {
         TaskStatus::Running | TaskStatus::Pending => theme.background,
@@ -304,6 +306,8 @@ pub fn ShellDetailDialog<'a>(
             MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(status).color(status_color)])
             MixedText(contents: vec![MixedTextContent::new("Runtime: ").weight(Weight::Bold), MixedTextContent::new(shell.runtime)])
             MixedText(contents: vec![MixedTextContent::new(if shell.is_monitor { "Script: " } else { "Command: " }).weight(Weight::Bold), MixedTextContent::new(truncate_to_width(&shell.command, 280))])
+        }
+        View(flex_direction: FlexDirection::Column) {
             Text(content: "Output:".to_string(), weight: Weight::Bold)
             #(vec![output_block])
             #((!output_value.content.is_empty()).then(|| element! { Text(content: format!("Showing {} lines{}", lines.len(), if incomplete { format!(" of {}", format_file_size(output_value.bytes_total)) } else { String::new() }), color: theme.inactive, italic: true) }))

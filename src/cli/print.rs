@@ -3498,14 +3498,18 @@ fn process_line(
 /// (`print.ts:2816-2849`), done on the reader thread because the loop's
 /// other work waits while `run()` holds the main task. An event handled
 /// inline closes its lifecycle first (`:2819-2828`); a user line counts
-/// toward the prompts the engine has queued; `interrupt` and `end_session`
+/// toward the prompts the engine has queued, and a `'now'` one aborts the
+/// running ask before the next line is read, so a permission allow right
+/// behind it comes too late (`:1858-1863`); `interrupt` and `end_session`
 /// abort the running ask and a suggestion being generated, and drop one
 /// deferred behind a held result, and an `interrupt` is answered here
-/// (`:2830-2862`). `false` when nothing goes on to the main loop.
+/// (`:2830-2862`). `received` holds the ids of the user lines read so far.
+/// `false` when nothing goes on to the main loop.
 fn take_on_arrival(
     input: &Result<StructuredInput, String>,
     engine_control: &crate::query_engine::QueryEngineControl,
     suggestion: &SharedSuggestionState,
+    received: &mut ReceivedMessageUuids,
 ) -> bool {
     let event_id = match input {
         Ok(StructuredInput::Control(_, uuid) | StructuredInput::UnmappedSystem(uuid)) => {
@@ -3522,8 +3526,31 @@ fn take_on_arrival(
     }
     match input {
         Ok(StructuredInput::User(user)) => {
+            let is_now = user.priority == crate::utils::message_queue_manager::QueuePriority::Now;
+            // `:4063-4097`: a duplicate is never queued, so it aborts
+            // nothing. The main loop decides that again when it takes the
+            // line, and acknowledges it.
+            let is_duplicate = user
+                .uuid
+                .as_deref()
+                .filter(|uuid| !uuid.is_empty())
+                .is_some_and(|uuid| {
+                    let is_duplicate = received.has(uuid)
+                        || is_now
+                            && crate::utils::session_storage::does_message_exist_in_session(
+                                &crate::bootstrap::state::get_session_id(),
+                                uuid,
+                            );
+                    received.track(uuid);
+                    is_duplicate
+                });
             if !user.is_empty_prompt() {
                 engine_control.queue_user();
+                // Before the line goes to the main loop: after that, the ask
+                // aborted could be the line's own.
+                if is_now && !is_duplicate {
+                    engine_control.abort_with_reason("interrupt");
+                }
             }
             true
         }
@@ -3641,6 +3668,7 @@ async fn run_stream_json(
                 Some(line) => Box::new(std::io::Cursor::new(line.into_bytes())),
             };
             let mut line_number = 0usize;
+            let mut received = ReceivedMessageUuids::default();
             while let Some(line) = next_stream_json_line(&mut reader) {
                 line_number += 1;
                 let Some(input) = process_line(
@@ -3651,7 +3679,12 @@ async fn run_stream_json(
                 ) else {
                     continue;
                 };
-                if !take_on_arrival(&input, &reader_engine_control, &reader_suggestion) {
+                if !take_on_arrival(
+                    &input,
+                    &reader_engine_control,
+                    &reader_suggestion,
+                    &mut received,
+                ) {
                     continue;
                 }
                 if input_tx.send_blocking(input).is_err() {
@@ -8015,7 +8048,8 @@ mod tests {
         assert!(take_on_arrival(
             &taken,
             &session.engine_control,
-            &session.suggestion
+            &session.suggestion,
+            &mut ReceivedMessageUuids::default(),
         ));
         input.try_send(taken).unwrap();
         input.close();
@@ -8188,7 +8222,8 @@ mod tests {
         assert!(take_on_arrival(
             &taken,
             &session.engine_control,
-            &session.suggestion
+            &session.suggestion,
+            &mut ReceivedMessageUuids::default(),
         ));
         input.try_send(taken).unwrap();
         input.close();
@@ -11749,7 +11784,8 @@ mod tests {
         assert!(take_on_arrival(
             &taken,
             &session.engine_control,
-            &session.suggestion
+            &session.suggestion,
+            &mut ReceivedMessageUuids::default(),
         ));
         assert_eq!(session.engine_control.queued_users_for_test(), 1);
         input.try_send(taken).unwrap();
@@ -12202,6 +12238,81 @@ mod tests {
         let written = written(&output);
         assert_eq!(results(&written).len(), 2, "{written:#?}");
         assert_eq!(results(&written)[1]["result"], "Done.");
+    }
+
+    /// CC `print.ts:1858-1863`, `:4063-4109`: the queue subscription runs
+    /// inside the `enqueue` of a `'now'` line, before the next line is read,
+    /// so the reader itself aborts the running ask and a permission allow
+    /// right behind the line comes too late. Another priority queues nothing
+    /// `'now'`, nor does a duplicate, of a line read before or of a message
+    /// the transcript holds. An empty prompt does not either, which is the
+    /// port's own: it runs none, where CC queues it and aborts.
+    #[test]
+    fn a_now_line_aborts_the_running_ask_as_it_is_read_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (fixture, runtime) = session_fixture("now-line-on-arrival");
+        let session_id = crate::bootstrap::state::get_session_id();
+        fixture.write_session(&session_id, &[]);
+        crate::utils::session_storage::clear_session_messages_cache();
+        let stored = format!("{session_id}-user");
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let reasons = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read_while_asking = {
+            let (control, suggestion) =
+                (session.engine_control.clone(), session.suggestion.clone());
+            let (reasons, input) = (reasons.clone(), input.clone());
+            std::sync::Arc::new(move || {
+                let mut received = ReceivedMessageUuids::default();
+                for (case, priority, uuid, content) in [
+                    ("next", "next", "u1", "later on"),
+                    ("a duplicate", "now", "u1", "later on"),
+                    ("in the transcript", "now", stored.as_str(), "resume me"),
+                    ("an empty prompt", "now", "u2", ""),
+                    ("now", "now", "u3", "right now"),
+                ] {
+                    let line = sdk_user_line(serde_json::json!({"type": "user",
+                        "priority": priority, "uuid": uuid,
+                        "message": {"role": "user", "content": content}}));
+                    take_on_arrival(&line, &control, &suggestion, &mut received);
+                    reasons
+                        .lock()
+                        .unwrap()
+                        .push((case, control.abort_reason_for_test()));
+                }
+                // The lines stay with the reader: only its abort ends the ask.
+                input.close();
+            })
+        };
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
+            ApiReply::StallInTextBlock("Working".to_string(), read_while_asking.clone())
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "slow task"}})))
+            .unwrap();
+        eprintln!("print: waiting for the reader's abort to end the ask");
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        queue::reset_command_queue();
+        outcome.unwrap();
+
+        assert_eq!(
+            *reasons.lock().unwrap(),
+            [
+                ("next", None),
+                ("a duplicate", None),
+                ("in the transcript", None),
+                ("an empty prompt", None),
+                ("now", Some("interrupt".to_string())),
+            ]
+        );
     }
 
     /// CC `print.ts:2216-2236`, `:2408-2423`: the result of a turn that
@@ -12927,6 +13038,7 @@ mod tests {
         let stored = format!("{session_id}-user");
         let first = "11111111-1111-4111-8111-111111111111";
         let bridge = SdkControlBridge::default();
+        let mut received = ReceivedMessageUuids::default();
         // The interrupt comes first: with no prompt counted it has nothing
         // to abort.
         for (number, line) in [
@@ -12956,7 +13068,12 @@ mod tests {
         {
             let taken = process_line(Ok(line.to_string()), number + 1, &bridge, false)
                 .expect("each line reaches the stdin loop");
-            if take_on_arrival(&taken, &session.engine_control, &session.suggestion) {
+            if take_on_arrival(
+                &taken,
+                &session.engine_control,
+                &session.suggestion,
+                &mut received,
+            ) {
                 input.try_send(taken).unwrap();
             }
         }
@@ -13801,7 +13918,12 @@ mod tests {
                 None,
             ));
             assert_eq!(
-                take_on_arrival(&control, &session.engine_control, &session.suggestion),
+                take_on_arrival(
+                    &control,
+                    &session.engine_control,
+                    &session.suggestion,
+                    &mut ReceivedMessageUuids::default(),
+                ),
                 goes_on
             );
             assert!(abort.is_aborted(), "{subtype}");
@@ -13836,7 +13958,8 @@ mod tests {
         assert!(take_on_arrival(
             &control,
             &session.engine_control,
-            &session.suggestion
+            &session.suggestion,
+            &mut ReceivedMessageUuids::default(),
         ));
         assert_eq!(queue::get_command_queue_length(), 1);
     }

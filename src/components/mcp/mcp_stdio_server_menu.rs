@@ -241,6 +241,9 @@ pub fn MCPStdioServerMenu<'a>(
         .collect::<Vec<_>>();
     let command = server.config.command.clone().unwrap_or_default();
 
+    // Each label keeps its row's width and the value after it wraps in the
+    // rest. CC's label gives up a column too when the value is long, so its
+    // trailing space goes (`Args:-I …`).
     element! {
         View(flex_direction: FlexDirection::Column) {
             View(
@@ -250,7 +253,7 @@ pub fn MCPStdioServerMenu<'a>(
                 padding_right: 1u32,
             ) {
                 View(margin_bottom: 1u32) {
-                    Text(content: format!("{capitalized} MCP Server"), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{capitalized} MCP Server"), weight: Weight::Bold, wrap: TextWrap::Wrap)
                 }
                 View(flex_direction: FlexDirection::Column) {
                     View(flex_direction: FlexDirection::Row) {
@@ -260,17 +263,17 @@ pub fn MCPStdioServerMenu<'a>(
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Command: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: command, color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: command, color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     #(if server.config.args.is_empty() { None } else { Some(element! {
                         View(flex_direction: FlexDirection::Row) {
                             Text(content: "Args: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            Text(content: server.config.args.join(" "), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: server.config.args.join(" "), color: theme.inactive, wrap: TextWrap::Wrap)
                         }
                     })})
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Config location: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        Text(content: describe_mcp_config_file_path(server.scope), color: theme.inactive, wrap: TextWrap::Wrap)
                     }
                     #(if server.official_client_type() == McpServerConnectionType::Connected {
                         Some(element! {
@@ -285,7 +288,7 @@ pub fn MCPStdioServerMenu<'a>(
                         Some(element! {
                             View(flex_direction: FlexDirection::Row) {
                                 Text(content: "Tools: ".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::NoWrap)
+                                Text(content: format!("{} tools", server.tools.len()), color: theme.inactive, wrap: TextWrap::Wrap)
                             }
                         }.into_any())
                     } else { None })

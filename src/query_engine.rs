@@ -131,6 +131,17 @@ impl QueryEngineControl {
             .queued_users
     }
 
+    /// The reason the running ask was aborted with, if it was.
+    #[cfg(test)]
+    pub(crate) fn abort_reason_for_test(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .abort_controller
+            .as_ref()
+            .and_then(crate::tool::AbortController::reason)
+    }
+
     fn begin_user(&self) {
         self.state
             .lock()

@@ -2230,6 +2230,201 @@ mod tests {
         });
     }
 
+    /// What the stdin reader does with the host's answer: it takes the
+    /// request out of the pending ones, and settles it on the way out.
+    fn answer_permission_request(
+        bridge: &SdkControlBridge,
+        request_id: &str,
+        payload: serde_json::Value,
+    ) {
+        let sender = bridge.pending.lock().unwrap().remove(request_id);
+        if let Some(sender) = sender {
+            bridge.track_resolved_tool_use_id(request_id);
+            sender
+                .try_send(ControlResponseInput {
+                    request_id: request_id.to_string(),
+                    subtype: "success".to_string(),
+                    response: Some(payload),
+                    error: None,
+                })
+                .unwrap();
+        }
+    }
+
+    /// CC `structuredIO.ts:254-260`, `:400`, `:490-530`, all on one thread:
+    /// of the host's answer, the asker's abort and the end of the input, the
+    /// first settles the request and what follows finds nothing to settle.
+    /// Here the reader thread runs both steps before the asker is polled.
+    #[test]
+    fn the_first_of_an_answer_an_abort_and_a_closed_input_decides_like_official() {
+        use crate::types::permissions::PermissionPromptChoice;
+
+        type Step = fn(&SdkControlBridge, &str, &crate::tool::AbortController);
+        let abort: Step = |_, _, abort| abort.abort();
+        let close: Step = |bridge, _, _| bridge.close_input();
+        let allow: Step = |bridge, request_id, _| {
+            answer_permission_request(
+                bridge,
+                request_id,
+                serde_json::json!({"behavior": "allow", "updatedInput": {"command": "echo old"}}),
+            );
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::bootstrap::state::clear_registered_hooks();
+        for (case, steps, expected) in [
+            (
+                "abort, then allow",
+                [abort, allow],
+                (
+                    PermissionPromptChoice::Deny,
+                    Some("Tool permission request failed: AbortError"),
+                    1,
+                ),
+            ),
+            (
+                "allow, then abort",
+                [allow, abort],
+                (PermissionPromptChoice::AllowOnce, None, 0),
+            ),
+            (
+                "closed input, then abort",
+                [close, abort],
+                (
+                    PermissionPromptChoice::Deny,
+                    Some(
+                        "Tool permission request failed: Error: Tool permission stream closed \
+                         before response received",
+                    ),
+                    0,
+                ),
+            ),
+        ] {
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let controller = crate::tool::AbortController::default();
+            let request = sdk_test_request();
+            let app_store = crate::tool::AppStoreRef::default();
+            let (settled, ()) = runtime.block_on(async {
+                tokio::join!(
+                    request_sdk_tool_permission(
+                        &bridge,
+                        &request,
+                        uuid::Uuid::new_v4().to_string(),
+                        &controller,
+                        None,
+                        &app_store,
+                    ),
+                    async {
+                        let sent = next_outbound_control_request(&observed).await;
+                        let request_id = sent["request_id"].as_str().unwrap();
+                        for step in steps {
+                            step(&bridge, request_id, &controller);
+                        }
+                    }
+                )
+            });
+            let cancels = outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message["type"] == "control_cancel_request")
+                .count();
+            assert_eq!(
+                (
+                    settled.response.choice,
+                    settled.response.decision_message.as_deref(),
+                    cancels
+                ),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// CC `structuredIO.ts:611`: the race is over once the host's answer is
+    /// in, so a hook that allows afterwards changes nothing, even when its
+    /// outcome is read first.
+    #[test]
+    fn a_hook_allow_after_the_host_took_the_request_changes_nothing_like_official() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release_hook, held) = async_channel::bounded::<()>(1);
+            let (hook_done, hook_returned) = async_channel::bounded::<()>(1);
+            crate::bootstrap::state::clear_registered_hooks();
+            crate::bootstrap::state::register_hook_callbacks(std::collections::HashMap::from([(
+                "PermissionRequest".to_string(),
+                vec![crate::schemas::hooks::RegisteredHookMatcher {
+                    matcher: None,
+                    hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                        crate::schemas::hooks::HookCallback {
+                            callback: std::sync::Arc::new(move |_input, _tool_use_id| {
+                                let (held, hook_done) = (held.clone(), hook_done.clone());
+                                Box::pin(async move {
+                                    let _ = held.recv().await;
+                                    let _ = hook_done.send(()).await;
+                                    serde_json::json!({"hookSpecificOutput": {
+                                        "hookEventName": "PermissionRequest",
+                                        "decision": {"behavior": "allow"}}})
+                                })
+                            }),
+                            timeout: None,
+                            internal: false,
+                        },
+                    )],
+                    plugin_root: None,
+                    plugin_name: None,
+                    plugin_id: None,
+                }],
+            )]));
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
+            let controller = crate::tool::AbortController::default();
+            let request = sdk_test_request();
+            let app_store = crate::tool::AppStoreRef::default();
+            let (settled, ()) = tokio::join!(
+                request_sdk_tool_permission(
+                    &bridge,
+                    &request,
+                    uuid::Uuid::new_v4().to_string(),
+                    &controller,
+                    None,
+                    &app_store,
+                ),
+                async {
+                    let (request_id, sender) =
+                        next_control_request(&observed, &bridge.pending).await;
+                    release_hook.send(()).await.unwrap();
+                    eprintln!("structured io: waiting for the held hook to return");
+                    hook_returned.recv().await.unwrap();
+                    // The hook run's end has no event of its own. These polls
+                    // let the asker read the outcome before the answer; what
+                    // it settles with does not depend on their number.
+                    for _ in 0..64 {
+                        tokio::task::yield_now().await;
+                    }
+                    sender
+                        .try_send(ControlResponseInput {
+                            request_id,
+                            subtype: "success".to_string(),
+                            response: Some(serde_json::json!({
+                                "behavior": "deny", "message": "blocked by host policy"})),
+                            error: None,
+                        })
+                        .unwrap();
+                }
+            );
+            crate::bootstrap::state::clear_registered_hooks();
+            assert_eq!(
+                settled.response.decision_message.as_deref(),
+                Some("blocked by host policy")
+            );
+        });
+    }
+
     /// CC `structuredIO.ts:561-619` — the PermissionRequest hooks race the
     /// SDK prompt; a hook decision wins, the pending SDK request is aborted
     /// (outbound `control_cancel_request` + local entry dropped), and the

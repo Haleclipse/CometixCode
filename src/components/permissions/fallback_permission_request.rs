@@ -249,26 +249,6 @@ pub fn fallback_tool_preview(
     (format!("{user_facing_name}({rendered})"), is_mcp)
 }
 
-pub fn truncate_to_lines(input: &str, max_lines: usize) -> String {
-    if max_lines == 0 {
-        return String::new();
-    }
-    let mut lines = input.lines();
-    let mut out = Vec::new();
-    for _ in 0..max_lines {
-        let Some(line) = lines.next() else {
-            return out.join("\n");
-        };
-        out.push(line.to_string());
-    }
-    if lines.next().is_some() {
-        if let Some(last) = out.last_mut() {
-            last.push('…');
-        }
-    }
-    out.join("\n")
-}
-
 /// Maps to: CC `FallbackPermissionRequest` render path.
 #[component]
 pub fn FallbackPermissionRequest(
@@ -334,7 +314,8 @@ pub fn FallbackPermissionRequest(
         suffix.styles.color = Some(theme.inactive);
         preview.push(suffix);
     }
-    let description = truncate_to_lines(&request.description, 3);
+    // CC `:179`; with no description the text takes no row.
+    let description = crate::utils::string_utils::truncate_to_lines(&request.description, 3);
 
     element! {
         PermissionDialog(
@@ -343,11 +324,7 @@ pub fn FallbackPermissionRequest(
         ) {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
                 Text(segments: Some(preview), wrap: TextWrap::Wrap)
-                #(if description.trim().is_empty() {
-                    None
-                } else {
-                    Some(element! { Text(content: description, color: theme.inactive, wrap: TextWrap::Wrap) })
-                })
+                Text(content: description, color: theme.inactive, wrap: TextWrap::Wrap)
             }
             View(flex_direction: FlexDirection::Column) {
                 PermissionRuleExplanation(
@@ -410,6 +387,7 @@ mod tests {
             );
         crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
             &mut request,
+            None,
         );
         request
     }
