@@ -4176,17 +4176,20 @@ pub fn PromptInput<'a>(
         vim_enabled && vim_mode.get() == VimMode::Insert && !history_search_active;
     let footer_height = if render_has_suggestions {
         // Must be the same count SuggestionList renders (CC :199-201); a
-        // reserved height that disagrees with the rows drawn leaves ghost rows.
-        render_suggestions
-            .len()
-            .min(prompt_input_footer_suggestions::max_visible_items(
-                terminal_rows,
-                false,
-            ))
+        // reserved height that disagrees with the rows drawn leaves ghost
+        // rows, or takes the input's own.
+        prompt_input_footer_suggestions::suggestion_list_row_count(
+            &render_suggestions,
+            typeahead_selected.get(),
+            max_column_width,
+            columns,
+            terminal_rows,
+        )
     } else if help_open.get() {
         prompt_input_help_menu_height(usize::from(columns))
     } else {
         let suppress_hint = !input_is_empty || status_line_configured || history_search_active;
+        let search_query = history_search_active.then(|| history_query.read().clone());
         // MUST be the Footer component's own computation, fed by the exact
         // prop expressions at the Footer mount below (the Footer's INSERT
         // flag, from `vim_mode` and `is_searching`, is `show_vim_insert_footer`)
@@ -4210,7 +4213,7 @@ pub fn PromptInput<'a>(
                 &footer_tasks_state,
                 exit_hint.is_some(),
                 is_pasting,
-                history_search_active,
+                search_query.as_deref(),
                 show_vim_insert_footer,
                 input_mode.get(),
                 footer_permission_mode,

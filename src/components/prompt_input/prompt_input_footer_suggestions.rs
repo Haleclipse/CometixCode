@@ -53,8 +53,9 @@ pub const OVERLAY_MAX_ITEMS: usize = 5;
 /// terminal height is not the constraint. Inline mode leaves room for the
 /// prompt itself, and always shows at least one row.
 ///
-/// The caller sizing the footer must use this same number: a mismatch between
-/// the reserved height and the rows actually rendered leaves ghost rows behind.
+/// The caller sizing the footer counts the rows of the same window
+/// ([`suggestion_list_row_count`]): a mismatch between the reserved height and
+/// the rows actually rendered leaves ghost rows behind.
 pub fn max_visible_items(rows: u16, overlay: bool) -> usize {
     if overlay {
         return OVERLAY_MAX_ITEMS;
@@ -210,6 +211,48 @@ fn visible_range(selected: usize, total: usize, max_visible: usize) -> (usize, u
     (start, end)
 }
 
+/// CC :209-211 — the widest visible name when no stable width was supplied.
+/// The `+ 5` is CC's gutter between the columns.
+fn widest_name_column(items: &[SuggestionItem]) -> usize {
+    items
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item.display_text.as_str()))
+        .max()
+        .unwrap_or(0)
+        + 5
+}
+
+/// The rows the inline [`SuggestionList`] draws, for PromptInput's fixed
+/// height, which CC does not have: one for each item in the window, and one
+/// more for each line break in its text, which `<Text wrap="truncate">` keeps
+/// (a session's title can hold some, `useTypeahead.tsx:890-898`).
+pub fn suggestion_list_row_count(
+    items: &[SuggestionItem],
+    selected: i32,
+    max_column_width: Option<usize>,
+    columns: u16,
+    rows: u16,
+) -> usize {
+    let (start, end) = visible_range(
+        usize::try_from(selected).unwrap_or(0),
+        items.len(),
+        max_visible_items(rows, false).min(items.len()),
+    );
+    let columns = usize::from(columns);
+    let max_column_width = max_column_width.unwrap_or_else(|| widest_name_column(items));
+    items[start..end]
+        .iter()
+        .map(|item| {
+            let line_breaks = |text: &str| text.matches('\n').count();
+            if is_unified_suggestion(&item.id) {
+                return 1 + line_breaks(&unified_suggestion_row_text(item, columns));
+            }
+            let (name, tag, description) = suggestion_row_parts(item, columns, max_column_width);
+            1 + line_breaks(&name) + line_breaks(&tag) + line_breaks(&description)
+        })
+        .sum()
+}
+
 #[derive(Default, Props)]
 pub struct SuggestionListProps {
     pub items: Arc<Vec<SuggestionItem>>,
@@ -242,17 +285,9 @@ pub fn SuggestionList(
     let total = props.items.len();
     let max_visible = max_visible_items(rows, props.overlay).min(total);
 
-    // CC :209-211 — fall back to the widest visible name when no stable width
-    // was supplied. The `+ 5` is CC's gutter between the columns.
-    let max_column_width = props.max_column_width.unwrap_or_else(|| {
-        props
-            .items
-            .iter()
-            .map(|item| UnicodeWidthStr::width(item.display_text.as_str()))
-            .max()
-            .unwrap_or(0)
-            + 5
-    });
+    let max_column_width = props
+        .max_column_width
+        .unwrap_or_else(|| widest_name_column(&props.items));
 
     // CC :241 compares ids, so an out-of-range index selects nothing rather
     // than silently highlighting the first row.

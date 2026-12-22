@@ -4,7 +4,6 @@ use crate::components::text_input::TextInput;
 use crate::keybindings::types::ContextName;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `HistorySearchInput` props (`:6-10`). `value` carries both
 /// `value` and `onChange`: the TextInput writes the query State it is given,
@@ -42,7 +41,7 @@ pub fn HistorySearchInput(
         cursor.set(end);
     }
     // CC :29 `columns={stringWidth(value) + 1}`.
-    let width = UnicodeWidthStr::width(value.read().as_str()) + 1;
+    let width = iocraft::string_width(value.read().as_str()) + 1;
     element! {
         View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
             // CC :19 `<Text dimColor>` — ThemedText's dimColor is the

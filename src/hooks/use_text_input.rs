@@ -8,6 +8,7 @@ use crate::keybindings::types::{ChordResolveResult, ContextName};
 use crate::utils::cursor::{Cursor, RenderedLine, clamp_cursor};
 use crate::utils::kill_ring::{reset_kill_accumulation, reset_yank_state};
 use crate::utils::string_utils::JsTrim;
+use crate::utils::strip_ansi::strip_ansi;
 use iocraft::prelude::*;
 use std::collections::HashSet;
 
@@ -233,7 +234,7 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                         reset_kill_accumulation();
                         reset_yank_state();
 
-                        let inserted = normalize_paste(text, options.multiline);
+                        let inserted = normalize_paste(text);
                         if inserted.is_empty() {
                             consumed = false;
                             return;
@@ -801,13 +802,26 @@ fn meta_action(cursor: Cursor, c: char) -> Option<Cursor> {
     }
 }
 
-fn normalize_paste(text: &str, multiline: bool) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if multiline {
-        normalized
-    } else {
-        normalized.replace('\n', " ")
-    }
+/// Maps to: CC `useTextInput.ts:391-407`, the text a paste inserts where no
+/// `onPaste` takes it, in a single-line input too (`multiline` is only about
+/// Enter and the arrows). Line breaks stay, each `\r` as `\n`, so a CRLF is
+/// two. One `\r` at the end goes, unless it is all there is or a backslash or
+/// another break is before it.
+///
+/// @cometix offset: where a last `\r` follows other text, is its only one and
+/// has no backslash before it, CC also submits (`:485-500`), taking it for an
+/// Enter that arrived with the text. Here a paste never submits.
+///
+/// CC's input event has cut a leading ESC off by then
+/// (`ink/events/input-event.ts:96-98`), which leaves the rest of its escape
+/// code in the text (`[31m`). Here the whole code is removed.
+fn normalize_paste(text: &str) -> String {
+    let text = strip_ansi(text);
+    let text = match text.strip_suffix('\r') {
+        Some(rest) if rest.ends_with(|last: char| !matches!(last, '\\' | '\r' | '\n')) => rest,
+        _ => text.as_ref(),
+    };
+    text.replace('\r', "\n")
 }
 
 fn update_ring_state_for_key(code: &KeyCode, modifiers: &KeyModifiers) {

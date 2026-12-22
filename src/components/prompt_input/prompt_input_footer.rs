@@ -273,11 +273,17 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     } else {
         0
     };
+    let search_query = props.is_searching.then(|| {
+        props
+            .history_query
+            .map(|query| query.read().clone())
+            .unwrap_or_default()
+    });
     let left_side_rows = super::prompt_input_footer_left_side::left_side_row_count(
         &tasks_state,
         exit_hint_visible,
         props.is_pasting,
-        props.is_searching,
+        search_query.as_deref(),
         show_vim,
         props.mode,
         props.permission_mode,
@@ -599,7 +605,7 @@ mod tests {
             tasks,
             false,
             false,
-            false,
+            None,
             false,
             mode,
             permission_mode,
@@ -691,13 +697,13 @@ mod tests {
         );
         // CC `PromptInputFooterLeftSide.tsx:165-189`: history search and vim
         // INSERT share the mode indicator's row.
-        for (is_searching, show_vim) in [(true, false), (false, true)] {
+        for (search_query, show_vim) in [(Some("old"), false), (None, true)] {
             assert_eq!(
                 super::super::prompt_input_footer_left_side::left_side_row_count(
                     &none,
                     false,
                     false,
-                    is_searching,
+                    search_query,
                     show_vim,
                     prompt,
                     default,
@@ -707,7 +713,7 @@ mod tests {
                     false,
                 ),
                 1,
-                "{is_searching} {show_vim}"
+                "{search_query:?} {show_vim}"
             );
         }
     }

@@ -266,18 +266,20 @@ fn has_mode_part(permission_mode: PermissionMode) -> bool {
 /// teammate pills take a row of their own above the mode and the other parts
 /// (`:474-498`), and the remaining indicator is one row unless it has nothing
 /// to show and the footer is not fullscreen (`:609-611`, kept behind
-/// `FULLSCREEN_FOOTER`).
+/// `FULLSCREEN_FOOTER`). The history search is as tall as its query has lines,
+/// which a paste can give it (`HistorySearchInput`'s columns fit any line).
 ///
-/// `show_vim` is CC's `showVim` (`:162`); `show_hint` is the side's own: no
-/// suppressed hint and no vim INSERT indicator (`:181`). A shown hint keeps
-/// its row while loading: CC's hints then hold "esc to interrupt"
-/// (`:672-678`), which Cometix does not render (see `spinner_hint_parts`).
+/// `search_query` is `None` while not searching; `show_vim` is CC's `showVim`
+/// (`:162`); `show_hint` is the side's own: no suppressed hint and no vim
+/// INSERT indicator (`:181`). A shown hint keeps its row while loading: CC's
+/// hints then hold "esc to interrupt" (`:672-678`), which Cometix does not
+/// render (see `spinner_hint_parts`).
 #[allow(clippy::too_many_arguments)]
 pub fn left_side_row_count(
     state: &TasksFooterState,
     exit_hint_visible: bool,
     is_pasting: bool,
-    is_searching: bool,
+    search_query: Option<&str>,
     show_vim: bool,
     mode: PromptInputMode,
     permission_mode: PermissionMode,
@@ -312,7 +314,7 @@ pub fn left_side_row_count(
         )
     };
     mode_indicator_rows
-        .max(usize::from(is_searching))
+        .max(search_query.map_or(0, |query| query.split('\n').count()))
         .max(usize::from(show_vim))
 }
 
@@ -687,7 +689,7 @@ mod tests {
                 &tasks_state,
                 exit_hint_visible,
                 false,
-                false,
+                None,
                 false,
                 mode,
                 permission_mode,
