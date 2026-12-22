@@ -24,7 +24,7 @@ use crate::components::messages_list::Messages;
 use crate::components::permissions::{
     PermissionRequest, SandboxPermissionRequest, WorkerPendingPermission,
 };
-use crate::components::prompt_input::{PromptInput, PromptSubmission};
+use crate::components::prompt_input::{PromptInput, PromptStash, PromptSubmission};
 use crate::components::remote_callout::{RemoteCallout, RemoteCalloutSelection};
 use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
@@ -900,6 +900,141 @@ fn drop_running_queries(
         if query_guard.end(query.generation) {
             last_query_completion_time.set(crate::utils::task::framework::now_ms());
         }
+    }
+}
+
+/// The state CC's `onSubmit` settles the input through: its
+/// `setInputValue`, `setInputMode`, `setPastedContents`, `setStashedPrompt`
+/// and `helpers` (`setCursorOffset`, `clearBuffer`, `resetHistory`).
+pub(crate) struct SubmittedInputState {
+    pub input: iocraft::hooks::State<String>,
+    pub cursor_offset: iocraft::hooks::State<usize>,
+    pub pasted_contents: iocraft::hooks::State<
+        std::collections::BTreeMap<
+            usize,
+            crate::components::prompt_input::input_paste::PastedContent,
+        >,
+    >,
+    pub input_mode:
+        iocraft::hooks::State<crate::components::prompt_input::input_modes::PromptInputMode>,
+    pub stashed_prompt: iocraft::hooks::State<Option<PromptStash>>,
+    pub input_buffer: crate::hooks::use_input_buffer::UseInputBufferResult,
+    pub arrow_history: crate::hooks::use_arrow_key_history::ArrowKeyHistoryState,
+}
+
+/// CC `isSlashCommand` (`REPL.tsx:4502`), on the input without the mode
+/// character a submission carries.
+fn is_slash_command_submission(submission: &PromptSubmission) -> bool {
+    use crate::utils::string_utils::JsTrim;
+    submission.speculation_accept.is_none()
+        && crate::components::prompt_input::input_modes::get_value_from_input(&submission.text)
+            .js_trim()
+            .starts_with('/')
+}
+
+/// Maps to: CC `onSubmit` (`REPL.tsx:4241-4712`), what it does to the prompt
+/// history and the input: PromptInput's submit body calls it at the key, so
+/// the keys after the Enter in the same batch meet the settled input. The
+/// rest of `onSubmit` is the REPL's `on_submit`, which the render that
+/// follows calls. `is_loading` is the last render's, as CC's closure has it;
+/// `is_query_active` is `queryGuard.isActive`, read at the key.
+pub(crate) fn settle_submitted_input(
+    submission: &PromptSubmission,
+    is_loading: bool,
+    is_query_active: bool,
+    commands: &[crate::commands::Command],
+    state: SubmittedInputState,
+) {
+    use crate::components::prompt_input::input_modes::{PromptInputMode, get_value_from_input};
+    use crate::utils::string_utils::JsTrim;
+    let SubmittedInputState {
+        mut input,
+        mut cursor_offset,
+        mut pasted_contents,
+        mut input_mode,
+        mut stashed_prompt,
+        input_buffer,
+        mut arrow_history,
+    } = state;
+    let speculation_accept = submission.speculation_accept.is_some();
+    // `clearBuffer()` on every path (`:4317`, `:4527`,
+    // `handlePromptSubmit.ts:349`).
+    input_buffer.clear_buffer();
+
+    // `:4260-4429`: an immediate command clears the input and returns: no
+    // history entry, the stash kept until the command is done (`:4391-4399`).
+    // One that is immediate only for `handlePromptSubmit` (`:251-300`: over
+    // external loading, or once its pasted text is expanded) goes on below.
+    if is_query_active
+        && is_slash_command_submission(submission)
+        && crate::utils::handle_prompt_submit::is_immediate_local_ui_submission(
+            &crate::utils::prompt_history::expand_pasted_text_refs(
+                &submission.text,
+                &submission.pasted_contents,
+            ),
+            commands,
+            is_query_active,
+            submission.from_keybinding,
+        )
+    {
+        input.set(String::new());
+        cursor_offset.set(0);
+        pasted_contents.set(Default::default());
+        return;
+    }
+
+    // `:4473-4490`: the submission's text carries the mode character already;
+    // an accepted speculation's is the suggestion as it is, with no pasted
+    // contents.
+    crate::utils::prompt_history::add_to_history_with_pasted(
+        &submission.text,
+        &submission.pasted_contents,
+    );
+    // Add the just-submitted command to the front of the ghost-text cache so
+    // it's suggested immediately (not after the 60s TTL).
+    if input_mode.get() == PromptInputMode::Bash {
+        let command = if speculation_accept {
+            submission.text.clone()
+        } else {
+            get_value_from_input(&submission.text)
+        };
+        crate::utils::suggestions::shell_history_completion::prepend_to_shell_history_cache(
+            command.js_trim(),
+        );
+    }
+    // `resetHistory()`, in `handlePromptSubmit` (`handlePromptSubmit.ts:348`,
+    // `:546`, `:584`), which an accepted speculation does not reach (`:4581`).
+    if !speculation_accept {
+        arrow_history.reset();
+    }
+
+    // `:4506-4522` when the submission runs now, `handlePromptSubmit.ts:
+    // 345-347` then `:4699-4710` when it is queued: the stash fills the input
+    // in place of what was submitted. A slash command that runs now leaves it
+    // stashed until the command is done, since the input may be hidden by the
+    // command's panel and what it holds typed over by the next command. The
+    // cursor goes to the end: CC's `setCursorOffset(stashedPrompt.cursorOffset)`
+    // loses to PromptInput's move for a value it did not set itself
+    // (`PromptInput.tsx:372-381`).
+    let submits_now = !is_loading || speculation_accept;
+    let holds_stash = submits_now && is_slash_command_submission(submission);
+    let stash = stashed_prompt.read().clone().filter(|_| !holds_stash);
+    match stash {
+        Some(stash) => {
+            cursor_offset.set(stash.text.len());
+            input.set(stash.text);
+            pasted_contents.set(stash.pasted_contents);
+            stashed_prompt.set(None);
+        }
+        None => {
+            input.set(String::new());
+            cursor_offset.set(0);
+            pasted_contents.set(Default::default());
+        }
+    }
+    // `:4524`: a queued submission leaves the mode as it is.
+    if submits_now {
+        input_mode.set(PromptInputMode::Prompt);
     }
 }
 
@@ -2050,6 +2185,9 @@ struct ExecuteUserInputParams {
     /// running query is the immediate path (`handlePromptSubmit.ts:251-300`),
     /// which neither reserves nor clears the selection.
     is_query_active_for_immediate: bool,
+    /// CC `onSubmit`'s `stashedPrompt` where a slash command holds it back
+    /// (`REPL.tsx:4705`): it returns to the input when this is done.
+    held_stash: Option<PromptStash>,
 }
 
 /// What `processUserInput` still holds while it awaits a local command's
@@ -6353,6 +6491,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
         snapshot.set(text);
     };
+    // Maps to: CC `REPL.tsx:1873-1880` `stashedPrompt`: the draft Ctrl+S put
+    // aside, which outlives PromptInput's unmounts.
+    let stashed_prompt = hooks.use_state(|| Option::<PromptStash>::None);
+    // The stash a slash command held back, once the command is done (CC
+    // `REPL.tsx:4699-4710`, and `:4391-4399` for an immediate one):
+    // PromptInput puts it back in the input, when it next renders.
+    let held_stash = hooks.use_state(|| Option::<PromptStash>::None);
+    // The same while the query the command started runs, by its generation:
+    // CC's `handlePromptSubmit` awaits `onQuery`.
+    let stash_after_query = hooks.use_ref(|| Option::<(u64, PromptStash)>::None);
     // Maps to: CC `REPL.tsx:2883-2899` `handleQueuedCommandOnCancel`, the
     // permission dialogs' `onReject` (`:6037`): the editable queued commands
     // go back to the input (`popAllEditable(inputValue, 0)`), the input to
@@ -7600,6 +7748,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         ended.handle.abort_controller.is_aborted(),
                                     );
                                 }
+                                // The slash command that started it is done
+                                // (`REPL.tsx:4705`); a throw skips that too.
+                                let waited = stash_after_query
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|(generation, _)| *generation == ended.generation);
+                                if waited {
+                                    let mut stash_after_query = stash_after_query;
+                                    let mut held_stash = held_stash;
+                                    let stash = stash_after_query.write().take();
+                                    if event.is_ok() {
+                                        held_stash.set(stash.map(|(_, stash)| stash));
+                                    }
+                                }
                             }
                         }
                     }
@@ -8246,7 +8408,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     typed,
                     from_keybinding,
                     is_query_active_for_immediate,
+                    held_stash: mut stash_to_restore,
                 } = request;
+                let mut held_stash = held_stash;
                 // CC `REPL.tsx:4664-4665`: SessionStart hook context is in
                 // before a typed submit's `handlePromptSubmit`, so before the
                 // first API call and before the history below is read. A
@@ -8297,6 +8461,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             cursor_offset: Some(0),
                         },
                     ));
+                    if stash_to_restore.is_some() {
+                        held_stash.set(stash_to_restore);
+                    }
                     // The processing input stays, as CC's queue branch leaves
                     // it; whoever holds the guard clears it. A running `!`
                     // command's progress is that holder's too: only its own
@@ -8308,7 +8475,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // moved the guard on) and clear the processing input. Every
                 // end below runs it, after the work it awaits. The immediate
                 // path never runs `executeUserInput` (`REPL.tsx:4302-4430`),
-                // so it leaves the processing input alone.
+                // so it leaves the processing input alone. A held stash then
+                // comes back, unless the submit started a query, which CC
+                // awaits as well: the query's end brings it back.
                 let mut finish = {
                     let query_guard = Arc::clone(&query_guard_for_submit);
                     let mut user_input_on_processing = user_input_on_processing_for_submit;
@@ -8319,6 +8488,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                         if !is_query_active_for_immediate {
                             user_input_on_processing.set(None);
+                        }
+                        if let Some(stash) = stash_to_restore.take() {
+                            if holds_reservation && query_guard.is_active() {
+                                let mut stash_after_query = stash_after_query;
+                                stash_after_query.set(Some((query_guard.generation(), stash)));
+                            } else {
+                                held_stash.set(Some(stash));
+                            }
                         }
                         let _ = mock_pump_tx.try_send(());
                     }
@@ -9255,6 +9432,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 typed: false,
                 from_keybinding: false,
                 is_query_active_for_immediate: false,
+                held_stash: None,
             })
         })
     };
@@ -9295,6 +9473,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let ide_selection_for_submit = ide_selection;
     let mut tip_picked_this_turn_ref_for_submit = tip_picked_this_turn_ref;
     let mut submit_count_for_submit = submit_count;
+    let mut held_stash_for_submit = held_stash;
     let has_interruptible_tool_in_progress_for_submit =
         Arc::clone(&has_interruptible_tool_in_progress);
     let pending_responses_for_submit = pending_responses;
@@ -9374,6 +9553,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
         let from_keybinding = submission.from_keybinding;
+        // `:4705`: only a slash command still holds the stash back here; any
+        // other submission took it at the key (`settle_submitted_input`).
+        let stash_to_restore = stashed_prompt
+            .read()
+            .clone()
+            .filter(|_| is_slash_command_submission(&submission));
         let text = crate::utils::prompt_history::expand_pasted_text_refs(
             &submission.text,
             &submission.pasted_contents,
@@ -9447,11 +9632,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             if !query_guard_for_on_submit.is_active() && !external_loading {
                 submit_count_for_submit.set(submit_count_for_submit.get() + 1);
             }
+            // `:4705`: queued, a slash command is done with the stash.
+            if stash_to_restore.is_some() {
+                held_stash_for_submit.set(stash_to_restore);
+            }
             return;
         }
-        restored_input_for_submit.set(None);
-        prompt_input_generation_for_submit
-            .set(prompt_input_generation_for_submit.get().wrapping_add(1));
+        // An immediate command a keybinding sent leaves the input alone: its
+        // text is not the submitted one (`:4311-4319`).
+        if !(from_keybinding && immediate_local_ui) {
+            restored_input_for_submit.set(None);
+            prompt_input_generation_for_submit
+                .set(prompt_input_generation_for_submit.get().wrapping_add(1));
+        }
         // Maps to: CC REPL.tsx:4525 `setIDESelection(undefined)` — the clear
         // lives inside the `submitsNow` block (REPL.tsx:4506-4508), so only
         // submissions that process now clear the ide selection to None
@@ -9493,6 +9686,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 typed: true,
                 from_keybinding,
                 is_query_active_for_immediate: false,
+                held_stash: stash_to_restore,
             });
             return;
         }
@@ -9544,18 +9738,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             typed: true,
             from_keybinding,
             is_query_active_for_immediate,
+            held_stash: stash_to_restore,
         });
     };
 
     // Maps to: CC `<CommandKeybindingHandlers onSubmit isActive/>` in both
     // REPL render branches (REPL.tsx:5867-5870, :6099-6102), mounted in the
     // tree below. It records `/<name>` in this State and invokes the normal
-    // submit owner here, which remounts PromptInput as every submit does
-    // (the per-submit key seam at the PromptInput element): the text comes
-    // back through `prompt_input_snapshot`, but the cursor, the stash and the
-    // undo buffer start over, where CC's keybinding helpers are no-ops
-    // (`useCommandKeybindings.tsx:32-36`, `:68-70`) and its input keeps all
-    // three. The component reads the modal overlay itself
+    // submit owner here, which remounts PromptInput as every submit but an
+    // immediate one does (the per-submit key seam at the PromptInput
+    // element): the text comes back through `prompt_input_snapshot`, but the
+    // cursor and the undo buffer start over, where CC's keybinding helpers
+    // are no-ops (`useCommandKeybindings.tsx:32-36`, `:68-70`) and its input
+    // keeps both. The component reads the modal overlay itself
     // (useCommandKeybindings.tsx:48,76). The rest of this gate is the known
     // focus approximation — CC's is `!toolJSX?.isLocalJSXCommand` alone.
     let mut pending_keybinding_command = hooks.use_state(|| Option::<String>::None);
@@ -11288,6 +11483,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             .into_any(),
         );
     }
+    let immediate_command_ui_open = active_local_command_ui_snapshot
+        .as_ref()
+        .is_some_and(ActiveLocalCommandUi::should_treat_as_immediate);
     let active_is_resume = active_local_command_ui_snapshot
         .as_ref()
         .is_some_and(ActiveLocalCommandUi::is_resume);
@@ -12273,6 +12471,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // prerequisite for real update-install IO.
                         key: format!("prompt-{}", prompt_input_generation.get()),
                         next_paste_id: Some(prompt_next_paste_id),
+                        // Maps to: CC `REPL.tsx:6835-6837`.
+                        stashed_prompt: Some(stashed_prompt),
+                        submit_count: submit_count.get(),
+                        // An immediate command is done at its `onDone`,
+                        // which closes its UI (`REPL.tsx:4336-4399`).
+                        held_stash: (!immediate_command_ui_open).then_some(held_stash),
+                        query_guard: Some(Arc::clone(&query_guard)),
                         has_shown_search_hint: Some(prompt_has_shown_search_hint),
                         effort_notification_applied: Some(prompt_effort_notification_applied),
                         debug: debug,

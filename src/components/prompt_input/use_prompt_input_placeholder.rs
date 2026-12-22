@@ -8,7 +8,7 @@ pub const MAX_TEAMMATE_NAME_LENGTH: usize = 20;
 #[derive(Clone, Debug)]
 pub struct PromptPlaceholderInput<'a> {
     pub input: &'a str,
-    pub submit_count: usize,
+    pub submit_count: u64,
     pub viewing_agent_name: Option<&'a str>,
     pub queued_commands: &'a [QueuedCommand],
     pub queued_command_up_hint_count: u32,

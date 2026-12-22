@@ -111,12 +111,12 @@ fn delete_vim_logical_line(value: &str, cursor_offset: usize) -> (String, usize)
     (next, next_offset)
 }
 
+/// Maps to: CC `stashedPrompt` (`PromptInput.tsx:244-250`).
 #[derive(Clone, Debug)]
-struct PromptStash {
-    text: String,
-    cursor_offset: usize,
-    mode: PromptInputMode,
-    pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
+pub struct PromptStash {
+    pub text: String,
+    pub cursor_offset: usize,
+    pub pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
 }
 
 /// Maps to CC `PromptInput.tsx:598-619` `cachedTeams` — the team behind the
@@ -496,28 +496,6 @@ fn get_initial_paste_id(messages: &[crate::types::message::Message]) -> usize {
     max_id.saturating_add(1)
 }
 
-fn restore_stash_or_clear(
-    mut input: State<String>,
-    mut cursor_offset: State<usize>,
-    mut pasted_contents: State<std::collections::BTreeMap<usize, input_paste::PastedContent>>,
-    mut stashed_prompt: State<Option<PromptStash>>,
-    mut input_mode: State<PromptInputMode>,
-) {
-    let stash = stashed_prompt.read().clone();
-    if let Some(stash) = stash {
-        input.set(stash.text);
-        cursor_offset.set(stash.cursor_offset);
-        pasted_contents.set(stash.pasted_contents);
-        input_mode.set(stash.mode);
-        stashed_prompt.set(None);
-    } else {
-        input.set(String::new());
-        cursor_offset.set(0);
-        pasted_contents.set(std::collections::BTreeMap::new());
-        input_mode.set(PromptInputMode::Prompt);
-    }
-}
-
 /// Input handed to the agent in view: CC logs it (`PromptInput.tsx:1455`) and
 /// the REPL's `onAgentSubmit` clears the input, its cursor and the undo
 /// buffer (`REPL.tsx:4798-4800`). The leader's history and stash stay as they
@@ -757,6 +735,18 @@ pub struct PromptInputProps<'a> {
     /// `None` = not yet applied in this CC mount. `None` (the prop) keeps it
     /// local to this mount.
     pub effort_notification_applied: Option<iocraft::hooks::Ref<Option<Option<String>>>>,
+    /// Maps to: CC `stashedPrompt` and `setStashedPrompt` (`:244-259`), the
+    /// REPL's state: a draft stays stashed while a dialog or the transcript
+    /// has this component unmounted. `None` keeps one local to this mount,
+    /// for hosts without the REPL.
+    pub stashed_prompt: Option<iocraft::hooks::State<Option<PromptStash>>>,
+    /// Maps to: CC `submitCount` (`:260`), the REPL's.
+    pub submit_count: u64,
+    /// Not CC props, but what `onSubmit`, a REPL closure there, works on: the
+    /// stash a slash command held back, set once the command is done, which
+    /// this takes back into the input; and `queryGuard`, read at the key.
+    pub held_stash: Option<iocraft::hooks::State<Option<PromptStash>>>,
+    pub query_guard: Option<Arc<crate::utils::query_guard::QueryGuard>>,
     /// CC `useTypeahead({ commands })` launch snapshot. Provider-less tests may
     /// omit it and use the same cwd-based resolver as `main.rs`.
     pub commands: Option<Arc<Vec<Command>>>,
@@ -970,7 +960,6 @@ pub fn PromptInput<'a>(
         .unwrap_or_else(utils::is_vim_mode_enabled);
     let mut vim_mode = hooks.use_state(|| VimMode::Insert);
     let mut vim_pending_command = hooks.use_state(|| Option::<VimPendingCommand>::None);
-    let submit_count = hooks.use_state(|| 0usize);
     let mut pasted_contents = hooks.use_state(std::collections::BTreeMap::new);
     // CC `:513-521` `nextPasteIdRef`: the paste id counter, seeded once from
     // the session's messages when the mount first renders and only ever
@@ -1018,7 +1007,8 @@ pub fn PromptInput<'a>(
     // its change handler after moving the cursor, so the cursor the edit was
     // made from is kept here — from each render, and after each change.
     let mut edit_cursor_offset = hooks.use_ref(|| initial_cursor_offset);
-    let mut stashed_prompt = hooks.use_state(|| Option::<PromptStash>::None);
+    let local_stashed_prompt = hooks.use_state(|| Option::<PromptStash>::None);
+    let mut stashed_prompt = props.stashed_prompt.unwrap_or(local_stashed_prompt);
     let mut show_model_picker = hooks.use_state(|| false);
     let mut show_fast_mode_picker = hooks.use_state(|| false);
     let mut show_thinking_toggle = hooks.use_state(|| false);
@@ -2549,10 +2539,12 @@ pub fn PromptInput<'a>(
         let prompt_suggestion_hook = prompt_suggestion_hook.clone();
         let arrow_history = arrow_history.clone();
         let dropdown_suggestions = has_suggestions.then(|| Arc::clone(&typeahead_suggestions));
+        let is_loading = props.is_loading;
+        let query_guard = props.query_guard.clone();
+        let commands_for_submit = Arc::clone(&commands);
         move |(input_param, is_submitting_slash_command): (String, bool)| {
             // State handles are copied before they are written.
             let mut typeahead_selected = typeahead_selected;
-            let mut submit_count = submit_count;
             let mut prev_input = prev_input;
             let mut edit_cursor_offset = edit_cursor_offset;
             let mut queued_submissions = queued_submissions;
@@ -2681,30 +2673,35 @@ pub fn PromptInput<'a>(
                     pasted_contents.read().clone(),
                 )
             };
-            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-            let mut history = arrow_history.clone();
-            history.reset();
-            restore_stash_or_clear(
-                input,
-                cursor_offset,
-                pasted_contents,
-                stashed_prompt,
-                input_mode,
+            let submission = PromptSubmission {
+                text,
+                pasted_contents: submitted_pasted_contents,
+                from_keybinding: false,
+                speculation_accept,
+            };
+            crate::screens::repl::settle_submitted_input(
+                &submission,
+                is_loading,
+                query_guard.as_ref().is_some_and(|guard| guard.is_active()),
+                &commands_for_submit,
+                crate::screens::repl::SubmittedInputState {
+                    input,
+                    cursor_offset,
+                    pasted_contents,
+                    input_mode,
+                    stashed_prompt,
+                    input_buffer,
+                    arrow_history: arrow_history.clone(),
+                },
             );
             // The cleared (or restored) input is the next edit's starting
             // point, not the submitted text.
             prev_input.set(input.read().clone());
             edit_cursor_offset.set(cursor_offset.get());
             typeahead_selected.set(0);
-            submit_count += 1;
             queued_submissions
                 .write()
-                .push(QueuedSubmission::Prompt(PromptSubmission {
-                    text,
-                    pasted_contents: submitted_pasted_contents,
-                    from_keybinding: false,
-                    speculation_accept,
-                }));
+                .push(QueuedSubmission::Prompt(submission));
         }
     });
     *history_accept_submit.lock().expect("history accept slot") = Some(submit_body.clone());
@@ -3227,9 +3224,34 @@ pub fn PromptInput<'a>(
             }
         }
     }
+    // Maps to: CC `REPL.tsx:4699-4710`, and `:4391-4399` for an immediate
+    // command: the slash command that held the stash back is done, and the
+    // stash returns to the input, the cursor at the end (`:372-381`: not a
+    // value set here). Done in this body, where `input` has every key so far.
+    // @cometix offset: CC puts the stash of the submit over whatever was
+    // typed since, and drops whatever was stashed since. Here only an empty
+    // input takes it, a newer stash first; otherwise what was stashed stays.
+    // It also waits for a history search or a dialog to close: each writes
+    // back the input it opened on. As in CC, a stash the user took back and
+    // sent meanwhile comes back once more.
+    let held_stash = props
+        .held_stash
+        .filter(|_| !history_search_active && !prompt_dialog_active)
+        .and_then(|held_stash| held_stash.read().clone());
+    if let (Some(mut state), Some(held)) = (props.held_stash, held_stash) {
+        state.set(None);
+        if input.read().js_trim().is_empty() {
+            let stash = stashed_prompt.read().clone().unwrap_or(held);
+            cursor_offset.set(stash.text.len());
+            input.set(stash.text);
+            pasted_contents.set(stash.pasted_contents);
+            stashed_prompt.set(None);
+        }
+    }
+    // CC `:1791-1809` `handleStash`.
     if should_stash.get() {
         should_stash.set(false);
-        if input.read().trim().is_empty() {
+        if input.read().js_trim().is_empty() {
             let stash = stashed_prompt.read().clone();
             if let Some(stash) = stash {
                 input.set(stash.text);
@@ -3241,12 +3263,17 @@ pub fn PromptInput<'a>(
             stashed_prompt.set(Some(PromptStash {
                 text: input.read().clone(),
                 cursor_offset: cursor_offset.get(),
-                mode: input_mode.get(),
                 pasted_contents: pasted_contents.read().clone(),
             }));
             input.set(String::new());
             cursor_offset.set(0);
             pasted_contents.set(std::collections::BTreeMap::new());
+            // Track usage for /discover and stop showing hint
+            if crate::utils::config::load_global_config().has_used_stash != Some(true) {
+                let _ = crate::utils::config::save_global_config(|config| {
+                    config.has_used_stash = Some(true);
+                });
+            }
         }
     }
     if should_open_external_editor.get() {
@@ -3503,7 +3530,7 @@ pub fn PromptInput<'a>(
     let prompt_placeholder = use_prompt_input_placeholder::prompt_input_placeholder(
         use_prompt_input_placeholder::PromptPlaceholderInput {
             input: &input_for_placeholder,
-            submit_count: submit_count.get(),
+            submit_count: props.submit_count,
             viewing_agent_name: effective_viewing_agent_name.as_deref(),
             queued_commands: &queued_commands,
             queued_command_up_hint_count: crate::utils::config::load_global_config()

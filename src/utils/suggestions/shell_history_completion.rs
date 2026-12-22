@@ -95,5 +95,4 @@ pub fn prepend_to_shell_history_cache(command: &str) {
         commands.remove(index);
     }
     commands.insert(0, command.to_string());
-    commands.truncate(MAX_COMMANDS);
 }
