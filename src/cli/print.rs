@@ -7757,8 +7757,12 @@ mod tests {
             Message::User(prompt)
                 if prompt.content == vec![UserContent::MetaText("prompt:s1".into())]
         ));
+        // The prompt's attachments come before its permissions
+        // (`processSlashCommand.tsx:1246-1251`): here the internal audience's
+        // alone, for the deferred tools.
+        let attached = usize::from(crate::utils::build_profile::build_audience().is_internal());
         assert!(matches!(
-            &history[start + 2],
+            &history[start + 2 + attached],
             Message::Attachment(attachment)
                 if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
         ));
@@ -8511,20 +8515,22 @@ mod tests {
                 .map(|(kind, label)| (kind.to_string(), label.to_string()))
                 .collect::<Vec<_>>()
         };
-        // An internal build also keeps the JSON hook's own `hook_success`
-        // (`isLoggableMessage` withholds only from external builds).
+        // An internal build also keeps the JSON hook's own `hook_success` and
+        // the prompt's attachment (`isLoggableMessage` withholds only from
+        // external builds).
+        let internal = crate::utils::build_profile::build_audience().is_internal();
         let mut expected = vec![
             ("user", "resume me"),
             ("assistant", crate::utils::messages::NO_RESPONSE_REQUESTED),
         ];
-        if crate::utils::build_profile::build_audience().is_internal() {
+        if internal {
             expected.push(("hook_success", ""));
         }
-        expected.extend([
-            ("hook_additional_context", ""),
-            ("user", "next question"),
-            ("assistant", "Done."),
-        ]);
+        expected.extend([("hook_additional_context", ""), ("user", "next question")]);
+        if internal {
+            expected.push(("deferred_tools_delta", ""));
+        }
+        expected.push(("assistant", "Done."));
         assert_eq!(shape, owned(&expected));
         // Each row is chained to the one before it.
         for pair in rows.windows(2) {
@@ -8625,17 +8631,25 @@ mod tests {
             .iter()
             .map(|(prompt, _, on_disk)| (prompt.as_str(), on_disk.clone()))
             .collect::<Vec<_>>();
+        // The first prompt's attachment, which announces the deferred tools,
+        // is the internal audience's, whose transcript also keeps it.
+        let attached: &[&str] = if crate::utils::build_profile::build_audience().is_internal() {
+            &["attachment "]
+        } else {
+            &[]
+        };
+        let asked = [&["user Q1"], attached].concat();
         let owned = |labels: &[&str]| labels.iter().map(|label| label.to_string()).collect();
         assert_eq!(
             on_arrival,
             vec![
                 // The prompt is on disk before the request.
-                ("Q1", owned(&["user Q1"])),
+                ("Q1", owned(&asked)),
                 // The retry's system message stays in memory.
-                ("Q1", owned(&["user Q1"])),
+                ("Q1", owned(&asked)),
                 (
                     "Q2",
-                    owned(&["user Q1", "assistant A1", "system api_error", "user Q2"])
+                    owned(&[&asked[..], &["assistant A1", "system api_error", "user Q2"]].concat())
                 ),
             ]
         );
@@ -8653,8 +8667,9 @@ mod tests {
                 .map(|row| row["parentUuid"].clone())
                 .unwrap()
         };
-        assert_eq!(parent_of("assistant A1"), uuid_of("user Q1"));
-        assert_eq!(parent_of("system api_error"), uuid_of("user Q1"));
+        let last_asked = asked.last().unwrap();
+        assert_eq!(parent_of("assistant A1"), uuid_of(last_asked));
+        assert_eq!(parent_of("system api_error"), uuid_of(last_asked));
         assert_eq!(parent_of("user Q2"), uuid_of("system api_error"));
         assert_eq!(parent_of("assistant A2"), uuid_of("user Q2"));
         let a1 = uuid_of("assistant A1");
@@ -8855,16 +8870,12 @@ mod tests {
             "the earlier turn stays"
         );
         assert_eq!(emitted[4]["result"], "");
-        // The first turn's two messages and the five of the post-compact
-        // block (boundary, summary, caveat, command, stdout). The internal
-        // audience also re-announces the deferred tools after the compaction
-        // (`compact.ts:563-571`, a delta gated on the ant user type). CC's
-        // external oracle gives 7: its first turn also holds a
-        // `skill_listing` attachment for the bundled `update-config` skill.
-        // The port collects no first-turn attachments for a QueryEngine turn
-        // (`query.rs` gathers them under `QuerySource::Prompt` only; the
-        // engine queries as `Sdk`), a gap docs/TODO.md already records; once
-        // closed, the external count becomes CC's 7.
+        // The first turn's two messages and its `skill_listing` for the
+        // bundled skills, and the five of the post-compact block (boundary,
+        // summary, caveat, command, stdout), less one: CC's external oracle
+        // gives 7. The internal audience also announces the deferred tools
+        // in the first turn and again after the compaction
+        // (`compact.ts:563-571`, a delta gated on the ant user type).
         let deferred_tools_delta = history_after_compact.iter().any(|message| {
             matches!(
                 message,
@@ -8882,7 +8893,7 @@ mod tests {
         );
         assert_eq!(
             emitted[4]["num_turns"],
-            if deferred_tools_delta { 7 } else { 6 },
+            if deferred_tools_delta { 9 } else { 7 },
             "{history_after_compact:#?}"
         );
 
@@ -9969,14 +9980,28 @@ mod tests {
         let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
         assert!(inbox.iter().all(|message| message.read));
         // `:2603-2609`: one block each, joined by a blank line; no color, no
-        // attribute.
+        // attribute. For the internal audience alone (`attachments.ts:3538`)
+        // the first prompt has taken bob's message already, as its
+        // `teammate_mailbox`, but not an approval, which the poll handles.
+        let from_bob =
+            "<teammate-message teammate_id=\"bob\">\nfindings attached\n</teammate-message>";
+        let from_alice = format!(
+            "<teammate-message teammate_id=\"alice\" color=\"red\">\n{}\n</teammate-message>",
+            inbox[1].text
+        );
+        let taken = crate::utils::build_profile::build_audience().is_internal();
+        assert_eq!(
+            requests[0].to_string().contains("findings attached"),
+            taken,
+            "{requests:#?}"
+        );
         assert_eq!(
             last_user_block(&requests[1]),
-            format!(
-                "<teammate-message teammate_id=\"bob\">\nfindings attached\n</teammate-message>\n\n\
-                 <teammate-message teammate_id=\"alice\" color=\"red\">\n{}\n</teammate-message>",
-                inbox[1].text
-            )
+            if taken {
+                from_alice
+            } else {
+                format!("{from_bob}\n\n{from_alice}")
+            }
         );
         assert!(
             store
@@ -10721,6 +10746,14 @@ mod tests {
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         std::env::set_current_dir(&fixture.original).unwrap();
         let target = fixture.original.join("resumed.rs");
+        // Unchanged since it was read: an ask's changed-files attachment
+        // drops a read of a file that is gone, and renews one that is newer.
+        std::fs::write(&target, "fn resumed() {}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         fixture.write_session(
             &id,
@@ -11918,7 +11951,9 @@ mod tests {
                 .is_some_and(|text| text.starts_with(metadata)),
             "{blocks:#?}"
         );
-        // The history: the prompt under the SDK's id, then the meta message.
+        // The history: the prompt under the SDK's id, its attachments (the
+        // internal audience's, for the deferred tools), then the meta message.
+        let attached = usize::from(crate::utils::build_profile::build_audience().is_internal());
         let history = engine.get_messages();
         let prompt = history
             .iter()
@@ -11926,7 +11961,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{history:#?}"));
         assert!(
             matches!(
-                &history[prompt + 1],
+                &history[prompt + 1 + attached],
                 Message::User(user) if matches!(
                     user.content.as_slice(),
                     [crate::types::message::UserContent::MetaText(text)] if text == metadata

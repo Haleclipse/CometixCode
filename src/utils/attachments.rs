@@ -1292,6 +1292,9 @@ pub(crate) async fn process_user_input_attachments(
     input: &str,
     context: &mut ToolUseContext,
 ) -> Vec<AttachmentContinuation> {
+    if attachments_disabled() {
+        return Vec::new();
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let attachment_abort = crate::tool::AbortController::default();
     let mut workers = tokio::task::JoinSet::new();
@@ -1359,6 +1362,80 @@ pub(crate) async fn process_user_input_attachments(
         .into_iter()
         .flat_map(|(_, attachments)| attachments)
         .collect()
+}
+
+/// What CC reads the attachments of a submitted `input` from, `None` if it
+/// has none: the input itself (`processUserInput.ts:495-513`), but the
+/// expanded body of a prompt command (`processSlashCommand.tsx:1222-1235`).
+/// `messages`, ending in the input's own, carry that as meta blocks, after
+/// the pasted images and the `preceding_blocks` a block input had before its
+/// command text, neither of which is read (`:1212-1226`). Any other input
+/// starting with `/`, such as a path that fell back to a prompt
+/// (`:479-489`), has none (`processUserInput.ts:496-499`).
+pub(crate) fn submitted_input_text(
+    input: &str,
+    messages: &[Message],
+    preceding_blocks: usize,
+) -> Option<String> {
+    use crate::types::message::UserContent;
+    if !input.starts_with('/') {
+        return Some(input.to_owned());
+    }
+    let content = messages.iter().rev().find_map(|message| match message {
+        Message::User(message) => Some(&message.content),
+        _ => None,
+    })?;
+    let is_expanded = content.iter().any(|block| {
+        matches!(
+            block,
+            UserContent::MetaText(_)
+                | UserContent::MetaImage { .. }
+                | UserContent::MetaDocument { .. }
+                | UserContent::RawImage { is_meta: true, .. }
+                | UserContent::RawBlock { is_meta: true, .. }
+        )
+    });
+    let text = content.iter().skip(preceding_blocks);
+    let text = text.filter_map(|block| match block {
+        UserContent::MetaText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    is_expanded.then(|| text.collect::<Vec<_>>().join(" "))
+}
+
+/// Maps to: CC `getAttachmentMessages(input, …, [], messages, querySource)`
+/// for a submitted prompt, whose attachments are appended to `messages`:
+/// what `input` mentions first, then the changed files, nested memory, skill
+/// listing and the rest of the shared phase. No queued commands: they are
+/// "handled by query.ts for mid-turn attachments"
+/// (`processUserInput.ts:508`, `processSlashCommand.tsx:1230`).
+pub(crate) async fn append_submitted_input_attachments(
+    input: &str,
+    tool_use_context: &mut ToolUseContext,
+    messages: &mut Vec<Message>,
+    query_source: &QuerySource,
+) {
+    let mentioned = process_user_input_attachments(input, tool_use_context).await;
+    messages.extend(mentioned.into_iter().map(|item| item.model_message));
+    let shared = get_attachments(GetAttachmentMessagesParams {
+        tool_use_context,
+        messages,
+        query_source,
+        queued_commands: Vec::new(),
+        input: Some(input),
+    })
+    .await;
+    messages.extend(shared.into_iter().map(|item| item.model_message));
+}
+
+/// The condition of CC `getAttachments`' early return
+/// (`utils/attachments.ts:752-755`).
+fn attachments_disabled() -> bool {
+    ["CLAUDE_CODE_DISABLE_ATTACHMENTS", "CLAUDE_CODE_SIMPLE"]
+        .into_iter()
+        .any(|name| {
+            crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var(name).as_deref())
+        })
 }
 
 fn announced_agent_types(messages: &[Message]) -> std::collections::HashSet<String> {
@@ -1829,11 +1906,7 @@ pub async fn get_attachments(
     // loop drained them unconditionally, so returning empty here would
     // silently drop them (Coworker runs with --bare and depends on
     // task-notification for mid-tool-call notifications).
-    if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_ATTACHMENTS").as_deref(),
-    ) || crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
-    ) {
+    if attachments_disabled() {
         return get_queued_command_attachments(&queued_commands);
     }
 

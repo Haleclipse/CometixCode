@@ -721,85 +721,31 @@ where
     // Maps to CC `processAtMentionedFiles(...)`: explicit @file/@dir
     // attachments are resolved before the initial model request, not after the
     // first tool batch. Read state updates flow back into the loop context.
-    // Prompt slash commands (including inline skills) run attachment
-    // extraction over their expanded prompt body, not the visible `/name`
-    // command (`processSlashCommand.tsx:1215-1244`). Any other slash input
-    // extracts none (`processUserInput.ts:496-499`: no attachments for prompt
-    // input starting with `/`), so a path-like input that fell back to a
-    // prompt (`processSlashCommand.tsx:479-489`) goes out without them.
-    // Ordinary prompts use the submitted input.
-    let attachment_input = if params.input.starts_with('/') {
-        // The submitted prompt is the last user message; a prompt command's
-        // expanded body travels as `MetaText`, which CC reads even when
-        // pasted images precede it in the meta envelope (`:1223-1226`).
-        model_messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                Message::User(message) => Some(message),
-                _ => None,
-            })
-            .and_then(|message| {
-                let text = message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        UserContent::MetaText(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                (!text.is_empty()).then(|| text.join(" "))
-            })
-    } else {
-        Some(params.input.clone())
-    };
+    // CC collects them in `processUserInput`, before the query; the REPL
+    // leaves that to here, and the headless engine, whose source is `sdk`,
+    // has done it as it submitted the input.
+    let attachment_input =
+        crate::utils::attachments::submitted_input_text(&params.input, &model_messages, 0);
     if let (QuerySource::Prompt, Some(attachment_input)) = (&params.query_source, attachment_input)
     {
-        for attachment in crate::utils::attachments::process_user_input_attachments(
+        let submitted = model_messages.len();
+        crate::utils::attachments::append_submitted_input_attachments(
             &attachment_input,
             &mut params.tool_use_context,
-        )
-        .await
-        {
-            // Batch D3: one whole `Message` per attachment (CC query.ts
-            // yields the attachment message itself); the REPL's normalize
-            // projection derives the row from the typed model value.
-            if event_tx
-                .send(QueryEvent::Message(attachment.model_message.clone()))
-                .await
-                .is_err()
-            {
-                return Ok(transitions::Terminal::new("aborted_streaming"));
-            }
-            model_messages.push(attachment.model_message);
-        }
-        // CC waits for user-input attachments first, then collects the shared
-        // attachment phase. This is where changed files, nested memory,
-        // dynamic skills, and the skill listing enter the *initial* request.
-        let initial_thread_attachments = crate::utils::attachments::get_attachments(
-            crate::utils::attachments::GetAttachmentMessagesParams {
-                tool_use_context: &mut params.tool_use_context,
-                messages: &model_messages,
-                query_source: &params.query_source,
-                // CC turn-0 callers pass `[]`: "queuedCommands - handled by
-                // query.ts for mid-turn attachments" (processUserInput.ts:508,
-                // processSlashCommand.tsx:1230).
-                queued_commands: Vec::new(),
-                input: Some(&attachment_input),
-            },
+            &mut model_messages,
+            &params.query_source,
         )
         .await;
-        for attachment in initial_thread_attachments {
-            // Batch D3: one whole `Message` (CC query.ts:1588 `yield
-            // attachment`); the row is the REPL-side normalize projection.
+        for attachment in &model_messages[submitted..] {
+            // One whole `Message` per attachment; the REPL's normalize
+            // projection derives the row from the typed model value.
             if event_tx
-                .send(QueryEvent::Message(attachment.model_message.clone()))
+                .send(QueryEvent::Message(attachment.clone()))
                 .await
                 .is_err()
             {
                 return Ok(transitions::Terminal::new("aborted_streaming"));
             }
-            model_messages.push(attachment.model_message);
         }
     }
     // CC `query.ts:280`: `feature('TOKEN_BUDGET') ? createBudgetTracker() :

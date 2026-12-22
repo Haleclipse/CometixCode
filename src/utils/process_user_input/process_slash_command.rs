@@ -620,10 +620,10 @@ pub(crate) fn prompt_slash_command_messages(
             block => block,
         })
         .collect();
-    // Existing partial source boundary: CC :1215-1244 extracts attachments
-    // from expanded prompt blocks via getAttachmentMessages(skipSkillDiscovery)
-    // before command_permissions. That extraction is not wired here yet;
-    // sharing this owner with Skill does not supply @file/MCP/agent attachments.
+    // CC `:1217-1235` reads the attachments of the expanded prompt here,
+    // before `command_permissions`. The callers do it instead: the query loop
+    // for the REPL, the headless engine as it submits the input, and the
+    // Skill tool.
     let model = command
         .prompt_command
         .as_ref()
