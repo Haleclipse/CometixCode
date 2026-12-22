@@ -361,12 +361,22 @@ pub fn js_error_name_and_message(error: &anyhow::Error) -> (&'static str, String
     ("Error", error.to_string())
 }
 
-/// The message of the MCP SDK's `McpError` an rmcp error stands for, the
-/// four cases listed on [`js_error_string`]; `None` for any other error.
+/// The message of the MCP SDK's `McpError` an rmcp error stands for, a
+/// request's or the connection's `initialize`: the four cases listed on
+/// [`js_error_string`]; `None` for any other error.
 pub fn mcp_error_message(error: &anyhow::Error) -> Option<String> {
-    use rmcp::service::ServiceError;
+    use rmcp::service::{ClientInitializeError, ServiceError};
     if let Some(error) = error.downcast_ref::<rmcp::ErrorData>() {
         return Some(format!("MCP error {}: {}", error.code.0, error.message));
+    }
+    match error.downcast_ref::<ClientInitializeError>() {
+        Some(ClientInitializeError::JsonRpcError(error)) => {
+            return Some(format!("MCP error {}: {}", error.code.0, error.message));
+        }
+        Some(ClientInitializeError::ConnectionClosed(_)) => {
+            return Some("MCP error -32000: Connection closed".to_string());
+        }
+        _ => {}
     }
     match error.downcast_ref::<ServiceError>()? {
         ServiceError::McpError(error) => {

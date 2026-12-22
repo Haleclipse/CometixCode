@@ -1001,10 +1001,14 @@ mod runtime {
     /// surfaces every failure, so the cache is off for every connection
     /// ([`request_with_options`] goes past those helpers, and so past the
     /// cache, already).
+    ///
+    /// CC's `client.connect(transport)` passes no options, so the `initialize`
+    /// request has the SDK's default timeout, whatever `MCP_TIMEOUT` is
+    /// (`client/index.js:285-300`).
     async fn serve_client<T, E, A>(
         handler: CometixMcpClientHandler,
         transport: T,
-    ) -> Result<RunningService<RoleClient, CometixMcpClientHandler>, ClientInitializeError>
+    ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>>
     where
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
@@ -1016,7 +1020,16 @@ mod runtime {
         // Boxed: rmcp 3's handshake future is deep enough that inlining it
         // into every caller's state machine overflows rustc's layout query
         // depth (`cli::print::run_stream_json`).
-        let service = Box::pin(rmcp::serve_client(handler, transport)).await?;
+        let connect = Box::pin(rmcp::serve_client(handler, transport));
+        let service = tokio::time::timeout(MCP_REQUEST_TIMEOUT, connect)
+            .await
+            .map_err(|_| {
+                anyhow::Error::new(ServiceError::Timeout {
+                    timeout: MCP_REQUEST_TIMEOUT,
+                })
+            })
+            .and_then(|connected| connected.map_err(anyhow::Error::new))
+            .map_err(sdk_error)?;
         service
             .peer()
             .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
@@ -1780,6 +1793,10 @@ mod runtime {
             // CC `client.ts:1009-1018`: `file://${getOriginalCwd()}`, read
             // on each request, so entering or leaving a worktree after the
             // connection moves the root with it.
+            crate::utils::log::log_mcp_debug(
+                &self.server_name,
+                "Received ListRoots request from server",
+            );
             let cwd = crate::bootstrap::state::get_original_cwd();
             async move {
                 Ok(ListRootsResult::new(vec![Root::new(format!(
@@ -2103,13 +2120,31 @@ mod runtime {
     }
 
     fn stdio_command(config: &ScopedMcpServerConfig) -> anyhow::Result<Command> {
+        use crate::utils::process_env::JsTruthy as _;
         let command = config
             .command
             .as_deref()
             .filter(|command| !command.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("stdio MCP server is missing command"))?;
-        let mut cmd = Command::new(command);
-        cmd.args(&config.args);
+        // CC client.ts:945-949: a shell prefix gets the whole command line as
+        // its one argument.
+        let mut cmd = match crate::utils::process_env::var("CLAUDE_CODE_SHELL_PREFIX").truthy() {
+            Some(prefix) => {
+                let mut line = command.to_string();
+                for arg in &config.args {
+                    line.push(' ');
+                    line.push_str(arg);
+                }
+                let mut cmd = Command::new(prefix);
+                cmd.arg(line);
+                cmd
+            }
+            None => {
+                let mut cmd = Command::new(command);
+                cmd.args(&config.args);
+                cmd
+            }
+        };
         // CC client.ts:953-956: `{ ...subprocessEnv(), ...serverRef.env }`.
         crate::utils::subprocess_env::apply_subprocess_env(&mut cmd);
         cmd.envs(&config.env);
@@ -2117,16 +2152,193 @@ mod runtime {
         Ok(cmd)
     }
 
+    /// Maps to: CC `connectToServer`'s race of `client.connect(transport)`
+    /// against the connection timeout, with what it logs of a failure
+    /// (`client.ts:1020-1132`). `connect` also starts the transport, as the
+    /// SDK's `connect` does.
+    async fn connect_within_timeout(
+        name: &str,
+        transport: Transport,
+        url: Option<&str>,
+        connect: impl Future<
+            Output = anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>>,
+        >,
+    ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
+        let timeout_ms = connection_timeout_ms();
+        crate::utils::log::log_mcp_debug(
+            name,
+            &format!("Starting connection with timeout of {timeout_ms}ms"),
+        );
+        let started = std::time::Instant::now();
+        // Boxed for the reason `serve_client` boxes its own.
+        let connect = Box::pin(connect);
+        let connected = match tokio::time::timeout(Duration::from_millis(timeout_ms), connect).await
+        {
+            Ok(connected) => connected,
+            Err(_) => {
+                crate::utils::log::log_mcp_debug(
+                    name,
+                    &format!(
+                        "Connection timeout triggered after {}ms (limit: {timeout_ms}ms)",
+                        started.elapsed().as_millis()
+                    ),
+                );
+                Err(crate::utils::errors::TelemetrySafeError {
+                    message: format!(
+                        "MCP server \"{name}\" connection timed out after {timeout_ms}ms"
+                    ),
+                    telemetry_message: "MCP connection timeout".to_string(),
+                }
+                .into())
+            }
+        };
+        if let Err(error) = &connected {
+            log_transport_failure(name, transport, url, error, started.elapsed());
+        }
+        connected
+    }
+
+    /// What CC logs of a remote server's failed connect (`client.ts:1092-1132`),
+    /// without the error's stack.
+    fn log_transport_failure(
+        name: &str,
+        transport: Transport,
+        url: Option<&str>,
+        error: &anyhow::Error,
+        elapsed: Duration,
+    ) {
+        let (error_name, message) = crate::utils::errors::js_error_name_and_message(error);
+        // `error.constructor.name`, which the SDK's own classes do not repeat
+        // in `name`; its `SseError` is known by its message.
+        let class = match error.downcast_ref::<crate::utils::errors::McpSdkError>() {
+            Some(error) => error.class,
+            None if error.is::<UnauthorizedError>() => "UnauthorizedError",
+            None if message.starts_with("SSE error: ") => "SseError",
+            None => error_name,
+        };
+        let elapsed_ms = elapsed.as_millis();
+        let line = match transport {
+            Transport::Sse => format!(
+                "SSE Connection failed after {elapsed_ms}ms: {}",
+                serde_json::json!({ "url": url, "error": message, "errorType": class })
+            ),
+            Transport::Http => {
+                // A `StreamableHTTPError` without a status has the code -1
+                // (`client/streamableHttp.js:404`).
+                let code = error_code(error).or((class == "StreamableHTTPError").then_some(-1));
+                format!(
+                    "HTTP Connection failed after {elapsed_ms}ms: {message} (code: {}, errno: none)",
+                    code.map_or_else(|| "none".to_string(), |code| code.to_string())
+                )
+            }
+            Transport::ClaudeAiProxy => {
+                format!("claude.ai proxy connection failed after {elapsed_ms}ms: {message}")
+            }
+            _ => return,
+        };
+        crate::utils::log::log_mcp_debug(name, &line);
+        // Rust's own stack would only cost the time to resolve it.
+        crate::utils::log::log_mcp_error(
+            name,
+            crate::utils::log::LogError {
+                name: error_name.to_string(),
+                stack: Some(format!("{error_name}: {message}")),
+                message,
+                axios: None,
+            },
+        );
+    }
+
+    /// A stdio server's stderr, read for as long as the server runs: it would
+    /// block on a full pipe, and one whose reader is gone kills it. What comes
+    /// while it connects is kept for the log (CC `client.ts:963-983`); CC
+    /// keeps on collecting after that, for nobody.
+    struct ServerStderr {
+        output: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+        reader: tokio::task::JoinHandle<()>,
+    }
+
+    impl ServerStderr {
+        /// CC's cap on what it accumulates (`:973`).
+        const MAX_LENGTH: usize = 64 * 1024 * 1024;
+
+        fn read(mut stderr: tokio::process::ChildStderr) -> Self {
+            use tokio::io::AsyncReadExt as _;
+            let output = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+            let reader = tokio::spawn({
+                let output = Arc::clone(&output);
+                async move {
+                    let mut chunk = vec![0; 8192];
+                    while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+                        let mut output = output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(output) = output.as_mut()
+                            && output.len() < Self::MAX_LENGTH
+                        {
+                            output.extend_from_slice(&chunk[..read]);
+                        }
+                    }
+                }
+            });
+            Self { output, reader }
+        }
+
+        /// Logs what the server wrote while it connected (`:1081-1084`,
+        /// `:1151-1153`), and keeps nothing after it. For a connection that
+        /// `failed`, the last of it is waited for a moment: Node reports a
+        /// child's end only once its output has been read.
+        async fn log(mut self, name: &str, failed: bool) {
+            if failed {
+                let _ = tokio::time::timeout(Duration::from_millis(100), &mut self.reader).await;
+            }
+            let output = self
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or_default();
+            if !output.is_empty() {
+                crate::utils::log::log_mcp_error(
+                    name,
+                    Value::String(format!(
+                        "Server stderr: {}",
+                        String::from_utf8_lossy(&output)
+                    )),
+                );
+            }
+        }
+    }
+
     async fn serve_stdio(
         name: &str,
         config: &ScopedMcpServerConfig,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        let (transport, _stderr) = TokioChildProcess::builder(stdio_command(config)?)
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let handler = CometixMcpClientHandler::new(name);
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
+        let command = stdio_command(config)?;
+        let program = command
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .into_owned();
+        let mut stderr = None;
+        let connected = connect_within_timeout(name, Transport::Stdio, None, async {
+            let (transport, piped) = TokioChildProcess::builder(command)
+                .stderr(Stdio::piped())
+                .spawn()
+                // Node's spawn error, `spawn <file> <code>`; Bun words each
+                // one differently.
+                .map_err(|error| match crate::utils::errors::io_errno_code(&error) {
+                    Some(code) => anyhow::anyhow!("spawn {program} {code}"),
+                    None => anyhow::anyhow!("spawn {program}: {error}"),
+                })?;
+            stderr = piped.map(ServerStderr::read);
+            serve_client(CometixMcpClientHandler::new(name), transport).await
+        })
+        .await;
+        if let Some(stderr) = stderr {
+            stderr.log(name, connected.is_err()).await;
+        }
+        connected
     }
 
     fn session_ingress_auth() -> (Option<String>, BTreeMap<String, String>) {
@@ -2568,9 +2780,8 @@ mod runtime {
             .reinit_on_expired_session(false)
             .control_request_timeout(Duration::MAX);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        let handler = CometixMcpClientHandler::new(name);
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
+        let connect = serve_client(CometixMcpClientHandler::new(name), transport);
+        connect_within_timeout(name, Transport::Http, Some(url), connect).await
     }
 
     /// The reqwest client under [`streamable_http_fetch`]. CC spreads
@@ -2636,9 +2847,8 @@ mod runtime {
         };
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         crate::utils::log::log_mcp_debug(name, "claude.ai proxy transport created successfully");
-        let handler = CometixMcpClientHandler::new(name);
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
+        let connect = serve_client(CometixMcpClientHandler::new(name), transport);
+        connect_within_timeout(name, Transport::ClaudeAiProxy, Some(proxy_url), connect).await
     }
 
     /// Maps to: CC `services/mcp/client.ts:619-675`, `connectToServer`'s
@@ -2676,12 +2886,10 @@ mod runtime {
             provider: Arc::clone(&auth_provider),
             combined_headers,
         });
-        // CC races `client.connect(transport)`, which starts the transport,
-        // against the connection timeout (`client.ts:1048-1080`).
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        tokio::time::timeout(timeout, async {
+        let endpoint = reqwest::Url::parse(url)?;
+        connect_within_timeout(name, Transport::Sse, Some(url), async {
             let transport = SseClientTransport::start(
-                reqwest::Url::parse(url)?,
+                endpoint,
                 Some(auth_provider),
                 Some(request_init_headers),
                 fetch,
@@ -2689,9 +2897,9 @@ mod runtime {
             )
             .await?;
             let handler = CometixMcpClientHandler::new(name);
-            anyhow::Ok(serve_client(handler, transport).await?)
+            serve_client(handler, transport).await
         })
-        .await?
+        .await
     }
 
     /// Maps to: CC `services/mcp/client.ts:676-700`, the `sse-ide`
@@ -2700,10 +2908,10 @@ mod runtime {
         name: &str,
         url: &str,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        tokio::time::timeout(timeout, async {
+        let endpoint = reqwest::Url::parse(url)?;
+        connect_within_timeout(name, Transport::SseIde, Some(url), async {
             let transport = SseClientTransport::start(
-                reqwest::Url::parse(url)?,
+                endpoint,
                 None,
                 None,
                 Arc::new(GlobalFetch),
@@ -2711,9 +2919,9 @@ mod runtime {
             )
             .await?;
             let handler = CometixMcpClientHandler::new(name);
-            anyhow::Ok(serve_client(handler, transport).await?)
+            serve_client(handler, transport).await
         })
-        .await?
+        .await
     }
 
     async fn serve_websocket(
@@ -2732,16 +2940,15 @@ mod runtime {
         headers.extend(
             crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await,
         );
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        tokio::time::timeout(timeout, async {
+        connect_within_timeout(name, Transport::Ws, Some(url), async {
             let transport = crate::utils::mcp_websocket_transport::connect_mcp_websocket_transport(
                 name, url, headers,
             )
             .await?;
             let handler = CometixMcpClientHandler::new(name);
-            anyhow::Ok(serve_client(handler, transport).await?)
+            serve_client(handler, transport).await
         })
-        .await?
+        .await
     }
 
     async fn serve_websocket_ide(
@@ -2765,16 +2972,15 @@ mod runtime {
                 auth_token.to_string(),
             );
         }
-        let timeout = Duration::from_millis(connection_timeout_ms());
-        tokio::time::timeout(timeout, async {
+        connect_within_timeout(name, Transport::WsIde, Some(url), async {
             let transport = crate::utils::mcp_websocket_transport::connect_mcp_websocket_transport(
                 name, url, headers,
             )
             .await?;
             let handler = CometixMcpClientHandler::new(name);
-            anyhow::Ok(serve_client(handler, transport).await?)
+            serve_client(handler, transport).await
         })
-        .await?
+        .await
     }
 
     async fn serve_transport(
@@ -3969,7 +4175,19 @@ mod runtime {
         // CC `connectStartTime` (`client.ts:608`), taken before the transport
         // is made.
         let connect_start = std::time::Instant::now();
-        let service = match serve_transport(&name, &config).await {
+        let connected = serve_transport(&name, &config).await;
+        let connect_ms = connect_start.elapsed().as_millis();
+        if connected.is_ok() {
+            // `:1085-1089`.
+            crate::utils::log::log_mcp_debug(
+                &name,
+                &format!(
+                    "Successfully connected (transport: {}) in {connect_ms}ms",
+                    config.transport.as_str()
+                ),
+            );
+        }
+        let service = match connected {
             Ok(service) => service,
             // CC `client.ts:1094-1123`: an SSE or HTTP server needs
             // authentication only when the SDK's `auth()` cannot authorize
@@ -3997,14 +4215,21 @@ mod runtime {
                 if matches!(config.transport, Transport::SseIde | Transport::WsIde) {
                     crate::services::analytics::log_event(
                         "tengu_mcp_ide_server_connection_failed",
-                        serde_json::json!({
-                            "connectionDurationMs": connect_start.elapsed().as_millis() as u64,
-                        }),
+                        serde_json::json!({ "connectionDurationMs": connect_ms as u64 }),
                     );
                 }
-                crate::utils::debug::log_for_debugging(&format!(
-                    "[MCP] {name} connect error: {error}"
-                ));
+                // `:1623-1627`.
+                crate::utils::log::log_mcp_debug(
+                    &name,
+                    &format!(
+                        "Connection failed after {}ms: {error}",
+                        connect_start.elapsed().as_millis()
+                    ),
+                );
+                crate::utils::log::log_mcp_error(
+                    &name,
+                    Value::String(format!("Connection failed: {error}")),
+                );
                 return McpConnectionDiscovery::failed(name, &config, error.to_string()).server;
             }
         };
@@ -4035,7 +4260,29 @@ mod runtime {
         // client they hold. Fetches through it come back empty, and an
         // automatic reconnect that made it stops, as in CC.
         if watch_connection(&client, service, memoized) {
-            let subscribe = connected.capabilities.resources.is_some();
+            // `:1173-1186`.
+            let capabilities = &connected.capabilities;
+            let subscribe = capabilities
+                .resources
+                .as_ref()
+                .is_some_and(|resources| resources.subscribe == Some(true));
+            crate::utils::log::log_mcp_debug(
+                &name,
+                &format!(
+                    "Connection established with capabilities: {}",
+                    serde_json::json!({
+                        "hasTools": capabilities.tools.is_some(),
+                        "hasPrompts": capabilities.prompts.is_some(),
+                        "hasResources": capabilities.resources.is_some(),
+                        "hasResourceSubscribe": subscribe,
+                        "serverVersion": connected
+                            .server_info
+                            .as_ref()
+                            .and_then(|info| serde_json::to_value(info).ok())
+                            .unwrap_or_else(|| "unknown".into()),
+                    })
+                ),
+            );
             crate::utils::debug::log_for_debugging(&format!(
                 "[MCP] Server \"{name}\" connected with subscribe={subscribe}"
             ));
@@ -4260,14 +4507,7 @@ mod runtime {
     }
 
     /// A request on `client` failed (a notification is `McpClient::notification`'s
-    /// own): the connection's `onerror` sees the error first. The SDK reports
-    /// a JSON-RPC error, a closed connection and a timed-out or an aborted
-    /// request as `McpError`s, `MCP error <code>: <message>`
-    /// (`types.js:2016-2022`, `protocol.js:259`, `:705`, `:677`), which CC's
-    /// tools throw with that message; a failed send rejects with what the
-    /// transport threw ([`send_rejection`]), a result the schema refuses with
-    /// a `$ZodError`, whose message is rmcp's here. rmcp's own error is put
-    /// behind it, still there to downcast.
+    /// own): the connection's `onerror` sees the error first.
     fn request_failed(client: &McpClient, error: anyhow::Error) -> anyhow::Error {
         // The close rejects every pending request with the connection's
         // `Connection closed` (`protocol.js:259-263`) before the send's own
@@ -4277,6 +4517,26 @@ mod runtime {
         } else {
             error
         };
+        sdk_error(error)
+    }
+
+    /// What the SDK rejects a request with, `initialize` included, for rmcp's
+    /// `error`. It reports a JSON-RPC error, a closed connection and a
+    /// timed-out or an aborted request as `McpError`s, `MCP error <code>:
+    /// <message>` (`types.js:2016-2022`, `protocol.js:259`, `:705`, `:677`),
+    /// which CC's tools throw with that message; a failed send rejects with
+    /// what the transport threw ([`send_rejection`]), a result the schema
+    /// refuses with a `$ZodError`, whose message is rmcp's here. rmcp's own
+    /// error is put behind it, still there to downcast.
+    fn sdk_error(error: anyhow::Error) -> anyhow::Error {
+        // The SDK's stdio `send` does not reject for a pipe the server has left
+        // (`client/stdio.js:173-186`): it shows as the connection's close.
+        let error =
+            if transport_error(&error).is_some_and(|error| error.error.is::<std::io::Error>()) {
+                anyhow::Error::new(ServiceError::TransportClosed)
+            } else {
+                error
+            };
         if let Some(message) = crate::utils::errors::mcp_error_message(&error) {
             return error.context(message);
         }
