@@ -78,10 +78,10 @@ use crate::utils::prompt_history;
 use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::{Theme, ThemeColorKey};
 use iocraft::prelude::*;
+use iocraft::string_width;
 use prompt_input_footer_suggestions::SuggestionList;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 const PROMPT_CHAR: &str = "❯";
 
@@ -4271,7 +4271,7 @@ pub fn PromptInput<'a>(
                     + command
                         .value
                         .lines()
-                        .map(|line| UnicodeWidthStr::width(line).div_ceil(columns).max(1))
+                        .map(|line| string_width(line).div_ceil(columns).max(1))
                         .sum::<usize>()
                         .max(1)
             })
@@ -4371,7 +4371,7 @@ pub fn PromptInput<'a>(
         build_fast_border_text(show_fast_icon, fast_icon_hint, fast_mode_cooldown, &theme);
     let prompt_input_box = if let Some(banner) = swarm_banner {
         let banner_color = theme.color(banner.bg_color);
-        let banner_width = UnicodeWidthStr::width(banner.text.as_str());
+        let banner_width = string_width(banner.text.as_str());
         let leading = "─".repeat(usize::from(columns).saturating_sub(banner_width + 4));
         element! {
             View(flex_direction: FlexDirection::Column, width: 100pct, height: input_box_height as u32) {
@@ -5206,9 +5206,8 @@ mod tests {
                     .iter()
                     .enumerate()
                     .find_map(|(row, line)| {
-                        line.find(value).map(|column| {
-                            (row, unicode_width::UnicodeWidthStr::width(&line[..column]))
-                        })
+                        line.find(value)
+                            .map(|column| (row, string_width(&line[..column])))
                     })
                     .unwrap_or_else(|| panic!("input missing: {value:?}, canvas={lines:?}"));
                 // These cases are ASCII, so input bytes and canvas columns agree.

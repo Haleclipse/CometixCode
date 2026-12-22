@@ -78,7 +78,6 @@ chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3.4"
 
-unicode-width = "0.2"
 unicode-segmentation = "1.12"
 unicode-normalization = "0.1"
 # Internal fs_operations::path implementation dependencies.

@@ -10,18 +10,7 @@
 
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use regex::Regex;
-use std::sync::LazyLock;
-use unicode_width::UnicodeWidthStr;
-
-static ANSI_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)").expect("valid ANSI regex")
-});
-
-fn visible_width(text: &str) -> usize {
-    let stripped = ANSI_PATTERN.replace_all(text, "");
-    UnicodeWidthStr::width(stripped.as_ref())
-}
+use iocraft::string_width;
 
 #[derive(Default, Props)]
 pub struct DividerProps {
@@ -49,7 +38,7 @@ pub fn Divider(props: &DividerProps, mut hooks: Hooks) -> impl Into<AnyElement<'
         .saturating_sub(props.padding) as usize;
 
     let rendered: AnyElement<'static> = if let Some(title) = props.title.as_deref() {
-        let title_width = visible_width(title) + 2;
+        let title_width = string_width(title) + 2;
         let side_width = effective_width.saturating_sub(title_width);
         let left_width = side_width / 2;
         let right_width = side_width - left_width;

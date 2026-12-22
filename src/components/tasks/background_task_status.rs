@@ -13,7 +13,7 @@ use crate::state::app_state_store::ExpandedView;
 use crate::tasks::pill_label::{PillTask, get_pill_label, pill_needs_cta, pill_task};
 use crate::utils::theme::{Theme, ThemeColorKey};
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 /// Maps to: CC `:29-35` props, less `onOpenDialog` (a click handler).
 #[derive(Default, Props)]
@@ -153,7 +153,7 @@ pub fn BackgroundTaskStatus(
         let pill_widths = all_pills
             .iter()
             .enumerate()
-            .map(|(i, pill)| format!("@{}", pill.name).width() + usize::from(i > 0))
+            .map(|(i, pill)| string_width(&format!("@{}", pill.name)) + usize::from(i > 0))
             .collect::<Vec<_>>();
 
         // CC `:130-135`: the selected pill, and the viewed one in bold — CC's

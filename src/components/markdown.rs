@@ -22,7 +22,6 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TOKEN_CACHE_MAX: usize = 500;
 const DEFAULT_MARKDOWN_WIDTH: usize = 80;
@@ -869,45 +868,6 @@ pub fn markdown_to_plain_text(content: &str) -> String {
         .map(|line| strip_ansi_for_width(&line.text))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-pub fn wrap_markdown_line(line: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 || UnicodeWidthStr::width(line) <= max_width {
-        return vec![line.to_string()];
-    }
-
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-    for word in line.split_inclusive(char::is_whitespace) {
-        let word_width = UnicodeWidthStr::width(word);
-        if current_width > 0 && current_width + word_width > max_width {
-            out.push(current.trim_end().to_string());
-            current.clear();
-            current_width = 0;
-        }
-
-        if word_width > max_width {
-            for ch in word.chars() {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if current_width > 0 && current_width + ch_width > max_width {
-                    out.push(current.trim_end().to_string());
-                    current.clear();
-                    current_width = 0;
-                }
-                current.push(ch);
-                current_width += ch_width;
-            }
-        } else {
-            current.push_str(word);
-            current_width += word_width;
-        }
-    }
-
-    if !current.is_empty() {
-        out.push(current.trim_end().to_string());
-    }
-    out
 }
 
 #[derive(Default, Props)]

@@ -4,6 +4,16 @@
 use iocraft::string_width;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// CC's `stringWidth(char)`, for the callers that walk a text by code point.
+/// ASCII skips the escape-sequence scan, as `stringWidth`'s own fast path
+/// does (`ink/stringWidth.ts:25-46`).
+pub(crate) fn char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        return usize::from(!ch.is_ascii_control());
+    }
+    string_width(ch.encode_utf8(&mut [0; 4]))
+}
+
 /// Maps to: CC `utils/truncate.ts:16-53` `truncatePathMiddle`.
 pub fn truncate_path_middle(path: &str, max_length: usize) -> String {
     if string_width(path) <= max_length {

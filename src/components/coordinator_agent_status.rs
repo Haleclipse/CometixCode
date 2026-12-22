@@ -22,7 +22,7 @@ use crate::tasks::types::TaskState;
 use crate::utils::format::{format_duration, format_number};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 /// Maps to: CC `CoordinatorAgentStatus.tsx:40-49` `getVisibleAgentTasks` —
 /// the panel's tasks, minus one dismissed with `x` (`evictAfter === 0`), by
@@ -276,10 +276,10 @@ fn agent_line(
     };
     let suffix_part = format!(" {sep} {elapsed}{token_text}{queued_text}{hint_part}");
     let available_for_desc = columns as isize
-        - UnicodeWidthStr::width(prefix.as_str()) as isize
-        - UnicodeWidthStr::width(format!("{bullet} ").as_str()) as isize
-        - UnicodeWidthStr::width(name_part.as_str()) as isize
-        - UnicodeWidthStr::width(suffix_part.as_str()) as isize;
+        - string_width(prefix.as_str()) as isize
+        - string_width(format!("{bullet} ").as_str()) as isize
+        - string_width(name_part.as_str()) as isize
+        - string_width(suffix_part.as_str()) as isize;
     // `wrapText(.., 'truncate-end')` (`ink/wrap-text.ts:15-37`) gives `…` at
     // one column even for text that fits; iocraft's `wrap_text` keeps such
     // text, so that column is taken here — per line, as iocraft truncates, so
@@ -426,7 +426,7 @@ mod tests {
         // for text that fits (`wrap-text.ts:20-21`).
         let mut short = task("ashort", 1_000, "running");
         short.description = "a".to_string();
-        let suffix_width = UnicodeWidthStr::width(format!(" {PLAY_ICON} 1m 1s").as_str());
+        let suffix_width = string_width(format!(" {PLAY_ICON} 1m 1s").as_str());
         let columns = 2 + 2 + 1 + suffix_width;
         let text = line_text(
             agent_line(&short, None, false, false, columns, 62_000, &theme),

@@ -21,10 +21,11 @@ use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::types::message::{AssistantContent, Message};
 use crate::utils::string_utils::{JsTrim, js_string_to_number};
+use crate::utils::truncate::char_width;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use marked_rs::{MarkedOptions, Token as MarkedToken};
 use std::path::{Path, PathBuf};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const RESPONSE_FILENAME: &str = "response.md";
 const MAX_LOOKBACK: usize = 20;
@@ -153,7 +154,7 @@ fn line_count(text: &str) -> usize {
 /// terminal cell width rather than bytes.
 pub fn truncate_line(text: &str, max_len: usize) -> String {
     let first_line = text.split('\n').next().unwrap_or_default();
-    if UnicodeWidthStr::width(first_line) <= max_len {
+    if string_width(first_line) <= max_len {
         return first_line.to_string();
     }
 
@@ -161,7 +162,7 @@ pub fn truncate_line(text: &str, max_len: usize) -> String {
     let mut result = String::new();
     let mut width = 0;
     for character in first_line.chars() {
-        let character_width = character.width().unwrap_or(0);
+        let character_width = char_width(character);
         if width + character_width > target_width {
             break;
         }

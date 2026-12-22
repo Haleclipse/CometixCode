@@ -113,7 +113,7 @@ pub fn ask_user_question_content_dimensions(
                     max_preview_box_height = max_preview_box_height
                         .max(displayed_lines + if is_truncated { 1 } else { 0 } + 2);
                     for line in preview_lines {
-                        max_width = max_width.max(unicode_width::UnicodeWidthStr::width(line));
+                        max_width = max_width.max(iocraft::string_width(line));
                     }
                 }
             }

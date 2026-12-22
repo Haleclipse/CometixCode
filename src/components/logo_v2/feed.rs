@@ -5,8 +5,9 @@
 //! as terminal-ready text rows until the corresponding upstream custom feed
 //! components are ported.
 
+use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use iocraft::string_width;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedLine {
@@ -65,13 +66,13 @@ pub struct FeedProps {
 }
 
 pub fn calculate_feed_width(config: &FeedConfig) -> usize {
-    let mut max_width = display_width(&config.title);
+    let mut max_width = string_width(&config.title);
 
     if let Some(custom) = &config.custom_content {
         max_width = max_width.max(custom.width);
     } else if config.lines.is_empty() {
         if let Some(empty_message) = &config.empty_message {
-            max_width = max_width.max(display_width(empty_message));
+            max_width = max_width.max(string_width(empty_message));
         }
     } else {
         let gap_width = 2usize;
@@ -79,7 +80,7 @@ pub fn calculate_feed_width(config: &FeedConfig) -> usize {
             .lines
             .iter()
             .filter_map(|line| line.timestamp.as_deref())
-            .map(display_width)
+            .map(string_width)
             .max()
             .unwrap_or(0);
 
@@ -89,12 +90,12 @@ pub fn calculate_feed_width(config: &FeedConfig) -> usize {
             } else {
                 0
             };
-            max_width = max_width.max(display_width(&line.text) + timestamp_width);
+            max_width = max_width.max(string_width(&line.text) + timestamp_width);
         }
     }
 
     if let Some(footer) = &config.footer {
-        max_width = max_width.max(display_width(footer));
+        max_width = max_width.max(string_width(footer));
     }
 
     max_width
@@ -109,7 +110,7 @@ pub fn Feed(props: &FeedProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .lines
         .iter()
         .filter_map(|line| line.timestamp.as_deref())
-        .map(display_width)
+        .map(string_width)
         .max()
         .unwrap_or(0);
 
@@ -185,7 +186,7 @@ fn render_feed_line(
         actual_width
     };
     let timestamp = line.timestamp.unwrap_or_default();
-    let padded_timestamp = pad_to_display_width(&timestamp, max_timestamp_width);
+    let padded_timestamp = pad_end(&timestamp, max_timestamp_width);
     let text = truncate_to_width(&line.text, text_width);
 
     if max_timestamp_width > 0 {
@@ -205,37 +206,8 @@ fn render_feed_line(
     }
 }
 
-fn pad_to_display_width(text: &str, width: usize) -> String {
-    let current = display_width(text);
-    if current >= width {
-        text.to_string()
-    } else {
-        format!("{}{}", text, " ".repeat(width - current))
-    }
-}
-
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if display_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 1 {
-        return "…".to_string();
-    }
-
-    let mut width = 0usize;
-    let mut result = String::new();
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max_width - 1 {
-            break;
-        }
-        result.push(ch);
-        width += ch_width;
-    }
-    result.push('…');
-    result
-}
-
-fn display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
+/// CC's `text.padEnd(width)`, which counts UTF-16 units.
+fn pad_end(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(text.encode_utf16().count());
+    format!("{text}{}", " ".repeat(padding))
 }

@@ -1,7 +1,7 @@
 //! Maps to: CC `components/Spinner/useShimmerAnimation.ts`.
 
 use super::SpinnerMode;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 pub fn shimmer_animation_index(
     mode: SpinnerMode,
@@ -17,7 +17,7 @@ pub fn shimmer_animation_index(
     } else {
         200
     };
-    let width = UnicodeWidthStr::width(message) as isize;
+    let width = string_width(message) as isize;
     let cycle = width + 20;
     let position = (time_ms / speed) as isize;
     if mode == SpinnerMode::Requesting {

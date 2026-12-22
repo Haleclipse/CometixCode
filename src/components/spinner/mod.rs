@@ -26,8 +26,8 @@ use crate::utils::settings::SettingsJson;
 use crate::utils::theme::{Theme, ThemeColorKey};
 use glimmer_message::GlimmerMessage;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use unicode_width::UnicodeWidthStr;
 
 const THINKING_DELAY_MS: u64 = 3_000;
 const THINKING_GLOW_PERIOD_MS: u64 = 2_000;
@@ -1002,7 +1002,7 @@ pub fn SpinnerWithVerbInner(
             .override_shimmer_color
             .unwrap_or(ThemeColorKey::ClaudeShimmer),
     );
-    let message_width = UnicodeWidthStr::width(message.as_str());
+    let message_width = string_width(message.as_str());
     let glimmer_index = if reduced_motion || stalled_intensity > 0.0 {
         -100
     } else {
@@ -1023,7 +1023,7 @@ pub fn SpinnerWithVerbInner(
     // gating and `token_count > 0` still apply. Do not thread `verbose` here.
     let wants_timer_and_tokens = true;
     let timer = crate::utils::format::format_duration(effective_elapsed_ms, None);
-    let timer_width = UnicodeWidthStr::width(timer.as_str());
+    let timer_width = string_width(timer.as_str());
     let leader_token_count = estimated_token_count_from_chars(displayed_response_length);
     // CC `SpinnerAnimationRow.tsx:186-189`.
     let token_count = foregrounded_active_teammate
@@ -1043,7 +1043,7 @@ pub fn SpinnerWithVerbInner(
             spinner_mode_glyph(props.mode)
         )
     };
-    let tokens_width = UnicodeWidthStr::width(tokens_for_width.as_str());
+    let tokens_width = string_width(tokens_for_width.as_str());
     let active_thinking_status = matches!(
         next_thinking_status,
         ThinkingStatusState::Thinking { .. } | ThinkingStatusState::HoldingThinking { .. }
@@ -1064,7 +1064,7 @@ pub fn SpinnerWithVerbInner(
     }
     let mut thinking_width = effective_thinking_text
         .as_deref()
-        .map(UnicodeWidthStr::width)
+        .map(string_width)
         .unwrap_or(0);
     let wants_thinking = effective_thinking_text.is_some();
     let mut show_thinking = wants_thinking && available_width > thinking_width;
@@ -1073,10 +1073,10 @@ pub fn SpinnerWithVerbInner(
         && effective_effort_suffix
             .as_deref()
             .is_some_and(|suffix| !suffix.is_empty())
-        && available_width > UnicodeWidthStr::width("thinking")
+        && available_width > string_width("thinking")
     {
         effective_thinking_text = Some("thinking".to_string());
-        thinking_width = UnicodeWidthStr::width("thinking");
+        thinking_width = string_width("thinking");
         show_thinking = true;
     }
     let used_after_thinking = if show_thinking { thinking_width + 3 } else { 0 };
@@ -1312,7 +1312,7 @@ fn BriefSpinner(props: &BriefSpinnerProps, mut hooks: Hooks) -> impl Into<AnyEle
     };
 
     // The shimmer sweeps the verb backwards; none for a connection warning.
-    let verb_width = hooks.use_memo(|| verb.width(), verb.clone());
+    let verb_width = hooks.use_memo(|| string_width(&verb), verb.clone());
     let glimmer_index = if reduced_motion || show_conn_warning {
         -100
     } else {
@@ -1332,11 +1332,12 @@ fn BriefSpinner(props: &BriefSpinnerProps, mut hooks: Hooks) -> impl Into<AnyEle
     };
     // Right-aligned by space padding, as CC does.
     let left_width = if show_conn_warning {
-        conn_text.width()
+        string_width(conn_text)
     } else {
         verb_width
     } + 3;
-    let pad = (columns as isize - 2 - left_width as isize - right_text.width() as isize).max(1);
+    let pad =
+        (columns as isize - 2 - left_width as isize - string_width(&right_text) as isize).max(1);
 
     let mut row: Vec<AnyElement<'static>> = Vec::new();
     if show_conn_warning {
@@ -1405,8 +1406,11 @@ pub fn BriefIdleStatus(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         return element! { View(height: 2u32) }.into_any();
     }
 
-    let pad =
-        (columns as isize - 2 - left_text.width() as isize - right_text.width() as isize).max(1);
+    let pad = (columns as isize
+        - 2
+        - string_width(left_text) as isize
+        - string_width(&right_text) as isize)
+        .max(1);
     // One text flow of nested spans, as CC's `<Text>` around them.
     let mut contents = Vec::new();
     if !left_text.is_empty() {

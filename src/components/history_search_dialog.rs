@@ -17,8 +17,8 @@ use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use chrono::Utc;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::collections::BTreeMap;
-use unicode_width::UnicodeWidthStr;
 
 const PREVIEW_ROWS: usize = 6;
 const AGE_WIDTH: usize = 8;
@@ -64,7 +64,7 @@ fn history_search_item(entry: TimestampedHistoryEntry, now_ms: i64) -> Item {
         .unwrap_or(display.as_str())
         .to_string();
     let age = format_relative_time_ago_millis(entry.timestamp_ms, now_ms);
-    let pad = AGE_WIDTH.saturating_sub(UnicodeWidthStr::width(age.as_str()));
+    let pad = AGE_WIDTH.saturating_sub(string_width(&age));
     Item {
         lower: display.to_lowercase(),
         first_line,

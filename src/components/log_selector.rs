@@ -20,11 +20,11 @@ use crate::utils::process_env::JsTruthy;
 use crate::utils::session_storage::get_session_id_from_log;
 use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
+use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 const ALL_TAG_LABEL: &str = "All";
 const AGENTIC_SEARCH_OPTION_LABEL: &str = "Search deeply using Claude →";
@@ -77,28 +77,6 @@ struct LogDisplayRow {
     is_child: bool,
 }
 
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 1 {
-        return "…".to_string();
-    }
-
-    let mut width = 0usize;
-    let mut result = String::new();
-    for grapheme in text.graphemes(true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme).max(1);
-        if width + grapheme_width > max_width - 1 {
-            break;
-        }
-        result.push_str(grapheme);
-        width += grapheme_width;
-    }
-    result.push('…');
-    result
-}
-
 /// CC `LogSelector.tsx:64-67`: `text.replace(/\s+/g, ' ').trim()`, JS `\s`.
 fn normalize_and_truncate_to_width(text: &str, max_width: usize) -> String {
     let mut normalized = String::with_capacity(text.len());
@@ -119,7 +97,7 @@ fn normalize_and_truncate_to_width(text: &str, max_width: usize) -> String {
 
 fn build_log_label(log: &LogOption, max_label_width: usize) -> String {
     let sidechain_suffix = if log.is_sidechain { " (sidechain)" } else { "" };
-    let suffix_width = UnicodeWidthStr::width(sidechain_suffix);
+    let suffix_width = string_width(sidechain_suffix);
     let title = normalize_and_truncate_to_width(
         &get_log_display_title(log, None),
         max_label_width.saturating_sub(suffix_width).max(1),
@@ -230,7 +208,7 @@ fn build_grouped_log_label(
     } else {
         String::new()
     };
-    let reserved_width = UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(suffix.as_str());
+    let reserved_width = string_width(prefix) + string_width(suffix.as_str());
     let label = build_log_label(log, max_label_width.saturating_sub(reserved_width).max(1));
     format!("{prefix}{label}{suffix}")
 }

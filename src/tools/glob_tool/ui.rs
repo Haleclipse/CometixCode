@@ -241,7 +241,7 @@ mod tests {
         let pattern = "a".repeat(60);
         let summary =
             get_tool_use_summary(Some(&serde_json::json!({"pattern": pattern}))).expect("summary");
-        assert_eq!(unicode_width::UnicodeWidthStr::width(summary.as_str()), 50);
+        assert_eq!(iocraft::string_width(&summary), 50);
         assert!(summary.ends_with('…'));
 
         let family = "👨‍👩‍👧‍👦";

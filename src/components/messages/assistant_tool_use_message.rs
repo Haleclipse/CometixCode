@@ -14,7 +14,7 @@ use crate::types::message::{ToolUseProgressMessage, ToolUseStatus};
 use crate::utils::classifier_approvals::ClassifierApprovalsState;
 use crate::utils::classifier_approvals_hook::use_is_classifier_checking;
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 /// Maps to: CC `AssistantToolUseMessage.tsx:120-121`.
 ///
@@ -698,7 +698,7 @@ fn assistant_tool_use_should_render(tool_name: &str) -> bool {
 }
 
 fn tool_name_min_width(tool_name: &str, should_show_dot: bool) -> u32 {
-    UnicodeWidthStr::width(tool_name) as u32 + if should_show_dot { 2 } else { 0 }
+    string_width(tool_name) as u32 + if should_show_dot { 2 } else { 0 }
 }
 
 fn tool_use_loader_should_animate(status: ToolUseStatus, can_animate: bool) -> bool {

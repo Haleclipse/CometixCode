@@ -10,7 +10,6 @@ use crate::utils::string_utils::JsTrim;
 use indexmap::IndexMap;
 use iocraft::prelude::*;
 use serde_json::Value;
-use unicode_width::UnicodeWidthStr;
 /// Maps to: CC PluginOptionsDialog.tsx#buildFinalValues.
 pub fn build_final_values(
     fields: &[String],
@@ -214,7 +213,7 @@ pub fn PluginOptionsDialog(
     };
     let text = String::from_utf16_lossy(&current_input.read());
     let display = if field_schema.get("sensitive").and_then(Value::as_bool) == Some(true) {
-        "*".repeat(text.width())
+        "*".repeat(iocraft::string_width(&text))
     } else {
         text
     };

@@ -50,7 +50,7 @@ pub fn MessageTimestamp(
     else {
         return element! { View(width: 0u32, height: 0u32) };
     };
-    let min_width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u32;
+    let min_width = iocraft::string_width(&text) as u32;
 
     element! {
         View(min_width: min_width) {

@@ -29,11 +29,9 @@ pub fn compute_glimmer_index(tick: u64, message_width: usize) -> isize {
 
 /// Maps to: CC `bridge/bridgeStatusUtil.ts:79-112` `computeShimmerSegments`:
 /// `text` split by display column around `glimmer_index` into
-/// `(before, shimmer, after)`, grapheme by grapheme. `stringWidth` is
-/// `unicode_width` here (the text carries no ANSI).
+/// `(before, shimmer, after)`, grapheme by grapheme.
 pub fn compute_shimmer_segments(text: &str, glimmer_index: isize) -> (String, String, String) {
-    use unicode_width::UnicodeWidthStr as _;
-    let message_width = text.width() as isize;
+    let message_width = iocraft::string_width(text) as isize;
     let shimmer_start = glimmer_index - 1;
     let shimmer_end = glimmer_index + 1;
 
@@ -46,7 +44,7 @@ pub fn compute_shimmer_segments(text: &str, glimmer_index: isize) -> (String, St
     let mut col_pos = 0isize;
     let (mut before, mut shimmer, mut after) = (String::new(), String::new(), String::new());
     for segment in crate::utils::intl::get_grapheme_segmenter().segment(text) {
-        let seg_width = segment.segment.width() as isize;
+        let seg_width = iocraft::string_width(segment.segment) as isize;
         if col_pos + seg_width <= clamped_start {
             before.push_str(segment.segment);
         } else if col_pos > shimmer_end {

@@ -15,8 +15,8 @@ use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `TeammateSpinnerLine.tsx:34-92` `getMessagePreview` — up to
 /// three lines from the newest messages, oldest first.
@@ -202,7 +202,7 @@ pub fn TeammateSpinnerLine(
     let columns = columns as usize;
     let base_prefix = 8;
     let full_agent_name = format!("@{}", teammate.identity.agent_name);
-    let full_name_width = UnicodeWidthStr::width(full_agent_name.as_str());
+    let full_name_width = string_width(full_agent_name.as_str());
     let tool_use_count = teammate
         .progress
         .as_ref()
@@ -216,11 +216,11 @@ pub fn TeammateSpinnerLine(
         if tool_use_count == 1 { "use" } else { "uses" },
         format_number(token_count),
     );
-    let stats_width = UnicodeWidthStr::width(stats_text.as_str());
+    let stats_width = string_width(stats_text.as_str());
     let select_hint_text = format!(" · {TEAMMATE_SELECT_HINT}");
-    let select_hint_width = UnicodeWidthStr::width(select_hint_text.as_str());
+    let select_hint_width = string_width(select_hint_text.as_str());
     let view_hint_text = " · enter to view";
-    let view_hint_width = UnicodeWidthStr::width(view_hint_text);
+    let view_hint_width = string_width(view_hint_text);
     let min_activity_width = 25;
     let space_with_full_name = columns as isize - (base_prefix + full_name_width + 2) as isize;
     let show_name = columns >= 60 && space_with_full_name >= min_activity_width as isize;

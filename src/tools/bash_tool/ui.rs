@@ -92,7 +92,8 @@ use crate::components::messages::user_tool_result_message::utils::{
 use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::utils::file::get_display_path;
 use crate::utils::string_utils::JsTrim;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::utils::truncate::char_width;
+use iocraft::string_width;
 
 const MAX_COMMAND_DISPLAY_LINES: usize = 2;
 const MAX_COMMAND_DISPLAY_CHARS: usize = 160;
@@ -393,7 +394,7 @@ pub(crate) fn render_truncated_content(
 fn wrap_text(text: &str, wrap_width: usize) -> Vec<String> {
     let mut wrapped = Vec::new();
     for line in text.split('\n') {
-        if display_width_ansi(line) <= wrap_width {
+        if string_width(line) <= wrap_width {
             wrapped.push(line.js_trim_end().to_string());
         } else {
             wrap_long_line(line, wrap_width, &mut wrapped);
@@ -420,7 +421,7 @@ fn wrap_long_line(line: &str, wrap_width: usize, wrapped: &mut Vec<String>) {
         let Some(ch) = line[idx..].chars().next() else {
             break;
         };
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let ch_width = char_width(ch);
         if current_width > 0 && ch_width > 0 && current_width + ch_width > wrap_width {
             push_wrapped_output_line(wrapped, &mut current, &mut current_width, &active_sgr);
         }
@@ -504,10 +505,6 @@ fn sgr_params_start_style(params: &str) -> bool {
         .any(|value| matches!(value, 1 | 2 | 3 | 4 | 30..=37 | 38 | 40..=47 | 48 | 90..=97 | 100..=107))
 }
 
-fn display_width_ansi(input: &str) -> usize {
-    UnicodeWidthStr::width(strip_ansi_for_width(input).as_str())
-}
-
 pub(crate) fn strip_underline_ansi(input: &str) -> String {
     let mut out = String::new();
     let mut idx = 0usize;
@@ -545,23 +542,6 @@ fn csi_sgr_escape(input: &str, start: usize) -> Option<(usize, bool)> {
         .filter(|part| !part.is_empty())
         .any(|part| part == "4");
     Some((final_idx + final_char.len_utf8(), has_underline))
-}
-
-fn strip_ansi_for_width(input: &str) -> String {
-    let mut out = String::new();
-    let mut idx = 0;
-    while idx < input.len() {
-        if let Some(end) = ansi_escape_end(input, idx) {
-            idx = end;
-            continue;
-        }
-        let Some(ch) = input[idx..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        idx += ch.len_utf8();
-    }
-    out
 }
 
 fn ansi_escape_end(input: &str, start: usize) -> Option<usize> {
@@ -900,7 +880,7 @@ mod tests {
         assert_eq!(
             wrapped
                 .iter()
-                .map(|line| strip_ansi_for_width(line))
+                .map(|line| crate::utils::strip_ansi::strip_ansi(line))
                 .collect::<Vec<_>>(),
             vec!["abcdefghij".to_string(), "kl".to_string()]
         );
@@ -922,8 +902,11 @@ mod tests {
         );
 
         let wrapped = lines[0].text.lines().collect::<Vec<_>>();
-        assert_eq!(strip_ansi_for_width(wrapped[0]), "abcdefghie\u{301}");
-        assert_eq!(strip_ansi_for_width(wrapped[1]), "Z");
+        assert_eq!(
+            crate::utils::strip_ansi::strip_ansi(wrapped[0]),
+            "abcdefghie\u{301}"
+        );
+        assert_eq!(crate::utils::strip_ansi::strip_ansi(wrapped[1]), "Z");
         assert!(wrapped[0].starts_with("\x1b[31m"));
         assert!(wrapped[1].starts_with("\x1b[31m"));
     }

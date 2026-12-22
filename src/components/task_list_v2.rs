@@ -11,9 +11,9 @@ use crate::utils::tasks::{TaskRecord, is_todo_v2_enabled};
 use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `TaskListV2.tsx:25` `RECENT_COMPLETED_TTL_MS`.
 pub const RECENT_COMPLETED_TTL_MS: u64 = 30_000;
@@ -243,9 +243,10 @@ pub fn task_list_v2_row_display(
         && task.owner.as_deref().is_some_and(|owner| !owner.is_empty())
         && owner_active;
     let owner_width = if show_owner {
-        UnicodeWidthStr::width(
-            format!(" (@{})", task.owner.as_deref().unwrap_or_default()).as_str(),
-        )
+        string_width(&format!(
+            " (@{})",
+            task.owner.as_deref().unwrap_or_default()
+        ))
     } else {
         0
     };

@@ -464,7 +464,6 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "unicode-segmentation",
- "unicode-width 0.2.2",
  "url",
  "uuid",
 ]

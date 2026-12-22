@@ -152,13 +152,13 @@ fn content_viewport_height(
     columns: u16,
     max_height: u16,
 ) -> u16 {
-    use unicode_width::UnicodeWidthStr;
+    use iocraft::string_width;
 
     let width = usize::from(columns.saturating_sub(4).max(1));
     let rendered_rows = if let Some(error) = error {
         error
             .lines()
-            .map(|line| UnicodeWidthStr::width(line).max(1).div_ceil(width))
+            .map(|line| string_width(line).max(1).div_ceil(width))
             .sum::<usize>()
     } else if let Some(response) = response {
         // The child is `Markdown`, not raw `Text`: tables, block gaps, code,
@@ -169,11 +169,7 @@ fn content_viewport_height(
             usize::from(columns.max(1)),
         )
         .iter()
-        .map(|line| {
-            crate::components::markdown_table::display_width_ansi(&line.text)
-                .max(1)
-                .div_ceil(width)
-        })
+        .map(|line| string_width(&line.text).max(1).div_ceil(width))
         .sum::<usize>()
     } else {
         1

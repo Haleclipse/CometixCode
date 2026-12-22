@@ -4,7 +4,8 @@ use super::Output;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderTone,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::utils::string_utils::JsTrim;
+use crate::utils::truncate::truncate_to_width_no_ellipsis;
 
 const MAX_COMMAND_DISPLAY_LINES: usize = 2;
 const MAX_COMMAND_DISPLAY_WIDTH: usize = 160;
@@ -83,32 +84,16 @@ pub(crate) fn render_tool_result_message(
     )]
 }
 
+/// Maps to: CC `TaskStopTool/UI.tsx:15-28` `truncateCommand`.
 fn truncate_command(command: &str) -> String {
-    let mut truncated = command
-        .lines()
+    let truncated = command
+        .split('\n')
         .take(MAX_COMMAND_DISPLAY_LINES)
         .collect::<Vec<_>>()
         .join("\n");
-
-    if UnicodeWidthStr::width(truncated.as_str()) > MAX_COMMAND_DISPLAY_WIDTH {
-        truncated = truncate_to_width_no_ellipsis(&truncated, MAX_COMMAND_DISPLAY_WIDTH);
-    }
-
-    truncated.trim().to_string()
-}
-
-fn truncate_to_width_no_ellipsis(value: &str, max_width: usize) -> String {
-    let mut width = 0usize;
-    let mut output = String::new();
-    for ch in value.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max_width {
-            break;
-        }
-        width += ch_width;
-        output.push(ch);
-    }
-    output
+    truncate_to_width_no_ellipsis(&truncated, MAX_COMMAND_DISPLAY_WIDTH)
+        .js_trim()
+        .to_string()
 }
 
 #[cfg(test)]

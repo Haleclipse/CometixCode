@@ -12,10 +12,10 @@ use crate::components::shell::output_line::linkify_urls_in_text;
 use crate::constants::figures::figures;
 use crate::utils::hyperlink::create_hyperlink;
 use crate::utils::zod::{js_string, js_to_boolean};
+use iocraft::string_width;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
-use unicode_width::UnicodeWidthStr;
 
 const MCP_OUTPUT_WARNING_THRESHOLD_TOKENS: usize = 10_000;
 const MAX_INPUT_VALUE_CHARS: usize = 80;
@@ -286,7 +286,7 @@ pub(crate) fn MCPTextOutput(
     if let Some(flat) = try_flatten_json(&props.content) {
         let max_key_width = flat
             .iter()
-            .map(|(key, _)| UnicodeWidthStr::width(key.as_str()))
+            .map(|(key, _)| string_width(key.as_str()))
             .max()
             .unwrap_or(0);
         let dim = color(Some(theme.inactive), ColorType::Foreground);
@@ -414,7 +414,7 @@ fn mcp_text_output(content: &str, options: &ToolRenderOptions) -> Vec<ToolRender
         // and MCP servers key their JSON in ASCII in practice.
         let max_key_width = flat
             .iter()
-            .map(|(key, _)| UnicodeWidthStr::width(key.as_str()))
+            .map(|(key, _)| string_width(key.as_str()))
             .max()
             .unwrap_or(0);
         return flat

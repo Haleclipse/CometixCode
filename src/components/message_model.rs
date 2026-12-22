@@ -38,7 +38,7 @@ pub fn MessageModel(props: &MessageModelProps, hooks: Hooks) -> impl Into<AnyEle
     let Some(model) = message_model_text(props.message.as_ref(), props.is_transcript_mode) else {
         return element! { View(width: 0u32, height: 0u32) };
     };
-    let min_width = unicode_width::UnicodeWidthStr::width(model.as_str()) as u32 + 8;
+    let min_width = iocraft::string_width(&model) as u32 + 8;
 
     element! {
         View(min_width: min_width) {

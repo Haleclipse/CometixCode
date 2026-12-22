@@ -1716,7 +1716,7 @@ mod tests {
             .filter_map(|line| {
                 line.char_indices()
                     .find(|(_, character)| matches!(character, '┼' | '┤'))
-                    .map(|(byte, _)| unicode_width::UnicodeWidthStr::width(&line[..byte]))
+                    .map(|(byte, _)| iocraft::string_width(&line[..byte]))
             })
             .collect::<Vec<_>>();
         assert!(!axis_columns.is_empty(), "chart=\n{plain}");

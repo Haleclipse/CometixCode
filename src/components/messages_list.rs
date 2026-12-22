@@ -3351,13 +3351,12 @@ mod tests {
     }
 
     fn background_at(canvas: &iocraft::Canvas, needle: &str) -> Option<iocraft::Color> {
-        use unicode_width::UnicodeWidthStr;
         let text = canvas.to_string();
         let (y, line) = text
             .lines()
             .enumerate()
             .find(|(_, line)| line.contains(needle))?;
-        let x = line[..line.find(needle)?].width();
+        let x = iocraft::string_width(&line[..line.find(needle)?]);
         canvas.cell(x, y).and_then(|cell| cell.background_color)
     }
 
@@ -3520,13 +3519,12 @@ mod tests {
     }
 
     fn foreground_at(canvas: &iocraft::Canvas, needle: &str) -> Option<iocraft::Color> {
-        use unicode_width::UnicodeWidthStr;
         let text = canvas.to_string();
         let (y, line) = text
             .lines()
             .enumerate()
             .find(|(_, line)| line.contains(needle))?;
-        let x = line[..line.find(needle)?].width();
+        let x = iocraft::string_width(&line[..line.find(needle)?]);
         canvas
             .cell(x, y)
             .and_then(|cell| cell.text_style())

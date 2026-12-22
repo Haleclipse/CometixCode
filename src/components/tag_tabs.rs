@@ -4,9 +4,9 @@
 //! keyboard state lives in `LogSelector`, matching the official split.
 
 use crate::utils::theme::Theme;
+use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 const ALL_TAB_LABEL: &str = "All";
 const TAB_PADDING: usize = 2;
@@ -21,41 +21,21 @@ fn get_tab_width(tab: &str, max_width: Option<usize>) -> usize {
     if tab == ALL_TAB_LABEL {
         return ALL_TAB_LABEL.len() + TAB_PADDING;
     }
-    let tag_width = UnicodeWidthStr::width(tab);
+    let tag_width = string_width(tab);
     let effective_tag_width = max_width
         .map(|width| tag_width.min(width.saturating_sub(TAB_PADDING + HASH_PREFIX_LENGTH)))
         .unwrap_or(tag_width);
     effective_tag_width + TAB_PADDING + HASH_PREFIX_LENGTH
 }
 
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 1 {
-        return text.graphemes(true).next().unwrap_or("…").to_string();
-    }
-
-    let mut width = 0usize;
-    let mut out = String::new();
-    for grapheme in text.graphemes(true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme).max(1);
-        if width + grapheme_width > max_width.saturating_sub(1) {
-            break;
-        }
-        out.push_str(grapheme);
-        width += grapheme_width;
-    }
-    out.push('…');
-    out
-}
-
+/// Maps to: CC `TagTabs.tsx:49-59` `truncateTag`. Its one-character fallback
+/// for a tag space of 1 or less is out of reach: the narrowest single tab is
+/// 20 columns.
 fn truncate_tag(tag: &str, max_width: usize) -> String {
-    let available_for_tag = max_width.saturating_sub(TAB_PADDING + HASH_PREFIX_LENGTH);
-    if UnicodeWidthStr::width(tag) <= available_for_tag {
-        return tag.to_string();
-    }
-    truncate_to_width(tag, available_for_tag.max(1))
+    truncate_to_width(
+        tag,
+        max_width.saturating_sub(TAB_PADDING + HASH_PREFIX_LENGTH),
+    )
 }
 
 pub(crate) fn visible_tab_window(
@@ -77,7 +57,8 @@ pub(crate) fn visible_tab_window(
         return (0, tab_widths.len());
     }
 
-    let left_arrow_width = LEFT_ARROW_PREFIX.len() + MAX_OVERFLOW_DIGITS + 1;
+    // CC `:17-22`: JS string lengths, so an arrow counts one.
+    let left_arrow_width = LEFT_ARROW_PREFIX.chars().count() + MAX_OVERFLOW_DIGITS + 1;
     let effective_max_width = max_tabs_width.saturating_sub(left_arrow_width).max(1);
     let mut start = selected_index;
     let mut end = selected_index + 1;
@@ -128,9 +109,10 @@ pub fn TagTabs(props: &TagTabsProps, hooks: Hooks) -> impl Into<AnyElement<'stat
         "Resume"
     };
     let resume_label_width = resume_label.len() + 1;
-    let right_hint_width =
-        (RIGHT_HINT_WITH_COUNT_PREFIX.len() + MAX_OVERFLOW_DIGITS + RIGHT_HINT_SUFFIX.len())
-            .max(RIGHT_HINT_NO_COUNT.len());
+    let right_hint_width = (RIGHT_HINT_WITH_COUNT_PREFIX.chars().count()
+        + MAX_OVERFLOW_DIGITS
+        + RIGHT_HINT_SUFFIX.len())
+    .max(RIGHT_HINT_NO_COUNT.len());
     let max_tabs_width = props
         .available_width
         .saturating_sub(resume_label_width + right_hint_width + 2);
@@ -201,6 +183,6 @@ mod tests {
     #[test]
     fn tag_truncation_preserves_unicode_width_budget() {
         let tag = truncate_tag("非常非常long-tag", 8);
-        assert!(UnicodeWidthStr::width(tag.as_str()) <= 8);
+        assert!(string_width(&tag) <= 8);
     }
 }

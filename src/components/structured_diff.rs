@@ -17,8 +17,10 @@ use crate::components::structured_diff::color_diff::{
 };
 use crate::types::message::StructuredDiffHunk;
 use crate::utils::theme::ThemeName;
+use crate::utils::truncate::char_width;
 use bat::assets::HighlightingAssets;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::{collections::HashMap, path::Path, str::FromStr, sync::OnceLock};
 use syntect::{
     easy::HighlightLines,
@@ -28,7 +30,6 @@ use syntect::{
     },
     parsing::{SyntaxReference, SyntaxSet},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CHANGE_THRESHOLD: f64 = 0.4;
 
@@ -927,7 +928,7 @@ fn render_word_diff_line(
             let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
             all_segments.extend(segments);
             all_segments.push(
-                ToolRenderSegment::new(padding_for(width, prefix.width() + content_width))
+                ToolRenderSegment::new(padding_for(width, string_width(&prefix) + content_width))
                     .with_dim(dim_content),
             );
 
@@ -979,7 +980,7 @@ fn render_standard_line(
             let mut all_segments = vec![ToolRenderSegment::new(prefix.clone())];
             all_segments.extend(content);
             all_segments.push(
-                ToolRenderSegment::new(padding_for(width, prefix.width() + content_width))
+                ToolRenderSegment::new(padding_for(width, string_width(&prefix) + content_width))
                     .with_dim(dim_content),
             );
             let mut render_line =
@@ -1140,7 +1141,7 @@ fn wrap_segments(segments: &[ToolRenderSegment], width: usize) -> Vec<Vec<ToolRe
         let mut chunk = String::new();
         let mut chunk_width = 0usize;
         for ch in segment.text.chars() {
-            let ch_width = ch.width().unwrap_or(0);
+            let ch_width = char_width(ch);
             if current_width > 0 && current_width + ch_width > safe_width {
                 if !chunk.is_empty() {
                     push_segment_with_style(
@@ -1360,7 +1361,7 @@ fn segments_text(segments: &[ToolRenderSegment]) -> String {
 fn segments_width(segments: &[ToolRenderSegment]) -> usize {
     segments
         .iter()
-        .map(|segment| segment.text.as_str().width())
+        .map(|segment| string_width(&segment.text))
         .sum()
 }
 

@@ -10,7 +10,7 @@ use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybindings};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabItem {
@@ -122,12 +122,12 @@ pub fn TabsHeader(props: &TabsHeaderProps, mut hooks: Hooks) -> impl Into<AnyEle
         .title
         .as_deref()
         .filter(|title| !title.is_empty())
-        .map(|title| UnicodeWidthStr::width(title) + 1)
+        .map(|title| string_width(title) + 1)
         .unwrap_or(0);
     let tabs_width = props
         .tabs
         .iter()
-        .map(|tab| UnicodeWidthStr::width(tab.title.as_str()) + 3)
+        .map(|tab| string_width(tab.title.as_str()) + 3)
         .sum::<usize>();
     let spacer_width = if props.use_full_width {
         usize::from(terminal_width).saturating_sub(title_width + tabs_width)

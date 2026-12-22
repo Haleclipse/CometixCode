@@ -9,9 +9,10 @@
 
 use crate::components::markdown::{PERMISSION_COLOR_END, PERMISSION_COLOR_START};
 use crate::constants::figures::figures;
+use crate::utils::truncate::char_width;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use marked_rs::Align;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Accounts for parent indentation and terminal resize races.
 /// Maps to: CC `MarkdownTable.tsx#SAFETY_MARGIN`.
@@ -117,14 +118,14 @@ pub fn format_table_token_pipe(
 
     let mut widths = headers
         .iter()
-        .map(|cell| display_width_ansi(cell).max(MIN_COLUMN_WIDTH))
+        .map(|cell| string_width(cell).max(MIN_COLUMN_WIDTH))
         .collect::<Vec<_>>();
     for row in &rows {
         for (idx, cell) in row.iter().enumerate() {
             if idx >= widths.len() {
                 widths.push(MIN_COLUMN_WIDTH);
             }
-            widths[idx] = widths[idx].max(display_width_ansi(cell).max(MIN_COLUMN_WIDTH));
+            widths[idx] = widths[idx].max(string_width(cell).max(MIN_COLUMN_WIDTH));
         }
     }
 
@@ -133,12 +134,7 @@ pub fn format_table_token_pipe(
     for (idx, cell) in headers.iter().enumerate() {
         let width = widths[idx];
         let alignment = aligns.get(idx).copied().unwrap_or_default();
-        out.push_str(&pad_aligned(
-            cell,
-            display_width_ansi(cell),
-            width,
-            alignment,
-        ));
+        out.push_str(&pad_aligned(cell, string_width(cell), width, alignment));
         out.push_str(" | ");
     }
     out = out.trim_end().to_string();
@@ -156,12 +152,7 @@ pub fn format_table_token_pipe(
         for (idx, cell) in row.iter().enumerate() {
             let width = widths[idx];
             let alignment = aligns.get(idx).copied().unwrap_or_default();
-            out.push_str(&pad_aligned(
-                cell,
-                display_width_ansi(cell),
-                width,
-                alignment,
-            ));
+            out.push_str(&pad_aligned(cell, string_width(cell), width, alignment));
             out.push_str(" | ");
         }
         out = out.trim_end().to_string();
@@ -283,7 +274,7 @@ impl MarkdownTableLayout {
 
         let max_line_width = lines
             .iter()
-            .map(|line| display_width_ansi(line.as_str()))
+            .map(|line| string_width(line.as_str()))
             .max()
             .unwrap_or(0);
         if max_line_width > self.terminal_width.saturating_sub(SAFETY_MARGIN) {
@@ -351,7 +342,7 @@ impl MarkdownTableLayout {
                 line.push(' ');
                 line.push_str(&pad_aligned(
                     content,
-                    display_width_ansi(content),
+                    string_width(content),
                     self.column_widths[col_idx],
                     align,
                 ));
@@ -419,7 +410,7 @@ impl MarkdownTableLayout {
                 let value = normalize_vertical_table_value(cell);
                 let first_line_width = self
                     .terminal_width
-                    .saturating_sub(display_width_ansi(label.as_str()) + 3);
+                    .saturating_sub(string_width(label.as_str()) + 3);
                 let subsequent_line_width =
                     self.terminal_width.saturating_sub(wrap_indent.len() + 1);
                 let first_pass = wrap_table_cell(&value, first_line_width.max(10), false);
@@ -467,14 +458,14 @@ fn min_cell_width(cell: &str) -> usize {
     let plain = strip_ansi_for_width(cell);
     plain
         .split_whitespace()
-        .map(UnicodeWidthStr::width)
+        .map(string_width)
         .max()
         .unwrap_or(MIN_COLUMN_WIDTH)
         .max(MIN_COLUMN_WIDTH)
 }
 
 fn ideal_cell_width(cell: &str) -> usize {
-    display_width_ansi(cell).max(MIN_COLUMN_WIDTH)
+    string_width(cell).max(MIN_COLUMN_WIDTH)
 }
 
 /// Maps to: CC `MarkdownTable.tsx#wrapText`.
@@ -506,7 +497,7 @@ fn wrap_table_source_line(source: &str, width: usize, hard: bool, lines: &mut Ve
     let mut permission_color_active = false;
 
     for word in source.split_whitespace() {
-        let word_width = display_width_ansi(word);
+        let word_width = string_width(word);
         if current_width == 0 {
             if hard && word_width > width {
                 push_hard_wrapped_word(
@@ -583,7 +574,7 @@ fn push_hard_wrapped_word(
         let Some(ch) = word[idx..].chars().next() else {
             break;
         };
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        let ch_width = char_width(ch);
         if *current_width > 0 && *current_width + ch_width > width {
             push_wrapped_table_line(
                 lines,
@@ -772,10 +763,6 @@ pub(crate) fn strip_ansi_for_width(input: &str) -> String {
         idx += ch.len_utf8();
     }
     out
-}
-
-pub(crate) fn display_width_ansi(input: &str) -> usize {
-    UnicodeWidthStr::width(strip_ansi_for_width(input).as_str())
 }
 
 fn normalize_vertical_table_value(text: &str) -> String {

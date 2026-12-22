@@ -8,8 +8,8 @@ use super::utils::{
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 const ERROR_RED: RgbColor = RgbColor {
     r: 171,
@@ -31,7 +31,7 @@ pub struct GlimmerMessageProps {
 fn split_for_glimmer(message: &str, glimmer_index: isize) -> (String, String, String) {
     let shimmer_start = glimmer_index - 1;
     let shimmer_end = glimmer_index + 1;
-    let message_width = UnicodeWidthStr::width(message);
+    let message_width = string_width(message);
 
     if shimmer_start >= message_width as isize || shimmer_end < 0 {
         return (message.to_string(), String::new(), String::new());
@@ -44,7 +44,7 @@ fn split_for_glimmer(message: &str, glimmer_index: isize) -> (String, String, St
     let mut after = String::new();
 
     for grapheme in message.graphemes(true) {
-        let width = UnicodeWidthStr::width(grapheme).max(1);
+        let width = string_width(grapheme);
         if col_pos + width <= clamped_start {
             before.push_str(grapheme);
         } else if col_pos > shimmer_end as usize {

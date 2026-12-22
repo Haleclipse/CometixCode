@@ -6,8 +6,9 @@
 //! contract while leaving rich syntax highlighting to the broader Markdown slice.
 
 use crate::utils::theme::Theme;
+use crate::utils::truncate::char_width;
 use iocraft::prelude::*;
-use unicode_width::UnicodeWidthStr;
+use iocraft::string_width;
 
 const TOP_LEFT: &str = "┌";
 const TOP_RIGHT: &str = "┐";
@@ -39,22 +40,19 @@ pub struct PreviewBoxRenderModel {
     pub lines: Vec<PreviewBoxLine>,
 }
 
-fn display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
-}
-
-fn truncate_to_width(text: &str, width: usize) -> String {
-    let mut result = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
-        if used + ch_width > width {
-            break;
+/// CC's `sliceAnsi(line, 0, width)` (`utils/sliceAnsi.ts:26-91`) for a line
+/// without escapes. It walks code points, so a wide one across the edge stays
+/// and the row runs a column over, as do the zero-width marks after the last.
+fn slice_to_width(line: &str, width: usize) -> &str {
+    let mut position = 0usize;
+    for (index, ch) in line.char_indices() {
+        let ch_width = char_width(ch);
+        if position >= width && (ch_width > 0 || index == 0) {
+            return &line[..index];
         }
-        result.push(ch);
-        used += ch_width;
+        position += ch_width;
     }
-    result
+    line
 }
 
 /// Maps to: CC `PreviewBoxBody` line measurement/truncation model.
@@ -85,7 +83,7 @@ pub fn preview_box_model(
 
     let content_width = displayed
         .iter()
-        .map(|line| display_width(line))
+        .map(|line| string_width(line))
         .max()
         .unwrap_or(0)
         .max(min_width);
@@ -99,12 +97,12 @@ pub fn preview_box_model(
     });
 
     for line in displayed {
-        let display_line = if display_width(&line) > inner_width {
-            truncate_to_width(&line, inner_width)
+        let display_line = if string_width(&line) > inner_width {
+            slice_to_width(&line, inner_width)
         } else {
-            line
+            line.as_str()
         };
-        let padding = " ".repeat(inner_width.saturating_sub(display_width(&display_line)));
+        let padding = " ".repeat(inner_width.saturating_sub(string_width(display_line)));
         lines.push(PreviewBoxLine {
             text: format!("{VERTICAL} {display_line}{padding} {VERTICAL}"),
             is_truncation: false,
@@ -118,7 +116,7 @@ pub fn preview_box_model(
             HORIZONTAL.repeat(3),
             HORIZONTAL.repeat(3)
         );
-        let fill_width = width.saturating_sub(2 + display_width(&label));
+        let fill_width = width.saturating_sub(2 + string_width(&label));
         lines.push(PreviewBoxLine {
             text: format!(
                 "{TEE_LEFT}{label}{}{TEE_RIGHT}",

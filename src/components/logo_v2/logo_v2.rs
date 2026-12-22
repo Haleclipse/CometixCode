@@ -37,10 +37,11 @@ use crate::utils::file::get_display_path;
 use crate::utils::logo_v2_utils;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::release_notes as release_notes_utils;
+use crate::utils::truncate::{truncate_to_width, truncate_to_width_no_ellipsis};
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const LOGO_DISPLAY_NAME: &str = "Cometix Code";
 const LEFT_PANEL_MAX_WIDTH: usize = 50;
@@ -539,7 +540,7 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
     let columns = props.columns.max(1);
     let layout_width = 4usize;
     let mut welcome_message = format_welcome_message(props.data.username.as_deref());
-    if display_width(&welcome_message) > columns.saturating_sub(layout_width) {
+    if string_width(&welcome_message) > columns.saturating_sub(layout_width) {
         welcome_message = format_welcome_message(None);
     }
 
@@ -779,9 +780,9 @@ fn calculate_layout_dimensions(
 }
 
 fn calculate_optimal_left_width(welcome_message: &str, cwd_line: &str, model_line: &str) -> usize {
-    let content_width = display_width(welcome_message)
-        .max(display_width(cwd_line))
-        .max(display_width(model_line))
+    let content_width = string_width(welcome_message)
+        .max(string_width(cwd_line))
+        .max(string_width(model_line))
         .max(20);
     (content_width + 4).min(LEFT_PANEL_MAX_WIDTH)
 }
@@ -812,7 +813,7 @@ pub(crate) fn format_model_and_billing(
 ) -> ModelBillingDisplay {
     let separator = " · ";
     let combined_width =
-        display_width(model_name) + display_width(separator) + display_width(billing_type);
+        string_width(model_name) + string_width(separator) + string_width(billing_type);
     let should_split = combined_width > available_width;
 
     if should_split {
@@ -828,7 +829,7 @@ pub(crate) fn format_model_and_billing(
         truncated_model: truncate_to_width(
             model_name,
             available_width
-                .saturating_sub(display_width(billing_type) + display_width(separator))
+                .saturating_sub(string_width(billing_type) + string_width(separator))
                 .max(10),
         ),
         truncated_billing: billing_type.to_string(),
@@ -848,14 +849,14 @@ pub(crate) fn format_cwd_line(data: &LogoDisplayData, available_width: usize) ->
 fn cwd_available_width(data: &LogoDisplayData, available_width: usize) -> usize {
     if let Some(agent) = data.agent_name.as_deref() {
         available_width
-            .saturating_sub(display_width("@") + display_width(agent) + display_width(" · "))
+            .saturating_sub(string_width("@") + string_width(agent) + string_width(" · "))
     } else {
         available_width
     }
 }
 
 fn truncate_path(path: &str, max_length: usize) -> String {
-    if display_width(path) <= max_length {
+    if string_width(path) <= max_length {
         return path.to_string();
     }
 
@@ -866,8 +867,8 @@ fn truncate_path(path: &str, max_length: usize) -> String {
     let parts: Vec<&str> = path.split(separator).collect();
     let first = parts.first().copied().unwrap_or("");
     let last = parts.last().copied().unwrap_or("");
-    let first_width = display_width(first);
-    let last_width = display_width(last);
+    let first_width = string_width(first);
+    let last_width = string_width(last);
 
     if parts.len() == 1 {
         return truncate_to_width(path, max_length);
@@ -923,8 +924,8 @@ fn truncate_path(path: &str, max_length: usize) -> String {
         .skip(1)
         .take(parts.len().saturating_sub(2))
     {
-        let part_width = display_width(part) + separator_width;
-        if part_width as isize <= available {
+        let part_width = string_width(part) + separator_width;
+        if !part.is_empty() && part_width as isize <= available {
             middle_parts.insert(0, *part);
             available -= part_width as isize;
         } else {
@@ -940,53 +941,6 @@ fn truncate_path(path: &str, max_length: usize) -> String {
         "{first}{separator}{ellipsis}{separator}{}{separator}{last}",
         middle_parts.join(separator)
     )
-}
-
-pub(crate) fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if display_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 1 {
-        return "…".to_string();
-    }
-
-    let mut width = 0usize;
-    let mut result = String::new();
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max_width - 1 {
-            break;
-        }
-        result.push(ch);
-        width += ch_width;
-    }
-    result.push('…');
-    result
-}
-
-fn truncate_to_width_no_ellipsis(text: &str, max_width: usize) -> String {
-    if display_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-
-    let mut width = 0usize;
-    let mut result = String::new();
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max_width {
-            break;
-        }
-        result.push(ch);
-        width += ch_width;
-    }
-    result
-}
-
-pub(crate) fn display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
 }
 
 #[cfg(test)]

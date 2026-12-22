@@ -7,8 +7,8 @@ use crate::components::custom_select::select_option::SelectOption;
 use crate::components::prompt_input::input_paste::PastedContent;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use iocraft::string_width;
 use std::collections::BTreeMap;
-use unicode_width::UnicodeWidthStr;
 
 /// Maps to: CC `OptionWithDescription` `type: 'input'` display config plus
 /// the per-option entry of Select's `inputValues` map (the committed value).
@@ -279,7 +279,7 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                 };
                 // Indicator + gap + optional index + label + optional checkmark.
                 2 + index_width
-                    + UnicodeWidthStr::width(option.label.as_str())
+                    + string_width(option.label.as_str())
                     + if is_selected { 2 } else { 0 }
             })
             .max()
@@ -316,7 +316,7 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                     };
                     let current_label_width = 2
                         + if props.hide_indexes { 0 } else { max_index_width + 2 }
-                        + UnicodeWidthStr::width(option.label.as_str())
+                        + string_width(option.label.as_str())
                         + if is_selected { 2 } else { 0 };
                     let padding = max_label_width.saturating_sub(current_label_width);
                     let description = option.description.clone().unwrap_or_else(|| " ".to_string());
@@ -824,7 +824,7 @@ mod tests {
             .enumerate()
             .find_map(|(row, line)| {
                 line.find(needle)
-                    .map(|offset| (UnicodeWidthStr::width(&line[..offset]), row))
+                    .map(|offset| (string_width(&line[..offset]), row))
             })
     }
 
