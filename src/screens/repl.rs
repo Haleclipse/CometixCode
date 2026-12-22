@@ -5243,7 +5243,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // runs, so Escape can stop what the dispatch awaits — the
     // UserPromptSubmit hooks among it — and the query it then starts takes
     // the same controller (here a child of it, `query.rs`
-    // `create_query_abort_controller`). Set while a submit dispatches.
+    // `create_query_abort_controller`). Set until the submit's own work is
+    // done, a local command's included; a query it started has its own slot.
     let submit_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
     // Maps to CC `userInputOnProcessing` (`REPL.tsx:1340-1342`): the input of
     // the submit in flight, set by `onSubmit` for a prompt that is not a slash
@@ -7149,8 +7150,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         if let Some(abort) = active_compact_for_on_cancel.read().clone() {
             abort.abort_with_reason("user-cancel");
         }
-        // A submit still dispatching (its UserPromptSubmit hooks, say): the
-        // same `abortController` CC aborts here, before any query exists.
+        // A submit still at work (its UserPromptSubmit hooks, or a local
+        // command such as `/clear`): the same `abortController` CC aborts
+        // here, before any query exists. Work that does not look at the
+        // signal goes on; loading has ended above.
         if let Some(abort) = submit_abort_for_on_cancel.read().clone() {
             abort.abort_with_reason("user-cancel");
         }
@@ -7189,7 +7192,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .read()
                     .as_ref()
                     .is_some_and(|abort| !abort.is_aborted())
-                // ... and for a submit still dispatching.
+                // ... and for a submit still at work.
                 || submit_abort
                     .read()
                     .as_ref()
@@ -7220,7 +7223,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         move |()| {
             // CC `:3334`: the foreground query stops so the background one
             // takes over. CC's one `abortController` is the query's, a
-            // compaction's or a dispatching submit's, which the port keeps
+            // compaction's or a submit's still at work, which the port keeps
             // apart.
             if let Some(handle) = active_query.read().clone() {
                 handle.abort_controller.abort_with_reason("background");
@@ -8331,11 +8334,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             request,
             invocation,
             is_immediate,
+            abort_controller,
             work_done,
         ): (
             crate::commands::rename::RenameGenerationRequest,
             SlashCommandInvocation,
             bool,
+            crate::tool::AbortController,
             async_channel::Sender<LocalCommandResult>,
         )| {
             let app_store_for_rename = app_store_for_rename.clone();
@@ -8346,7 +8351,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
-                let abort_controller = crate::tool::AbortController::default();
                 let generated = crate::commands::rename::generate_session_name::generate_session_name(
                     &request.messages,
                     &abort_controller,
@@ -8582,19 +8586,47 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // `finally` clears it (`processBashCommand.tsx:203`).
                     return;
                 }
+                // CC `executeUserInput` makes the turn's controller and
+                // `setAbortController`s it before `processUserInput`
+                // (`handlePromptSubmit.ts:419-420`), so Escape has something
+                // to abort until the turn is over. The immediate path's own
+                // (`REPL.tsx:4409`) is in no slot.
+                let turn_abort = crate::tool::AbortController::default();
+                if !is_query_active_for_immediate {
+                    submit_abort_for_submit.set(Some(turn_abort.clone()));
+                }
                 // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
                 // 598-608`): release the reservation (a no-op once the query
                 // moved the guard on) and clear the processing input. Every
                 // end below runs it, after the work it awaits. The immediate
                 // path never runs `executeUserInput` (`REPL.tsx:4302-4430`),
                 // so it leaves the processing input alone. A held stash then
-                // comes back, unless the submit started a query, which CC
-                // awaits as well: the query's end brings it back.
+                // comes back, unless the submit started a query (whose
+                // generation it is given), which CC awaits as well: the
+                // query's end brings it back.
+                //
+                // The controller goes here too, where CC clears it a little
+                // earlier with nothing awaited in between
+                // (`handlePromptSubmit.ts:585`, `REPL.tsx:3670`); a query has
+                // `active_query`.
+                // @cometix offset: only this turn's own. A later submit may
+                // have the slot, Escape having ended this one's loading while
+                // its work went on: CC clears that one's too, and Escape then
+                // does nothing for it. A turn the guard refused, or that
+                // threw, leaves CC's in place.
                 let mut finish = {
                     let query_guard = Arc::clone(&query_guard_for_submit);
                     let mut user_input_on_processing = user_input_on_processing_for_submit;
                     let mock_pump_tx = mock_pump_tx_for_submit.clone();
-                    move || {
+                    let turn_abort = turn_abort.clone();
+                    move |started_query: Option<u64>| {
+                        let is_this_turns = submit_abort_for_submit
+                            .read()
+                            .as_ref()
+                            .is_some_and(|abort| abort.same_identity(&turn_abort));
+                        if is_this_turns {
+                            submit_abort_for_submit.set(None);
+                        }
                         if holds_reservation {
                             query_guard.cancel_reservation();
                         }
@@ -8602,9 +8634,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             user_input_on_processing.set(None);
                         }
                         if let Some(stash) = stash_to_restore.take() {
-                            if holds_reservation && query_guard.is_active() {
+                            if let Some(generation) = started_query {
                                 let mut stash_after_query = stash_after_query;
-                                stash_after_query.set(Some((query_guard.generation(), stash)));
+                                stash_after_query.set(Some((generation, stash)));
                             } else {
                                 held_stash.set(Some(stash));
                             }
@@ -8613,7 +8645,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                 };
                 let Some(first_command) = queued_commands.first().cloned() else {
-                    finish();
+                    finish(None);
                     return;
                 };
                 // CC `processBashCommand` awaits `BashTool.call` inside
@@ -8635,15 +8667,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         futures::channel::mpsc::unbounded();
                     let shell_store = app_store_for_submit.clone();
                     let shell_command = first_command.value.clone();
-                    // CC `handlePromptSubmit.ts:419-420` makes the turn's
-                    // controller before `processUserInput`, and
-                    // `processBashCommand` runs `BashTool.call` under it
-                    // (`processBashCommand.tsx:70`, `:121-131`): Escape
-                    // aborts it like a dispatching submit's, and the abort
-                    // kills the command.
-                    let shell_abort = crate::tool::AbortController::default();
-                    let turn_abort = shell_abort.clone();
-                    submit_abort_for_submit.set(Some(shell_abort.clone()));
+                    // `processBashCommand` runs `BashTool.call` under the
+                    // turn's controller (`processBashCommand.tsx:70`,
+                    // `:121-131`): Escape kills the command.
+                    let shell_abort = turn_abort.clone();
                     #[cfg(test)]
                     let worker_gate = tests::BASH_WORKER_GATE.lock().unwrap().take();
                     // The turn's async context goes with the work it hands
@@ -8725,22 +8752,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 last_query_completion_time,
                                 generation,
                             );
-                            // `onQueryImpl`'s `!shouldQuery` branch clears
-                            // the controller after `resetLoadingState`
-                            // (`REPL.tsx:3669-3670`). A refused `tryStart`
-                            // or a throw leaves it: the controller in the
-                            // slot may then be a later submit's.
-                            submit_abort_for_submit.set(None);
                             auto_restore_on_interrupt(&turn_abort);
                         }
                     }
                     active_prompt_shell_command.set(None);
                     active_prompt_shell_progress.set(None);
-                    finish();
+                    finish(None);
                     return;
                 }
                 if first_command.mode != "prompt" && first_command.mode != "task-notification" {
-                    finish();
+                    finish(None);
                     return;
                 }
                 // CC `processUserInput.ts:141-147`, for the first command
@@ -8781,7 +8802,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // before processUserInput dispatches them. An MCP prompt gets
                 // it too: CC builds it before `processUserInput` awaits the
                 // prompt (`handlePromptSubmit.ts:422-424`, `:476`).
-                let command_context = build_repl_process_user_input_context(
+                let mut command_context = build_repl_process_user_input_context(
                     (*app_store_for_submit.get().tool_permission_context).clone(),
                     &app_store_for_submit,
                     history_model_messages(&history_state.read()),
@@ -8800,6 +8821,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     repl_set_local_ui(active_local_command_ui),
                 );
+                command_context.abort_controller = turn_abort.clone();
                 // CC `processUserInput.ts:151`, `:184`: the mode the hooks get
                 // is read on entry, ahead of any awaited dispatch; the session
                 // the hooks key on is `agentId ?? getSessionId()`.
@@ -8809,8 +8831,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .unwrap_or_else(crate::bootstrap::state::get_session_id);
                 let dispatch_permission_mode =
                     command_context.get_app_state().tool_permission_context.mode;
-                // The turn's `abortController`, which `onQuery`'s finally reads.
-                let turn_abort = command_context.abort_controller.clone();
                 // CC `processTextPrompt.ts:66-88` mints ONE user message carrying the
                 // text block, the image blocks and `imagePasteIds`; the per-image rows
                 // come from `normalizeMessages` splitting that message per block (and
@@ -8827,18 +8847,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // not, as no command reaching it has an origin: only channel
                 // messages carry one, and they skip slash commands.
                 let result = if let Some((mcp_command, args)) = mcp_prompt {
-                    // CC `handlePromptSubmit.ts:419-420` sets the turn's
-                    // controller before `processUserInput` (`:476`), so
-                    // Escape reaches the prompt's fetch as well as its hooks.
-                    submit_abort_for_submit.set(Some(command_context.abort_controller.clone()));
                     let turn_id = first_command
                         .uuid
                         .clone()
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
                     // `find_mcp_prompt_command` only yields bound commands.
                     let Some(binding) = mcp_command.mcp_prompt.clone() else {
-                        submit_abort_for_submit.set(None);
-                        finish();
+                        finish(None);
                         return;
                     };
                     // CC `processSlashCommand.tsx:705-708`: a user-invocable
@@ -8885,18 +8900,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     &hook_session_id,
                                 )
                                 .await;
-                            submit_abort_for_submit.set(None);
                             match completed {
                                 Ok(completed) => completed,
                                 // As for the queued submit below.
                                 Err(_) => {
-                                    finish();
+                                    finish(None);
                                     return;
                                 }
                             }
                         }
                         Err(error) => {
-                            submit_abort_for_submit.set(None);
                             // Maps to CC `processSlashCommand.tsx` prompt-command
                             // catch: the command input plus local-command
                             // stderr, which reach `onQuery` without a query.
@@ -8922,19 +8935,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 );
                                 auto_restore_on_interrupt(&turn_abort);
                             }
-                            finish();
+                            finish(None);
                             return;
                         }
                     }
                 } else {
-                    submit_abort_for_submit.set(Some(command_context.abort_controller.clone()));
                     let result = prompt_submit_for_submit
                         .submit_queued_commands_deferred_query_with_context(
                             queued_commands,
                             command_context,
                         )
                         .await;
-                    submit_abort_for_submit.set(None);
                     match result {
                         Ok(result) => result,
                         // `processUserInput` rejected: `executeUserInput`
@@ -8945,7 +8956,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // neither ported. Only an SDK callback hook throws,
                         // so a REPL session does not get here.
                         Err(_) => {
-                            finish();
+                            finish(None);
                             return;
                         }
                     }
@@ -9017,7 +9028,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     )
                     .messages;
                     // The rows reach `onQuery` without a query. The queries
-                    // were all dropped above, so the guard admits the turn.
+                    // were all dropped above, so the guard admits the turn,
+                    // unless Escape gave it up during the hooks and a later
+                    // submit runs now: then the command's text is queued, as
+                    // in CC (`REPL.tsx:3877-3894`).
                     if let Some(generation) = try_start_query(&query_guard_for_submit, &*reset_timing_refs, &rows) {
                         append_history_rows(&mut history_state, rows);
                         apply_repl_command_allowed_tools(&app_store_for_submit, &result.allowed_tools);
@@ -9027,6 +9041,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             last_query_completion_time,
                             generation,
                         );
+                        auto_restore_on_interrupt(&turn_abort);
                     }
                     None
                 } else if let Some(SlashCommandAction::LocalCommandUiDone { invocation, done }) =
@@ -9201,7 +9216,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         request,
                         invocation,
                     }) => {
-                        rename_generation_action_for_submit((request, invocation, action_is_immediate, done));
+                        // `context.abortController.signal` (`rename.ts:39`):
+                        // Escape leaves the session its name.
+                        rename_generation_action_for_submit((
+                            request,
+                            invocation,
+                            action_is_immediate,
+                            turn_abort.clone(),
+                            done,
+                        ));
                     }
                     Some(SlashCommandAction::AnalyzeContext {
                         mut request,
@@ -9350,6 +9373,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 }
+                let mut started_query = None;
                 if let Some(mut result) = pending_result {
                     // Typed messages land as they are; the tail reads them
                     // through their rows.
@@ -9360,8 +9384,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // (`processUserInput.ts:174-262`): the
                             // `UserPromptSubmit` hooks run when it asks for a
                             // query.
-                            submit_abort_for_submit
-                                .set(Some(continuation.context.abort_controller.clone()));
                             let completed = prompt_submit_for_submit
                                 .complete_local_command_deferred_query(
                                     continuation.input,
@@ -9371,7 +9393,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     &continuation.hook_session_id,
                                 )
                                 .await;
-                            submit_abort_for_submit.set(None);
                             match completed {
                                 Ok(completed) => result = completed,
                                 // As for the queued submit above. The local
@@ -9380,7 +9401,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 // 546-583`) comes after `processUserInput`
                                 // returns.
                                 Err(_) => {
-                                    finish();
+                                    finish(None);
                                     return;
                                 }
                             }
@@ -9517,6 +9538,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 query_handle,
                                 generation,
                             );
+                            started_query = Some(generation);
                         } else {
                             // The rows already entered the one history above,
                             // so the model projection sees them without a query.
@@ -9536,7 +9558,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 }
-                finish();
+                finish(started_query);
             })
         }
     });
@@ -11307,8 +11329,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     );
     // Maps to: CC `REPL.tsx:5444-5450`: a `'now'` priority command, from a
     // chat UI client, aborts the current operation with `'interrupt'`. CC's
-    // one `abortControllerRef` is the query's, a compaction's, a dispatching
-    // submit's or a foregrounded task's, which the port keeps apart. Only the
+    // one `abortControllerRef` is the query's, a compaction's, a submit's still
+    // at work or a foregrounded task's, which the port keeps apart. Only the
     // controllers are aborted, as in print
     // (`cli/print.rs#abort_for_now_command`): `QueryCommand::Abort` would also
     // end a permission ask, which an `'interrupt'` leaves open. The
