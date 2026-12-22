@@ -373,11 +373,11 @@ fn ElicitationFormDialog(
             subtitle: Some(format!("\n{message}")),
             color: Some(theme.permission),
             on_cancel: move |_| pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel))),
-            input_guide: Some("Esc to cancel · ↑↓ navigate · ←→ switch".to_string()),
+            input_guide: Some("Esc to cancel · ↑↓ to navigate · ←→ to switch".to_string()),
         ) {
             View(flex_direction: FlexDirection::Column) {
                 #(rows)
-                View(gap: 1u32) {
+                View {
                     Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
                     Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                     Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)
@@ -521,12 +521,12 @@ fn ElicitationURLDialog(
                 subtitle: Some(format!("\n{message}")),
                 color: Some(theme.permission),
                 on_cancel: move |_| pending_waiting_dismiss.set(Some(ElicitationWaitingDismissAction::Cancel)),
-                input_guide: Some("Esc to cancel · ←→ switch".to_string()),
+                input_guide: Some("Esc to cancel · ←→ to switch".to_string()),
             ) {
                 View(flex_direction: FlexDirection::Column) {
-                    // CC `:1437-1441`: one `<Text>` flow with the bold domain
+                    // CC `:1436-1442`: one `<Text>` flow with the bold domain
                     // nested inside it, wrapping as Ink's default `wrap` does.
-                    View {
+                    View(margin_bottom: 1u32) {
                         Text(
                             segments: Some({
                                 let mut domain = StyledSegment::new(url_parts.domain.clone());
@@ -540,9 +540,11 @@ fn ElicitationURLDialog(
                             wrap: TextWrap::Wrap,
                         )
                     }
-                    // CC `:1444-1446`: `<Text dimColor italic>`, default `wrap`.
-                    Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::Wrap)
-                    View(gap: 1u32) {
+                    // CC `:1443-1447`: `<Text dimColor italic>`, default `wrap`.
+                    View(margin_bottom: 1u32) {
+                        Text(content: "Waiting for the server to confirm completion…".to_string(), color: theme.inactive, italic: true, wrap: TextWrap::Wrap)
+                    }
+                    View {
                         Text(content: if open_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
                         Text(content: " Reopen URL  ".to_string(), color: if open_focused { theme.success } else { theme.inactive }, weight: if open_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                         Text(content: if action_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
@@ -569,12 +571,12 @@ fn ElicitationURLDialog(
             subtitle: Some(format!("\n{message}")),
             color: Some(theme.permission),
             on_cancel: move |_| pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel))),
-            input_guide: Some("Esc to cancel · ←→ switch".to_string()),
+            input_guide: Some("Esc to cancel · ←→ to switch".to_string()),
         ) {
             View(flex_direction: FlexDirection::Column) {
-                // CC `:1515-1519`: one `<Text>` flow with the bold domain
+                // CC `:1514-1520`: one `<Text>` flow with the bold domain
                 // nested inside it, wrapping as Ink's default `wrap` does.
-                View {
+                View(margin_bottom: 1u32) {
                     Text(
                         segments: Some({
                             let mut domain = StyledSegment::new(url_parts.domain);
@@ -588,7 +590,7 @@ fn ElicitationURLDialog(
                         wrap: TextWrap::Wrap,
                     )
                 }
-                View(gap: 1u32) {
+                View {
                     Text(content: if accept_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.success, wrap: TextWrap::NoWrap)
                     Text(content: " Accept  ".to_string(), color: if accept_focused { theme.success } else { theme.inactive }, weight: if accept_focused { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
                     Text(content: if decline_focused { figures::get().pointer.to_string() } else { " ".to_string() }, color: theme.error, wrap: TextWrap::NoWrap)

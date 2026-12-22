@@ -222,10 +222,12 @@ fn render_server_item(
         McpServerConnectionType::Failed => theme.error,
         McpServerConnectionType::Disabled | McpServerConnectionType::Pending => theme.inactive,
     };
+    // CC `:215-225`: an unselected name has no colour of its own. Only the
+    // name shrinks (PORTING `Ink row box holding wrapping text`).
     element! {
         View(flex_direction: FlexDirection::Row) {
-            Text(content: pointer, color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
-            Text(content: server.name.clone(), color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
+            Text(content: pointer, color: selected.then_some(theme.suggestion), wrap: TextWrap::NoWrap)
+            Text(content: server.name.clone(), color: selected.then_some(theme.suggestion))
             Text(content: " · ".to_string(), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
             Text(content: status_icon(server.official_client_type()).to_string(), color: icon_color, wrap: TextWrap::NoWrap)
             Text(content: format!(" {}", server_status_text(&server)), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
@@ -256,10 +258,11 @@ fn render_agent_server_item(
     } else {
         figures.radio_off
     };
+    // CC `:237-248`, as the server rows above.
     element! {
         View(flex_direction: FlexDirection::Row) {
-            Text(content: pointer, color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
-            Text(content: agent_server.name.clone(), color: if selected { theme.suggestion } else { theme.text }, wrap: TextWrap::NoWrap)
+            Text(content: pointer, color: selected.then_some(theme.suggestion), wrap: TextWrap::NoWrap)
+            Text(content: agent_server.name.clone(), color: selected.then_some(theme.suggestion))
             Text(content: " · ".to_string(), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)
             Text(content: icon.to_string(), color: if agent_server.needs_auth { theme.warning } else { theme.inactive }, wrap: TextWrap::NoWrap)
             Text(content: format!(" {status}"), color: (!selected).then_some(theme.inactive), wrap: TextWrap::NoWrap)

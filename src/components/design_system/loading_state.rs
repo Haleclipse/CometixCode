@@ -26,8 +26,8 @@ pub fn LoadingState(props: &LoadingStateProps, hooks: Hooks) -> impl Into<AnyEle
     // the Spinner is fixed-width, so the message is the row's only shrinking
     // child and folds in what is left of the line.
     element! {
-        View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
-            View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
+        View(flex_direction: FlexDirection::Column) {
+            View(flex_direction: FlexDirection::Row) {
                 Spinner
                 Text(
                     content: format!(" {}", props.message),

@@ -254,7 +254,12 @@ impl TaskOutput {
     }
 
     /// One shared-poller tick equivalent. Maps to CC `TaskOutput.#tick()`.
-    pub fn poll_progress(&self) -> TaskOutputProgress {
+    /// `None` where CC calls nothing back: the file could not be read
+    /// (`:159-161`), and BashTool's loop sleeps on to the next tick.
+    /// PowerShellTool's also wakes on a timer of its own
+    /// (`PowerShellTool.tsx:1121-1127`) and yields what it last had. An empty
+    /// file is a tick like any other (`:119-125`).
+    pub fn poll_progress(&self) -> Option<TaskOutputProgress> {
         if !self.stdout_to_file() {
             let stdout = self
                 .inner
@@ -269,31 +274,29 @@ impl TaskOutput {
                 .map(|value| value.clone())
                 .unwrap_or_default();
             let full = format!("{stdout}{stderr}");
-            return progress_from_content(
+            return Some(progress_from_content(
                 &full,
                 self.inner.total_lines.load(Ordering::Relaxed),
                 self.inner.total_bytes.load(Ordering::Relaxed),
                 self.inner.overflowed.load(Ordering::Acquire),
-            );
+            ));
         }
 
-        let Ok(result) = futures::executor::block_on(crate::utils::fs_operations::tail_file(
-            self.path(),
-            PROGRESS_TAIL_BYTES,
-        )) else {
-            return TaskOutputProgress::default();
-        };
         let crate::utils::fs_operations::ReadFileRangeResult {
             content,
             bytes_read,
             bytes_total,
-        } = result;
+        } = futures::executor::block_on(crate::utils::fs_operations::tail_file(
+            self.path(),
+            PROGRESS_TAIL_BYTES,
+        ))
+        .ok()?;
         if content.is_empty() {
-            return TaskOutputProgress {
+            return Some(TaskOutputProgress {
                 total_lines: self.inner.total_lines.load(Ordering::Relaxed),
                 total_bytes: bytes_total,
                 ..Default::default()
-            };
+            });
         }
         // CC's backward `lastIndexOf('\n')` walk (`:129-138`) counts one per
         // newline and one for the text before the first; it stops at offset 0,
@@ -311,12 +314,12 @@ impl TaskOutput {
             .total_lines
             .store(exact_or_estimated, Ordering::Relaxed);
         self.inner.total_bytes.store(bytes_total, Ordering::Relaxed);
-        progress_from_content(
+        Some(progress_from_content(
             &content,
             exact_or_estimated,
             bytes_total,
             (bytes_read as u64) < bytes_total,
-        )
+        ))
     }
 
     /// Maps to CC `getStdout()`.
@@ -526,7 +529,7 @@ mod tests {
         let output = TaskOutput::new(&task_id, true);
         std::fs::create_dir_all(output.path().parent().unwrap()).unwrap();
         std::fs::write(output.path(), "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
-        let progress = output.poll_progress();
+        let progress = output.poll_progress().unwrap();
         assert_eq!(progress.last_lines, "three\nfour\nfive\nsix\n");
         assert_eq!(progress.total_bytes, 28);
         assert_eq!(output.get_stdout(), "one\ntwo\nthree\nfour\nfive\nsix\n");
@@ -552,7 +555,10 @@ mod tests {
         let content = output.get_stdout();
         // CC TaskOutput.ts:114/300 use raw tailFile/readFileRange, which follow links.
         assert_eq!(content, "secret-must-not-be-read-or-changed");
-        assert_eq!(output.poll_progress().total_bytes, content.len() as u64);
+        assert_eq!(
+            output.poll_progress().unwrap().total_bytes,
+            content.len() as u64
+        );
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
             "secret-must-not-be-read-or-changed"

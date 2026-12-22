@@ -202,10 +202,10 @@ pub fn fallback_user_facing_names(
     }
 }
 
-/// Maps to: CC `FallbackPermissionRequest.tsx:166-178` — the single `<Text>`
-/// holding `` `${userFacingName}(` ``, the tool's own
-/// `renderToolUseMessage(input, { theme, verbose: true })`, `')'`, and a dim
-/// `' (MCP)'` when the ORIGINAL name ended with it.
+/// Maps to: CC `FallbackPermissionRequest.tsx:166-172` — the text before the
+/// dim `' (MCP)'`: `` `${userFacingName}(` ``, the tool's own
+/// `renderToolUseMessage(input, { theme, verbose: true })` and `')'`. The flag
+/// is whether the ORIGINAL name ended with `' (MCP)'` (`:173`).
 ///
 /// A renderer returning `null` produces no children, i.e. `Name()` — CC's
 /// row-hiding meaning for `null` belongs to `AssistantToolUseMessage.tsx:148-150`
@@ -214,7 +214,7 @@ pub fn fallback_user_facing_names(
 pub fn fallback_tool_preview(
     request: &PermissionRequestData,
     mcp_tool: Option<&crate::types::tools::Tool>,
-) -> String {
+) -> (String, bool) {
     let (user_facing_name, is_mcp) = fallback_user_facing_names(request, mcp_tool);
     let mcp_rendering = mcp_tool.and_then(|tool| {
         Some((
@@ -236,8 +236,7 @@ pub fn fallback_tool_preview(
         ),
     }
     .unwrap_or_default();
-    let suffix = if is_mcp { " (MCP)" } else { "" };
-    format!("{user_facing_name}({rendered}){suffix}")
+    (format!("{user_facing_name}({rendered})"), is_mcp)
 }
 
 pub fn truncate_to_lines(input: &str, max_lines: usize) -> String {
@@ -317,7 +316,14 @@ pub fn FallbackPermissionRequest(
             on_select(PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         })
     };
-    let preview = fallback_tool_preview(&request, mcp_tool);
+    // CC `:166-178`: one `<Text>`, the suffix a nested `<Text dimColor>`.
+    let (preview, is_mcp) = fallback_tool_preview(&request, mcp_tool);
+    let mut preview = vec![StyledSegment::new(preview)];
+    if is_mcp {
+        let mut suffix = StyledSegment::new(" (MCP)");
+        suffix.styles.color = Some(theme.inactive);
+        preview.push(suffix);
+    }
     let description = truncate_to_lines(&request.description, 3);
 
     element! {
@@ -326,7 +332,7 @@ pub fn FallbackPermissionRequest(
             worker_badge: props.worker_badge.clone(),
         ) {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32, padding_right: 2u32, padding_top: 1u32, padding_bottom: 1u32) {
-                Text(content: preview, wrap: TextWrap::Wrap)
+                Text(segments: Some(preview), wrap: TextWrap::Wrap)
                 #(if description.trim().is_empty() {
                     None
                 } else {
@@ -427,12 +433,12 @@ mod tests {
         let (user_facing_name, is_mcp) = fallback_user_facing_names(&request, None);
         assert_eq!(user_facing_name, "github - create_issue");
         assert!(is_mcp);
-        let preview = fallback_tool_preview(&request, None);
+        let (preview, is_mcp) = fallback_tool_preview(&request, None);
         assert!(
-            preview.starts_with("github - create_issue("),
+            preview.starts_with("github - create_issue(") && preview.ends_with(')'),
             "preview={preview}"
         );
-        assert!(preview.ends_with(") (MCP)"), "preview={preview}");
+        assert!(is_mcp);
 
         let text = element! {
             // The dialog writes AppState (`usePermissionRequestLogging`).

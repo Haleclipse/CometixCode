@@ -107,7 +107,9 @@ pub fn SandboxDependenciesTab(
     }
 
     element! {
-        View(flex_direction: FlexDirection::Column, padding_top: 1u32, padding_bottom: 1u32) {
+        // CC `:35` `gap={1}`: a blank line between the entries, each its own
+        // box.
+        View(flex_direction: FlexDirection::Column, padding_top: 1u32, padding_bottom: 1u32, gap: 1u32) {
             #(if is_mac {
                 Some(element! {
                     View(flex_direction: FlexDirection::Column) {
@@ -124,8 +126,20 @@ pub fn SandboxDependenciesTab(
                     View(flex_direction: FlexDirection::Column) {
                         Text(segments: Some(bwrap_line), wrap: TextWrap::Wrap)
                         #(if bwrap_missing { Some(element! { Text(content: "  · apt install bubblewrap".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }) } else { None })
+                    }
+                })
+            } else { None })
+            #(if !is_mac {
+                Some(element! {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(segments: Some(socat_line), wrap: TextWrap::Wrap)
                         #(if socat_missing { Some(element! { Text(content: "  · apt install socat".to_string(), color: theme.inactive, wrap: TextWrap::Wrap) }) } else { None })
+                    }
+                })
+            } else { None })
+            #(if !is_mac {
+                Some(element! {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(segments: Some(seccomp_line), wrap: TextWrap::Wrap)
                         #(if seccomp_missing {
                             Some(element! {

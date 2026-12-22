@@ -743,6 +743,20 @@ fn run_shell_command(
 
         if last_progress.elapsed() >= std::time::Duration::from_secs(1) {
             last_progress = std::time::Instant::now();
+            // CC's loop wakes on the poller's callback: a tick that could not
+            // read the output registers nothing, mounts no hint and leaves
+            // the last progress on screen.
+            let Some(progress) = shell_command.task_output().poll_progress() else {
+                continue;
+            };
+            // CC looks at the result, `backgroundShellId` and the status after
+            // that wake (`:1360-1422`). The command may have ended or been
+            // handed off by the timeout while the output was read: the checks
+            // above take it, and registering it now would put a backgrounded
+            // task back in the foreground.
+            if shell_command.status() != ShellCommandStatus::Running {
+                continue;
+            }
             // CC `BashTool.tsx:1427-1456`: past the threshold and with a
             // `setToolJSX` to show it (a subagent's or the headless engine's
             // context has none), register the command as a foreground task
@@ -777,7 +791,6 @@ fn run_shell_command(
                     show_spinner: true,
                 }));
             }
-            let progress = shell_command.task_output().poll_progress();
             if let Some(callback) = on_progress.as_deref_mut() {
                 callback(BashProgressData {
                     output: progress.last_lines,
