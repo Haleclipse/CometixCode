@@ -1332,9 +1332,12 @@ mod tests {
             let gate = project
                 .path()
                 .join(format!("gate-{}", uuid::Uuid::new_v4().simple()));
-            // One `printf` is one write, which the reader takes as one chunk.
+            // `cat` copies the file in one write, which the reader takes as
+            // one chunk; `printf` writes a pipe line by line.
+            let output = gate.with_extension("output");
+            std::fs::write(&output, printed.replace("\\n", "\n")).unwrap();
             let async_hook = crate::schemas::hooks::HookCommand {
-                command: format!("printf '{printed}'; {}", wait_for_gate(&gate)),
+                command: format!("cat '{}'; {}", output.display(), wait_for_gate(&gate)),
                 is_async: Some(true),
                 ..Default::default()
             };
