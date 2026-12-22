@@ -7,6 +7,7 @@
 
 use crate::components::highlighted_code::HighlightedCode;
 use crate::components::structured_diff_list::StructuredDiffList;
+use crate::utils::diff::{DisplayEdit, get_patch_for_display};
 use iocraft::prelude::*;
 use similar::{ChangeTag, TextDiff};
 
@@ -31,14 +32,36 @@ pub fn FileWriteToolDiff(
         crate::state::app_state::use_app_state(&mut hooks, |state| {
             state.settings.syntax_highlighting_disabled.unwrap_or(false)
         });
-    let body: AnyElement<'static> = if props.file_exists {
+    // CC `:24-39`: the patch is made once per input, through
+    // `getPatchForDisplay`, so leading tabs show as spaces.
+    let hunks = hooks.use_memo(
+        || {
+            props.file_exists.then(|| {
+                get_patch_for_display(
+                    &props.old_content,
+                    &[DisplayEdit {
+                        old_string: &props.old_content,
+                        new_string: &props.content,
+                        replace_all: false,
+                    }],
+                )
+            })
+        },
+        (
+            props.file_exists,
+            &props.file_path,
+            &props.old_content,
+            &props.content,
+        ),
+    );
+    let body: AnyElement<'static> = if let Some(hunks) = hunks {
         element! {
             StructuredDiffList(
-                hunks: crate::utils::diff::structured_diff_hunks(&props.old_content, &props.content, 3),
+                hunks: hunks,
                 dim: false,
                 width: width,
                 file_path: props.file_path.clone(),
-                first_line: props.content.lines().next().map(str::to_string),
+                first_line: props.content.split('\n').next().map(str::to_string),
                 file_content: Some(props.old_content.clone()),
                 skip_highlighting: syntax_highlighting_disabled,
             )

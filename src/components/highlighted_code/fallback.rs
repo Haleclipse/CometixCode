@@ -23,13 +23,15 @@ pub struct HighlightedCodeFallbackProps {
     pub skip_coloring: bool,
 }
 
-/// Maps to: CC `utils/file.ts#convertLeadingTabsToSpaces` used by fallback.
+/// Maps to: CC `utils/file.ts:137-142` `convertLeadingTabsToSpaces`, used by
+/// the fallback and the display patches. Its `/^\t+/gm` starts a line after
+/// each of JS's four line terminators.
 pub fn convert_leading_tabs_to_spaces(content: &str) -> String {
     if !content.contains('\t') {
         return content.to_string();
     }
     content
-        .split_inclusive('\n')
+        .split_inclusive(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map(|line| {
             let leading_tabs = line.chars().take_while(|ch| *ch == '\t').count();
             format!("{}{}", "  ".repeat(leading_tabs), &line[leading_tabs..])

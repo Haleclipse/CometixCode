@@ -116,11 +116,13 @@ pub fn apply_file_write_ide_changes(
 #[component]
 pub fn FileWritePermissionRequest(
     props: &mut FileWritePermissionRequestProps,
-    _hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let request = props.request.clone().unwrap_or_else(default_request);
     let path = file_write_permission_path(&request.input);
-    let existing_content = file_write_permission_existing_content(&path);
+    // CC `:62-69`: read once per path. The dialog keeps the file as it was
+    // when it opened, whatever happens to it meanwhile.
+    let existing_content = hooks.use_memo(|| file_write_permission_existing_content(&path), &path);
     let exists = existing_content.is_some();
     let old_content = existing_content.unwrap_or_default();
     let title = if exists {

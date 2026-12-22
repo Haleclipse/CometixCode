@@ -203,7 +203,7 @@ pub fn HighlightedCode(
     // reports the previous frame's box width and wakes only when the width
     // changes (not when the box scrolls), as Ink's `measureElement` does; the
     // fork's `use_component_rect` also tracks the position and would re-render
-    // — and re-run the highlighter — on every scroll step.
+    // on every scroll step.
     let requested_width = props.width.filter(|width| *width > 0);
     let mut measured_once = hooks.use_state(|| false);
     let measure_enabled = requested_width.is_none() && !measured_once.get();
@@ -217,10 +217,39 @@ pub fn HighlightedCode(
             }
         }
     }
+    let syntax_theme = props
+        .syntax_theme
+        .unwrap_or_else(|| SyntaxHighlightTheme::from_theme(*theme));
+    // CC `:41-66`: `colorFile.render(theme, measuredWidth, dim)`, once per
+    // input; no ColorFile, no lines.
+    let lines = hooks.use_memo(
+        || {
+            (!syntax_highlighting_disabled).then(|| {
+                highlighted_code_render_lines(
+                    &props.code,
+                    &props.file_path,
+                    Some(measured_width.get()),
+                    props.dim,
+                    syntax_highlighting_disabled,
+                    syntax_theme,
+                    theme_name,
+                )
+            })
+        },
+        (
+            &props.code,
+            &props.file_path,
+            syntax_highlighting_disabled,
+            measured_width.get(),
+            props.dim,
+            syntax_theme,
+            theme_name,
+        ),
+    );
     // CC `:94-101`: no ColorFile mounts `HighlightedCodeFallback`, which
     // skips colouring only when the setting turned highlighting off — under
     // the env var alone it still colours through cli-highlight.
-    if syntax_highlighting_disabled {
+    let Some(lines) = lines else {
         return element! {
             View {
                 fallback::HighlightedCodeFallback(
@@ -232,20 +261,7 @@ pub fn HighlightedCode(
             }
         }
         .into_any();
-    }
-    let syntax_theme = props
-        .syntax_theme
-        .unwrap_or_else(|| SyntaxHighlightTheme::from_theme(*theme));
-    // CC `:65` `colorFile.render(theme, measuredWidth, dim)`.
-    let lines = highlighted_code_render_lines(
-        &props.code,
-        &props.file_path,
-        Some(measured_width.get()),
-        props.dim,
-        syntax_highlighting_disabled,
-        syntax_theme,
-        theme_name,
-    );
+    };
     // CC dims through `colorFile.render(theme, width, dim)`
     // (`HighlightedCode.tsx:65`); the rows carry it.
     let inactive = theme.inactive;

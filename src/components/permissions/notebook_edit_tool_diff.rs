@@ -8,7 +8,9 @@
 use super::file_permission_dialog::file_permission_relative_to_cwd;
 use crate::components::highlighted_code::HighlightedCode;
 use crate::components::structured_diff_list::StructuredDiffList;
+use crate::types::message::StructuredDiffHunk;
 use crate::types::notebook::NotebookContent;
+use crate::utils::diff::{DisplayEdit, get_patch_for_display};
 use crate::utils::notebook::parse_cell_id;
 use iocraft::prelude::*;
 use similar::{ChangeTag, TextDiff};
@@ -107,10 +109,53 @@ pub fn NotebookEditToolDiff(
             state.settings.syntax_highlighting_disabled.unwrap_or(false)
         });
     let inactive = hooks.use_context::<crate::utils::theme::Theme>().inactive;
-    let rendered = snapshot.read().clone().map(|notebook_data| {
+    let loaded = snapshot.read().clone();
+    let notebook_data = loaded.as_ref().and_then(Option::as_deref);
+    // `notebookData`'s identity in CC's deps. A reload goes through `None`
+    // above, so one allocation reusing another's address is not mistaken for
+    // it.
+    let notebook_identity = loaded
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|notebook| std::sync::Arc::as_ptr(notebook) as usize);
+    // CC `:70-87`.
+    let old_source = hooks.use_memo(
+        || {
+            notebook_data
+                .and_then(|notebook| notebook_cell_source(notebook, input.cell_id.as_deref()))
+                .unwrap_or_default()
+        },
+        (notebook_identity, &input.cell_id),
+    );
+    // CC `:89-107`: the patch goes through `getPatchForDisplay`, so leading
+    // tabs show as spaces.
+    let hunks = hooks.use_memo(
+        || {
+            (notebook_data.is_some() && !matches!(input.edit_mode.as_str(), "insert" | "delete"))
+                .then(|| {
+                    get_patch_for_display(
+                        &old_source,
+                        &[DisplayEdit {
+                            old_string: &old_source,
+                            new_string: &input.new_source,
+                            replace_all: false,
+                        }],
+                    )
+                })
+        },
+        (
+            notebook_identity,
+            &input.notebook_path,
+            &old_source,
+            &input.new_source,
+            &input.edit_mode,
+        ),
+    );
+    let rendered = loaded.is_some().then(|| {
         notebook_edit_diff_element(
             &input,
-            notebook_data.as_deref(),
+            old_source,
+            hunks,
             syntax_highlighting_disabled,
             inactive,
         )
@@ -128,27 +173,25 @@ pub fn NotebookEditToolDiff(
 
 fn notebook_edit_diff_element(
     input: &NotebookEditToolDiffInput,
-    notebook_data: Option<&NotebookContent>,
+    old_source: String,
+    hunks: Option<Vec<StructuredDiffHunk>>,
     syntax_highlighting_disabled: bool,
     inactive: Color,
 ) -> AnyElement<'static> {
-    let old_source = notebook_data
-        .and_then(|notebook| notebook_cell_source(notebook, input.cell_id.as_deref()))
-        .unwrap_or_default();
     let display_path = notebook_display_path(&input.notebook_path, input.verbose);
     let description = notebook_edit_description_line(input);
-    let body: AnyElement<'static> = match input.edit_mode.as_str() {
-        "delete" => element! {
+    let body: AnyElement<'static> = match (input.edit_mode.as_str(), hunks) {
+        ("delete", _) => element! {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
                 HighlightedCode(
-                    code: old_source.clone(),
+                    code: old_source,
                     file_path: input.notebook_path.clone(),
                     syntax_highlighting_disabled: syntax_highlighting_disabled,
                 )
             }
         }
         .into_any(),
-        "insert" => element! {
+        ("insert", _) => element! {
             View(flex_direction: FlexDirection::Column, padding_left: 2u32) {
                 HighlightedCode(
                     code: input.new_source.clone(),
@@ -158,18 +201,18 @@ fn notebook_edit_diff_element(
             }
         }
         .into_any(),
-        _ if notebook_data.is_some() => element! {
+        (_, Some(hunks)) => element! {
             StructuredDiffList(
-                hunks: crate::utils::diff::structured_diff_hunks(&old_source, &input.new_source, 3),
+                hunks: hunks,
                 dim: false,
                 width: input.width,
                 file_path: input.notebook_path.clone(),
-                first_line: input.new_source.lines().next().map(str::to_string),
-                file_content: Some(old_source.clone()),
+                first_line: input.new_source.split('\n').next().map(str::to_string),
+                file_content: Some(old_source),
             )
         }
         .into_any(),
-        _ => element! {
+        (_, None) => element! {
             HighlightedCode(
                 code: input.new_source.clone(),
                 file_path: if input.cell_type.as_deref() == Some("markdown") { "file.md".to_string() } else { input.notebook_path.clone() },
