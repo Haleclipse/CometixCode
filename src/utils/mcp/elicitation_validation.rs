@@ -1,16 +1,13 @@
 //! Elicitation form validation helpers.
 //! Maps to: CC `utils/mcp/elicitationValidation.ts`.
-//!
-//! Intentional divergence: CC `validateElicitationInputAsync(...)` can call the
-//! Haiku-backed natural-language date parser from `dateTimeParser.ts`. Cometix
-//! keeps this helper network/API safe for now and returns the synchronous
-//! validation result when the input is not already ISO-compatible. The future
-//! Skill/MCP runtime slice should wire the official date parser boundary here.
 
-use chrono::{DateTime, NaiveDate};
-use regex::Regex;
+use super::date_time_parser::{
+    DateTimeFormat, looks_like_iso8601, parse_natural_language_date_time,
+};
+use crate::utils::string_utils::plural;
+use crate::utils::zod::javascript_number_to_string;
+use crate::utils::zod::regexes;
 use serde_json::Value;
-use std::sync::OnceLock;
 
 /// Maps to: CC `ValidationResult` in `utils/mcp/elicitationValidation.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,9 +84,8 @@ pub fn get_multi_select_values(schema: &Value) -> Vec<String> {
     let Some(items) = schema.get("items") else {
         return Vec::new();
     };
-    let any_of_values = const_title_array(items.get("anyOf"), "const");
-    if !any_of_values.is_empty() {
-        return any_of_values;
+    if items.get("anyOf").is_some() {
+        return const_title_array(items.get("anyOf"), "const");
     }
     string_array(items.get("enum"))
 }
@@ -99,9 +95,8 @@ pub fn get_multi_select_labels(schema: &Value) -> Vec<String> {
     let Some(items) = schema.get("items") else {
         return Vec::new();
     };
-    let any_of_labels = const_title_array(items.get("anyOf"), "title");
-    if !any_of_labels.is_empty() {
-        return any_of_labels;
+    if items.get("anyOf").is_some() {
+        return const_title_array(items.get("anyOf"), "title");
     }
     string_array(items.get("enum"))
 }
@@ -119,24 +114,22 @@ pub fn get_multi_select_label(schema: &Value, value: &str) -> String {
 
 /// Maps to: CC `getEnumValues(...)`.
 pub fn get_enum_values(schema: &Value) -> Vec<String> {
-    let one_of_values = const_title_array(schema.get("oneOf"), "const");
-    if !one_of_values.is_empty() {
-        return one_of_values;
+    if schema.get("oneOf").is_some() {
+        return const_title_array(schema.get("oneOf"), "const");
     }
     string_array(schema.get("enum"))
 }
 
 /// Maps to: CC `getEnumLabels(...)`.
 pub fn get_enum_labels(schema: &Value) -> Vec<String> {
-    let one_of_labels = const_title_array(schema.get("oneOf"), "title");
-    if !one_of_labels.is_empty() {
-        return one_of_labels;
+    if schema.get("oneOf").is_some() {
+        return const_title_array(schema.get("oneOf"), "title");
     }
-    let enum_names = string_array(schema.get("enumNames"));
-    if !enum_names.is_empty() {
-        return enum_names;
+    // `enumNames ?? enum`.
+    match schema.get("enumNames").filter(|names| !names.is_null()) {
+        Some(names) => string_array(Some(names)),
+        None => string_array(schema.get("enum")),
     }
-    string_array(schema.get("enum"))
 }
 
 /// Maps to: CC `getEnumLabel(...)`.
@@ -150,22 +143,12 @@ pub fn get_enum_label(schema: &Value, value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn plural(count: usize, singular: &str) -> String {
-    if count == 1 {
-        singular.to_string()
-    } else {
-        format!("{singular}s")
-    }
-}
-
+/// Maps to: CC `:187-188`, `:272-273` `formatNum`.
 fn format_num(value: f64, is_integer_schema: bool) -> String {
+    let text = javascript_number_to_string(value);
     if value.fract() == 0.0 && !is_integer_schema {
-        format!("{value:.1}")
+        format!("{text}.0")
     } else {
-        let mut text = value.to_string();
-        if text.ends_with(".0") {
-            text.truncate(text.len() - 2);
-        }
         text
     }
 }
@@ -200,22 +183,16 @@ fn number_range_message(schema: &Value, is_integer_schema: bool) -> String {
     }
 }
 
-fn is_valid_email(value: &str) -> bool {
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
-    EMAIL
-        .get_or_init(|| Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").expect("email regex"))
-        .is_match(value)
-}
-
+/// CC `:155-177`: zod's `.email()`, `.date()` and `.datetime({ offset: true })`.
 fn validate_string_format(value: &str, schema: &Value) -> Option<&'static str> {
     match schema.get("format").and_then(Value::as_str) {
-        Some("email") if !is_valid_email(value) => {
+        Some("email") if !regexes::is_email(value) => {
             Some("Must be a valid email address, e.g. user@example.com")
         }
-        Some("date") if NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() => {
+        Some("date") if !regexes::is_date(value) => {
             Some("Must be a valid date, e.g. 2024-03-15, today, next Monday")
         }
-        Some("date-time") if DateTime::parse_from_rfc3339(value).is_err() => {
+        Some("date-time") if !regexes::is_datetime_with_offset(value) => {
             Some("Must be a valid date-time, e.g. 2024-03-15T14:30:00Z, tomorrow at 3pm")
         }
         _ => None,
@@ -225,13 +202,33 @@ fn validate_string_format(value: &str, schema: &Value) -> Option<&'static str> {
 /// Maps to: CC `validateElicitationInput(...)`.
 pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> ValidationResult {
     if is_enum_schema(schema) {
-        if get_enum_values(schema)
-            .iter()
-            .any(|value| value == string_value)
-        {
+        // CC `:136-142`: `z.never()` without a first value, else `z.enum`,
+        // with zod's own messages.
+        let values = get_enum_values(schema);
+        if values.first().is_none_or(String::is_empty) {
+            return ValidationResult::invalid("Invalid input: expected never, received string");
+        }
+        if values.iter().any(|value| value == string_value) {
             return ValidationResult::valid(Value::String(string_value.to_string()));
         }
-        return ValidationResult::invalid("Invalid enum value");
+        // zod turns the array into an object (`classic/schemas.ts:1493`) and
+        // reads the values back: a repeated one is there once, integer-like
+        // ones come first.
+        let entries = values
+            .into_iter()
+            .map(|value| (value, ()))
+            .collect::<indexmap::IndexMap<_, _>>();
+        let expected = crate::utils::process_env::ecmascript_object_entries(&entries);
+        let quoted = expected
+            .iter()
+            .map(|(value, _)| format!("\"{value}\""))
+            .collect::<Vec<_>>()
+            .join("|");
+        return ValidationResult::invalid(if expected.len() == 1 {
+            format!("Invalid input: expected {quoted}")
+        } else {
+            format!("Invalid option: expected one of {quoted}")
+        });
     }
 
     match schema_type(schema) {
@@ -246,7 +243,7 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
                 if length < min {
                     issues.push(format!(
                         "Must be at least {min} {}",
-                        plural(min as usize, "character")
+                        plural(min as usize, "character", None)
                     ));
                 }
             }
@@ -254,7 +251,7 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
                 if length > max {
                     issues.push(format!(
                         "Must be at most {max} {}",
-                        plural(max as usize, "character")
+                        plural(max as usize, "character", None)
                     ));
                 }
             }
@@ -280,26 +277,29 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
             let range_msg = number_range_message(schema, is_integer_schema);
             // CC `:200-216`, zod v4: `z.coerce.number()` is `Number(value)`
             // and then rejects NaN and the infinities; `.int()` takes a safe
-            // integer only.
+            // integer only. A fraction ends the checks there; an integer past
+            // the safe range goes on to `.min` / `.max`, each of which adds
+            // the same message again.
             let parsed = crate::utils::string_utils::js_string_to_number(string_value);
-            if !parsed.is_finite() {
+            if !parsed.is_finite() || is_integer_schema && parsed.fract() != 0.0 {
                 return ValidationResult::invalid(range_msg);
             }
-            if is_integer_schema
-                && (parsed.fract() != 0.0 || parsed.abs() > 9_007_199_254_740_991.0)
-            {
-                return ValidationResult::invalid(range_msg);
-            }
-            if schema
-                .get("minimum")
-                .and_then(Value::as_f64)
-                .is_some_and(|min| parsed < min)
-                || schema
+            let failed = [
+                is_integer_schema && parsed.abs() > 9_007_199_254_740_991.0,
+                schema
+                    .get("minimum")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|min| parsed < min),
+                schema
                     .get("maximum")
                     .and_then(Value::as_f64)
-                    .is_some_and(|max| parsed > max)
-            {
-                return ValidationResult::invalid(range_msg);
+                    .is_some_and(|max| parsed > max),
+            ]
+            .into_iter()
+            .filter(|failed| *failed)
+            .count();
+            if failed > 0 {
+                return ValidationResult::invalid(vec![range_msg; failed].join("; "));
             }
             ValidationResult::valid(crate::utils::zod::js_number_to_json(parsed))
         }
@@ -365,12 +365,33 @@ pub fn is_date_time_schema(schema: &Value) -> bool {
         && matches!(string_format(schema), Some("date" | "date-time"))
 }
 
-/// Maps to: CC `validateElicitationInputAsync(...)`.
+/// Maps to: CC `:307-336` `validateElicitationInputAsync`: a date that fails
+/// and does not look like ISO 8601 is read as natural language by Haiku.
 pub async fn validate_elicitation_input_async(
     string_value: &str,
     schema: &Value,
+    signal: &crate::tool::AbortController,
 ) -> ValidationResult {
-    validate_elicitation_input(string_value, schema)
+    let sync_result = validate_elicitation_input(string_value, schema);
+    if sync_result.is_valid {
+        return sync_result;
+    }
+
+    if is_date_time_schema(schema) && !looks_like_iso8601(string_value) {
+        let format = if string_format(schema) == Some("date") {
+            DateTimeFormat::Date
+        } else {
+            DateTimeFormat::DateTime
+        };
+        if let Ok(value) = parse_natural_language_date_time(string_value, format, signal).await {
+            let validated_parsed = validate_elicitation_input(&value, schema);
+            if validated_parsed.is_valid {
+                return validated_parsed;
+            }
+        }
+    }
+
+    sync_result
 }
 
 #[cfg(test)]

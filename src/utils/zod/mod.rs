@@ -30,6 +30,7 @@ mod json_schema;
 // re-export, so the narrower surface is restored.
 mod number_to_string;
 mod parse;
+pub mod regexes;
 mod schema;
 
 pub use error::{Issue, IssueCode, PathSegment, ZodError};
