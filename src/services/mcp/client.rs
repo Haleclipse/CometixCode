@@ -1604,7 +1604,8 @@ mod runtime {
 
         /// CC `client.onclose = handler`: replaces the one assigned before.
         /// It runs if the connection ends on its own, or is closed because
-        /// its transport gave up ([`close_transport_and_reconnect`]).
+        /// its transport gave up or its session expired
+        /// ([`close_transport_and_reconnect`]).
         pub(crate) fn set_onclose(
             &self,
             handler: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -3523,7 +3524,7 @@ mod runtime {
             log(
                 "MCP session expired (server returned 404 with session-not-found), triggering reconnection",
             );
-            close_connection(client, Some("session expired"));
+            close_transport_and_reconnect(client, Some("session expired"));
             return true;
         }
         if !matches!(
@@ -3534,7 +3535,7 @@ mod runtime {
         }
         // The transport gave up on its event stream.
         if message.contains("Maximum reconnection attempts") {
-            close_transport_and_reconnect(client, "SSE reconnection exhausted");
+            close_transport_and_reconnect(client, Some("SSE reconnection exhausted"));
             return true;
         }
         let errors = &client.0.consecutive_connection_errors;
@@ -3564,17 +3565,18 @@ mod runtime {
             return false;
         }
         errors.store(0, Ordering::Release);
-        close_transport_and_reconnect(client, "max consecutive terminal errors");
+        close_transport_and_reconnect(client, Some("max consecutive terminal errors"));
         true
     }
 
     /// Maps to: CC `closeTransportAndRejectPending(reason)`
-    /// (`client.ts:1230-1247`): `close_connection`, and the `onclose` runs
-    /// as for a connection that ended on its own, which in a session
-    /// reconnects.
-    fn close_transport_and_reconnect(client: &McpClient, reason: &str) {
+    /// (`client.ts:1230-1247`), and, without a `reason`, to the
+    /// `clearServerCache` of a tool call that found the connection gone
+    /// (`:3223-3231`): `close_connection`, and the `onclose` runs as for a
+    /// connection that ended on its own, which in a session reconnects.
+    fn close_transport_and_reconnect(client: &McpClient, reason: Option<&str>) {
         // Whoever closed it before did what follows.
-        if !close_connection(client, Some(reason)) {
+        if !close_connection(client, reason) {
             return;
         }
         let client = client.clone();
@@ -4360,10 +4362,10 @@ mod runtime {
     ///
     /// CC's `onclose` fires on every close, `cleanup()` and an expired
     /// session's close included. Here it fires only for a connection that
-    /// ended on its own, or whose transport gave up
-    /// ([`close_transport_and_reconnect`]): one closed on purpose (`cleanup`, an expired
-    /// session, `clearServerCache`) does not, so a manual reconnect does not
-    /// also start an automatic one.
+    /// ended on its own, whose transport gave up or whose session expired
+    /// ([`close_transport_and_reconnect`]): one closed on purpose (`cleanup`,
+    /// `clearServerCache`) does not, so a manual reconnect does not also
+    /// start an automatic one.
     fn spawn_service_close_watcher(
         client: McpClient,
         service: RunningService<RoleClient, CometixMcpClientHandler>,
@@ -4855,9 +4857,22 @@ mod runtime {
         name: &str,
         config: &ScopedMcpServerConfig,
     ) -> McpConnectionDiscovery {
+        clear_server_cache(name, Some(config)).await;
+        reconnect_closed_mcp_server(name, config).await
+    }
+
+    /// [`reconnect_mcp_server_impl`] for a server whose connection has just
+    /// closed, past the clearing: whoever ran its `onclose` has cleared it.
+    /// CC's first automatic attempt clears again, in the turn of the close,
+    /// so what it finds is still the closed connection; here a tool call that
+    /// is retried may have made the next one by now, which this is to share
+    /// and not to close.
+    pub(crate) async fn reconnect_closed_mcp_server(
+        name: &str,
+        config: &ScopedMcpServerConfig,
+    ) -> McpConnectionDiscovery {
         // Re-read credentials another process may have changed.
         crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
-        clear_server_cache(name, Some(config)).await;
         let client = connect_to_server(name, config).await;
         let mut result = if client.connection_type() == McpServerConnectionType::Connected {
             if config.transport == Transport::ClaudeAiProxy {
@@ -5204,7 +5219,7 @@ mod runtime {
     /// made under that key through `ensureConnectedClient`, and, when the
     /// close has already dropped the memo, connects anew only to clean that
     /// connection up (`:1648-1673`); here only the failed call's own
-    /// connection is closed.
+    /// connection is closed, and its `onclose` runs.
     fn session_expired(
         client: &McpClient,
         is_session_expired: bool,
@@ -5221,7 +5236,7 @@ mod runtime {
             ),
         );
         crate::services::analytics::log_event("tengu_mcp_session_expired", serde_json::json!({}));
-        close_connection(client, None);
+        close_transport_and_reconnect(client, None);
         super::McpSessionExpiredError::new(client.name())
     }
 
@@ -5510,6 +5525,7 @@ mod runtime {
     }
 }
 
+pub(crate) use runtime::reconnect_closed_mcp_server;
 pub use runtime::{
     McpClient, call_ide_rpc, call_mcp_tool, call_mcp_tool_with_elicitation, cleanup_connection,
     cleanup_memoized_connection, clear_mcp_auth_cache, clear_server_cache, connect_to_server,

@@ -14,8 +14,8 @@ use super::channel_notification::{
 use super::channel_permissions::ChannelPermissionCallbacks;
 use super::client::{
     McpConnectionDiscovery, clear_server_cache, get_mcp_tools_commands_and_resources,
-    reconnect_mcp_server_impl, refresh_mcp_prompts_for_client, refresh_mcp_resources_for_client,
-    refresh_mcp_tools_for_client,
+    reconnect_closed_mcp_server, reconnect_mcp_server_impl, refresh_mcp_prompts_for_client,
+    refresh_mcp_resources_for_client, refresh_mcp_tools_for_client,
 };
 use super::config::{is_mcp_server_disabled, set_mcp_server_enabled};
 use super::types::{
@@ -838,7 +838,19 @@ pub(crate) async fn start_automatic_mcp_reconnect(
                     pending.update_server(pending_reconnect_server_update(&base, attempt));
                 }
                 let reconnect_start = std::time::Instant::now();
-                let result = reconnect_mcp_server_impl(&name, &config).await;
+                let result = if attempt == 1 {
+                    let result = reconnect_closed_mcp_server(&name, &config).await;
+                    // A retried tool call shares the connection, and may
+                    // have lost it again before it has an `onclose`.
+                    let is_lost = |server: &ConnectedMcpServer| server.client.is_closed();
+                    if result.server.as_connected().is_some_and(is_lost) {
+                        reconnect_closed_mcp_server(&name, &config).await
+                    } else {
+                        result
+                    }
+                } else {
+                    reconnect_mcp_server_impl(&name, &config).await
+                };
                 let elapsed = reconnect_start.elapsed().as_millis();
                 let resume = {
                     let _turn = crate::state::store::enter_store_turn_segment();
