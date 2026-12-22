@@ -364,21 +364,25 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                 for content in &user.content {
                     match content {
                         UserContent::ToolResult(result) => {
-                            let tokens =
-                                (crate::services::token_estimation::rough_token_count_estimation(
+                            // A result read back with a content array has the
+                            // text of it in `content` too.
+                            let tokens = if result.content_blocks.is_empty() {
+                                crate::services::token_estimation::rough_token_count_estimation(
                                     &result.content,
-                                ) as u64)
-                                    + result
-                                        .content_blocks
-                                        .iter()
-                                        .map(|block| {
-                                            serde_json::to_value(block)
-                                                .ok()
-                                                .as_ref()
-                                                .map(estimate_json)
-                                                .unwrap_or_default()
-                                        })
-                                        .sum::<u64>();
+                                ) as u64
+                            } else {
+                                result
+                                    .content_blocks
+                                    .iter()
+                                    .map(|block| {
+                                        serde_json::to_value(block)
+                                            .ok()
+                                            .as_ref()
+                                            .map(estimate_json)
+                                            .unwrap_or_default()
+                                    })
+                                    .sum::<u64>()
+                            };
                             breakdown.tool_result_tokens += tokens;
                             let name = tool_use_names
                                 .get(&result.tool_use_id.0)

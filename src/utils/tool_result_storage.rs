@@ -4,9 +4,11 @@
 //! The official implementation can persist large tool results and replace
 //! them with previews (`buildLargeToolResultMessage`:189,
 //! `generatePreview`:339, driven by `Tool.maxResultSizeChars` Tool.ts:466).
-//! Session persistence is live; mapped text results use the per-tool threshold
-//! before model delivery, and the aggregate per-message budget remains a
-//! separate replay-stable pass. Non-text result persistence stays explicit.
+//! Session persistence is live; mapped results, text or an array of text
+//! blocks, use the per-tool threshold before model delivery, and the
+//! aggregate per-message budget remains a separate replay-stable pass.
+
+use crate::types::message::ToolResultContentBlock;
 
 pub const TOOL_RESULT_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";
 /// Maps to CC `utils/toolResultStorage.ts` `PERSISTED_OUTPUT_TAG`.
@@ -301,13 +303,26 @@ fn per_message_budget_limit_from_feature_value(value: Option<&serde_json::Value>
 }
 
 /// Maps to CC `utils/toolResultStorage.ts` `isToolResultContentEmpty(...)`
-/// (`:250-265`): a string is empty when its ECMAScript `trim()` is.
+/// (`:250-265`): a string is empty when its ECMAScript `trim()` is, an array
+/// when each of its blocks is a text block whose `text` is, or is no string.
+/// The content is the array `content_blocks` when there is one.
 pub fn is_tool_result_content_empty(
     content: &str,
-    content_blocks: &[crate::types::message::ToolResultContentBlock],
+    content_blocks: &[ToolResultContentBlock],
 ) -> bool {
     use crate::utils::string_utils::JsTrim;
-    content_blocks.is_empty() && content.js_trim().is_empty()
+    if content_blocks.is_empty() {
+        return content.js_trim().is_empty();
+    }
+    content_blocks.iter().all(|block| match block {
+        ToolResultContentBlock::Text { text } => text.js_trim().is_empty(),
+        // What reads as no `Text` is a text block whose `text` is no string.
+        ToolResultContentBlock::RawBlock(block) => {
+            block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                && block.get("text").is_some_and(|text| !text.is_string())
+        }
+        _ => false,
+    })
 }
 
 /// The TypeError CC's `maybePersistLargeToolResult` (`:272-306`) throws on a
@@ -321,7 +336,7 @@ pub fn is_tool_result_content_empty(
 /// renames `content`, and Bun words each one differently. A text block whose
 /// `text` is neither a string, `null`, nor missing adds its `text.length`
 /// (`NaN` for most), and CC may persist on that size; that is not a throw,
-/// and the text-only persistence here does not follow it.
+/// and [`content_size`] counts such a block as nothing.
 pub fn tool_result_content_type_error(content: Option<&serde_json::Value>) -> Option<String> {
     use crate::utils::string_utils::JsTrim;
     use serde_json::Value;
@@ -445,8 +460,39 @@ pub fn persist_tool_result_text(
     content: &str,
     tool_use_id: &str,
 ) -> Result<PersistedToolResult, PersistToolResultError> {
+    persist_tool_result(content, tool_use_id, false)
+}
+
+/// Maps to CC `utils/toolResultStorage.ts` `persistToolResult(...)` array arm
+/// (`:141-155`): the blocks as JSON, text blocks only.
+fn persist_tool_result_blocks(
+    content_blocks: &[ToolResultContentBlock],
+    tool_use_id: &str,
+) -> Result<PersistedToolResult, PersistToolResultError> {
+    if content_blocks
+        .iter()
+        .any(|block| !matches!(block, ToolResultContentBlock::Text { .. }))
+    {
+        return Err(PersistToolResultError {
+            error: "Cannot persist tool results containing non-text content".to_string(),
+        });
+    }
+    let content =
+        serde_json::to_string_pretty(content_blocks).map_err(|error| PersistToolResultError {
+            error: error.to_string(),
+        })?;
+    persist_tool_result(&content, tool_use_id, true)
+}
+
+/// Maps to CC `utils/toolResultStorage.ts` `persistToolResult(...)`
+/// (`:153-183`), from the text to write on.
+fn persist_tool_result(
+    content: &str,
+    tool_use_id: &str,
+    is_json: bool,
+) -> Result<PersistedToolResult, PersistToolResultError> {
     ensure_tool_results_dir();
-    let filepath = get_tool_result_path(tool_use_id, false);
+    let filepath = get_tool_result_path(tool_use_id, is_json);
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -473,7 +519,7 @@ pub fn persist_tool_result_text(
     Ok(PersistedToolResult {
         filepath,
         original_size: content.encode_utf16().count(),
-        is_json: false,
+        is_json,
         preview,
         has_more,
     })
@@ -535,6 +581,46 @@ pub fn generate_preview(content: &str, preview_size_units: usize) -> (String, bo
     // boundary. Rust strings cannot represent a lone surrogate, so keep the
     // preceding complete scalar instead.
     (content[..cut].to_string(), true)
+}
+
+/// Maps to: CC `maybePersistLargeToolResult` (`:301-333`) past its emptiness
+/// guard, for a block whose content is `content`, or the array
+/// `content_blocks` when there is one: an array with an image goes as it is,
+/// one whose text is past the tool's threshold is persisted and becomes its
+/// `<persisted-output>` message.
+pub fn maybe_persist_large_tool_result(
+    content: String,
+    content_blocks: Vec<ToolResultContentBlock>,
+    tool_name: &str,
+    tool_use_id: &str,
+    declared_max: usize,
+) -> (String, Vec<ToolResultContentBlock>) {
+    if content_blocks.is_empty() {
+        let content =
+            maybe_persist_large_tool_result_text(&content, tool_name, tool_use_id, declared_max);
+        return (content, content_blocks);
+    }
+    if content_blocks.iter().any(ToolResultContentBlock::is_image)
+        || content_size(&content_blocks) <= get_persistence_threshold(tool_name, declared_max)
+    {
+        return (content, content_blocks);
+    }
+    match persist_tool_result_blocks(&content_blocks, tool_use_id) {
+        Ok(result) => (build_large_tool_result_message(&result), Vec::new()),
+        Err(_) => (content, content_blocks),
+    }
+}
+
+/// Maps to: CC `contentSize` (`:518-529`) of an array: its text blocks'
+/// lengths, in UTF-16 units.
+fn content_size(content_blocks: &[ToolResultContentBlock]) -> usize {
+    content_blocks
+        .iter()
+        .map(|block| match block {
+            ToolResultContentBlock::Text { text } => text.encode_utf16().count(),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Source-shaped per-tool result persistence for already-mapped text output.
@@ -809,29 +895,32 @@ fn collect_tool_result_groups(
                     let crate::types::message::UserContent::ToolResult(result) = content else {
                         continue;
                     };
-                    let has_api_content_blocks = !result.content_blocks.is_empty();
-                    if !has_api_content_blocks && result.content.is_empty() {
-                        continue;
-                    }
-                    if is_content_already_compacted(&result.content) {
-                        continue;
-                    }
-                    let len = if has_api_content_blocks {
-                        // CC `contentSize(...)` only counts text blocks for
-                        // array content. Rust currently only models
-                        // non-text `tool_reference` blocks, so their
-                        // aggregate budget contribution is zero.
-                        0
+                    // CC `collectCandidatesFromMessage` (`:561-572`), over
+                    // the array when the content is one.
+                    let blocks = &result.content_blocks;
+                    let len = if blocks.is_empty() {
+                        if result.content.is_empty()
+                            || is_content_already_compacted(&result.content)
+                        {
+                            continue;
+                        }
+                        result.content.encode_utf16().count()
                     } else {
-                        result.content.chars().count()
+                        if blocks.iter().any(ToolResultContentBlock::is_image) {
+                            continue;
+                        }
+                        content_size(blocks)
                     };
                     current.push(ToolResultCandidate {
                         message_index,
                         content_index,
                         tool_use_id: result.tool_use_id.0.clone(),
                         len,
-                        clearable: !has_api_content_blocks
-                            && !result.content.is_empty()
+                        // An array with a block that is no text cannot be
+                        // persisted (`:144-151`), so CC leaves it be.
+                        clearable: blocks
+                            .iter()
+                            .all(|block| matches!(block, ToolResultContentBlock::Text { .. }))
                             && result.content != TOOL_RESULT_CLEARED_MESSAGE,
                     });
                 }

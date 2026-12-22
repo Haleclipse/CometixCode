@@ -808,61 +808,9 @@ pub(crate) fn parse_user_content_block(
             let content_blocks = match block.get("content") {
                 Some(serde_json::Value::Array(arr)) => arr
                     .iter()
-                    .map(|content_block| {
-                        use crate::types::message::{
-                            ToolResultContentBlock, ToolResultMediaSource,
-                        };
-                        let typed = || match content_block
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                        {
-                            Some("tool_reference") => content_block
-                                .get("tool_name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|tool_name| ToolResultContentBlock::ToolReference {
-                                    tool_name: tool_name.to_string(),
-                                }),
-                            Some("text") => content_block
-                                .get("text")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|text| ToolResultContentBlock::Text {
-                                    text: text.to_string(),
-                                }),
-                            Some("image") => serde_json::from_value::<ToolResultContentBlock>(
-                                content_block.clone(),
-                            )
-                            .ok(),
-                            Some("document") => {
-                                let source = content_block.get("source")?;
-                                let media_source = ToolResultMediaSource {
-                                    kind: source
-                                        .get("type")
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or("base64")
-                                        .to_string(),
-                                    media_type: source
-                                        .get("media_type")
-                                        .and_then(serde_json::Value::as_str)?
-                                        .to_string(),
-                                    data: source
-                                        .get("data")
-                                        .and_then(serde_json::Value::as_str)?
-                                        .to_string(),
-                                };
-                                Some(ToolResultContentBlock::Document {
-                                    source: media_source,
-                                })
-                            }
-                            _ => None,
-                        };
-                        // A block it cannot type — another type, a URL or
-                        // text document, a malformed one — whole, as CC
-                        // sends the SDK's blocks and resumes the recorded
-                        // ones (`createUserMessage({content})`).
-                        typed().unwrap_or_else(|| {
-                            ToolResultContentBlock::RawBlock(content_block.clone())
-                        })
-                    })
+                    // As CC sends the SDK's blocks and resumes the recorded
+                    // ones (`createUserMessage({content})`).
+                    .map(crate::types::message::ToolResultContentBlock::from_content_block)
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };

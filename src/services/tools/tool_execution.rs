@@ -2116,6 +2116,12 @@ fn mcp_tool_result_message(
         // client.ts:1898) and the by-tool-name dispatch renders it.
         _ => crate::services::mcp::client::mcp_content_summary(&data),
     };
+    let content_blocks = mcp_tool_result_block_content(tool, &data)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(crate::types::message::ToolResultContentBlock::from_content_block)
+        .collect();
     // CC `:1457-1460`: an ordinary subagent's row drops the raw output.
     let tool_use_result =
         (context.agent_id.is_none() || context.preserve_tool_use_results).then_some(data);
@@ -2125,6 +2131,7 @@ fn mcp_tool_result_message(
         content,
         false,
     )
+    .with_tool_result_content_blocks(content_blocks)
     .with_tool_use_result(tool_use_result)
 }
 
@@ -4415,8 +4422,12 @@ pub(crate) fn transcript_tool_result_to_model_message(
     let content = &block.content;
 
     let mut content_blocks = Vec::new();
-    let model_content = if tool_name
-        == crate::tools::ask_user_question_tool::prompt::ASK_USER_QUESTION_TOOL_NAME
+    let model_content = if !block.content_blocks.is_empty() {
+        // An array goes to the model as it is (`MCPTool.ts:70-76`), whatever
+        // the tool is called: an SDK server's may have a built-in's name.
+        content_blocks = block.content_blocks.clone();
+        String::new()
+    } else if tool_name == crate::tools::ask_user_question_tool::prompt::ASK_USER_QUESTION_TOOL_NAME
         && matches!(status, ToolResultStatus::Success)
     {
         // Maps to CC `AskUserQuestionTool.mapToolResultToToolResultBlockParam(...)`.
@@ -4485,27 +4496,31 @@ pub(crate) fn transcript_tool_result_to_model_message(
     } else {
         content.clone()
     };
-    let model_content = if crate::utils::tool_result_storage::is_tool_result_content_empty(
-        &model_content,
-        &content_blocks,
-    ) {
-        crate::utils::tool_result_storage::empty_tool_result_content_marker(tool_name)
-    } else {
-        model_content
-    };
-    let model_content = if matches!(status, ToolResultStatus::Success) && content_blocks.is_empty()
-    {
+    let (model_content, content_blocks) =
+        if crate::utils::tool_result_storage::is_tool_result_content_empty(
+            &model_content,
+            &content_blocks,
+        ) {
+            (
+                crate::utils::tool_result_storage::empty_tool_result_content_marker(tool_name),
+                Vec::new(),
+            )
+        } else {
+            (model_content, content_blocks)
+        };
+    let (model_content, content_blocks) = if matches!(status, ToolResultStatus::Success) {
         let declared_max = find_tool_call(tool_name)
             .map(|tool| tool.max_result_size_chars())
             .unwrap_or(crate::tool::DEFAULT_MAX_RESULT_SIZE_CHARS);
-        crate::utils::tool_result_storage::maybe_persist_large_tool_result_text(
-            &model_content,
+        crate::utils::tool_result_storage::maybe_persist_large_tool_result(
+            model_content,
+            content_blocks,
             tool_name,
             tool_use_id,
             declared_max,
         )
     } else {
-        model_content
+        (model_content, content_blocks)
     };
 
     Some(UserMessage {

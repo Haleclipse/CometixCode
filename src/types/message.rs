@@ -967,6 +967,8 @@ pub struct ToolUseBlock {
 ///   (CC `FileReadTool.mapToolResultToToolResultBlockParam` image branch)
 /// - `text` / media from Bash `structuredContent` passthrough
 ///   (CC `BashTool.mapToolResultToToolResultBlockParam` structured branch)
+/// - `text` / `image`, or whatever a PostToolUse hook put in their place, from
+///   an MCP tool (CC `MCPTool.mapToolResultToToolResultBlockParam`)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolResultContentBlock {
@@ -988,9 +990,10 @@ pub enum ToolResultContentBlock {
     RawImage(serde_json::Value),
     /// Any other block `smooshIntoToolResult` folds in from a user message's
     /// [`UserContent::RawBlock`] (`messages.ts:2534-2600` concatenates the
-    /// siblings whatever their type), or one a tool result held that the
-    /// reader (`conversation::parse_user_content_block`) cannot type — from
-    /// an SDK user line or a transcript. Serializes as the raw block.
+    /// siblings whatever their type), or one a tool result held that
+    /// [`Self::from_content_block`] cannot type — from an SDK user line, a
+    /// transcript, or a hook's replacement of an MCP tool's output.
+    /// Serializes as the raw block.
     #[serde(untagged)]
     RawBlock(serde_json::Value),
 }
@@ -1071,6 +1074,20 @@ impl ToolResultContentBlock {
         }
         Self::text(value.to_string())
     }
+
+    /// A block of a content array CC keeps as it is, sending it or reading it
+    /// back. One the port cannot type — another type, a URL or text document,
+    /// a malformed one — goes whole; one it can loses any key its type does
+    /// not have (a text block's `citations`).
+    pub fn from_content_block(value: &serde_json::Value) -> Self {
+        serde_json::from_value::<Self>(value.clone())
+            .unwrap_or_else(|_| Self::RawBlock(value.clone()))
+    }
+
+    /// CC `b.type === 'image'`; an image is never a [`Self::RawBlock`].
+    pub fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. } | Self::RawImage(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1093,13 +1110,15 @@ pub struct ToolResult {
 impl ToolResult {
     /// Derive the render-time status the old row field used to store. Mirrors
     /// CC `UserToolResultMessage.tsx:43-90` dispatch order (cancel sentinel →
-    /// reject sentinel → is_error → success). Callers that still need a
+    /// reject sentinel → is_error → success), whose sentinels are strings: a
+    /// content array starts with neither. Callers that still need a
     /// `ToolResultStatus` (grouping, collapse, hook seam) die in batch C /
     /// the per-tool display drain.
     pub fn derived_status(&self) -> ToolResultStatus {
-        if crate::utils::messages::is_tool_cancel_message(&self.content) {
+        let is_string = self.content_blocks.is_empty();
+        if is_string && crate::utils::messages::is_tool_cancel_message(&self.content) {
             ToolResultStatus::Canceled
-        } else if crate::utils::messages::is_plain_tool_reject_message(&self.content) {
+        } else if is_string && crate::utils::messages::is_plain_tool_reject_message(&self.content) {
             ToolResultStatus::Rejected
         } else if self.is_error {
             ToolResultStatus::Error
@@ -1777,16 +1796,36 @@ impl RenderableMessage {
     /// [`Self::user_tool_result`]. Maps to: CC recording the tool's typed
     /// output beside the model-facing block; no-op on other message shapes.
     pub fn with_tool_use_result(mut self, tool_use_result: Option<serde_json::Value>) -> Self {
-        if let RenderableMessageKind::User { message } = &mut self.kind {
-            if let Some(UserContent::ToolResult(result)) = message
-                .content
-                .iter_mut()
-                .find(|content| matches!(content, UserContent::ToolResult(_)))
-            {
-                result.tool_use_result = tool_use_result;
-            }
+        if let Some(result) = self.tool_result_mut() {
+            result.tool_use_result = tool_use_result;
         }
         self
+    }
+
+    /// Give the block of a message built by [`Self::user_tool_result`] the
+    /// array CC has as its `content`; the port's `content` stays the text of
+    /// it. No-op on other message shapes.
+    pub fn with_tool_result_content_blocks(
+        mut self,
+        content_blocks: Vec<ToolResultContentBlock>,
+    ) -> Self {
+        if let Some(result) = self.tool_result_mut() {
+            result.content_blocks = content_blocks;
+        }
+        self
+    }
+
+    fn tool_result_mut(&mut self) -> Option<&mut ToolResult> {
+        let RenderableMessageKind::User { message } = &mut self.kind else {
+            return None;
+        };
+        message
+            .content
+            .iter_mut()
+            .find_map(|content| match content {
+                UserContent::ToolResult(result) => Some(result),
+                _ => None,
+            })
     }
 
     pub fn system(uuid: impl Into<String>, content: impl Into<String>) -> Self {

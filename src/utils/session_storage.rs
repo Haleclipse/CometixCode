@@ -1228,7 +1228,7 @@ fn transcript_user_content_blocks(
                             .map(|blocks| {
                                 blocks
                                     .iter()
-                                    .map(crate::types::message::ToolResultContentBlock::from_structured_value)
+                                    .map(crate::types::message::ToolResultContentBlock::from_content_block)
                                     .collect()
                             })
                             .unwrap_or_default(),

@@ -370,21 +370,22 @@ pub fn transform_mcp_result(
     .into())
 }
 
-/// Maps to: CC `MCPTool.ts:70-76` `mapToolResultToToolResultBlockParam`,
-/// which passes the content through: the port's text projection of an MCP
-/// tool's output — what `processMCPResult` left, or what a PostToolUse hook's
-/// `updatedMCPToolOutput` replaced it with.
+/// The text of an MCP tool's output — what `processMCPResult` left, or what a
+/// PostToolUse hook's `updatedMCPToolOutput` replaced it with. A string is
+/// what `mapToolResultToToolResultBlockParam` (`MCPTool.ts:70-76`) passes
+/// through to the model; an array goes there as its blocks, and this is only
+/// its row's text, which leaves an image's data to them.
 pub fn mcp_content_summary(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .map(|block| {
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| json_stringify(block))
+            .map(|block| match block.get("text").and_then(Value::as_str) {
+                Some(text) => text.to_string(),
+                None if block.get("type").and_then(Value::as_str) == Some("image") => {
+                    "[Image]".to_string()
+                }
+                None => json_stringify(block),
             })
             .collect::<Vec<_>>()
             .join("\n"),

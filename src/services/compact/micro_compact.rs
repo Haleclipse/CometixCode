@@ -427,6 +427,7 @@ fn maybe_time_based_microcompact(
                 let estimate = calculate_tool_result_tokens(tool_result);
                 tokens_saved = tokens_saved.saturating_add(estimate);
                 tool_result.content = TIME_BASED_MC_CLEARED_MESSAGE.to_string();
+                tool_result.content_blocks.clear();
             }
         }
     }

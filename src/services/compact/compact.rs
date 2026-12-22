@@ -89,6 +89,15 @@ pub fn strip_images_from_messages(messages: &[Message]) -> Vec<Message> {
                                     } => crate::types::message::ToolResultContentBlock::text(
                                         "[document]",
                                     ),
+                                    crate::types::message::ToolResultContentBlock::RawBlock(
+                                        block,
+                                    ) if block.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("document") =>
+                                    {
+                                        crate::types::message::ToolResultContentBlock::text(
+                                            "[document]",
+                                        )
+                                    }
                                     block => block,
                                 })
                                 .collect();
