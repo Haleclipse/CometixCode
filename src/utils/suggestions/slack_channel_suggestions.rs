@@ -197,10 +197,13 @@ async fn fetch_channels(clients: &[McpServerConnection], query: &str) -> Vec<Str
             return Vec::new();
         }
     };
-    let raw_text = result
-        .content
+    let Some(content) = result["content"].as_array() else {
+        return Vec::new();
+    };
+    let raw_text = content
         .iter()
-        .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+        .filter(|content| content["type"] == "text")
+        .filter_map(|content| content["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
     parse_channels(&unwrap_results(&raw_text))

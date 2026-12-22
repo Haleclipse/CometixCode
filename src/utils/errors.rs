@@ -293,7 +293,7 @@ impl std::error::Error for TelemetrySafeError {}
 
 /// What the MCP SDK rejects a request with when it is no `McpError`: an error
 /// of its transports, of the `fetch` under them, or of the result's schema.
-/// It is put over rmcp's own error as its context.
+/// It is put over rmcp's own error as its context, where there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpSdkError {
     /// `constructor.name`.

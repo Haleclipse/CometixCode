@@ -943,8 +943,8 @@ mod runtime {
     use http::{HeaderName, HeaderValue};
     use rmcp::handler::client::ClientHandler;
     use rmcp::model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientJsonRpcMessage,
-        ClientNotification, CustomNotification, CustomRequest, CustomResult,
+        CallToolRequestParams, ClientCapabilities, ClientJsonRpcMessage, ClientNotification,
+        CustomNotification, CustomRequest, CustomResult,
         ElicitRequestParams as RmcpElicitRequestParams, ElicitResult as RmcpElicitResult,
         ElicitationAction as RmcpElicitationAction, ElicitationCapability, ErrorCode,
         GetPromptRequestParams, Implementation, InitializeRequestParams, ProgressNotificationParam,
@@ -1361,13 +1361,23 @@ mod runtime {
         /// `callMCPTool`'s handling. Under an aborted `signal` nothing is sent
         /// and the error is [`abort_reason_error`]'s; the SDK's own timeout
         /// and an abort while the request is out reject with an `McpError`.
+        /// The result is what the SDK's `CallToolResultSchema` makes of it.
+        ///
+        /// Cometix-specific deviation: rmcp has read the result by then. Of
+        /// one with a `content`, `structuredContent`, `isError` or `_meta` it
+        /// keeps only the keys it knows, so a `toolResult` or an `error`
+        /// beside them is gone, where the SDK's loose schema keeps both; and
+        /// a `null` it takes for a missing value, which the SDK refuses. One
+        /// with a key of another request's result, such as `tools` or
+        /// `messages`, it takes for that, without the `content`: it is
+        /// refused, where the SDK ignores the key.
         pub(crate) async fn call_tool(
             &self,
             params: CallToolRequestParams,
             timeout: Duration,
             signal: Option<&crate::tool::AbortController>,
             on_progress: Option<ProgressHandler>,
-        ) -> anyhow::Result<CallToolResult> {
+        ) -> anyhow::Result<Value> {
             let peer = self.peer()?;
             // `signal.throwIfAborted()` (`shared/protocol.js:628`).
             if let Some(signal) = signal.filter(|signal| signal.is_aborted()) {
@@ -1378,12 +1388,33 @@ mod runtime {
             );
             let response =
                 request_with_options(self, peer, request, timeout, signal, on_progress).await;
-            let error = match response {
-                Ok(rmcp::model::ServerResult::CallToolResult(result)) => return Ok(result),
-                Ok(_) => ServiceError::UnexpectedResponse,
-                Err(error) => error,
+            use rmcp::model::ServerResult;
+            let result = match response {
+                // `{}`, and one with a `toolResult` alone, are no
+                // `CallToolResult` to rmcp; neither has lost anything.
+                Ok(
+                    result @ (ServerResult::CallToolResult(_)
+                    | ServerResult::TaskAckResult(_)
+                    | ServerResult::EmptyResult(_)
+                    | ServerResult::CustomResult(_)),
+                ) => serde_json::to_value(result)?,
+                Ok(_) => {
+                    let error = anyhow::Error::new(ServiceError::UnexpectedResponse);
+                    return Err(request_failed(self, error));
+                }
+                Err(error) => return Err(request_failed(self, anyhow::Error::new(error))),
             };
-            Err(request_failed(self, anyhow::Error::new(error)))
+            // `safeParse(resultSchema, response.result)` (`:688-695`).
+            crate::utils::zod::safe_parse(
+                crate::utils::mcp_sdk::types::call_tool_result_schema(),
+                &result,
+            )
+            .map_err(|error| {
+                anyhow::Error::msg(crate::utils::errors::McpSdkError {
+                    class: "$ZodError",
+                    message: error.message(),
+                })
+            })
         }
 
         /// Maps to: SDK `Protocol._onprogress` (`shared/protocol.js:416-440`):
@@ -4774,8 +4805,10 @@ mod runtime {
     /// <message>` (`types.js:2016-2022`, `protocol.js:259`, `:705`, `:677`),
     /// which CC's tools throw with that message; a failed send rejects with
     /// what the transport threw ([`send_rejection`]), a result the schema
-    /// refuses with a `$ZodError`, whose message is rmcp's here. rmcp's own
-    /// error is put behind it, still there to downcast.
+    /// refuses with a `$ZodError`: here one rmcp does not take for the
+    /// request's, and the message is rmcp's ([`McpClient::call_tool`] has the
+    /// schema's own). rmcp's own error is put behind it, still there to
+    /// downcast.
     fn sdk_error(error: anyhow::Error) -> anyhow::Error {
         // The SDK's stdio `send` does not reject for a pipe the server has left
         // (`client/stdio.js:173-186`): it shows as the connection's close.
@@ -4894,7 +4927,7 @@ mod runtime {
             .call_tool(params, timeout, Some(signal), on_progress)
             .await;
         let result = match called {
-            Ok(result) => serde_json::to_value(result)?,
+            Ok(result) => result,
             // `:3074-3081` races the call with a timeout of its own, as long
             // as the SDK's and started before it: that one's error is what is
             // thrown, and the SDK's still cancels the request.
@@ -4921,9 +4954,8 @@ mod runtime {
             // `:3125-3142`: a non-empty `content` decides, even when its
             // first block has no text; only without one does the legacy
             // `error` field count.
-            // Cometix-specific deviation: rmcp's typed `CallToolResult` drops
-            // an `error` key the SDK's loose schema keeps, so that legacy
-            // branch reads nothing here and gives `Unknown error`.
+            // That branch reads nothing here (`McpClient::call_tool`) and
+            // gives `Unknown error`.
             let error_details = match result
                 .get("content")
                 .and_then(Value::as_array)

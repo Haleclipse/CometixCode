@@ -3,8 +3,8 @@
 //! rmcp carries the protocol's types; what is here is what the carrier reads
 //! that rmcp does not have: the protocol version the OAuth discovery
 //! requests carry, the ones a server may answer with, the schemas the SDK
-//! `Client` validates an elicitation and its handler's answer against, and
-//! the message `McpError` builds.
+//! `Client` validates an elicitation, its handler's answer and a tool's
+//! result against, and the message `McpError` builds.
 
 use crate::utils::zod::{self, ObjectField, Schema};
 use serde_json::json;
@@ -182,6 +182,142 @@ pub(crate) fn elicit_result_schema() -> &'static Schema {
             ),
         ])
     })
+}
+
+/// Maps to: `CallToolResultSchema` (`:1276-1305`): what a `tools/call` is
+/// answered with. A loose object, so the older protocols' `toolResult` stays;
+/// a missing `content` is an empty one.
+pub(crate) fn call_tool_result_schema() -> &'static Schema {
+    static SCHEMA: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        zod::passthrough_object(vec![
+            // `RequestMetaSchema` (`:46-55`).
+            (
+                "_meta",
+                zod::passthrough_object(vec![
+                    (
+                        "progressToken",
+                        zod::union(vec![zod::string(), zod::number().int()]).optional(),
+                    ),
+                    (
+                        "io.modelcontextprotocol/related-task",
+                        zod::object(vec![("taskId", zod::string())]).optional(),
+                    ),
+                ])
+                .optional(),
+            ),
+            (
+                "content",
+                zod::array(content_block_schema()).default(json!([])),
+            ),
+            ("structuredContent", zod::record(zod::any()).optional()),
+            ("isError", zod::boolean().optional()),
+        ])
+    })
+}
+
+/// Maps to: `ContentBlockSchema` (`:1118-1124`) with the schemas it unites
+/// (`:1002-1063`, `:1094-1114`).
+fn content_block_schema() -> Schema {
+    let string = || zod::string().optional();
+    let meta = || ("_meta", zod::record(zod::any()).optional());
+    // `Base64Schema` (`:743-753`).
+    let base64 = || zod::string().refine(is_atob_input, "Invalid Base64 string");
+    // `AnnotationsSchema` (`:767-780`). zod reports a bad `lastModified` as an
+    // `invalid_format`; here it is a `custom` issue with the same message.
+    let annotations = || {
+        let role = zod::enumeration(vec!["user", "assistant"]);
+        let date = zod::string().refine(
+            |value| {
+                value
+                    .as_str()
+                    .is_some_and(zod::regexes::is_datetime_with_offset)
+            },
+            "Invalid ISO datetime",
+        );
+        let fields = vec![
+            ("audience", zod::array(role).optional()),
+            ("priority", zod::number().min(0).max(1).optional()),
+            ("lastModified", date.optional()),
+        ];
+        ("annotations", zod::object(fields).optional())
+    };
+    let tag = |r#type: &str| ("type", zod::literal(json!(r#type)));
+    let media = |r#type: &str| {
+        zod::object(vec![
+            tag(r#type),
+            ("data", base64()),
+            ("mimeType", zod::string()),
+            annotations(),
+            meta(),
+        ])
+    };
+    let resource_contents = |body: ObjectField| {
+        zod::object(vec![
+            ("uri", zod::string()),
+            ("mimeType", string()),
+            meta(),
+            body,
+        ])
+    };
+    let icon = zod::object(vec![
+        ("src", zod::string()),
+        ("mimeType", string()),
+        ("sizes", zod::array(zod::string()).optional()),
+        ("theme", zod::enumeration(vec!["light", "dark"]).optional()),
+    ]);
+    zod::union(vec![
+        zod::object(vec![
+            tag("text"),
+            ("text", zod::string()),
+            annotations(),
+            meta(),
+        ]),
+        media("image"),
+        media("audio"),
+        // `ResourceLinkSchema`, `ResourceSchema` (`:784-810`) with a type.
+        zod::object(vec![
+            ("name", zod::string()),
+            ("title", string()),
+            ("icons", zod::array(icon).optional()),
+            ("uri", zod::string()),
+            ("description", string()),
+            ("mimeType", string()),
+            annotations(),
+            ("_meta", zod::passthrough_object(vec![]).optional()),
+            tag("resource_link"),
+        ]),
+        zod::object(vec![
+            tag("resource"),
+            (
+                "resource",
+                zod::union(vec![
+                    resource_contents(("text", zod::string())),
+                    resource_contents(("blob", base64())),
+                ]),
+            ),
+            annotations(),
+            meta(),
+        ]),
+    ])
+}
+
+/// Whether `atob(value)` does not throw: the "forgiving-base64 decode", which
+/// takes white space anywhere and lets the padding out.
+fn is_atob_input(value: &serde_json::Value) -> bool {
+    let data = value.as_str().unwrap_or_default().bytes();
+    let mut data: Vec<u8> = data
+        .filter(|byte| !matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' '))
+        .collect();
+    if data.len() % 4 == 0 {
+        for _ in 0..2 {
+            data.pop_if(|byte| *byte == b'=');
+        }
+    }
+    data.len() % 4 != 1
+        && data
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
 }
 
 /// Maps to: `new McpError(code, message)` (`:2016-2022`): the error's
