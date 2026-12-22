@@ -9,7 +9,11 @@
 
 use crate::components::markdown::{PERMISSION_COLOR_END, PERMISSION_COLOR_START};
 use crate::constants::figures::figures;
-use crate::utils::truncate::char_width;
+use crate::utils::ansi_tokenize::{
+    AnsiCode, Token, ansi_codes_to_string, tokenize, undo_ansi_codes,
+};
+use crate::utils::slice_ansi::active_start_codes;
+use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 use iocraft::string_width;
 use marked_rs::Align;
@@ -231,17 +235,20 @@ impl MarkdownTableLayout {
                 .enumerate()
                 .map(|(idx, min)| {
                     if total_overflow == 0 {
-                        *min
-                    } else {
-                        min + (overflows[idx] * extra_space / total_overflow)
+                        return *min;
                     }
+                    let share = overflows[idx] as f64 / total_overflow as f64;
+                    min + (share * extra_space as f64).floor() as usize
                 })
                 .collect()
         } else {
             needs_hard_wrap = true;
+            let scale_factor = available_width as f64 / total_min as f64;
             min_widths
                 .iter()
-                .map(|width| ((*width * available_width) / total_min.max(1)).max(MIN_COLUMN_WIDTH))
+                .map(|width| {
+                    ((*width as f64 * scale_factor).floor() as usize).max(MIN_COLUMN_WIDTH)
+                })
                 .collect()
         };
 
@@ -401,11 +408,12 @@ impl MarkdownTableLayout {
             }
 
             for (col_idx, cell) in row.iter().enumerate() {
+                // CC `:264` `getPlainText`
                 let label = self
                     .headers
                     .get(col_idx)
+                    .map(|label| strip_ansi_for_width(label))
                     .filter(|label| !label.is_empty())
-                    .cloned()
                     .unwrap_or_else(|| format!("Column {}", col_idx + 1));
                 let value = normalize_vertical_table_value(cell);
                 let first_line_width = self
@@ -422,7 +430,7 @@ impl MarkdownTableLayout {
                         let remaining = first_pass
                             .iter()
                             .skip(1)
-                            .map(|line| line.trim())
+                            .map(|line| trim_wrapped_row(line))
                             .collect::<Vec<_>>()
                             .join(" ");
                         let mut next = vec![first_line];
@@ -436,7 +444,7 @@ impl MarkdownTableLayout {
                     wrapped_value.first().map(String::as_str).unwrap_or("")
                 ));
                 for line in wrapped_value.iter().skip(1) {
-                    if !line.trim().is_empty() {
+                    if !trim_wrapped_row(line).is_empty() {
                         lines.push(format!("{wrap_indent}{line}"));
                     }
                 }
@@ -468,218 +476,140 @@ fn ideal_cell_width(cell: &str) -> usize {
     string_width(cell).max(MIN_COLUMN_WIDTH)
 }
 
-/// Maps to: CC `MarkdownTable.tsx#wrapText`.
+/// The styles open at a point of a cell.
+#[derive(Default)]
+struct CellStyle {
+    codes: Vec<AnsiCode>,
+    permission_color: bool,
+}
+
+impl CellStyle {
+    fn apply(&mut self, escape: &str) {
+        match escape {
+            PERMISSION_COLOR_START => self.permission_color = true,
+            PERMISSION_COLOR_END => self.permission_color = false,
+            _ => {
+                for token in tokenize(escape) {
+                    if let Token::Ansi(code) = token {
+                        self.codes.push(code);
+                    }
+                }
+                self.codes = active_start_codes(&self.codes);
+            }
+        }
+    }
+
+    fn close(&self, line: &mut String) {
+        line.push_str(&ansi_codes_to_string(&undo_ansi_codes(&self.codes)));
+        if self.permission_color {
+            line.push_str(PERMISSION_COLOR_END);
+        }
+    }
+
+    fn open(&self, line: &mut String) {
+        if self.permission_color {
+            line.push_str(PERMISSION_COLOR_START);
+        }
+        line.push_str(&ansi_codes_to_string(&self.codes));
+    }
+}
+
+/// Maps to: CC `MarkdownTable.tsx:45-65` `wrapText`: `wrapAnsi`'s rows, the
+/// empty ones left out.
+///
+/// The rows are laid out without the escapes, whose width `wrapAnsi` leaves
+/// out too, and the escapes put back where they stood, with the styles open
+/// at a break closed before it and opened again after. `wrapAnsi` cannot do
+/// that part here: the permission color is a marker, no SGR code, until the
+/// line is drawn. Deviation: every open style closes and reopens, where
+/// `wrapAnsi` (npm's and Bun's) does so for the last code alone, and not if
+/// it has parameters; the others stay open in CC, and run on into the
+/// table's borders and the cells beside.
 pub(crate) fn wrap_table_cell(text: &str, width: usize, hard: bool) -> Vec<String> {
     if width == 0 {
         return vec![text.to_string()];
     }
 
-    let text = text.trim_end();
-    if text.is_empty() {
-        return vec![String::new()];
-    }
+    // Trailing newlines would otherwise create extra blank lines.
+    let text = text.js_trim_end();
+    let wrapped = iocraft::wrap_ansi(
+        &strip_ansi_for_width(text),
+        width,
+        iocraft::WrapAnsiOptions {
+            hard,
+            word_wrap: true,
+            trim: false,
+        },
+    );
 
     let mut lines = Vec::new();
-    for source_line in text.lines() {
-        wrap_table_source_line(source_line, width, hard, &mut lines);
+    let mut style = CellStyle::default();
+    let mut rest = text;
+    for row in wrapped.split('\n') {
+        let mut line = String::new();
+        style.open(&mut line);
+        for ch in row.chars() {
+            rest = take_escapes(rest, &mut style, &mut line);
+            line.push(ch);
+            rest = rest.strip_prefix(ch).unwrap_or(rest);
+        }
+        // Past a blank `wrapAnsi` breaks at, the escapes belong to the word
+        // it moved to the next row.
+        let next = after_escapes(rest);
+        if !row.ends_with(' ') || next.is_empty() || next.starts_with(['\r', '\n']) {
+            rest = take_escapes(rest, &mut style, &mut line);
+        }
+        style.close(&mut line);
+        // The break is `wrapAnsi`'s, or one of the text's own.
+        rest = ["\r\n", "\r", "\n"]
+            .iter()
+            .find_map(|newline| rest.strip_prefix(newline))
+            .unwrap_or(rest);
+        if !row.is_empty() {
+            lines.push(line);
+        }
     }
     if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
+        lines.push(String::new());
     }
+    lines
 }
 
-fn wrap_table_source_line(source: &str, width: usize, hard: bool, lines: &mut Vec<String>) {
-    let mut current = String::new();
-    let mut current_width = 0usize;
-    let mut active_sgr = String::new();
-    let mut permission_color_active = false;
-
-    for word in source.split_whitespace() {
-        let word_width = string_width(word);
-        if current_width == 0 {
-            if hard && word_width > width {
-                push_hard_wrapped_word(
-                    word,
-                    width,
-                    lines,
-                    &mut current,
-                    &mut current_width,
-                    &mut active_sgr,
-                    &mut permission_color_active,
-                );
-            } else {
-                current.push_str(word);
-                current_width = word_width;
-                update_active_style_from_text(&mut active_sgr, &mut permission_color_active, word);
-            }
-            continue;
-        }
-
-        if current_width + 1 + word_width <= width {
-            current.push(' ');
-            current.push_str(word);
-            current_width += 1 + word_width;
-            update_active_style_from_text(&mut active_sgr, &mut permission_color_active, word);
-        } else {
-            push_wrapped_table_line(
-                lines,
-                &mut current,
-                &mut current_width,
-                &active_sgr,
-                permission_color_active,
-            );
-            if hard && word_width > width {
-                push_hard_wrapped_word(
-                    word,
-                    width,
-                    lines,
-                    &mut current,
-                    &mut current_width,
-                    &mut active_sgr,
-                    &mut permission_color_active,
-                );
-            } else {
-                current.push_str(word);
-                current_width = word_width;
-                update_active_style_from_text(&mut active_sgr, &mut permission_color_active, word);
-            }
-        }
+/// Moves the escapes `text` starts with onto `line`, and returns the rest.
+fn take_escapes<'a>(mut text: &'a str, style: &mut CellStyle, line: &mut String) -> &'a str {
+    while let Some(end) = ansi_escape_end(text, 0) {
+        let (escape, rest) = text.split_at(end);
+        style.apply(escape);
+        line.push_str(escape);
+        text = rest;
     }
-
-    if current_width > 0 || source.is_empty() {
-        lines.push(current);
-    }
+    text
 }
 
-fn push_hard_wrapped_word(
-    word: &str,
-    width: usize,
-    lines: &mut Vec<String>,
-    current: &mut String,
-    current_width: &mut usize,
-    active_sgr: &mut String,
-    permission_color_active: &mut bool,
-) {
-    let mut idx = 0;
-    while idx < word.len() {
-        if let Some(end) = ansi_escape_end(word, idx) {
-            current.push_str(&word[idx..end]);
-            update_active_style_from_text(active_sgr, permission_color_active, &word[idx..end]);
-            idx = end;
-            continue;
-        }
-
-        let Some(ch) = word[idx..].chars().next() else {
-            break;
-        };
-        let ch_width = char_width(ch);
-        if *current_width > 0 && *current_width + ch_width > width {
-            push_wrapped_table_line(
-                lines,
-                current,
-                current_width,
-                active_sgr,
-                *permission_color_active,
-            );
-        }
-        current.push(ch);
-        *current_width += ch_width;
-        idx += ch.len_utf8();
+/// `text` without the escapes it starts with.
+fn after_escapes(mut text: &str) -> &str {
+    while let Some(end) = ansi_escape_end(text, 0) {
+        text = &text[end..];
     }
+    text
 }
 
-fn push_wrapped_table_line(
-    lines: &mut Vec<String>,
-    current: &mut String,
-    current_width: &mut usize,
-    active_sgr: &str,
-    permission_color_active: bool,
-) {
-    let mut line = std::mem::take(current).trim_end().to_string();
-    if !active_sgr.is_empty() {
-        line.push_str("\x1b[0m");
+/// `trim()` of a row as CC has it: `wrapAnsi` leaves the permission color
+/// open at a break, so none of its escapes stand outside the row's blanks
+/// there.
+fn trim_wrapped_row(row: &str) -> String {
+    let row = row.trim();
+    let (start, row) = row
+        .strip_prefix(PERMISSION_COLOR_START)
+        .map_or(("", row), |row| (PERMISSION_COLOR_START, row));
+    let (end, row) = row
+        .strip_suffix(PERMISSION_COLOR_END)
+        .map_or(("", row), |row| (PERMISSION_COLOR_END, row));
+    let row = row.trim();
+    if row.is_empty() {
+        return String::new();
     }
-    if permission_color_active {
-        line.push_str(PERMISSION_COLOR_END);
-    }
-    lines.push(line);
-    *current_width = 0;
-    if permission_color_active {
-        current.push_str(PERMISSION_COLOR_START);
-    }
-    if !active_sgr.is_empty() {
-        current.push_str(active_sgr);
-    }
-}
-
-fn update_active_style_from_text(
-    active_sgr: &mut String,
-    permission_color_active: &mut bool,
-    text: &str,
-) {
-    let mut idx = 0;
-    while idx < text.len() {
-        let Some((end, params)) = csi_sgr_params(text, idx) else {
-            if text[idx..].starts_with(PERMISSION_COLOR_START) {
-                *permission_color_active = true;
-                idx += PERMISSION_COLOR_START.len();
-                continue;
-            }
-            if text[idx..].starts_with(PERMISSION_COLOR_END) {
-                *permission_color_active = false;
-                idx += PERMISSION_COLOR_END.len();
-                continue;
-            }
-            idx += text[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
-            continue;
-        };
-        let sequence = &text[idx..end];
-        if sgr_params_reset_style(params) {
-            active_sgr.clear();
-        } else if sgr_params_start_style(params) {
-            active_sgr.push_str(sequence);
-        }
-        idx = end;
-    }
-}
-
-fn csi_sgr_params(input: &str, start: usize) -> Option<(usize, &str)> {
-    if input.as_bytes().get(start) != Some(&0x1b) || !input[start..].starts_with("\x1b[") {
-        return None;
-    }
-    let rest = &input[start + 2..];
-    let final_rel = rest.find(|ch: char| ('@'..='~').contains(&ch))?;
-    let final_idx = start + 2 + final_rel;
-    let final_char = input[final_idx..].chars().next()?;
-    if final_char != 'm' {
-        return None;
-    }
-    Some((
-        final_idx + final_char.len_utf8(),
-        &input[start + 2..final_idx],
-    ))
-}
-
-fn sgr_params_reset_style(params: &str) -> bool {
-    params.is_empty()
-        || params
-            .split(';')
-            .filter(|part| !part.is_empty())
-            .any(|part| matches!(part, "0" | "22" | "23" | "24" | "39" | "49"))
-}
-
-fn sgr_params_start_style(params: &str) -> bool {
-    params
-        .split(';')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .any(|value| {
-            matches!(
-                value,
-                1 | 2 | 3 | 4 | 30..=37 | 38 | 40..=47 | 48 | 90..=97 | 100..=107
-            )
-        })
+    format!("{start}{row}{end}")
 }
 
 /// Maps to: CC `utils/markdown.ts#padAligned`.
@@ -797,7 +727,7 @@ mod tests {
             vec!["abc".to_string(), "def".to_string()]
         );
         assert!(hard_wrapped[0].starts_with("\x1b[31m"));
-        assert!(hard_wrapped[0].ends_with("\x1b[0m"));
+        assert!(hard_wrapped[0].ends_with("\x1b[39m"));
         assert!(hard_wrapped[1].starts_with("\x1b[31m"));
     }
 }

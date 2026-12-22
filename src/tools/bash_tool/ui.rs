@@ -91,8 +91,8 @@ use crate::components::messages::user_tool_result_message::utils::{
 };
 use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::utils::file::get_display_path;
+use crate::utils::slice_ansi::slice_ansi;
 use crate::utils::string_utils::JsTrim;
-use crate::utils::truncate::char_width;
 use iocraft::string_width;
 
 const MAX_COMMAND_DISPLAY_LINES: usize = 2;
@@ -391,118 +391,25 @@ pub(crate) fn render_truncated_content(
         .join("\n")
 }
 
+/// Maps to: CC `utils/terminal.ts:19-41`, `wrapText`'s lines before its fold.
 fn wrap_text(text: &str, wrap_width: usize) -> Vec<String> {
     let mut wrapped = Vec::new();
     for line in text.split('\n') {
-        if string_width(line) <= wrap_width {
+        let visible_width = string_width(line);
+        if visible_width <= wrap_width {
             wrapped.push(line.js_trim_end().to_string());
-        } else {
-            wrap_long_line(line, wrap_width, &mut wrapped);
+            continue;
+        }
+        // Break long lines into chunks of wrapWidth visible characters
+        // using ANSI-aware slicing to preserve escape sequences
+        let mut position = 0;
+        while position < visible_width {
+            let chunk = slice_ansi(line, position, Some(position + wrap_width));
+            wrapped.push(chunk.js_trim_end().to_string());
+            position += wrap_width;
         }
     }
     wrapped
-}
-
-fn wrap_long_line(line: &str, wrap_width: usize, wrapped: &mut Vec<String>) {
-    let mut current = String::new();
-    let mut current_width = 0usize;
-    let mut active_sgr = String::new();
-    let mut idx = 0usize;
-
-    while idx < line.len() {
-        if let Some(end) = ansi_escape_end(line, idx) {
-            let sequence = &line[idx..end];
-            current.push_str(sequence);
-            update_active_sgr_from_text(&mut active_sgr, sequence);
-            idx = end;
-            continue;
-        }
-
-        let Some(ch) = line[idx..].chars().next() else {
-            break;
-        };
-        let ch_width = char_width(ch);
-        if current_width > 0 && ch_width > 0 && current_width + ch_width > wrap_width {
-            push_wrapped_output_line(wrapped, &mut current, &mut current_width, &active_sgr);
-        }
-        current.push(ch);
-        current_width += ch_width;
-        idx += ch.len_utf8();
-    }
-
-    if !current.is_empty() {
-        let mut line = current.js_trim_end().to_string();
-        if !active_sgr.is_empty() {
-            line.push_str("\x1b[0m");
-        }
-        wrapped.push(line);
-    }
-}
-
-fn push_wrapped_output_line(
-    wrapped: &mut Vec<String>,
-    current: &mut String,
-    current_width: &mut usize,
-    active_sgr: &str,
-) {
-    let mut line = std::mem::take(current).js_trim_end().to_string();
-    if !active_sgr.is_empty() {
-        line.push_str("\x1b[0m");
-    }
-    wrapped.push(line);
-    *current_width = 0;
-    if !active_sgr.is_empty() {
-        current.push_str(active_sgr);
-    }
-}
-
-fn update_active_sgr_from_text(active_sgr: &mut String, text: &str) {
-    let mut idx = 0usize;
-    while idx < text.len() {
-        let Some((end, params)) = csi_sgr_params(text, idx) else {
-            idx += text[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
-            continue;
-        };
-        let sequence = &text[idx..end];
-        if sgr_params_reset_style(params) {
-            active_sgr.clear();
-        } else if sgr_params_start_style(params) {
-            active_sgr.push_str(sequence);
-        }
-        idx = end;
-    }
-}
-
-fn csi_sgr_params(input: &str, start: usize) -> Option<(usize, &str)> {
-    if input.as_bytes().get(start) != Some(&0x1b) || !input[start..].starts_with("\x1b[") {
-        return None;
-    }
-    let rest = &input[start + 2..];
-    let final_rel = rest.find(|ch: char| ('@'..='~').contains(&ch))?;
-    let final_idx = start + 2 + final_rel;
-    let final_char = input[final_idx..].chars().next()?;
-    if final_char != 'm' {
-        return None;
-    }
-    Some((
-        final_idx + final_char.len_utf8(),
-        &input[start + 2..final_idx],
-    ))
-}
-
-fn sgr_params_reset_style(params: &str) -> bool {
-    params.is_empty()
-        || params
-            .split(';')
-            .filter(|part| !part.is_empty())
-            .any(|part| matches!(part, "0" | "22" | "23" | "24" | "39" | "49"))
-}
-
-fn sgr_params_start_style(params: &str) -> bool {
-    params
-        .split(';')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .any(|value| matches!(value, 1 | 2 | 3 | 4 | 30..=37 | 38 | 40..=47 | 48 | 90..=97 | 100..=107))
 }
 
 pub(crate) fn strip_underline_ansi(input: &str) -> String {
@@ -542,42 +449,6 @@ fn csi_sgr_escape(input: &str, start: usize) -> Option<(usize, bool)> {
         .filter(|part| !part.is_empty())
         .any(|part| part == "4");
     Some((final_idx + final_char.len_utf8(), has_underline))
-}
-
-fn ansi_escape_end(input: &str, start: usize) -> Option<usize> {
-    if input.as_bytes().get(start) != Some(&0x1b) {
-        return None;
-    }
-
-    let rest = &input[start..];
-    if rest.starts_with("\x1b[") {
-        let final_rel = rest[2..].find(|ch: char| ('@'..='~').contains(&ch))?;
-        let final_idx = start + 2 + final_rel;
-        let final_char = input[final_idx..].chars().next()?;
-        return Some(final_idx + final_char.len_utf8());
-    }
-
-    if rest.starts_with("\x1b]") {
-        let body_start = start + 2;
-        let bel_end = input[body_start..]
-            .find('\x07')
-            .map(|rel| body_start + rel + 1);
-        let st_end = input[body_start..]
-            .find("\x1b\\")
-            .map(|rel| body_start + rel + 2);
-        return match (bel_end, st_end) {
-            (Some(bel), Some(st)) => Some(bel.min(st)),
-            (Some(bel), None) => Some(bel),
-            (None, Some(st)) => Some(st),
-            (None, None) => None,
-        };
-    }
-
-    let mut end = start + 1;
-    if let Some(next) = input[end..].chars().next() {
-        end += next.len_utf8();
-    }
-    Some(end)
 }
 
 // ─── Recorded tool-result display parsing ────────────────────────────────
@@ -884,8 +755,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["abcdefghij".to_string(), "kl".to_string()]
         );
+        // The first chunk's color is undone; the second has the text's reset.
         assert!(wrapped[0].starts_with("\x1b[31m"));
-        assert!(wrapped[0].ends_with("\x1b[0m"));
+        assert!(wrapped[0].ends_with("\x1b[39m"));
         assert!(wrapped[1].starts_with("\x1b[31m"));
         assert!(wrapped[1].ends_with("\x1b[0m"));
     }

@@ -1132,60 +1132,66 @@ fn word_char_regex() -> &'static regex::Regex {
     WORD_CHAR.get_or_init(|| regex::Regex::new(r"^[\p{L}\p{N}_]$").expect("valid word-char regex"))
 }
 
+/// Maps to: CC `native-ts/color-diff/index.ts:663-711`, `wrapText`'s lines: a
+/// segment that fits goes on whole, whatever its code points add up to; one
+/// that does not is cut by code point.
 fn wrap_segments(segments: &[ToolRenderSegment], width: usize) -> Vec<Vec<ToolRenderSegment>> {
-    let safe_width = width.max(1);
-    let mut lines: Vec<Vec<ToolRenderSegment>> = vec![Vec::new()];
+    let width = width.max(1);
+    let mut lines: Vec<Vec<ToolRenderSegment>> = Vec::new();
+    let mut current: Vec<ToolRenderSegment> = Vec::new();
     let mut current_width = 0usize;
 
     for segment in segments {
-        let mut chunk = String::new();
-        let mut chunk_width = 0usize;
-        for ch in segment.text.chars() {
-            let ch_width = char_width(ch);
-            if current_width > 0 && current_width + ch_width > safe_width {
-                if !chunk.is_empty() {
-                    push_segment_with_style(
-                        lines.last_mut().expect("current line"),
-                        &chunk,
-                        segment.background,
-                        segment.foreground,
-                    );
-                    chunk.clear();
-                    chunk_width = 0;
+        let push = |line: &mut Vec<ToolRenderSegment>, text: &str| {
+            push_segment_with_style(line, text, segment.background, segment.foreground);
+        };
+        let mut text = segment.text.as_str();
+        loop {
+            let remaining = width - current_width;
+            // Text that starts with more printable ASCII than fits needs no
+            // measuring: over a long line, that would be once per row cut.
+            let overflows = text.len() > remaining
+                && text.as_bytes()[..=remaining]
+                    .iter()
+                    .all(|byte| (b' '..=b'~').contains(byte));
+            if !overflows {
+                let text_width = string_width(text);
+                if text_width <= remaining {
+                    push(&mut current, text);
+                    current_width += text_width;
+                    break;
                 }
-                lines.push(Vec::new());
-                current_width = 0;
             }
-            chunk.push(ch);
-            chunk_width += ch_width;
-            current_width += ch_width;
-        }
-        if !chunk.is_empty() {
-            push_segment_with_style(
-                lines.last_mut().expect("current line"),
-                &chunk,
-                segment.background,
-                segment.foreground,
-            );
-        }
-        if chunk_width == 0 && segment.text.is_empty() {
-            push_segment_with_style(
-                lines.last_mut().expect("current line"),
-                "",
-                segment.background,
-                segment.foreground,
-            );
+            let mut taken = 0usize;
+            let mut taken_width = 0usize;
+            for ch in text.chars() {
+                let ch_width = char_width(ch);
+                if taken_width + ch_width > remaining {
+                    break;
+                }
+                taken_width += ch_width;
+                taken += ch.len_utf8();
+            }
+            if taken == 0 {
+                if current_width > 0 {
+                    // Line has content and next char doesn't fit — finish
+                    // this line, take the whole segment on a fresh line
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0;
+                    continue;
+                }
+                // Fresh line and first char still doesn't fit — force one
+                // codepoint to guarantee forward progress
+                taken = text.chars().next().map_or(0, char::len_utf8);
+            }
+            push(&mut current, &text[..taken]);
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+            text = &text[taken..];
         }
     }
-
-    if lines.last().is_some_and(|line| line.is_empty()) && lines.len() > 1 {
-        lines.pop();
-    }
-    if lines.is_empty() {
-        vec![Vec::new()]
-    } else {
-        lines
-    }
+    lines.push(current);
+    lines
 }
 
 fn push_segment_with_style(

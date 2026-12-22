@@ -5,8 +5,8 @@
 //! truncates with a hidden-lines separator. This Rust port keeps that visible
 //! contract while leaving rich syntax highlighting to the broader Markdown slice.
 
+use crate::utils::slice_ansi::slice_ansi;
 use crate::utils::theme::Theme;
-use crate::utils::truncate::char_width;
 use iocraft::prelude::*;
 use iocraft::string_width;
 
@@ -38,21 +38,6 @@ pub struct PreviewBoxLine {
 pub struct PreviewBoxRenderModel {
     pub width: usize,
     pub lines: Vec<PreviewBoxLine>,
-}
-
-/// CC's `sliceAnsi(line, 0, width)` (`utils/sliceAnsi.ts:26-91`) for a line
-/// without escapes. It walks code points, so a wide one across the edge stays
-/// and the row runs a column over, as do the zero-width marks after the last.
-fn slice_to_width(line: &str, width: usize) -> &str {
-    let mut position = 0usize;
-    for (index, ch) in line.char_indices() {
-        let ch_width = char_width(ch);
-        if position >= width && (ch_width > 0 || index == 0) {
-            return &line[..index];
-        }
-        position += ch_width;
-    }
-    line
 }
 
 /// Maps to: CC `PreviewBoxBody` line measurement/truncation model.
@@ -98,11 +83,11 @@ pub fn preview_box_model(
 
     for line in displayed {
         let display_line = if string_width(&line) > inner_width {
-            slice_to_width(&line, inner_width)
+            slice_ansi(&line, 0, Some(inner_width))
         } else {
-            line.as_str()
+            line
         };
-        let padding = " ".repeat(inner_width.saturating_sub(string_width(display_line)));
+        let padding = " ".repeat(inner_width.saturating_sub(string_width(&display_line)));
         lines.push(PreviewBoxLine {
             text: format!("{VERTICAL} {display_line}{padding} {VERTICAL}"),
             is_truncation: false,
