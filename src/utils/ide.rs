@@ -194,6 +194,15 @@ pub fn get_connected_ide_client(
         .find(|client| client.name == "ide")
 }
 
+/// Maps to: CC `utils/ide.ts:829-836` `maybeNotifyIDEConnected`: tells the IDE
+/// which process has connected.
+pub(crate) async fn maybe_notify_ide_connected(
+    client: &crate::services::mcp::client::McpClient,
+) -> anyhow::Result<()> {
+    let params = serde_json::json!({ "pid": std::process::id() });
+    client.notification("ide_connected", params).await
+}
+
 /// Maps to: CC `utils/ide.ts:1266-1278` `closeOpenDiffs`: tells the IDE a
 /// new prompt was submitted so it closes its diff tabs; a failure is
 /// ignored.

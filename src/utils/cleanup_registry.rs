@@ -58,8 +58,9 @@ pub async fn run_cleanup_functions() {
 }
 
 /// Synchronous process-exit bridge for Rust's `std::process::exit`, which does
-/// not run destructors. Bash/task cleanup callbacks are synchronous futures,
-/// so this preserves them even on top-level error exits.
+/// not run destructors: the callbacks run even on top-level error exits. There
+/// is no tokio runtime here, so what one waits for must come from elsewhere
+/// (an MCP server's end, from a thread).
 pub fn run_cleanup_functions_sync() {
     futures::executor::block_on(run_cleanup_functions());
 }

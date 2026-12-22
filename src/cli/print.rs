@@ -468,7 +468,7 @@ pub fn run(config: &CliConfig) -> i32 {
         runtime.spawn_blocking(move || load_headless_resume(&resume_config, &resume_format)),
     ) {
         Ok(Ok(seed)) => seed,
-        Ok(Err(())) => return headless_shutdown(1),
+        Ok(Err(())) => return turn_until_exit(&runtime, headless_shutdown(1)),
         Err(error) => return fail(&error.to_string()),
     };
     // CC `print.ts:773-785`, after `loadInitialMessages`. Stdin handed over
@@ -477,17 +477,18 @@ pub fn run(config: &CliConfig) -> i32 {
         matches!(&input_prompt, InputPrompt::Text(prompt) if prompt.is_empty()),
         config,
     ) {
-        return headless_shutdown(fail(INPUT_REQUIRED));
+        return turn_until_exit(&runtime, headless_shutdown(fail(INPUT_REQUIRED)));
     }
     // CC `print.ts:787-793`.
     let Some(verbose) = headless_verbose(config, &format) else {
-        return headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
+        let code = headless_shutdown(fail(STREAM_JSON_REQUIRES_VERBOSE));
+        return turn_until_exit(&runtime, code);
     };
     let prompt = match input_prompt {
         // Only stream-json input is ever handed stdin (`main.tsx:1192-1194`).
         InputPrompt::Text(prompt) if input_format != "stream-json" => prompt,
         input_prompt => {
-            return runtime.block_on(run_stream_json(
+            let code = runtime.block_on(run_stream_json(
                 config,
                 input_prompt,
                 schema,
@@ -498,6 +499,7 @@ pub fn run(config: &CliConfig) -> i32 {
                 launch_permission,
                 held_settings_change,
             ));
+            return turn_until_exit(&runtime, code);
         }
     };
     // CC runs text input through the same `runHeadlessStreaming` loop as SDK
@@ -560,14 +562,25 @@ pub fn run(config: &CliConfig) -> i32 {
     );
     if let Err(error) = runtime.block_on(session.read_input()) {
         json_line(ask_error_result(&error));
-        return headless_shutdown(1);
+        return turn_until_exit(&runtime, headless_shutdown(1));
     }
     let finished = output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .finish(config);
     // `None` is CC's unhandled `No messages returned`: no shutdown, and 0.
-    finished.map_or(0, headless_shutdown)
+    turn_until_exit(&runtime, finished.map_or(0, headless_shutdown))
+}
+
+/// Keeps the session's runtime turning while a shutdown is under way, as
+/// Node's loop does until `forceExit`: what lives on it stays up meanwhile,
+/// such as the pipes of the MCP servers the cleanup registry is ending. The
+/// shutdown's exit ends it; without a shutdown it is only `code`.
+fn turn_until_exit(runtime: &tokio::runtime::Runtime, code: i32) -> i32 {
+    if crate::utils::graceful_shutdown::is_shutting_down() {
+        runtime.block_on(std::future::pending::<()>());
+    }
+    code
 }
 
 /// Maps to: CC `runHeadless`'s `gracefulShutdownSync(code)` exits — the
@@ -576,7 +589,7 @@ pub fn run(config: &CliConfig) -> i32 {
 /// (`:2451`) and the end (`:971-973`): the graceful shutdown (the cleanup
 /// registry, then the SessionEnd hooks with reason `other`) ends the process
 /// with `code`, unless one is already under way (a SIGINT's), whose code
-/// stands. The caller returns `code`, and `exit_process` waits for the
+/// stands. The caller returns `code`, and [`turn_until_exit`] waits for the
 /// shutdown.
 ///
 /// The launch's own errors before `runHeadless` are `process.exit(1)` in CC

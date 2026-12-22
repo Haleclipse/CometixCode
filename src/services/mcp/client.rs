@@ -1158,11 +1158,14 @@ mod runtime {
     /// share the one connection, and equality is identity, as JS compares the
     /// `Client` object by reference. The name and config are what
     /// `connectToServer`'s closures capture (`name`, `serverRef`);
-    /// [`McpClient::cancel`] is `client.close()`, and the rest of the
-    /// connection's `cleanup()` (`client.ts:1404-1580`) is
-    /// [`close_connection`].
+    /// [`McpClient::cancel`] is the connection's `cleanup()`
+    /// (`client.ts:1404-1580`), and [`close_connection`] that with what its
+    /// `onclose` wrapper does.
     #[derive(Clone)]
     pub struct McpClient(Arc<McpClientInner>);
+
+    /// A connection's `cleanup()`, to be waited for by whoever wants to.
+    type ConnectionEnd = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
 
     struct McpClientInner {
         /// The connection's identity outside the handle: a memoized
@@ -1178,6 +1181,13 @@ mod runtime {
         /// or its close watcher once it has quit on its own. Gone, the
         /// connection is closed.
         cancellation_token: std::sync::Mutex<Option<RunningServiceCancellationToken>>,
+        /// A stdio server's process.
+        stdio_pid: Option<u32>,
+        /// CC `cleanupUnregister` (`client.ts:1574`), until a stdio server is
+        /// gone.
+        exit_cleanup: std::sync::Mutex<Option<crate::utils::cleanup_registry::CleanupRegistration>>,
+        /// The end of a stdio server that has been told to go.
+        ending: std::sync::Mutex<Option<ConnectionEnd>>,
         /// CC `client.onclose`: none until `onConnectionAttempt` assigns its
         /// handler (`useManageMCPConnections.ts:333`), and none again once
         /// `client.onclose = undefined` (`:809`) clears it. A connection that
@@ -1264,6 +1274,9 @@ mod runtime {
                 config,
                 peer: Some(service.peer().clone()),
                 cancellation_token: std::sync::Mutex::new(Some(service.cancellation_token())),
+                stdio_pid: service.service().stdio_pid,
+                exit_cleanup: std::sync::Mutex::new(None),
+                ending: std::sync::Mutex::new(None),
                 onclose: std::sync::Mutex::new(None),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
@@ -1283,6 +1296,9 @@ mod runtime {
                 config: config.clone(),
                 peer: None,
                 cancellation_token: std::sync::Mutex::new(None),
+                stdio_pid: None,
+                exit_cleanup: std::sync::Mutex::new(None),
+                ending: std::sync::Mutex::new(None),
                 onclose: std::sync::Mutex::new(None),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
@@ -1407,11 +1423,89 @@ mod runtime {
                 .take()
         }
 
-        /// Ends the connection unless it has ended already; its close watcher
-        /// then sees it quit.
-        fn cancel(&self) {
+        /// Ends the connection, unless it has ended already or is ending; its
+        /// close watcher then sees it quit. The future is the end of
+        /// [`McpClient::end`], whoever began it.
+        fn cancel(&self) -> ConnectionEnd {
+            use futures::FutureExt as _;
             if let Some(token) = self.take_cancellation_token() {
+                return self.end(token);
+            }
+            self.0
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| std::future::ready(()).boxed().shared())
+        }
+
+        /// Maps to: CC `cleanup()` from the signals on (`client.ts:1426-1569`):
+        /// a stdio server's process is told to go, then the connection
+        /// closes, `token` being its. All of it is under way when this
+        /// returns and goes on by itself; the future is its end.
+        fn end(&self, token: RunningServiceCancellationToken) -> ConnectionEnd {
+            use futures::FutureExt as _;
+            let Some(pid) = self.0.stdio_pid else {
                 token.cancel();
+                return std::future::ready(()).boxed().shared();
+            };
+            let (ended, end) = oneshot::channel::<()>();
+            let end = async move {
+                let _ = end.await;
+            }
+            .boxed()
+            .shared();
+            *self
+                .0
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(end.clone());
+            // A thread, as the exit's cleanup runs outside any runtime.
+            let client = self.clone();
+            std::thread::spawn(move || {
+                terminate_stdio_server(client.name(), pid);
+                token.cancel();
+                client.unregister_exit_cleanup();
+                let _ = ended.send(());
+            });
+            end
+        }
+
+        /// Maps to: CC `registerCleanup(cleanup)` (`client.ts:1572-1574`), for
+        /// a stdio server: its process must not outlive this one. The other
+        /// transports' connections end with this process, a WebSocket's
+        /// without the close frame CC's `ws.close()` sends.
+        fn register_exit_cleanup(&self) {
+            if self.0.stdio_pid.is_none() {
+                return;
+            }
+            let client = Arc::downgrade(&self.0);
+            let registration = crate::utils::cleanup_registry::register_cleanup(move || {
+                let ended = client.upgrade().map(|client| McpClient(client).cancel());
+                async move {
+                    if let Some(ended) = ended {
+                        ended.await;
+                    }
+                }
+            });
+            *self
+                .0
+                .exit_cleanup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registration);
+        }
+
+        /// CC `cleanupUnregister?.()` (`client.ts:1578`), once the server is
+        /// gone: an exit meanwhile still waits for that.
+        fn unregister_exit_cleanup(&self) {
+            let registration = self
+                .0
+                .exit_cleanup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(registration) = registration {
+                registration.unregister();
             }
         }
 
@@ -1629,6 +1723,12 @@ mod runtime {
         /// its notifications go to the handlers registered on it. Weak, so
         /// the handler does not keep the handle alive on its own.
         client: Arc<OnceLock<std::sync::Weak<McpClientInner>>>,
+        /// CC `stdioTransport.pid`, for the handle.
+        stdio_pid: Option<u32>,
+        /// Whether the client is one `setupSdkMcpClients` makes, which
+        /// declares no capabilities and serves no request
+        /// (`client.ts:3288-3290`).
+        is_sdk: bool,
     }
 
     impl CometixMcpClientHandler {
@@ -1636,6 +1736,8 @@ mod runtime {
             Self {
                 server_name: server_name.to_string(),
                 client: Arc::new(OnceLock::new()),
+                stdio_pid: None,
+                is_sdk: false,
             }
         }
 
@@ -1667,6 +1769,9 @@ mod runtime {
             let request_id = context.id.to_string();
             let ct = context.ct.clone();
             async move {
+                if self.is_sdk {
+                    return Err(method_not_found());
+                }
                 // `Protocol.setRequestHandler` parses the request before any
                 // handler (`shared/protocol.js:881-883`); the `ZodError` it
                 // throws has no code of its own (`:390-398`).
@@ -1776,10 +1881,12 @@ mod runtime {
             implementation.website_url = Some(crate::constants::product::PRODUCT_URL.to_string());
 
             let mut capabilities = ClientCapabilities::default();
-            capabilities.roots = Some(RootsCapabilities::default());
-            // CC intentionally sends an empty elicitation object, not
-            // form/url subcapabilities, for Java MCP SDK compatibility.
-            capabilities.elicitation = Some(ElicitationCapability::default());
+            if !self.is_sdk {
+                capabilities.roots = Some(RootsCapabilities::default());
+                // CC intentionally sends an empty elicitation object, not
+                // form/url subcapabilities, for Java MCP SDK compatibility.
+                capabilities.elicitation = Some(ElicitationCapability::default());
+            }
 
             InitializeRequestParams::new(capabilities, implementation)
                 .with_protocol_version(LATEST_PROTOCOL_VERSION)
@@ -1793,17 +1900,20 @@ mod runtime {
             // CC `client.ts:1009-1018`: `file://${getOriginalCwd()}`, read
             // on each request, so entering or leaving a worktree after the
             // connection moves the root with it.
-            crate::utils::log::log_mcp_debug(
-                &self.server_name,
-                "Received ListRoots request from server",
-            );
-            let cwd = crate::bootstrap::state::get_original_cwd();
-            async move {
+            let roots = if self.is_sdk {
+                Err(method_not_found())
+            } else {
+                crate::utils::log::log_mcp_debug(
+                    &self.server_name,
+                    "Received ListRoots request from server",
+                );
+                let cwd = crate::bootstrap::state::get_original_cwd();
                 Ok(ListRootsResult::new(vec![Root::new(format!(
                     "file://{}",
                     cwd.to_string_lossy()
                 ))]))
-            }
+            };
+            std::future::ready(roots)
         }
 
         #[allow(deprecated)]
@@ -2332,7 +2442,9 @@ mod runtime {
                     None => anyhow::anyhow!("spawn {program}: {error}"),
                 })?;
             stderr = piped.map(ServerStderr::read);
-            serve_client(CometixMcpClientHandler::new(name), transport).await
+            let mut handler = CometixMcpClientHandler::new(name);
+            handler.stdio_pid = transport.id();
+            serve_client(handler, transport).await
         })
         .await;
         if let Some(stderr) = stderr {
@@ -3931,6 +4043,87 @@ mod runtime {
         None
     }
 
+    /// Maps to: CC `cleanup()`'s termination of a stdio server
+    /// (`client.ts:1426-1562`), "many MCP servers (especially Docker
+    /// containers)" needing a signal to shut down: SIGINT, SIGTERM if it is
+    /// still there 100 ms on, SIGKILL 400 ms after that. It blocks until the
+    /// server is gone or has had them all.
+    #[cfg(unix)]
+    fn terminate_stdio_server(name: &str, pid: u32) {
+        let log = |line: &str| crate::utils::log::log_mcp_debug(name, line);
+        let send = |signal: libc::c_int, signal_name: &str| {
+            // SAFETY: `kill` only sends a signal.
+            let sent = unsafe { libc::kill(pid as libc::pid_t, signal) } == 0;
+            if !sent {
+                let error = std::io::Error::last_os_error();
+                // `ESRCH`, the only other way it fails, has no code there.
+                let code = crate::utils::errors::io_errno_code(&error).unwrap_or("ESRCH");
+                log(&format!("Error sending {signal_name}: Error: kill {code}"));
+            }
+            sent
+        };
+        // A server that has ended already has no `pid` in the SDK; its number
+        // may be another process's by now.
+        if child_exits_within(pid, Duration::ZERO) {
+            return;
+        }
+        log("Sending SIGINT to MCP server process");
+        if !send(libc::SIGINT, "SIGINT") {
+            return;
+        }
+        if child_exits_within(pid, Duration::from_millis(100)) {
+            log("MCP server process exited cleanly");
+            return;
+        }
+        log("SIGINT failed, sending SIGTERM to MCP server process");
+        if !send(libc::SIGTERM, "SIGTERM") {
+            return;
+        }
+        if child_exits_within(pid, Duration::from_millis(400)) {
+            log("MCP server process exited cleanly");
+            return;
+        }
+        log("SIGTERM failed, sending SIGKILL to MCP server process");
+        send(libc::SIGKILL, "SIGKILL");
+    }
+
+    /// Node's `process.kill(pid, 'SIGINT')` ends the process outright on
+    /// Windows, and only it. Deviation: `taskkill` takes what it started
+    /// along, such as the node a `.cmd` wrapper runs, and is not waited for.
+    #[cfg(not(unix))]
+    fn terminate_stdio_server(name: &str, pid: u32) {
+        crate::utils::log::log_mcp_debug(name, "Sending SIGINT to MCP server process");
+        crate::utils::tree_kill::tree_kill(pid, 0);
+    }
+
+    /// Whether `pid`, a child of this process, ends within `limit`.
+    #[cfg(unix)]
+    fn child_exits_within(pid: u32, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            // Node reaps a child as it ends, so its `kill(pid, 0)` tells; here
+            // it stays a zombie until rmcp waits for it, which `kill` takes
+            // for alive. `WNOWAIT` leaves it for rmcp.
+            // SAFETY: `siginfo_t` is plain data, which `waitid` fills in.
+            let (result, info) = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+                let result = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options);
+                (result, info)
+            };
+            // It fails once the child has been waited for. macOS reports a
+            // stopped child too, asked for or not.
+            let ended = info.si_signo == libc::SIGCHLD && info.si_code != libc::CLD_STOPPED;
+            if result != 0 || ended {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Watches `client`'s connection until it ends, then runs the `onclose`
     /// assigned to it, if any.
     ///
@@ -3950,6 +4143,7 @@ mod runtime {
             if client.take_cancellation_token().is_none() {
                 return;
             }
+            client.unregister_exit_cleanup();
             // Maps to: CC `connectToServer`'s `onclose` wrapper
             // (`client.ts:1374-1402`): the connection takes the name's fetch
             // caches with it and leaves the memo.
@@ -3983,6 +4177,7 @@ mod runtime {
         service: RunningService<RoleClient, CometixMcpClientHandler>,
         memoized: bool,
     ) -> bool {
+        client.register_exit_cleanup();
         if memoized
             && !connect_to_server_cache()
                 .get(client.name())
@@ -3992,7 +4187,10 @@ mod runtime {
                         .any(|entry| entry.connection_id == client.connection_id())
                 })
         {
-            client.cancel();
+            // The watcher holds the service, whose drop would close the
+            // connection before the server is told to go.
+            spawn_service_close_watcher(client.clone(), service);
+            drop(client.cancel());
             return false;
         }
         spawn_service_close_watcher(client.clone(), service);
@@ -4020,7 +4218,7 @@ mod runtime {
         };
         delete_memoized_connection(client.name(), client.connection_id());
         delete_fetch_caches(client.name());
-        token.cancel();
+        drop(client.end(token));
     }
 
     /// `cleanup()`s the connection `connect_to_server(name, config)` is
@@ -4076,7 +4274,7 @@ mod runtime {
         let clear = async move {
             for connection in memoized {
                 if let McpServerConnection::Connected(connected) = connection.await {
-                    connected.client.cancel();
+                    connected.client.cancel().await;
                 }
             }
             delete_fetch_caches(&name);
@@ -4286,6 +4484,24 @@ mod runtime {
             crate::utils::debug::log_for_debugging(&format!(
                 "[MCP] Server \"{name}\" connected with subscribe={subscribe}"
             ));
+            // `:1199-1214`.
+            if matches!(
+                client.config().transport,
+                Transport::SseIde | Transport::WsIde
+            ) {
+                crate::services::analytics::log_event(
+                    "tengu_mcp_ide_server_connection_succeeded",
+                    serde_json::json!({
+                        "connectionDurationMs": connect_start.elapsed().as_millis() as u64,
+                        "serverVersion": connected.server_info,
+                    }),
+                );
+                // `void maybeNotifyIDEConnected(client)`.
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let _ = crate::utils::ide::maybe_notify_ide_connected(&client).await;
+                });
+            }
         }
 
         McpServerConnection::Connected(connected)
@@ -4320,45 +4536,65 @@ mod runtime {
         // SDK control transport per configured server, connect an MCP client,
         // fetch tools if the server advertises them, and return failed rows for
         // per-server connection failures.
-        let clients = futures::future::join_all(crate::utils::process_env::ecmascript_object_entries(sdk_mcp_configs).into_iter().map(|(name, config)| {
-            let name = name.to_owned();
-            let config = config.clone();
-            let send_mcp_message = send_mcp_message.clone();
-            async move {
-                let mut connected_config = config.clone();
-                connected_config.scope = crate::services::mcp::types::ConfigScope::Dynamic;
-                let transport = SdkControlClientTransport::new(name.clone(), send_mcp_message);
-                let handler = CometixMcpClientHandler::new(&name);
-                match serve_client(handler, transport).await {
-                    Ok(service) => {
-                        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-                        let client =
-                            McpClient::new(connection_id, name.clone(), connected_config, &service);
-                        // `client.ts:3296-3310`: capabilities only.
-                        let connected = connected_mcp_server(client.clone());
-                        let has_tools = connected.capabilities.tools.is_some();
-                        watch_connection(&client, service, false);
-                        let server = McpServerConnection::Connected(connected);
-                        // CC `fetchToolsForClient(connectedClient)` when the
-                        // server has tools (`client.ts:3312-3317`).
-                        let tools = if has_tools {
-                            fetch_tools_for_client(&server).await
-                        } else {
-                            Vec::new()
-                        };
-                        (server, tools)
+        let clients = futures::future::join_all(
+            crate::utils::process_env::ecmascript_object_entries(sdk_mcp_configs)
+                .into_iter()
+                .map(|(name, config)| {
+                    let name = name.to_owned();
+                    let config = config.clone();
+                    let send_mcp_message = send_mcp_message.clone();
+                    async move {
+                        let mut connected_config = config.clone();
+                        connected_config.scope = crate::services::mcp::types::ConfigScope::Dynamic;
+                        let transport =
+                            SdkControlClientTransport::new(name.clone(), send_mcp_message);
+                        let mut handler = CometixMcpClientHandler::new(&name);
+                        handler.is_sdk = true;
+                        match serve_client(handler, transport).await {
+                            Ok(service) => {
+                                let connection_id =
+                                    NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                                let client = McpClient::new(
+                                    connection_id,
+                                    name.clone(),
+                                    connected_config,
+                                    &service,
+                                );
+                                // `client.ts:3296-3310`: capabilities only.
+                                let connected = connected_mcp_server(client.clone());
+                                let has_tools = connected.capabilities.tools.is_some();
+                                watch_connection(&client, service, false);
+                                let server = McpServerConnection::Connected(connected);
+                                // CC `fetchToolsForClient(connectedClient)` when the
+                                // server has tools (`client.ts:3312-3317`).
+                                let tools = if has_tools {
+                                    fetch_tools_for_client(&server).await
+                                } else {
+                                    Vec::new()
+                                };
+                                (server, tools)
+                            }
+                            Err(error) => {
+                                // `${error}`.
+                                crate::utils::log::log_mcp_error(
+                                    &name,
+                                    Value::String(format!(
+                                        "Failed to connect SDK MCP server: {}",
+                                        crate::utils::errors::js_error_string(&error)
+                                    )),
+                                );
+                                let mut failed_config = config.clone();
+                                failed_config.scope =
+                                    crate::services::mcp::types::ConfigScope::User;
+                                // CC `:3328-3333`: a failed SDK record carries no error.
+                                let server = McpServerConnection::failed(name, failed_config, None);
+                                (server, Vec::new())
+                            }
+                        }
                     }
-                    Err(error) => {
-                        tracing::warn!(error = %error, server = %name, "failed to connect SDK MCP server");
-                        let mut failed_config = config.clone();
-                        failed_config.scope = crate::services::mcp::types::ConfigScope::User;
-                        // CC `:3328-3333`: a failed SDK record carries no error.
-                        let server = McpServerConnection::failed(name, failed_config, None);
-                        (server, Vec::new())
-                    }
-                }
-            }
-        })).await;
+                }),
+        )
+        .await;
         // CC `:3338-3343`: every client, and every client's tools.
         let (clients, tools): (Vec<_>, Vec<_>) = clients.into_iter().unzip();
         SdkMcpClientsSetup {
