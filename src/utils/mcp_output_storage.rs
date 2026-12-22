@@ -59,7 +59,8 @@ pub fn get_large_output_instructions(
     instructions
 }
 
-fn format_us_locale_number(value: usize) -> String {
+/// `Number.prototype.toLocaleString()` of a whole number, in en-US.
+pub(crate) fn format_us_locale_number(value: usize) -> String {
     let digits = value.to_string();
     let mut result = String::with_capacity(digits.len() + digits.len() / 3);
     for (idx, ch) in digits.chars().rev().enumerate() {

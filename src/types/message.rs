@@ -196,9 +196,8 @@ pub struct UserMessage {
     /// Maps to: CC `UserMessage.mcpMeta` (`types/message.ts:56`) — `unknown`
     /// at the source too ("MCP protocol metadata to pass through to SDK
     /// consumers (never sent to model)", `utils/messages.ts:482-486`); written
-    /// by MCP tool results (`toolExecution.ts:1401/1464/1727`, flow not
-    /// ported) and folded into SDK `tool_use_result`
-    /// (`queryHelpers.ts:150-151`).
+    /// by MCP tool results (`toolExecution.ts:1401/1464/1727`) and folded
+    /// into SDK `tool_use_result` (`queryHelpers.ts:150-151`).
     #[serde(rename = "mcpMeta", default, skip_serializing_if = "Option::is_none")]
     pub mcp_meta: Option<serde_json::Value>,
     /// Maps to: CC `UserMessage.sourceToolAssistantUUID`
@@ -2035,22 +2034,8 @@ pub enum ToolUseProgressMessage {
         task_description: String,
         task_type: String,
     },
-    /// CC `mcp_progress` — union of the four producer literals
-    /// (`services/mcp/client.ts:1847-1855, 1885-1894, 1926-1935, 3104-3112`):
-    /// `status`/`serverName`/`toolName` are always present; `elapsedTimeMs`
-    /// only on completed/failed; `progress`/`total`/`progressMessage` only on
-    /// SDK `onprogress` forwarding. Seam: Cometix MCP calls do not emit
-    /// progress yet — no Rust producer.
-    McpProgress {
-        /// `'started' | 'progress' | 'completed' | 'failed'`.
-        status: String,
-        server_name: String,
-        tool_name: String,
-        elapsed_time_ms: Option<u64>,
-        progress: Option<f64>,
-        total: Option<f64>,
-        progress_message: Option<String>,
-    },
+    /// CC `mcp_progress`.
+    McpProgress(crate::types::tools::McpProgress),
     /// CC `agent_progress` (`AgentTool.tsx:1084-1092`, `:1494-1506`) — the
     /// whole normalized message, exactly as CC carries it. Every display row
     /// is derived from it at the renderer (`AgentTool/UI.tsx`), which is where
@@ -2125,7 +2110,7 @@ impl ToolUseProgressMessage {
             Self::QueryUpdate { .. } => "query_update",
             Self::SearchResultsReceived { .. } => "search_results_received",
             Self::WaitingForTask { .. } => "waiting_for_task",
-            Self::McpProgress { .. } => "mcp_progress",
+            Self::McpProgress(_) => "mcp_progress",
             Self::AgentProgress { .. } => "agent_progress",
             Self::SkillProgress { .. } => "skill_progress",
             Self::HookProgress(_) => "hook_progress",

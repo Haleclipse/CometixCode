@@ -291,6 +291,22 @@ impl std::fmt::Display for TelemetrySafeError {
 
 impl std::error::Error for TelemetrySafeError {}
 
+/// What the MCP SDK rejects a request with when it is no `McpError`: an error
+/// of its transports, of the `fetch` under them, or of the result's schema.
+/// It is put over rmcp's own error as its context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpSdkError {
+    /// `constructor.name`.
+    pub class: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for McpSdkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// JS `String(e)` of a thrown `Error`: `${e.name}: ${e.message}`, for the
 /// error classes the port carries as types; anything else is a plain
 /// `Error`.
@@ -303,27 +319,46 @@ impl std::error::Error for TelemetrySafeError {}
 ///   connection (-32000, `Connection closed`) with (`shared/protocol.js`
 ///   `timeoutHandler`, `cancel`, `_onclose`).
 /// - [`TelemetrySafeError`], `ImageResizeError` (`imageResizer.ts:37-42`),
-///   and the MCP client's `McpAuthError` and `McpSessionExpiredError`
-///   (`services/mcp/client.ts:152-170`) set their own names.
+///   and the MCP client's `McpAuthError`, `McpSessionExpiredError` and
+///   `McpToolCallError` (`services/mcp/client.ts:152-186`) set their own
+///   names.
+/// - [`McpSdkError`] is what an MCP request rejects with otherwise.
 pub fn js_error_string(error: &anyhow::Error) -> String {
+    let (name, message) = js_error_name_and_message(error);
+    format!("{name}: {message}")
+}
+
+/// [`js_error_string`]'s `e.name` and `e.message`.
+pub fn js_error_name_and_message(error: &anyhow::Error) -> (&'static str, String) {
+    use crate::services::mcp::client::{McpAuthError, McpSessionExpiredError, McpToolCallError};
     if let Some(message) = mcp_error_message(error) {
-        return format!("McpError: {message}");
+        return ("McpError", message);
     }
-    if let Some(error) = error.downcast_ref::<crate::services::mcp::client::McpAuthError>() {
-        return format!("McpAuthError: {error}");
+    if let Some(error) = error.downcast_ref::<McpAuthError>() {
+        return ("McpAuthError", error.to_string());
     }
-    if let Some(error) =
-        error.downcast_ref::<crate::services::mcp::client::McpSessionExpiredError>()
-    {
-        return format!("McpSessionExpiredError: {error}");
+    if let Some(error) = error.downcast_ref::<McpSessionExpiredError>() {
+        return ("McpSessionExpiredError", error.to_string());
+    }
+    if let Some(error) = error.downcast_ref::<McpToolCallError>() {
+        return ("McpToolCallError", error.to_string());
     }
     if let Some(error) = error.downcast_ref::<TelemetrySafeError>() {
-        return format!("TelemetrySafeError: {error}");
+        return ("TelemetrySafeError", error.to_string());
+    }
+    if let Some(error) = error.downcast_ref::<McpSdkError>() {
+        // Neither `StreamableHTTPError` (`client/streamableHttp.js:12-16`)
+        // nor `UnauthorizedError` (`client/auth.js:7-11`) sets a `name`.
+        let name = match error.class {
+            "StreamableHTTPError" | "UnauthorizedError" => "Error",
+            class => class,
+        };
+        return (name, error.message.clone());
     }
     if let Some(error) = error.downcast_ref::<crate::utils::image_resizer::ImageResizeError>() {
-        return format!("ImageResizeError: {error}");
+        return ("ImageResizeError", error.to_string());
     }
-    format!("Error: {error}")
+    ("Error", error.to_string())
 }
 
 /// The message of the MCP SDK's `McpError` an rmcp error stands for, the

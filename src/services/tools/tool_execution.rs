@@ -1176,6 +1176,11 @@ pub(crate) fn tool_progress_message(
                 task_type,
             },
         ),
+        ToolProgress::McpProgress { tool_use_id, data } => (
+            tool_use_id.0.clone(),
+            tool_use_id.0,
+            Data::McpProgress(data),
+        ),
         ToolProgress::HookProgress {
             parent_tool_use_id,
             tool_use_id,
@@ -1922,19 +1927,16 @@ pub(crate) fn tool_error_result(request: &PermissionRequest, content: String) ->
     .with_tool_use_result(Some(serde_json::Value::String(tool_use_result)))
 }
 
-/// A dynamic MCP tool's call: its result row, on success its `data`, which
-/// CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`), and
-/// otherwise what the call threw — an MCP tool's `call` returns only its
-/// content, every failure is thrown (`services/mcp/client.ts:1908-1968`).
-/// Neither is there for a call aborted before its request went out.
+/// A dynamic MCP tool's call: its result row with, on success, its `data`,
+/// which CC hands PostToolUse as `tool_response` (`toolExecution.ts:1397`),
+/// and otherwise what the call threw — an MCP tool's `call` returns only its
+/// content, every failure is thrown (`services/mcp/client.ts:1897-1968`). A
+/// call aborted before its request went out has neither.
 async fn dynamic_mcp_tool_result(
     request: &PermissionRequest,
     context: &crate::tool::ToolUseContext,
-) -> Option<(
-    RenderableMessage,
-    Option<serde_json::Value>,
-    Option<crate::tool::ThrownError>,
-)> {
+) -> Option<LocalToolExecutionMessageResult> {
+    use crate::types::tools::{McpProgress, ToolProgress};
     // CC `findToolByName(toolUseContext.options.tools, name)`
     // (`toolExecution.ts:345`): the tool comes from the turn's tool pool, and
     // its `call` uses what it closed over.
@@ -1951,11 +1953,16 @@ async fn dynamic_mcp_tool_result(
                 .call(context)
                 .await
                 .into_value();
-            return Some((
-                mcp_tool_result_message(request, tool, data.clone(), context),
-                Some(data),
-                None,
-            ));
+            return Some(LocalToolExecutionMessageResult {
+                message: Some(mcp_tool_result_message(
+                    request,
+                    tool,
+                    data.clone(),
+                    context,
+                )),
+                hook_tool_response: Some(data),
+                ..Default::default()
+            });
         }
         crate::types::tools::McpToolConnection::Connected(client) => client.clone(),
     };
@@ -1971,16 +1978,38 @@ async fn dynamic_mcp_tool_result(
     let meta = Some(crate::services::mcp::client::mcp_tool_use_id_meta(
         &request.tool_use_id,
     ));
+    let on_progress = context.tool_progress_sink.0.clone().map(|sink| {
+        let tool_use_id = crate::types::ids::ToolUseId(request.tool_use_id.clone());
+        std::sync::Arc::new(move |data: McpProgress| {
+            sink(ToolProgress::McpProgress {
+                tool_use_id: tool_use_id.clone(),
+                data,
+            });
+        }) as crate::services::mcp::client::McpProgressCallback
+    });
+    let report = |status: &'static str, elapsed_time_ms: Option<u64>| {
+        if let Some(on_progress) = &on_progress {
+            on_progress(McpProgress {
+                status,
+                server_name: server_name.clone(),
+                tool_name: tool_name.clone(),
+                elapsed_time_ms,
+                ..Default::default()
+            });
+        }
+    };
+    // `:1845-1856`: emit progress when tool starts.
+    report("started", None);
+
     // Maps to: CC `client.ts:1858-1922`: each attempt calls over
     // `ensureConnectedClient(client)`; an expired session has cleared the
     // connection, and the call is retried once on a fresh one.
+    let start_time = std::time::Instant::now();
+    let elapsed_time_ms =
+        || Some(u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX));
     const MAX_SESSION_RETRIES: usize = 1;
     let mut attempt = 0;
-    // CC `callMCPTool`'s `toolStartTime` (`client.ts:3048`), for its catch's
-    // line on the failures thrown below (`:3187-3191`).
-    let mut tool_start_time: std::time::Instant;
     let call_result = loop {
-        tool_start_time = std::time::Instant::now();
         let result = match crate::services::mcp::client::ensure_connected_client(&client).await {
             Ok(connected) => {
                 crate::services::mcp::client::call_mcp_tool_with_elicitation(
@@ -1990,6 +2019,7 @@ async fn dynamic_mcp_tool_result(
                     meta.clone(),
                     &context.abort_controller,
                     &context.app_store,
+                    on_progress.clone(),
                     context.handle_elicitation.clone(),
                 )
                 .await
@@ -2011,107 +2041,56 @@ async fn dynamic_mcp_tool_result(
         }
     };
     match call_result {
-        // CC `data: undefined`: the call returned, with nothing to show or
-        // to give PostToolUse; the model's result gets the empty-content
-        // marker.
-        Ok(None) => Some((
-            RenderableMessage::user_tool_result(
-                uuid::Uuid::new_v4().to_string(),
-                request.tool_use_id.clone(),
-                String::new(),
-                false,
-            ),
-            None,
-            None,
-        )),
-        Ok(Some(value)) => {
-            if value
-                .get("isError")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false)
-            {
-                // CC `services/mcp/client.ts:3124-3148`: a non-empty content
-                // array speaks through its first block's `text`, if that block
-                // is an object holding one; only content that is no non-empty
-                // array lets the legacy `error` speak, through `String()`. The
-                // thrown `McpToolCallError` carries it as its message, which
-                // the catch answers with (`toolExecution.ts:1691`).
-                // Cometix-specific deviation: rmcp's typed `CallToolResult`
-                // drops an `error` key the SDK's loose schema keeps, so that
-                // legacy branch reads nothing here and gives `Unknown error`.
-                let unknown = || "Unknown error".to_string();
-                let error_details = match value.get("content") {
-                    Some(serde_json::Value::Array(content)) if !content.is_empty() => {
-                        match content.first() {
-                            Some(serde_json::Value::Object(first)) => first
-                                .get("text")
-                                .map_or_else(unknown, crate::utils::zod::js_string),
-                            _ => unknown(),
-                        }
-                    }
-                    _ => value
-                        .get("error")
-                        .map_or_else(unknown, crate::utils::zod::js_string),
-                };
-                // CC `:3140` `logMCPError(name, errorDetails)`.
-                crate::utils::log::log_mcp_error(
-                    &server_name,
-                    serde_json::Value::String(error_details.clone()),
-                );
-                crate::services::mcp::client::log_mcp_tool_call_failed(
-                    &server_name,
-                    &tool_name,
-                    tool_start_time,
-                    &error_details,
-                );
-                return Some((
-                    tool_error_result(request, error_details),
-                    None,
-                    Some(crate::tool::ThrownError::McpToolError),
-                ));
-            }
-
-            let transformed = match crate::services::mcp::client::process_mcp_result(
-                &value,
-                &tool_name,
-                &server_name,
-            )
-            .await
-            {
-                Ok(transformed) => transformed,
-                Err(error) => {
-                    crate::services::mcp::client::log_mcp_tool_call_failed(
-                        &server_name,
-                        &tool_name,
-                        tool_start_time,
-                        &error.to_string(),
-                    );
-                    return Some((
-                        tool_error_result(request, error.to_string()),
-                        None,
-                        Some(crate::tool::ThrownError::McpToolError),
-                    ));
-                }
+        Ok(result) => {
+            report("completed", elapsed_time_ms());
+            // `:1897-1909`.
+            let mcp_meta = [
+                ("_meta", result.meta),
+                ("structuredContent", result.structured_content),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_string(), value?)))
+            .filter(|(_, value)| crate::utils::zod::js_to_boolean(value))
+            .collect::<serde_json::Map<_, _>>();
+            let message = match &result.content {
+                Some(content) => mcp_tool_result_message(request, tool, content.clone(), context),
+                // CC `data: undefined`: the call returned, with nothing to
+                // show or to give PostToolUse; the model's result gets the
+                // empty-content marker.
+                None => RenderableMessage::user_tool_result(
+                    uuid::Uuid::new_v4().to_string(),
+                    request.tool_use_id.clone(),
+                    String::new(),
+                    false,
+                ),
             };
-            Some((
-                mcp_tool_result_message(request, tool, transformed.content.clone(), context),
-                Some(transformed.content),
-                None,
-            ))
+            Some(LocalToolExecutionMessageResult {
+                message: Some(message),
+                hook_tool_response: result.content,
+                mcp_meta: (!mcp_meta.is_empty()).then_some(serde_json::Value::Object(mcp_meta)),
+                ..Default::default()
+            })
         }
         // What the call threw, its message alone.
         Err(error) => {
+            report("failed", elapsed_time_ms());
+            let error = crate::services::mcp::client::wrap_mcp_tool_error(error);
             let thrown = match error.downcast_ref::<crate::services::mcp::client::McpAuthError>() {
                 Some(auth_error) => crate::tool::ThrownError::McpAuthError {
                     server_name: auth_error.server_name.clone(),
                 },
-                None => crate::tool::ThrownError::McpToolError,
+                None => crate::tool::ThrownError::McpToolError {
+                    name: crate::utils::errors::js_error_name_and_message(&error).0,
+                    mcp_meta: error
+                        .downcast_ref::<crate::services::mcp::client::McpToolCallError>()
+                        .and_then(|error| error.mcp_meta.clone()),
+                },
             };
-            Some((
-                tool_error_result(request, error.to_string()),
-                None,
-                Some(thrown),
-            ))
+            Some(LocalToolExecutionMessageResult {
+                message: Some(tool_error_result(request, error.to_string())),
+                outcome: CallOutcome::Threw(thrown),
+                ..Default::default()
+            })
         }
     }
 }
@@ -2233,7 +2212,7 @@ async fn tool_call_threw_result(
         let error_message = match &thrown {
             crate::tool::ThrownError::ShellError => "Shell command failed",
             crate::tool::ThrownError::McpAuthError { .. }
-            | crate::tool::ThrownError::McpToolError
+            | crate::tool::ThrownError::McpToolError { .. }
             | crate::tool::ThrownError::Error => error,
         };
         crate::utils::debug::log_for_debugging(&format!(
@@ -2246,7 +2225,10 @@ async fn tool_call_threw_result(
             crate::tool::ThrownError::McpAuthError { .. } => crate::utils::log::log_error(
                 crate::utils::log::LogError::named("McpAuthError", error.to_string()),
             ),
-            crate::tool::ThrownError::McpToolError | crate::tool::ThrownError::Error => {
+            crate::tool::ThrownError::McpToolError { name, .. } => crate::utils::log::log_error(
+                crate::utils::log::LogError::named(*name, error.to_string()),
+            ),
+            crate::tool::ThrownError::Error => {
                 crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()))
             }
         }
@@ -2283,6 +2265,9 @@ async fn tool_call_threw_result(
     };
     let mut tool_result = transcript_tool_result_to_model_message(&message, &request.tool_name);
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
+    if let crate::tool::ThrownError::McpToolError { mcp_meta, .. } = thrown {
+        attach_mcp_meta(&mut tool_result, mcp_meta, &new_context);
+    }
     // CC's catch returns the error result and the failure hooks' messages
     // only (`toolExecution.ts:1712-1736`): every `resultingMessages` entry —
     // the PreToolUse rows and timing row, `hook_permission_decision` —
@@ -3534,6 +3519,7 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     );
     append_permission_content_blocks(&mut tool_result, &effective_response);
     attach_model_content_blocks(&mut tool_result, model_content_blocks);
+    attach_mcp_meta(&mut tool_result, execution_result.mcp_meta, &new_context);
     // CC `toolExecution.ts` result yields (:857/:1069/:1465/:1733): every
     // tool_result records the uuid of its tool_use's assistant message.
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
@@ -4003,6 +3989,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
     );
     append_permission_content_blocks(&mut tool_result, &response);
     attach_model_content_blocks(&mut tool_result, model_content_blocks);
+    attach_mcp_meta(&mut tool_result, execution_result.mcp_meta, &new_context);
     // CC `toolExecution.ts` result yields (:857/:1069/:1465/:1733): every
     // tool_result records the uuid of its tool_use's assistant message.
     stamp_source_tool_assistant_uuid(&mut tool_result, assistant_message);
@@ -4264,6 +4251,21 @@ fn stamp_source_tool_assistant_uuid(
     }
     if let Some(result) = tool_result.as_mut() {
         result.source_tool_assistant_uuid = Some(assistant.uuid.clone());
+    }
+}
+
+/// CC `mcpMeta: toolUseContext.agentId ? undefined : mcpMeta` on the result's
+/// message (`toolExecution.ts:1464`, `:1727-1732`): what an MCP tool's result
+/// carries for SDK consumers, which an agent's own message goes without.
+fn attach_mcp_meta(
+    tool_result: &mut Option<UserMessage>,
+    mcp_meta: Option<serde_json::Value>,
+    context: &ToolUseContext,
+) {
+    if let Some(result) = tool_result.as_mut()
+        && context.agent_id.is_none()
+    {
+        result.mcp_meta = mcp_meta;
     }
 }
 
@@ -8201,6 +8203,9 @@ pub struct LocalToolExecutionMessageResult {
     /// result.contextModifier` — read off the tool's result right after
     /// `tool.call(...)` returns and before PostToolUse hooks run.
     pub context_modifier: Option<ToolContextModifierOperation>,
+    /// CC `ToolResult.mcpMeta` (`Tool.ts:332-335`), read off an MCP tool's
+    /// result at `toolExecution.ts:1401`.
+    pub mcp_meta: Option<serde_json::Value>,
     /// How CC's `checkPermissionsAndCallTool` left the tool use.
     pub outcome: CallOutcome,
 }
@@ -8932,6 +8937,7 @@ impl LocalToolExecutor {
                                 hook_tool_response,
                                 model_content_blocks,
                                 context_modifier,
+                                mcp_meta: None,
                                 outcome: thrown.map_or(CallOutcome::Returned, CallOutcome::Threw),
                             }
                         }
@@ -8941,16 +8947,8 @@ impl LocalToolExecutor {
                         // tool-execution flow, found in the turn's tool pool and
                         // called through the connection they carry.
                         None => {
-                            if let Some((message, hook_tool_response, thrown)) =
-                                dynamic_mcp_tool_result(request, context).await
-                            {
-                                LocalToolExecutionMessageResult {
-                                    message: Some(message),
-                                    hook_tool_response,
-                                    outcome: thrown
-                                        .map_or(CallOutcome::Returned, CallOutcome::Threw),
-                                    ..Default::default()
-                                }
+                            if let Some(result) = dynamic_mcp_tool_result(request, context).await {
+                                result
                             } else {
                                 // Maps to: CC `runToolUse` unknown-tool handling —
                                 // a name in neither the registry nor the turn's

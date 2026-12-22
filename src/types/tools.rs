@@ -92,6 +92,12 @@ pub enum ToolProgress {
         task_description: String,
         task_type: String,
     },
+    /// Maps to CC an MCP tool's `onProgress({ toolUseID, data })`
+    /// (`services/mcp/client.ts:1845-1936`).
+    McpProgress {
+        tool_use_id: ToolUseId,
+        data: McpProgress,
+    },
     /// Maps to CC the `ProgressMessage<HookProgress>` a tool event's hook batch
     /// yields per matched hook (`utils/hooks.ts:2095-2115`), which
     /// `checkPermissionsAndCallTool` hands to `onToolProgress`
@@ -111,6 +117,23 @@ pub enum ToolProgress {
         duration: std::time::Duration,
         success: bool,
     },
+}
+
+/// Maps to: CC `MCPProgress`, the `mcp_progress` payload: the fields of the
+/// four literals that make one (`services/mcp/client.ts:1847-1855`,
+/// `:1885-1894`, `:1926-1935`, `:3104-3112`), as `types/tools.ts` is a
+/// generated stub. `elapsed_time_ms` comes with `completed` and `failed`, the
+/// last three with `progress`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpProgress {
+    /// `'started' | 'progress' | 'completed' | 'failed'`.
+    pub status: &'static str,
+    pub server_name: String,
+    pub tool_name: String,
+    pub elapsed_time_ms: Option<u64>,
+    pub progress: Option<f64>,
+    pub total: Option<f64>,
+    pub progress_message: Option<String>,
 }
 
 /// Maps to: CC `Tool.ts:450-455` `Tool.mcpInfo`.

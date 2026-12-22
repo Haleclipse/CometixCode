@@ -185,7 +185,7 @@ async fn fetch_channels(clients: &[McpServerConnection], query: &str) -> Vec<Str
     let params = rmcp::model::CallToolRequestParams::new(SEARCH_TOOL).with_arguments(args);
     let result = match slack_client
         .client
-        .call_tool(params, std::time::Duration::from_millis(5000), None)
+        .call_tool(params, std::time::Duration::from_millis(5000), None, None)
         .await
     {
         Ok(result) => result,

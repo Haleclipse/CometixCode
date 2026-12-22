@@ -308,8 +308,12 @@ pub fn transform_result_content(
                 .unwrap_or_default();
             let uri = result_content.get("uri").map(js_string).unwrap_or_default();
             let mut text = format!("[Resource link: {name}] {uri}");
-            if let Some(description) = result_content.get("description") {
-                text.push_str(&format!(" ({})", js_string(description)));
+            if let Some(description) = result_content
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.is_empty())
+            {
+                text.push_str(&format!(" ({description})"));
             }
             Ok(vec![mcp_text_content_block(text)])
         }
@@ -358,8 +362,12 @@ pub fn transform_mcp_result(
     }
 
     let message = format!("MCP server \"{name}\" tool \"{tool}\": unexpected response format");
-    tracing::error!(server = %name, tool = %tool, "{message}");
-    Err(anyhow::anyhow!(message))
+    crate::utils::log::log_mcp_error(name, Value::String(message.clone()));
+    Err(crate::utils::errors::TelemetrySafeError {
+        message,
+        telemetry_message: "MCP tool unexpected response format".to_string(),
+    }
+    .into())
 }
 
 /// Maps to: CC `MCPTool.ts:70-76` `mapToolResultToToolResultBlockParam`,
@@ -446,7 +454,9 @@ pub async fn process_mcp_result(
             }
             Err(error) => format!(
                 "Error: result ({} characters) exceeds maximum allowed tokens. Failed to save output to file: {}. If this MCP server provides pagination or filtering tools, use them to retrieve specific portions of the data.",
-                content_string.len(),
+                crate::utils::mcp_output_storage::format_us_locale_number(
+                    content_string.encode_utf16().count()
+                ),
                 error.error
             ),
         },
@@ -724,25 +734,39 @@ impl std::fmt::Display for McpAuthError {
 
 impl std::error::Error for McpAuthError {}
 
-/// Maps to: CC `callMCPTool`'s catch line (`client.ts:3187-3191`) for what
-/// its try threw: the request's failure, the `isError` result's
-/// `McpToolCallError`, or `processMCPResult`'s — the port checks the latter
-/// two after [`call_mcp_tool`] returns. Never for an `AbortError`, nor for
-/// an abort's string reason, which is no `Error`.
-pub fn log_mcp_tool_call_failed(
-    server_name: &str,
-    tool_name: &str,
-    tool_start_time: std::time::Instant,
-    message: &str,
-) {
-    crate::utils::log::log_mcp_debug(
-        server_name,
-        &format!(
-            "Tool '{tool_name}' failed after {}s: {message}",
-            tool_start_time.elapsed().as_secs()
-        ),
-    );
+/// Maps to: CC `client.ts:177-186` `McpToolCallError`: what an MCP tool whose
+/// result says `isError: true` throws. It carries the result's `_meta`, so
+/// SDK consumers still get it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpToolCallError {
+    pub message: String,
+    pub telemetry_message: String,
+    /// `{ _meta }`.
+    pub mcp_meta: Option<Value>,
 }
+
+impl std::fmt::Display for McpToolCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpToolCallError {}
+
+/// Maps to: CC `client.ts:2806-2810` `MCPToolCallResult`, what `callMCPTool`
+/// returns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct McpToolCallResult {
+    /// `None` is `undefined`, a call aborted before its request went out
+    /// (`:3234-3238`).
+    pub content: Option<Value>,
+    pub meta: Option<Value>,
+    pub structured_content: Option<Value>,
+}
+
+/// CC `callMCPTool`'s `onProgress?: (data: MCPProgress) => void`.
+pub type McpProgressCallback =
+    std::sync::Arc<dyn Fn(crate::types::tools::McpProgress) + Send + Sync>;
 
 /// Maps to: CC `client.ts:161-170` `McpSessionExpiredError` — the server
 /// dropped the session and the connection cache was cleared; the caller gets
@@ -922,8 +946,9 @@ mod runtime {
         ClientNotification, CustomNotification, CustomRequest, CustomResult,
         ElicitRequestParams as RmcpElicitRequestParams, ElicitResult as RmcpElicitResult,
         ElicitationAction as RmcpElicitationAction, ElicitationCapability, ErrorCode,
-        GetPromptRequestParams, Implementation, InitializeRequestParams, ProtocolVersion,
-        ReadResourceRequestParams, RequestMetaObject, RootsCapabilities,
+        GetPromptRequestParams, Implementation, InitializeRequestParams, ProgressNotificationParam,
+        ProgressToken, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
+        RootsCapabilities,
     };
     use sse_stream::Sse;
     // SEP-2577 deprecates roots in the 2026-07-28 draft; CC's SDK (1.27.1)
@@ -983,6 +1008,10 @@ mod runtime {
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
+        let transport = ProgressInOrder {
+            transport: rmcp::transport::IntoTransport::into_transport(transport),
+            client: Arc::clone(&handler.client),
+        };
         // Boxed: rmcp 3's handshake future is deep enough that inlining it
         // into every caller's state machine overflows rustc's layout query
         // depth (`cli::print::run_stream_json`).
@@ -992,6 +1021,54 @@ mod runtime {
             .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
             .await;
         Ok(service)
+    }
+
+    /// A connection's transport, handing each progress notification to its
+    /// request's handler as it arrives: rmcp gives every notification a task
+    /// of its own, which may run out of order, where the SDK's handlers run
+    /// in the order of arrival (`shared/protocol.js:269-278`).
+    struct ProgressInOrder<T> {
+        transport: T,
+        client: Arc<OnceLock<std::sync::Weak<McpClientInner>>>,
+    }
+
+    impl<T: rmcp::transport::Transport<RoleClient>> rmcp::transport::Transport<RoleClient>
+        for ProgressInOrder<T>
+    {
+        type Error = T::Error;
+
+        fn name() -> std::borrow::Cow<'static, str> {
+            T::name()
+        }
+
+        fn send(
+            &mut self,
+            item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            self.transport.send(item)
+        }
+
+        async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
+            use rmcp::model::{JsonRpcMessage, JsonRpcNotification, ServerNotification};
+            loop {
+                match self.transport.receive().await? {
+                    JsonRpcMessage::Notification(JsonRpcNotification {
+                        notification: ServerNotification::ProgressNotification(progress),
+                        ..
+                    }) => {
+                        let client = self.client.get().and_then(std::sync::Weak::upgrade);
+                        if let Some(client) = client.map(McpClient) {
+                            client.on_progress(progress.params);
+                        }
+                    }
+                    message => return Some(message),
+                }
+            }
+        }
+
+        async fn close(&mut self) -> Result<(), Self::Error> {
+            self.transport.close().await
+        }
     }
 
     static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -1099,6 +1176,42 @@ mod runtime {
         /// None stands for the default `connectToServer` registers, which
         /// cancels (`client.ts:1188-1197`).
         elicitation_handler: std::sync::Mutex<Option<ElicitationHandler>>,
+        /// SDK `Protocol._progressHandlers`: the `onprogress` of each request
+        /// that is out with one, by the progress token it carries.
+        progress_handlers: std::sync::Mutex<HashMap<i64, ProgressHandler>>,
+    }
+
+    /// The SDK's `RequestOptions.onprogress`. It runs in the connection's
+    /// read loop, so it must not block.
+    pub(crate) type ProgressHandler = Arc<dyn Fn(ProgressNotificationParam) + Send + Sync>;
+
+    /// `Number(progressToken)` (`shared/protocol.js:418`): a server may send
+    /// the number it was given back as a string.
+    fn progress_message_id(token: &ProgressToken) -> Option<i64> {
+        match &token.0 {
+            rmcp::model::NumberOrString::Number(number) => Some(*number),
+            rmcp::model::NumberOrString::String(text) => {
+                let number = crate::utils::string_utils::js_string_to_number(text);
+                (number.fract() == 0.0).then_some(number as i64)
+            }
+        }
+    }
+
+    /// A request's entry in `progress_handlers`, which goes with it.
+    struct ProgressRegistration<'a> {
+        client: &'a McpClient,
+        message_id: i64,
+    }
+
+    impl Drop for ProgressRegistration<'_> {
+        fn drop(&mut self) {
+            self.client
+                .0
+                .progress_handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.message_id);
+        }
     }
 
     /// A handler [`McpClient::set_elicitation_handler`] registers: it gets the
@@ -1140,6 +1253,7 @@ mod runtime {
                 onclose: std::sync::Mutex::new(None),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
+                progress_handlers: std::sync::Mutex::new(HashMap::new()),
             }));
             let _ = service.service().client.set(Arc::downgrade(&client.0));
             client
@@ -1158,6 +1272,7 @@ mod runtime {
                 onclose: std::sync::Mutex::new(None),
                 notification_handlers: std::sync::Mutex::new(HashMap::new()),
                 elicitation_handler: std::sync::Mutex::new(None),
+                progress_handlers: std::sync::Mutex::new(HashMap::new()),
             }))
         }
 
@@ -1203,15 +1318,16 @@ mod runtime {
         }
 
         /// Maps to: SDK `Client.callTool` with a `timeout` and, if given, a
-        /// `signal`: the raw `tools/call` request, without `callMCPTool`'s
-        /// handling. Under an aborted `signal` nothing is sent and the error
-        /// is [`abort_reason_error`]'s; the SDK's own timeout and an abort
-        /// while the request is out reject with an `McpError`.
+        /// `signal` and an `onprogress`: the raw `tools/call` request, without
+        /// `callMCPTool`'s handling. Under an aborted `signal` nothing is sent
+        /// and the error is [`abort_reason_error`]'s; the SDK's own timeout
+        /// and an abort while the request is out reject with an `McpError`.
         pub(crate) async fn call_tool(
             &self,
             params: CallToolRequestParams,
             timeout: Duration,
             signal: Option<&crate::tool::AbortController>,
+            on_progress: Option<ProgressHandler>,
         ) -> anyhow::Result<CallToolResult> {
             let peer = self.peer()?;
             // `signal.throwIfAborted()` (`shared/protocol.js:628`).
@@ -1221,12 +1337,49 @@ mod runtime {
             let request = rmcp::model::ClientRequest::CallToolRequest(
                 rmcp::model::CallToolRequest::new(params),
             );
-            let error = match request_with_options(self, peer, request, timeout, signal).await {
+            let response =
+                request_with_options(self, peer, request, timeout, signal, on_progress).await;
+            let error = match response {
                 Ok(rmcp::model::ServerResult::CallToolResult(result)) => return Ok(result),
                 Ok(_) => ServiceError::UnexpectedResponse,
                 Err(error) => error,
             };
             Err(request_failed(self, anyhow::Error::new(error)))
+        }
+
+        /// Maps to: SDK `Protocol._onprogress` (`shared/protocol.js:416-440`):
+        /// the handler of the request the notification is about, if it is
+        /// still out and has one. The SDK hands `onerror` one with an unknown
+        /// token, a debug line in CC.
+        fn on_progress(&self, params: ProgressNotificationParam) {
+            let handler = progress_message_id(&params.progress_token).and_then(|message_id| {
+                self.0
+                    .progress_handlers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&message_id)
+                    .cloned()
+            });
+            if let Some(handler) = handler {
+                handler(params);
+            }
+        }
+
+        fn register_progress_handler(
+            &self,
+            token: &ProgressToken,
+            handler: ProgressHandler,
+        ) -> Option<ProgressRegistration<'_>> {
+            let message_id = progress_message_id(token)?;
+            self.0
+                .progress_handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(message_id, handler);
+            Some(ProgressRegistration {
+                client: self,
+                message_id,
+            })
         }
 
         /// The connection's cancellation token, for the first of whoever
@@ -2913,7 +3066,6 @@ mod runtime {
         // Maps to: CC `error.code !== ErrorCode.UrlElicitationRequired`
         // check in `callMCPToolWithUrlElicitationRetry(...)`.
         mcp_error_from_anyhow(error).is_some_and(|error| error.code == URL_ELICITATION_REQUIRED)
-            || error.to_string().contains("-32042")
     }
 
     pub(super) fn url_elicitations_from_error(
@@ -2952,12 +3104,6 @@ mod runtime {
                 })
             })
             .collect()
-    }
-
-    fn mcp_tool_text_result(message: String) -> Value {
-        serde_json::json!({
-            "content": [{ "type": "text", "text": message }]
-        })
     }
 
     /// `fetchCommandsForClient`'s map over one `prompts/list` entry; `argNames`
@@ -3151,15 +3297,24 @@ mod runtime {
     /// tells the server with `notifications/cancelled`, whose sending nothing
     /// waits for (`cancel`, `:662-679`); a response that still comes is
     /// dropped (the SDK also hands `onerror` one, a debug line in CC).
+    ///
+    /// `on_progress` hears the request's progress until it settles. rmcp picks
+    /// the progress token as it queues the request, so the handler goes in
+    /// just after: a notification that beat it there would be lost, but the
+    /// server's round trip takes far longer.
     async fn request_with_options(
         client: &McpClient,
         peer: &Peer<RoleClient>,
         request: rmcp::model::ClientRequest,
         timeout: Duration,
         signal: Option<&crate::tool::AbortController>,
+        on_progress: Option<ProgressHandler>,
     ) -> Result<rmcp::model::ServerResult, ServiceError> {
         let options = rmcp::service::PeerRequestOptions::no_options();
         let mut handle = peer.send_request_with_option(request, options).await?;
+        let _progress = on_progress.and_then(|on_progress| {
+            client.register_progress_handler(&handle.progress_token, on_progress)
+        });
         let mut abort_signal = signal.map(crate::tool::AbortController::signal);
         let aborted = async {
             match abort_signal.as_mut() {
@@ -3205,7 +3360,7 @@ mod runtime {
         peer: &Peer<RoleClient>,
         request: rmcp::model::ClientRequest,
     ) -> Result<rmcp::model::ServerResult, ServiceError> {
-        request_with_options(client, peer, request, MCP_REQUEST_TIMEOUT, None).await
+        request_with_options(client, peer, request, MCP_REQUEST_TIMEOUT, None, None).await
     }
 
     /// Maps to: CC `client.ts:1743-1998` `fetchToolsForClient`'s request: one
@@ -3465,23 +3620,33 @@ mod runtime {
         }
     }
 
-    /// The tool result `callMCPToolWithUrlElicitationRetry` returns when a hook
-    /// or the user does not accept (`client.ts:2936`, `:3014`).
-    fn url_elicitation_required_result_message(
-        action: ElicitationAction,
-        source: &str,
-        tool: &str,
-    ) -> String {
-        let verb = match action {
+    /// CC `action === 'decline' ? 'declined' : action + 'ed'`.
+    fn url_elicitation_verb(action: ElicitationAction) -> &'static str {
+        match action {
             ElicitationAction::Decline => "declined",
             ElicitationAction::Cancel => "canceled",
             ElicitationAction::Accept => "accepted",
-        };
-        format!(
-            "URL elicitation was {verb} by {source}. The tool \"{tool}\" could not complete because it requires the user to open a URL."
-        )
+        }
     }
 
+    /// What `callMCPToolWithUrlElicitationRetry` returns when a hook or the
+    /// user does not accept (`client.ts:2935-2937`, `:3013-3015`).
+    fn url_elicitation_refused_result(
+        action: ElicitationAction,
+        source: &str,
+        tool: &str,
+    ) -> McpToolCallResult {
+        McpToolCallResult {
+            content: Some(Value::String(format!(
+                "URL elicitation was {} by {source}. The tool \"{tool}\" could not complete because it requires the user to open a URL.",
+                url_elicitation_verb(action)
+            ))),
+            ..Default::default()
+        }
+    }
+
+    /// Maps to: CC the loop over a -32042 error's elicitations
+    /// (`client.ts:2917-3022`): `None` once all are accepted, for the retry.
     pub(super) async fn process_url_elicitation_required(
         server_name: &str,
         tool: &str,
@@ -3489,19 +3654,30 @@ mod runtime {
         signal: &crate::tool::AbortController,
         set_app_state: &crate::tool::AppStoreRef,
         handle_elicitation: crate::tool::HandleElicitationCallback,
-    ) -> Option<Value> {
+    ) -> Option<McpToolCallResult> {
         for elicitation in elicitations {
+            let elicitation_id = match &elicitation {
+                ElicitationRequestParams::Url { elicitation_id, .. } => {
+                    elicitation_id.as_deref().unwrap_or_default()
+                }
+                ElicitationRequestParams::Form { .. } => "",
+            };
             // `client.ts:2924-2928`: the hooks run under the tool call's signal.
             if let Some(hook_response) =
                 run_elicitation_hooks(server_name, &elicitation, signal).await
             {
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!(
+                        "URL elicitation {elicitation_id} resolved by hook: {}",
+                        elicitation_result_json(&hook_response)
+                    ),
+                );
                 if hook_response.action != ElicitationAction::Accept {
-                    return Some(mcp_tool_text_result(
-                        url_elicitation_required_result_message(
-                            hook_response.action,
-                            "a hook",
-                            tool,
-                        ),
+                    return Some(url_elicitation_refused_result(
+                        hook_response.action,
+                        "a hook",
+                        tool,
                     ));
                 }
                 continue;
@@ -3516,10 +3692,6 @@ mod runtime {
                 wait_for_url_elicitation_retry(server_name, &elicitation, signal, set_app_state)
                     .await
             };
-            let elicitation_id = match &elicitation {
-                ElicitationRequestParams::Url { elicitation_id, .. } => elicitation_id.as_deref(),
-                ElicitationRequestParams::Form { .. } => None,
-            };
             // `client.ts:3000-3006`: `runElicitationResultHooks(serverName,
             // userResult, signal, 'url', elicitationId)`.
             let final_result = run_elicitation_result_hooks(
@@ -3527,14 +3699,27 @@ mod runtime {
                 user_result,
                 signal,
                 Some(ElicitationMode::Url),
-                elicitation_id,
+                Some(elicitation_id),
             )
             .await;
             if final_result.action != ElicitationAction::Accept {
-                return Some(mcp_tool_text_result(
-                    url_elicitation_required_result_message(final_result.action, "the user", tool),
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!(
+                        "User {} URL elicitation {elicitation_id}",
+                        url_elicitation_verb(final_result.action)
+                    ),
+                );
+                return Some(url_elicitation_refused_result(
+                    final_result.action,
+                    "the user",
+                    tool,
                 ));
             }
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!("Elicitation {elicitation_id} completed, retrying tool call"),
+            );
         }
         None
     }
@@ -4078,8 +4263,10 @@ mod runtime {
     /// a JSON-RPC error, a closed connection and a timed-out or an aborted
     /// request as `McpError`s, `MCP error <code>: <message>`
     /// (`types.js:2016-2022`, `protocol.js:259`, `:705`, `:677`), which CC's
-    /// tools throw with that message; rmcp's own wording is put behind it,
-    /// still there to downcast.
+    /// tools throw with that message; a failed send rejects with what the
+    /// transport threw ([`send_rejection`]), a result the schema refuses with
+    /// a `$ZodError`, whose message is rmcp's here. rmcp's own error is put
+    /// behind it, still there to downcast.
     fn request_failed(client: &McpClient, error: anyhow::Error) -> anyhow::Error {
         // The close rejects every pending request with the connection's
         // `Connection closed` (`protocol.js:259-263`) before the send's own
@@ -4089,44 +4276,181 @@ mod runtime {
         } else {
             error
         };
-        match crate::utils::errors::mcp_error_message(&error) {
-            Some(message) => error.context(message),
-            None => error,
+        if let Some(message) = crate::utils::errors::mcp_error_message(&error) {
+            return error.context(message);
+        }
+        let (class, message) = match error.downcast_ref::<ServiceError>() {
+            Some(ServiceError::UnexpectedResponse) => ("$ZodError", error.to_string()),
+            _ => match send_rejection(&error) {
+                Some(rejection) => rejection,
+                None => return error,
+            },
+        };
+        error.context(crate::utils::errors::McpSdkError { class, message })
+    }
+
+    /// What a send that failed rejects its request with: the class of the
+    /// error the SDK's transport throws (`constructor.name`) and its message,
+    /// without rmcp's words around it. A failure of rmcp's own passes for a
+    /// plain `Error`, and so does a `fetch` that failed under the SSE
+    /// transport, which does not keep its `TypeError`.
+    fn send_rejection(error: &anyhow::Error) -> Option<(&'static str, String)> {
+        let thrown = &transport_error(error)?.error;
+        let fetch_class = |error: &reqwest::Error| {
+            if error.is_timeout() {
+                "TimeoutError"
+            } else {
+                "TypeError"
+            }
+        };
+        if let Some(error) = authorized_http_error(error) {
+            let class = match error {
+                AuthorizedHttpError::Http(error) => fetch_class(error),
+                AuthorizedHttpError::Unauthorized(_) => "UnauthorizedError",
+                AuthorizedHttpError::Auth(_) => "Error",
+                AuthorizedHttpError::Status { .. } => "StreamableHTTPError",
+            };
+            return Some((class, error.to_string()));
+        }
+        if let Some(error) = fetch_http_error(error) {
+            let class = match error {
+                FetchHttpError::Fetch(error) => fetch_class(error),
+                FetchHttpError::Status { .. } => "StreamableHTTPError",
+                FetchHttpError::Thrown(_) => "Error",
+            };
+            return Some((class, error.to_string()));
+        }
+        Some(
+            streamable_http_rejection::<AuthorizedHttpError>(thrown.as_ref())
+                .or_else(|| streamable_http_rejection::<FetchHttpError>(thrown.as_ref()))
+                .unwrap_or_else(|| ("Error", thrown.to_string())),
+        )
+    }
+
+    /// [`send_rejection`] of what a Streamable HTTP client reports as one of
+    /// rmcp's own errors: `wrapFetchWithTimeout`'s `DOMException`
+    /// (`client.ts:519`), and an answer of a content type the SDK does not
+    /// read (`client/streamableHttp.js`, `send`).
+    fn streamable_http_rejection<E: std::error::Error + Send + Sync + 'static>(
+        thrown: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Option<(&'static str, String)> {
+        match thrown.downcast_ref::<StreamableHttpError<E>>()? {
+            StreamableHttpError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Some(("TimeoutError", error.to_string()))
+            }
+            StreamableHttpError::UnexpectedContentType(content_type) => Some((
+                "StreamableHTTPError",
+                format!(
+                    "Streamable HTTP error: Unexpected content type: {}",
+                    content_type.as_deref().unwrap_or("null")
+                ),
+            )),
+            _ => None,
         }
     }
 
-    /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`)'s request on the
-    /// client it is given.
+    /// The try of CC `callMCPTool` (`client.ts:3051-3178`): the request on
+    /// the client it is given, then `processMCPResult` on its result, or the
+    /// `McpToolCallError` of one that says `isError`. The code-indexing event
+    /// (`:3160-3169`) is not ported.
     async fn call_mcp_tool_once(
         client: &McpClient,
         tool_name: &str,
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
         signal: &crate::tool::AbortController,
-    ) -> anyhow::Result<Value> {
+        on_progress: Option<McpProgressCallback>,
+        tool_start_time: std::time::Instant,
+    ) -> anyhow::Result<McpToolCallResult> {
+        let name = client.name();
+        crate::utils::log::log_mcp_debug(name, &format!("Calling MCP tool: {tool_name}"));
         let timeout_ms = super::get_mcp_tool_timeout_ms();
         let timeout = Duration::from_millis(timeout_ms);
         let params = call_tool_request_params(tool_name, args, meta);
-        match client.call_tool(params, timeout, Some(signal)).await {
-            Ok(result) => Ok(serde_json::to_value(result)?),
-            // CC `client.ts:3074-3081` races the call with a timeout of its
-            // own, as long as the SDK's and started before it: that one's
-            // error is what is thrown, and the SDK's still cancels the
-            // request.
+        let on_progress = on_progress.map(|on_progress| {
+            let (server_name, tool_name) = (name.to_owned(), tool_name.to_owned());
+            Arc::new(move |sdk_progress: ProgressNotificationParam| {
+                on_progress(crate::types::tools::McpProgress {
+                    status: "progress",
+                    server_name: server_name.clone(),
+                    tool_name: tool_name.clone(),
+                    elapsed_time_ms: None,
+                    progress: Some(sdk_progress.progress),
+                    total: sdk_progress.total,
+                    progress_message: sdk_progress.message,
+                });
+            }) as ProgressHandler
+        });
+        let called = client
+            .call_tool(params, timeout, Some(signal), on_progress)
+            .await;
+        let result = match called {
+            Ok(result) => serde_json::to_value(result)?,
+            // `:3074-3081` races the call with a timeout of its own, as long
+            // as the SDK's and started before it: that one's error is what is
+            // thrown, and the SDK's still cancels the request.
             Err(error)
                 if matches!(
                     error.downcast_ref::<ServiceError>(),
                     Some(ServiceError::Timeout { .. })
                 ) =>
             {
-                anyhow::bail!(
-                    "MCP server \"{}\" tool \"{tool_name}\" timed out after {}s",
-                    client.name(),
-                    timeout_ms / 1000
-                )
+                return Err(crate::utils::errors::TelemetrySafeError {
+                    message: format!(
+                        "MCP server \"{name}\" tool \"{tool_name}\" timed out after {}s",
+                        timeout_ms / 1000
+                    ),
+                    telemetry_message: "MCP tool timeout".to_string(),
+                }
+                .into());
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+
+        let result_meta = result.get("_meta").cloned();
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            // `:3125-3142`: a non-empty `content` decides, even when its
+            // first block has no text; only without one does the legacy
+            // `error` field count.
+            // Cometix-specific deviation: rmcp's typed `CallToolResult` drops
+            // an `error` key the SDK's loose schema keeps, so that legacy
+            // branch reads nothing here and gives `Unknown error`.
+            let error_details = match result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|content| content.first())
+            {
+                Some(first_content) => first_content.get("text").map(js_string),
+                None => result.get("error").map(js_string),
+            }
+            .unwrap_or_else(|| "Unknown error".to_owned());
+            crate::utils::log::log_mcp_error(name, Value::String(error_details.clone()));
+            return Err(super::McpToolCallError {
+                message: error_details,
+                telemetry_message: "MCP tool returned error".to_string(),
+                mcp_meta: result_meta.map(|meta| serde_json::json!({ "_meta": meta })),
+            }
+            .into());
         }
+        let elapsed = tool_start_time.elapsed().as_millis();
+        let duration = if elapsed < 1000 {
+            format!("{elapsed}ms")
+        } else if elapsed < 60_000 {
+            format!("{}s", elapsed / 1000)
+        } else {
+            format!("{}m {}s", elapsed / 60_000, elapsed % 60_000 / 1000)
+        };
+        crate::utils::log::log_mcp_debug(
+            name,
+            &format!("Tool '{tool_name}' completed successfully in {duration}"),
+        );
+
+        let processed = super::process_mcp_result(&result, tool_name, name).await?;
+        Ok(McpToolCallResult {
+            content: Some(processed.content),
+            meta: result_meta,
+            structured_content: result.get("structuredContent").cloned(),
+        })
     }
 
     /// Maps to: CC `client.ts:3223-3231`: the expired session's connection
@@ -4158,35 +4482,72 @@ mod runtime {
     }
 
     /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`) on `client`: the
-    /// request, then its catch (`:3179-3237`) — a 401 throws `McpAuthError`,
-    /// which the tool execution's catch answers by turning the AppState client
-    /// needs-auth; an expired session clears the connection and throws
-    /// `McpSessionExpiredError`. A 401 the transport can authorize itself it
-    /// does, as the SDK's do. The result is the raw `CallToolResult`;
-    /// `isError` and `processMCPResult` are the caller's. `None` is CC's
-    /// `{ content: undefined }`, what a plain `abort()` before the request
-    /// went out answers with (`:3234-3238`); a string reason is thrown.
+    /// call ([`call_mcp_tool_once`]), with a line in the debug log every 30
+    /// seconds it is out, then its catch (`:3179-3237`) — a 401 throws
+    /// `McpAuthError`, which the tool execution's catch answers by turning the
+    /// AppState client needs-auth; an expired session clears the connection
+    /// and throws `McpSessionExpiredError`. A 401 the transport can authorize
+    /// itself it does, as the SDK's do. A plain `abort()` before the request
+    /// went out answers with no content (`:3234-3238`); a string reason is
+    /// thrown.
     pub async fn call_mcp_tool(
         client: &McpClient,
         tool_name: &str,
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
         signal: &crate::tool::AbortController,
-    ) -> anyhow::Result<Option<Value>> {
+        on_progress: Option<McpProgressCallback>,
+    ) -> anyhow::Result<McpToolCallResult> {
+        const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
         let server_name = client.name();
         let config = client.config();
         let tool_start_time = std::time::Instant::now();
-        let error = match call_mcp_tool_once(client, tool_name, args, meta, signal).await {
-            Ok(value) => return Ok(Some(value)),
-            Err(error) if error.is::<crate::utils::errors::AbortError>() => return Ok(None),
-            Err(error) if error.is::<ThrownAbortReason>() => return Err(error),
-            Err(error) => error,
-        };
-        super::log_mcp_tool_call_failed(
-            server_name,
+        let mut progress_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROGRESS_LOG_INTERVAL,
+            PROGRESS_LOG_INTERVAL,
+        );
+        // As `setInterval`: ticks missed while the thread was busy are not
+        // made up for.
+        progress_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let call = call_mcp_tool_once(
+            client,
             tool_name,
+            args,
+            meta,
+            signal,
+            on_progress,
             tool_start_time,
-            &error.to_string(),
+        );
+        tokio::pin!(call);
+        let error = loop {
+            tokio::select! {
+                biased;
+                result = &mut call => match result {
+                    Ok(result) => return Ok(result),
+                    Err(error) => break error,
+                },
+                _ = progress_interval.tick() => crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!(
+                        "Tool '{tool_name}' still running ({}s elapsed)",
+                        tool_start_time.elapsed().as_secs()
+                    ),
+                ),
+            }
+        };
+        if error.is::<crate::utils::errors::AbortError>() {
+            return Ok(McpToolCallResult::default());
+        }
+        // No `Error`, so none of what follows applies to it.
+        if error.is::<ThrownAbortReason>() {
+            return Err(error);
+        }
+        crate::utils::log::log_mcp_debug(
+            server_name,
+            &format!(
+                "Tool '{tool_name}' failed after {}s: {error}",
+                tool_start_time.elapsed().as_secs()
+            ),
         );
         if is_auth_error(&error) {
             crate::utils::log::log_mcp_debug(
@@ -4217,6 +4578,7 @@ mod runtime {
     /// (`context.abortController.signal`, `context.setAppState`, `:1869-1870`),
     /// and `handle_elicitation` is the print/SDK leg it passes from
     /// `context.handleElicitation`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_mcp_tool_with_elicitation(
         client: &McpClient,
         tool_name: &str,
@@ -4224,13 +4586,21 @@ mod runtime {
         meta: Option<Map<String, Value>>,
         signal: &crate::tool::AbortController,
         set_app_state: &crate::tool::AppStoreRef,
+        on_progress: Option<McpProgressCallback>,
         handle_elicitation: crate::tool::HandleElicitationCallback,
-    ) -> anyhow::Result<Option<Value>> {
+    ) -> anyhow::Result<McpToolCallResult> {
         let mut url_elicitation_attempt = 0usize;
         loop {
-            let call = call_mcp_tool(client, tool_name, args.clone(), meta.clone(), signal);
+            let call = call_mcp_tool(
+                client,
+                tool_name,
+                args.clone(),
+                meta.clone(),
+                signal,
+                on_progress.clone(),
+            );
             let error = match call.await {
-                Ok(value) => return Ok(value),
+                Ok(result) => return Ok(result),
                 Err(error) => error,
             };
             if !is_url_elicitation_required_error(&error)
@@ -4240,8 +4610,22 @@ mod runtime {
             }
             let elicitations = url_elicitations_from_error(&error);
             if elicitations.is_empty() {
+                crate::utils::log::log_mcp_debug(
+                    client.name(),
+                    &format!(
+                        "Tool '{tool_name}' returned -32042 but no valid elicitations in error data"
+                    ),
+                );
                 return Err(error);
             }
+            crate::utils::log::log_mcp_debug(
+                client.name(),
+                &format!(
+                    "Tool '{tool_name}' requires URL elicitation (error -32042, attempt {}), processing {} elicitation(s)",
+                    url_elicitation_attempt + 1,
+                    elicitations.len()
+                ),
+            );
             if let Some(result) = process_url_elicitation_required(
                 client.name(),
                 tool_name,
@@ -4252,62 +4636,47 @@ mod runtime {
             )
             .await
             {
-                return Ok(Some(result));
+                return Ok(result);
             }
             url_elicitation_attempt += 1;
         }
     }
 
+    /// Maps to: CC the catch of a fetched tool's `call` (`client.ts:1937-1968`):
+    /// a plain `Error`'s and an `McpError`'s message goes on in a
+    /// `TelemetrySafeError`; an error of any other class goes on as it is.
+    pub fn wrap_mcp_tool_error(error: anyhow::Error) -> anyhow::Error {
+        // A string passed to `abort` is no `Error`; a class that sets no
+        // `name` is no plain one.
+        let is_plain = !error.is::<ThrownAbortReason>()
+            && error
+                .downcast_ref::<crate::utils::errors::McpSdkError>()
+                .is_none_or(|error| error.class == "Error");
+        let (name, message) = crate::utils::errors::js_error_name_and_message(&error);
+        let telemetry_message = match name {
+            "Error" if is_plain => message.chars().take(200).collect(),
+            "McpError" => format!("McpError {}", error_code(&error).unwrap_or_default()),
+            _ => return error,
+        };
+        crate::utils::errors::TelemetrySafeError {
+            message,
+            telemetry_message,
+        }
+        .into()
+    }
+
     /// Maps to: CC `callIdeRpc(toolName, args, client)` (`client.ts:2116-2128`):
-    /// `callMCPTool` on the IDE record's client, returning the processed
-    /// content. A tool result with `isError` throws (`:3123-3146`).
+    /// `callMCPTool` on the IDE record's client, returning its content.
     pub async fn call_ide_rpc(
         tool_name: &str,
         args: Map<String, Value>,
         client: &ConnectedMcpServer,
     ) -> anyhow::Result<Value> {
-        let tool_start_time = std::time::Instant::now();
         // `createAbortController().signal` (`:2125`): nothing aborts it, so
-        // the call always has a result or throws.
+        // the call always has a content or throws.
         let signal = crate::tool::AbortController::default();
-        let Some(result) = call_mcp_tool(&client.client, tool_name, args, None, &signal).await?
-        else {
-            return Ok(Value::Null);
-        };
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            // A non-empty `content` decides, even when its first block has
-            // no text; only without one does the legacy `error` field count.
-            let error_details = match result
-                .get("content")
-                .and_then(Value::as_array)
-                .filter(|content| !content.is_empty())
-            {
-                Some(content) => content[0].get("text").map(js_string),
-                None => result.get("error").map(js_string),
-            }
-            .unwrap_or_else(|| "Unknown error".to_owned());
-            // `:3140`, then the catch's line.
-            crate::utils::log::log_mcp_error(&client.name, Value::String(error_details.clone()));
-            super::log_mcp_tool_call_failed(
-                &client.name,
-                tool_name,
-                tool_start_time,
-                &error_details,
-            );
-            anyhow::bail!("{error_details}");
-        }
-        match super::process_mcp_result(&result, tool_name, &client.name).await {
-            Ok(processed) => Ok(processed.content),
-            Err(error) => {
-                super::log_mcp_tool_call_failed(
-                    &client.name,
-                    tool_name,
-                    tool_start_time,
-                    &error.to_string(),
-                );
-                Err(error)
-            }
-        }
+        let result = call_mcp_tool(&client.client, tool_name, args, None, &signal, None).await?;
+        Ok(result.content.unwrap_or_default())
     }
 
     async fn get_mcp_prompt_once(
@@ -4403,7 +4772,7 @@ pub use runtime::{
     ensure_connected_client, fetch_resources_for_client, fetch_tools_for_client,
     get_mcp_prompt_for_command, get_mcp_tools_commands_and_resources, read_mcp_resource,
     reconnect_mcp_server_impl, refresh_mcp_prompts_for_client, refresh_mcp_resources_for_client,
-    refresh_mcp_tools_for_client, setup_sdk_mcp_clients,
+    refresh_mcp_tools_for_client, setup_sdk_mcp_clients, wrap_mcp_tool_error,
 };
 
 /// A stdio MCP server for the connection and fetch caches. It appends each
@@ -4511,8 +4880,8 @@ rl.on('line', line => {
 #[cfg(test)]
 pub(crate) use runtime::memoized_connection_ids;
 
-/// [`call_mcp_tool`] under a controller nothing aborts, so the call has a
-/// result or throws.
+/// The content of [`call_mcp_tool`] under a controller nothing aborts, so the
+/// call has one or throws.
 #[cfg(test)]
 async fn call_mcp_tool_unaborted(
     client: &McpClient,
@@ -4520,8 +4889,8 @@ async fn call_mcp_tool_unaborted(
     args: Map<String, Value>,
 ) -> anyhow::Result<Value> {
     let signal = crate::tool::AbortController::default();
-    let result = runtime::call_mcp_tool(client, tool_name, args, None, &signal).await?;
-    Ok(result.expect("nothing aborted the call"))
+    let result = runtime::call_mcp_tool(client, tool_name, args, None, &signal, None).await?;
+    Ok(result.content.expect("nothing aborted the call"))
 }
 
 /// A streamable HTTP MCP server that gives every `initialize` a new session
@@ -5844,6 +6213,15 @@ rl.on('line', line => {
         }
     }
 
+    /// The text a call whose URL elicitation was not accepted answers with.
+    fn refused_text(result: &McpToolCallResult) -> &str {
+        result
+            .content
+            .as_ref()
+            .and_then(Value::as_str)
+            .expect("a string content")
+    }
+
     /// Maps to: CC `callMCPToolWithUrlElicitationRetry` client.ts:2944-2947 —
     /// with a handleElicitation leg (print/SDK mode) the resolution delegates
     /// to it instead of queuing an ElicitationRequestEvent for the dialog.
@@ -5915,7 +6293,7 @@ rl.on('line', line => {
                 )
                 .await
                 .expect("decline resolves the tool call");
-                let text = result["content"][0]["text"].as_str().unwrap();
+                let text = refused_text(&result);
                 assert!(
                     text.contains("URL elicitation was declined by the user"),
                     "official decline copy, got: {text}"
@@ -6013,11 +6391,8 @@ rl.on('line', line => {
                         .expect("the retry's onWaitingDismiss"))(action);
                     let result = handle.await.unwrap().expect("a cancel resolves the call");
                     assert!(
-                        result["content"][0]["text"]
-                            .as_str()
-                            .unwrap()
-                            .contains("was canceled by the user"),
-                        "{action:?}: {result}"
+                        refused_text(&result).contains("was canceled by the user"),
+                        "{action:?}: {result:?}"
                     );
                 }
                 store.replace_with(|app| app.elicitation = Default::default());
@@ -6038,10 +6413,8 @@ rl.on('line', line => {
                 (event.respond)(ElicitationResult::new(ElicitationAction::Decline));
                 let result = decline_handle.await.unwrap().expect("decline result");
                 assert_eq!(
-                    result["content"][0]["text"].as_str(),
-                    Some(
-                        "URL elicitation was declined by the user. The tool \"login\" could not complete because it requires the user to open a URL."
-                    )
+                    refused_text(&result),
+                    "URL elicitation was declined by the user. The tool \"login\" could not complete because it requires the user to open a URL."
                 );
             });
     }
@@ -6133,11 +6506,8 @@ rl.on('line', line => {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: Some(id.to_string()),
                 };
-                let canceled = |result: Option<Value>| {
-                    result.expect("a cancel resolves the tool call")["content"][0]["text"]
-                        .as_str()
-                        .unwrap()
-                        .to_string()
+                let canceled = |result: Option<McpToolCallResult>| {
+                    refused_text(&result.expect("a cancel resolves the tool call")).to_string()
                 };
 
                 let aborted = crate::tool::AbortController::default();
@@ -6311,6 +6681,7 @@ rl.on('line', line => {
                             None,
                             &crate::tool::AbortController::default(),
                             &store,
+                            None,
                             crate::tool::HandleElicitationCallback::default(),
                         )
                         .await
@@ -6343,15 +6714,13 @@ rl.on('line', line => {
                 // (`client.ts:3195-3198`); the elicitation's "401" and
                 // "Unauthorized" text is no auth failure, which would have
                 // thrown `McpAuthError` instead of reaching the retry.
-                let value = call
+                let content = call
                     .await
                     .unwrap()
                     .expect("tool call should retry")
+                    .content
                     .expect("nothing aborted the call");
-                assert_eq!(
-                    value["content"][0]["text"].as_str(),
-                    Some("retried after url")
-                );
+                assert_eq!(content[0]["text"].as_str(), Some("retried after url"));
                 runtime::clear_server_cache(SERVER, None).await;
             });
         let _ = std::fs::remove_file(script_path);
@@ -6730,10 +7099,10 @@ rl.on('line', line => {
             // client's answer, or `error:<code>`.
             async fn call(client: &McpClient, tool: &str) -> Option<String> {
                 eprintln!("elicitation fixture: waiting for the {tool} call");
-                let value = call_mcp_tool_unaborted(client, tool, Map::new())
+                let content = call_mcp_tool_unaborted(client, tool, Map::new())
                     .await
                     .expect("tool call");
-                value["content"][0]["text"].as_str().map(str::to_owned)
+                content[0]["text"].as_str().map(str::to_owned)
             }
 
             assert_eq!(call(&client, "ask").await.as_deref(), Some("cancel"));
@@ -6969,14 +7338,14 @@ rl.on('line', line => {
                         content: result.get("content").cloned(),
                     });
                 }
-                let value = call_mcp_tool_unaborted(
+                let content = call_mcp_tool_unaborted(
                     &client,
                     "ask",
                     record["params"].as_object().unwrap().clone(),
                 )
                 .await
                 .expect("tool call");
-                let text = value["content"][0]["text"].as_str().expect("the answer");
+                let text = content[0]["text"].as_str().expect("the answer");
                 assert_eq!(
                     serde_json::from_str::<Value>(text).unwrap(),
                     record["answer"],
@@ -7443,30 +7812,32 @@ rl.on('line', line => {
                 let connected = runtime::ensure_connected_client(binding)
                     .await
                     .expect("a connection");
-                let value = runtime::call_mcp_tool_with_elicitation(
+                let content = runtime::call_mcp_tool_with_elicitation(
                     &connected.client,
                     "lookup",
                     Map::new(),
                     None,
                     &crate::tool::AbortController::default(),
                     &crate::tool::AppStoreRef::default(),
+                    None,
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
                 .expect("the call succeeds")
+                .content
                 .expect("nothing aborted the call");
-                (connected.client, value)
+                (connected.client, content)
             }
 
-            let (client, value) = call_lookup(&second_binding).await;
+            let (client, content) = call_lookup(&second_binding).await;
             assert_eq!(client, second.client);
-            assert_eq!(value["content"][0]["text"].as_str(), Some("ok:s2"));
+            assert_eq!(content[0]["text"].as_str(), Some("ok:s2"));
 
             // A tool still bound to A gets the connection memoized for its
             // name and config now, B, not the closed A.
-            let (client, value) = call_lookup(&first_binding).await;
+            let (client, content) = call_lookup(&first_binding).await;
             assert_eq!(client, second.client);
-            assert_eq!(value["content"][0]["text"].as_str(), Some("ok:s2"));
+            assert_eq!(content[0]["text"].as_str(), Some("ok:s2"));
 
             // A request on A itself, which is closed, fails at the transport;
             // on http that is an expired session (CC `client.ts:3210-3231`
@@ -7480,6 +7851,7 @@ rl.on('line', line => {
                 None,
                 &crate::tool::AbortController::default(),
                 &crate::tool::AppStoreRef::default(),
+                None,
                 crate::tool::HandleElicitationCallback::default(),
             )
             .await
@@ -9281,20 +9653,22 @@ rl.on('line', line => {
                 );
                 assert_eq!(discovery.tools.len(), 1);
                 // The call goes out on the client the tool was fetched from.
-                let value = runtime::call_mcp_tool_with_elicitation(
+                let content = runtime::call_mcp_tool_with_elicitation(
                     &bound_client(&discovery.tools[0]).client,
                     "lookup",
                     Map::from_iter([("query".to_string(), Value::String("manual".to_string()))]),
                     Some(mcp_tool_use_id_meta("toolu_http")),
                     &crate::tool::AbortController::default(),
                     &crate::tool::AppStoreRef::default(),
+                    None,
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
                 .expect("HTTP MCP tool call should succeed")
+                .content
                 .expect("nothing aborted the call");
                 assert_eq!(
-                    value["content"][0]["text"].as_str(),
+                    content[0]["text"].as_str(),
                     Some("lookup:manual:toolu_http")
                 );
                 runtime::clear_server_cache(SERVER, None).await;
@@ -11047,10 +11421,10 @@ mod phase_rs_b_tests {
             let connected = client
                 .as_connected()
                 .unwrap_or_else(|| panic!("connected: {client:?}"));
-            let result = call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
+            let content = call_mcp_tool_unaborted(&connected.client, "lookup", Map::new())
                 .await
                 .expect("the call goes through on the retry");
-            assert_eq!(result["content"][0]["text"], "ok", "{result}");
+            assert_eq!(content[0]["text"], "ok", "{content}");
             runtime::clear_server_cache(SERVER, None).await;
         });
 

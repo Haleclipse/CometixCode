@@ -2093,7 +2093,8 @@ impl ToolUseContext {
 /// with the tool_use id (`:1465-1470`) on `ToolExecutionResult`. Flipping this
 /// to a real field is mechanical once `ToolResult` gains a builder.
 ///
-/// `mcpMeta` is not yet ported.
+/// `mcpMeta` (`Tool.ts:332-335`) is an MCP tool's only, whose call does not
+/// go through this type: `LocalToolExecutionMessageResult::mcp_meta`.
 pub struct ToolResult {
     /// CC `ToolResult.data` — the tool's typed output.
     pub data: ToolOutput,
@@ -2105,9 +2106,10 @@ pub struct ToolResult {
 
 /// What CC's `tool.call` threw, as far as the catch at
 /// `toolExecution.ts:1589-1737` tells errors apart: it turns an
-/// `McpAuthError`'s server needs-auth (`:1601-1628`) and `logError`s anything
-/// but a `ShellError` (`:1635-1637`). Rust tools return either way, so
-/// [`ToolCall::thrown_error`] reads it off the output.
+/// `McpAuthError`'s server needs-auth (`:1601-1628`), `logError`s anything
+/// but a `ShellError` under its name (`:1635-1637`), and passes on an
+/// `McpToolCallError`'s `mcpMeta` (`:1727-1732`). Rust tools return either
+/// way, so [`ToolCall::thrown_error`] reads it off the output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThrownError {
     /// CC `utils/errors.ts` `ShellError`: a shell command that failed.
@@ -2119,7 +2121,12 @@ pub enum ThrownError {
     /// `callMCPTool` answers that one itself, with no content
     /// (`services/mcp/client.ts:3234-3238`), and a request aborted while it
     /// is out rejects with the SDK's `McpError`.
-    McpToolError,
+    McpToolError {
+        /// CC `error.name`.
+        name: &'static str,
+        /// `McpToolCallError.mcpMeta` (`services/mcp/client.ts:177-186`).
+        mcp_meta: Option<serde_json::Value>,
+    },
     /// Any other `Error`.
     Error,
 }

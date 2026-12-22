@@ -1271,12 +1271,12 @@ fn tool_use_progress_auxiliary_element(
     if normalized_tool_name == "mcp"
         || crate::services::mcp::utils::is_mcp_tool_name(normalized_tool_name)
     {
-        if let Some(ToolUseProgressMessage::McpProgress {
+        if let Some(ToolUseProgressMessage::McpProgress(crate::types::tools::McpProgress {
             progress: Some(progress),
             total: Some(total),
             progress_message,
             ..
-        }) = progress_messages.last()
+        })) = progress_messages.last()
         {
             if *total > 0.0 {
                 // CC computes the percentage in JS doubles (`:93-94`); f32
@@ -1373,11 +1373,9 @@ fn tool_use_progress_auxiliary_messages(
         || crate::services::mcp::utils::is_mcp_tool_name(normalized_tool_name)
     {
         return Some(match progress_messages.last() {
-            Some(ToolUseProgressMessage::McpProgress {
-                progress,
-                progress_message,
-                ..
-            }) => mcp_progress_auxiliary_messages(*progress, progress_message.as_deref()),
+            Some(ToolUseProgressMessage::McpProgress(data)) => {
+                mcp_progress_auxiliary_messages(data.progress, data.progress_message.as_deref())
+            }
             _ => vec!["Running…".to_string()],
         });
     }
@@ -2452,15 +2450,16 @@ mod tests {
     fn assistant_tool_use_mcp_empty_progress_message_follows_the_official_operators() {
         // CC `:110` is NULLISH (`progressMessage ?? …`), so an empty message
         // wins over `Processing… N` and renders an empty row.
-        let empty_no_total = vec![ToolUseProgressMessage::McpProgress {
-            status: "progress".to_string(),
-            server_name: "server".to_string(),
-            tool_name: "tool".to_string(),
-            elapsed_time_ms: None,
-            progress: Some(7.0),
-            total: None,
-            progress_message: Some(String::new()),
-        }];
+        let empty_no_total = vec![ToolUseProgressMessage::McpProgress(
+            crate::types::tools::McpProgress {
+                status: "progress",
+                server_name: "server".to_string(),
+                tool_name: "tool".to_string(),
+                progress: Some(7.0),
+                progress_message: Some(String::new()),
+                ..Default::default()
+            },
+        )];
         assert_eq!(
             tool_use_auxiliary_messages(
                 "mcp",

@@ -2909,19 +2909,21 @@ mod tests {
                         .await
                         .expect("the parent's connection");
                 assert_eq!(connected.client, parent_client);
-                let value = crate::services::mcp::client::call_mcp_tool_with_elicitation(
+                let content = crate::services::mcp::client::call_mcp_tool_with_elicitation(
                     &connected.client,
                     "lookup",
                     serde_json::Map::new(),
                     None,
                     &crate::tool::AbortController::default(),
                     &crate::tool::AppStoreRef::default(),
+                    None,
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
                 .expect("the call succeeds")
+                .content
                 .expect("nothing aborted the call");
-                assert_eq!(value["content"][0]["text"].as_str(), Some("ok:s1"));
+                assert_eq!(content[0]["text"].as_str(), Some("ok:s1"));
                 assert_eq!(
                     fixture.log(),
                     ["initialize s1", "initialize s2", "tools/call s1"]
