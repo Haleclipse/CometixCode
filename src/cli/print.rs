@@ -353,7 +353,7 @@ pub fn run(config: &CliConfig) -> i32 {
     };
     // CC `main.tsx:2743-2747`, between the prompt files and the schema.
     let input_prompt =
-        crate::main::get_input_prompt(config.prompt.as_deref().unwrap_or_default(), input_format);
+        crate::main::get_input_prompt(crate::main::get_effective_prompt(config), input_format);
     let schema = match parse_schema(config.json_schema.as_deref()) {
         Ok(schema) => schema,
         Err(error) => return fail(&error),

@@ -645,7 +645,12 @@ fn show_prompt_suggestion(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptSubmission {
+    /// The input, behind its mode character in bash mode
+    /// (`prependModeCharacterToInput`).
     pub text: String,
+    /// CC `onSubmit`'s `inputMode` (`REPL.tsx:4481`, `:4672`): a prompt may
+    /// start with `!` too, as one given on the command line.
+    pub input_mode: PromptInputMode,
     pub pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
     /// Maps to: CC `onSubmit(..., { fromKeybinding: true })`.
     pub from_keybinding: bool,
@@ -2578,8 +2583,16 @@ pub fn PromptInput<'a>(
                     pasted_contents.read().clone(),
                 )
             };
+            // A leading `!` turns the mode at the next render, where CC turns
+            // it at the key: one typed in this same batch still says so here.
+            let submitted_mode = if speculation_accept.is_some() {
+                input_mode.get()
+            } else {
+                input_modes::get_mode_from_input(&text).into()
+            };
             let submission = PromptSubmission {
                 text,
+                input_mode: submitted_mode,
                 pasted_contents: submitted_pasted_contents,
                 from_keybinding: false,
                 speculation_accept,

@@ -182,6 +182,7 @@ pub mod queue_processor;
 pub mod read_edit_context;
 pub mod read_file_in_range;
 pub mod release_notes;
+pub mod render_options;
 pub mod ripgrep;
 pub mod sandbox;
 pub mod sdk_event_queue;

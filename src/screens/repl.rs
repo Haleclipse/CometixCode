@@ -931,11 +931,13 @@ pub(crate) struct SubmittedInputState {
 /// CC `isSlashCommand` (`REPL.tsx:4502`), on the input without the mode
 /// character a submission carries.
 fn is_slash_command_submission(submission: &PromptSubmission) -> bool {
+    use crate::components::prompt_input::input_modes::{PromptInputMode, get_value_from_input};
     use crate::utils::string_utils::JsTrim;
-    submission.speculation_accept.is_none()
-        && crate::components::prompt_input::input_modes::get_value_from_input(&submission.text)
-            .js_trim()
-            .starts_with('/')
+    let input = match submission.input_mode {
+        PromptInputMode::Bash => get_value_from_input(&submission.text),
+        PromptInputMode::Prompt => submission.text.clone(),
+    };
+    submission.speculation_accept.is_none() && input.js_trim().starts_with('/')
 }
 
 /// Maps to: CC `onSubmit` (`REPL.tsx:4241-4712`), what it does to the prompt
@@ -998,7 +1000,7 @@ pub(crate) fn settle_submitted_input(
     );
     // Add the just-submitted command to the front of the ghost-text cache so
     // it's suggested immediately (not after the 60s TTL).
-    if input_mode.get() == PromptInputMode::Bash {
+    if submission.input_mode == PromptInputMode::Bash {
         let command = if speculation_accept {
             submission.text.clone()
         } else {
@@ -5999,6 +6001,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // re-entering until 100 ms after the query started.
     let initial_message_ref =
         hooks.use_const(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    // The text the effect hands to `onSubmit`, a closure of the render here:
+    // the next one calls it (below, after `on_submit`).
+    let mut pending_initial_submission = hooks.use_state(|| Option::<String>::None);
     #[allow(clippy::type_complexity)]
     let initial_message_channel = hooks.use_const(|| {
         Arc::new(async_channel::unbounded::<(
@@ -6117,11 +6122,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // the first API call.
                 await_pending_hooks.call().await;
 
-                // `:4189-4218`: string content without `planContent` goes
-                // through `onSubmit` for the UserPromptSubmit hooks; its one
-                // producer, the CLI prompt (`main.tsx:4147`), is not carried
-                // by this port's interactive launch (`main.rs`), so the
-                // message here is a plan, which goes straight to the model —
+                // `:4189-4203`: string content without `planContent` — the
+                // CLI prompt (`main.tsx:4147`) — goes through `onSubmit` for
+                // the UserPromptSubmit hooks.
+                if initial_msg
+                    .message
+                    .plan_content
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                    && let [crate::types::message::UserContent::Text(content)] =
+                        initial_msg.message.content.as_slice()
+                {
+                    pending_initial_submission.set(Some(content.text.clone()));
+                    // `:4220-4227`, as below.
+                    futures_timer::Delay::new(Duration::from_millis(100)).await;
+                    initial_message_ref.store(false, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+
+                // `:4204-4218`: a plan goes straight to the model —
                 // `onQuery([message], …, true, [], mainLoopModel)`.
                 let new_messages = vec![Message::User(initial_msg.message)];
                 let rows = new_messages
@@ -9826,7 +9845,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // `REPL.tsx:4664`), so a submit made then is not queued here: it
         // waits as well, and `execute_user_input` queues it after the wait
         // (`:313`) once an earlier submit has reserved.
-        let is_bash_mode = text.trim_start().starts_with('!');
+        let is_bash_mode = submission.input_mode
+            == crate::components::prompt_input::input_modes::PromptInputMode::Bash;
         let input_mode = if is_bash_mode { "bash" } else { "prompt" };
         let immediate_local_ui =
             crate::utils::handle_prompt_submit::is_immediate_local_ui_submission(
@@ -9909,6 +9929,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         };
         if let Some(command) = text
             .strip_prefix('!')
+            .filter(|_| is_bash_mode)
             .map(str::trim)
             .filter(|command| !command.is_empty())
         {
@@ -9963,11 +9984,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         streaming_text_preview.set(None);
         // CC `REPL.tsx:4529-4544`: a prompt that is not a slash command shows
         // as the input being processed from this render on, as typed
-        // (`processUserInput` later shows the expanded input). Prompt mode is
-        // the raw input not starting with `!` (`inputModes.ts:16-21`); `!`
-        // commands and an accepted speculation returned above.
+        // (`processUserInput` later shows the expanded input). `!` commands
+        // and an accepted speculation returned above.
         use crate::utils::string_utils::JsTrim;
-        if !submission.text.starts_with('!') && !submission.text.js_trim().starts_with('/') {
+        if !is_bash_mode && !submission.text.js_trim().starts_with('/') {
             // CC `setUserInputOnProcessing` (`REPL.tsx:1701-1709`) captures
             // the baseline with the input.
             let baseline = history_state.read().len();
@@ -10033,8 +10053,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         pending_keybinding_command.set(None);
         on_submit(PromptSubmission {
             text: command,
+            input_mode: Default::default(),
             pasted_contents: std::collections::BTreeMap::new(),
             from_keybinding: true,
+            speculation_accept: None,
+        });
+    }
+    // Maps to: CC `REPL.tsx:4197-4203`: the initial message's text through
+    // `onSubmit`, in the closure of the launch: nothing pasted, prompt mode,
+    // no stash. PromptInput does the first part of `onSubmit` at the key for
+    // a typed one; of it, this one has the history entry (`:4477-4484`) and
+    // the clearing of what was typed meanwhile (`:4513-4524`), which the
+    // submit's remount of PromptInput completes.
+    let pending_submission = pending_initial_submission.read().clone();
+    if let Some(text) = pending_submission {
+        pending_initial_submission.set(None);
+        crate::utils::prompt_history::add_to_history(&text);
+        set_input_value(String::new());
+        on_submit(PromptSubmission {
+            text,
+            input_mode: Default::default(),
+            pasted_contents: std::collections::BTreeMap::new(),
+            from_keybinding: false,
             speculation_accept: None,
         });
     }

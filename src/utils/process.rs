@@ -13,23 +13,47 @@ use std::time::Duration;
 /// to the open file, so a Node parent that touched its own stdin and passed
 /// it on with `stdio: 'inherit'` leaves fd 0 non-blocking; a read that then
 /// finds it empty fails with `WouldBlock`, where libuv polls and reads
-/// again. So does this. It holds the process-wide `Stdin` lock while alive.
-pub struct ProcessStdin(std::io::StdinLock<'static>);
+/// again. So does this.
+pub struct ProcessStdin<R = std::io::StdinLock<'static>> {
+    reader: R,
+    #[cfg(unix)]
+    fd: std::os::fd::RawFd,
+}
 
 impl ProcessStdin {
+    /// Holds the process-wide `Stdin` lock while alive.
     pub fn lock() -> Self {
-        Self(std::io::stdin().lock())
+        Self {
+            reader: std::io::stdin().lock(),
+            #[cfg(unix)]
+            fd: libc::STDIN_FILENO,
+        }
     }
 }
 
-impl std::io::Read for ProcessStdin {
+#[cfg(unix)]
+impl ProcessStdin<std::fs::File> {
+    /// What fd 0 is now, on a descriptor of its own: a thread may go on
+    /// reading it after fd 0 became the terminal
+    /// ([`crate::utils::render_options::get_stdin_override`]).
+    pub fn duplicate() -> std::io::Result<Self> {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let file = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        Ok(Self {
+            fd: file.as_raw_fd(),
+            reader: file,
+        })
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ProcessStdin<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         #[cfg(unix)]
         loop {
-            match self.0.read(buffer) {
+            match self.reader.read(buffer) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     let mut descriptor = libc::pollfd {
-                        fd: libc::STDIN_FILENO,
+                        fd: self.fd,
                         events: libc::POLLIN,
                         revents: 0,
                     };
@@ -48,7 +72,7 @@ impl std::io::Read for ProcessStdin {
             }
         }
         #[cfg(not(unix))]
-        self.0.read(buffer)
+        self.reader.read(buffer)
     }
 }
 

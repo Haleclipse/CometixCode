@@ -129,7 +129,6 @@ pub fn dispatch(config: &CliConfig) -> Option<i32> {
         return Some(crate::cli::print::run(config));
     }
 
-    // Interactive prompt-only without -p is Partial: allowed (typed later in REPL).
     None
 }
 

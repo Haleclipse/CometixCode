@@ -193,9 +193,12 @@ fn build_interactive_launch(
         cli,
         None,
         None,
+        String::new(),
     )
 }
 
+/// `input_prompt` is the launch's prompt with what stdin carried
+/// ([`get_input_prompt`]).
 fn build_interactive_launch_with_system_prompts(
     settings: &SettingsJson,
     settings_errors: &[ValidationError],
@@ -203,6 +206,7 @@ fn build_interactive_launch_with_system_prompts(
     cli: &crate::cli::CliConfig,
     system_prompt: Option<Arc<str>>,
     append_system_prompt: Option<Arc<str>>,
+    input_prompt: String,
 ) -> anyhow::Result<InteractiveLaunch> {
     let thinking = resolve_thinking_launch(settings, cli);
     let agents = resolve_agent_launch(settings, cli);
@@ -247,6 +251,28 @@ fn build_interactive_launch_with_system_prompts(
     // KAIROS `assistantTeamContext` that would take precedence is not ported.
     initial_state.team_context =
         crate::utils::swarm::reconnection::compute_initial_team_context().map(Arc::new);
+    // CC `main.tsx:3037-3050`: the agent's `initialPrompt` goes first, so a
+    // slash command in it is processed; the user's text becomes its trailing
+    // context.
+    let input_prompt = match agents
+        .main_thread_agent_definition
+        .as_ref()
+        .and_then(|agent| agent.initial_prompt.as_deref())
+        .filter(|initial_prompt| !initial_prompt.is_empty())
+    {
+        Some(initial_prompt) if input_prompt.is_empty() => initial_prompt.to_string(),
+        Some(initial_prompt) => format!("{initial_prompt}\n\n{input_prompt}"),
+        None => input_prompt,
+    };
+    // CC `main.tsx:4147-4149`: the REPL submits it once it is up.
+    if !input_prompt.is_empty() {
+        initial_state.initial_message = Some(crate::state::app_state_store::InitialMessage {
+            message: utils::messages::create_user_message(input_prompt),
+            clear_context: None,
+            mode: None,
+            allowed_prompts: None,
+        });
+    }
     Ok(InteractiveLaunch {
         initial_state,
         repl_props: ReplProps {
@@ -1185,6 +1211,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut resume_caches_cleared = hooks.use_state(|| false);
     // The post-setup `maybeActivateBrief` runs once, as CC's awaited tail does.
     let mut brief_activated = hooks.use_state(|| false);
+    let mut initial_prompt_in_history = hooks.use_state(|| false);
     let mut resume_worktree_paths = hooks.use_state(|| Option::<Vec<String>>::None);
     let mut resume_picker_requested = hooks.use_state(|| false);
     let mut resumed_repl_props = hooks.use_state(|| Option::<ReplProps>::None);
@@ -1336,10 +1363,11 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         resolved_initial_tools.set(Some(props.repl_props.initial_tools.clone()));
     }
 
-    // Maps to CC `main.tsx:3307-3338`, after setup. Skipping a `/login`
-    // prompt just handled by onboarding (`:3308-3310`) has nothing to skip:
-    // the port's interactive launch does not carry the CLI prompt. After an
-    // onboarding CC refreshes the auth-dependent services (`:3312-3330`):
+    // Maps to CC `main.tsx:3307-3338`, after setup. CC means to skip a
+    // `/login` prompt that onboarding just handled (`:3308-3310`), but clears
+    // `prompt`, not the `inputPrompt` the REPL submits, so it skips nothing;
+    // nor does the port. After an onboarding CC refreshes the auth-dependent
+    // services (`:3312-3330`):
     // the remotely managed settings, the policy limits, the user cache,
     // GrowthBook and the trusted device — not ported, or with nothing to
     // refresh, as after /login (`commands/login/login.rs`). Then the
@@ -1437,6 +1465,18 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
         .into_any()
     } else {
+        // CC `main.tsx:4165-4168` "Add CLI initial prompt to history": past
+        // the setup screens and the organization check, which may have ended
+        // the launch. Its submit in the REPL adds it again, as CC's does.
+        if !initial_prompt_in_history.get() {
+            initial_prompt_in_history.set(true);
+            if let Some(initial) = &props.app_store.get().initial_message
+                && let [crate::types::message::UserContent::Text(prompt)] =
+                    initial.message.content.as_slice()
+            {
+                utils::prompt_history::add_to_history(&prompt.text);
+            }
+        }
         let commands = props.commands.clone();
         let initial_tools = resolved_initial_tools
             .read()
@@ -1719,6 +1759,22 @@ fn initialize_entrypoint(cli_args: &[String], is_non_interactive: bool) {
     );
 }
 
+/// Maps to: CC `main.tsx:1716-1724`, `:2743`: the launch's `effectivePrompt`,
+/// `""` without one. "code" is no prompt, and gets a tip on stderr.
+pub(crate) fn get_effective_prompt(config: &crate::cli::CliConfig) -> &str {
+    let prompt = config.prompt.as_deref().unwrap_or_default();
+    if prompt == "code" {
+        eprintln!(
+            "{}",
+            chalk::Chalk::new()
+                .yellow()
+                .apply("Tip: You can launch Claude Code with just `claude`")
+        );
+        return "";
+    }
+    prompt
+}
+
 /// Maps to: CC `main.tsx:1183-1186`, what `getInputPrompt` returns: `string
 /// | AsyncIterable<string>`.
 pub(crate) enum InputPrompt {
@@ -1743,16 +1799,14 @@ pub(crate) enum InputPrompt {
 /// event, so they do not stop the 3 seconds; at the end the decoder flushes
 /// them. Node keeps draining a flowing stream after its listeners go, so
 /// after a timeout the thread keeps reading and drops what it reads. It
-/// holds the process-wide `Stdin` lock until stdin ends, so after a timeout
-/// nothing else in the process can lock stdin.
+/// reads a descriptor of its own, so an interactive launch can put the
+/// terminal on fd 0 meanwhile; on Windows it holds the process-wide `Stdin`
+/// lock until stdin ends.
 ///
 /// A read error ends the stream here. Node raises an `error` event with no
 /// `end` (CC's `uncaughtException` handler logs it), so with no data yet the
 /// 3 seconds still run out and warn, and after data the wait never settles;
 /// neither is followed.
-///
-/// Only the print path calls this so far. CC's action calls it in both
-/// modes, so an interactive launch with piped stdin starts with that text.
 pub(crate) fn get_input_prompt(prompt: &str, input_format: &str) -> InputPrompt {
     use std::io::IsTerminal as _;
     if !std::io::stdin().is_terminal()
@@ -1763,10 +1817,17 @@ pub(crate) fn get_input_prompt(prompt: &str, input_format: &str) -> InputPrompt 
             return InputPrompt::Stdin;
         }
         let (send, stream) = std::sync::mpsc::channel();
+        #[cfg(unix)]
+        let stdin = utils::process::ProcessStdin::duplicate();
         std::thread::Builder::new()
             .name("stdin-prompt-reader".to_string())
             .spawn(move || {
                 use std::io::Read as _;
+                #[cfg(unix)]
+                let Ok(mut stdin) = stdin else {
+                    return;
+                };
+                #[cfg(not(unix))]
                 let mut stdin = utils::process::ProcessStdin::lock();
                 let mut chunk = vec![0; 64 * 1024];
                 let mut pending = Vec::new();
@@ -2098,6 +2159,16 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         utils::cleanup_registry::exit_process(exit_code);
     }
 
+    // Maps to: CC `main.tsx:2743-2747`, ahead of `setup()`. For stream-json
+    // input CC has stdin itself here, which no interactive launch can use.
+    let input_prompt = match get_input_prompt(
+        get_effective_prompt(&config),
+        config.input_format.as_deref().unwrap_or("text"),
+    ) {
+        InputPrompt::Text(prompt) => prompt,
+        InputPrompt::Stdin => String::new(),
+    };
+
     // Maps to: CC `main.tsx:2818-2825`: built-in plugins and bundled skills
     // register before `setup()` and the first `getCommands()`, which
     // memoizes the command table per cwd — except under the `local-agent`
@@ -2205,6 +2276,9 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         };
     }
 
+    // Maps to: CC `main.tsx:3227` `getRenderContext(false)`, whose render
+    // options take the stdin override (`interactiveHelpers.tsx:412`).
+    utils::render_options::get_stdin_override();
     // Maps to: CC main.tsx:3230-3233; recording starts before Ink mounts.
     {
         let _runtime = rt.enter();
@@ -2226,6 +2300,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         &config,
         system_prompt,
         append_system_prompt,
+        input_prompt,
     ) {
         Ok(launch) => launch,
         Err(error) => {
