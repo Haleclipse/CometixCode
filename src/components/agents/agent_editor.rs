@@ -1,8 +1,8 @@
 //! Maps to: CC `components/agents/AgentEditor.tsx:1-229`.
 //!
-//! Inline tools/model/color editing and persistence are ported. External files
-//! use iocraft's raw-mode-safe child-process handoff; owner state refresh is
-//! callback-driven.
+//! Inline tools/model/color editing and persistence are ported, and a save
+//! goes into the session's definitions. External files use iocraft's
+//! raw-mode-safe child-process handoff.
 
 use super::agent_file_utils::{get_actual_agent_file_path, update_agent_file};
 use super::color_picker::ColorPicker;
@@ -12,8 +12,11 @@ use super::utils::get_agent_source_display_name;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
-use crate::tools::agent_tool::agent_color_manager::{AgentColorName, parse_agent_color_name};
-use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
+use crate::state::app_state::use_set_app_state;
+use crate::tools::agent_tool::agent_color_manager::{
+    AgentColorName, parse_agent_color_name, set_agent_color,
+};
+use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, get_active_agents_from_list};
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -52,10 +55,16 @@ pub fn AgentEditor<'a>(
     let Some(agent) = props.agent.clone() else {
         return element! { Fragment }.into_any();
     };
+    let set_app_state = use_set_app_state(&mut hooks);
     let mut mode = hooks.use_state(EditMode::default);
     let mut error = hooks.use_state(|| None::<String>);
     let mut pending_menu = hooks.use_state(|| None::<String>);
     let mut pending_save = hooks.use_state(|| None::<SaveChange>);
+    // CC `:52-54`.
+    let mut selected_color = {
+        let color = agent.color.clone();
+        hooks.use_state(move || color)
+    };
     let mut editor_result = hooks.use_state(|| None::<EditorResult>);
     let editor_runtime = hooks
         .try_use_context::<ExternalEditorRuntime>()
@@ -77,9 +86,10 @@ pub fn AgentEditor<'a>(
     let completed_editor = { editor_result.read().clone() };
     if let Some(result) = completed_editor {
         editor_result.set(None);
+        // CC `:60-66`: anything but an error counts as opened.
         if let Some(message) = result.error {
             error.set(Some(message));
-        } else if result.content.is_some() {
+        } else {
             error.set(None);
             (props.on_saved)(format!(
                 "Opened {} in editor. If you made edits, restart to load the latest version.",
@@ -111,38 +121,84 @@ pub fn AgentEditor<'a>(
     let save = { pending_save.read().clone() };
     if let Some(change) = save {
         pending_save.set(None);
-        let (tools, color, model) = match change {
-            SaveChange::Tools(tools) => (tools, agent.color.clone(), agent.model.clone()),
-            SaveChange::Color(color) => (
-                agent.tools.clone(),
-                color.map(|value| value.official_name().to_string()),
-                agent.model.clone(),
-            ),
-            SaveChange::Model(model) => (agent.tools.clone(), agent.color.clone(), model),
-        };
-        let result = update_agent_file(
-            &agent,
-            &agent.when_to_use,
-            tools.as_deref(),
-            agent.system_prompt.as_deref().unwrap_or_default(),
-            color.as_deref(),
-            model.as_deref(),
-            agent.memory,
-            agent.effort.as_ref(),
-            &crate::bootstrap::state::get_original_cwd(),
-            &crate::utils::env_utils::get_claude_config_home_dir(),
-        );
-        mode.set(EditMode::Menu);
-        match result {
-            Ok(_) => {
-                error.set(None);
-                // CC AgentEditor.tsx:122.
-                (props.on_saved)(format!(
-                    "Updated agent: {}",
-                    chalk::Chalk::new().bold().apply(&agent.agent_type)
-                ));
+        let mut tools = agent.tools.clone();
+        let mut color = selected_color.read().clone();
+        let mut model = agent.model.clone();
+        // CC `:69-79` `handleSave`: what a picker leaves `undefined` is
+        // unchanged, and a list or a model picked counts even if it is the
+        // same one. The colour last picked goes with every save.
+        // @cometix offset: "all tools" and the automatic colour are
+        // `undefined` in CC too, so neither can be picked back there; here
+        // they are changes.
+        let picked_something = match &change {
+            SaveChange::Tools(picked) => {
+                tools = picked.clone();
+                picked.is_some() || agent.tools.is_some()
             }
-            Err(message) => error.set(Some(message)),
+            SaveChange::Color(picked) => {
+                color = picked.map(|value| value.official_name().to_string());
+                selected_color.set(color.clone());
+                false
+            }
+            SaveChange::Model(picked) => {
+                model = picked.clone().or(model);
+                picked.is_some()
+            }
+        };
+        mode.set(EditMode::Menu);
+        if picked_something || color != agent.color {
+            let result = update_agent_file(
+                &agent,
+                &agent.when_to_use,
+                tools.as_deref(),
+                agent.system_prompt.as_deref().unwrap_or_default(),
+                color.as_deref(),
+                model.as_deref(),
+                // @cometix offset: CC passes neither, so an edit there drops
+                // them from the file.
+                agent.memory,
+                agent.effort.as_ref(),
+                &crate::bootstrap::state::get_original_cwd(),
+                &crate::utils::env_utils::get_claude_config_home_dir(),
+            );
+            match result {
+                Ok(_) => {
+                    // CC `:97-99`.
+                    if color != agent.color {
+                        set_agent_color(
+                            &agent.agent_type,
+                            color.as_deref().and_then(parse_agent_color_name),
+                        );
+                    }
+                    // CC `:101-120`: by type alone, whatever the source.
+                    set_app_state.replace_with(|state| {
+                        let mut next = state.agent_definitions.as_ref().clone();
+                        for candidate in next
+                            .all_agents
+                            .iter_mut()
+                            .filter(|candidate| candidate.agent_type == agent.agent_type)
+                        {
+                            match &change {
+                                SaveChange::Tools(picked) => candidate.tools = picked.clone(),
+                                SaveChange::Model(Some(picked)) => {
+                                    candidate.model = Some(picked.clone())
+                                }
+                                _ => {}
+                            }
+                            candidate.color = color.clone();
+                        }
+                        next.active_agents = get_active_agents_from_list(&next.all_agents);
+                        state.agent_definitions = Arc::new(next);
+                    });
+                    error.set(None);
+                    // CC AgentEditor.tsx:122.
+                    (props.on_saved)(format!(
+                        "Updated agent: {}",
+                        chalk::Chalk::new().bold().apply(&agent.agent_type)
+                    ));
+                }
+                Err(message) => error.set(Some(message)),
+            }
         }
     }
     let theme = hooks.use_context::<Theme>();
@@ -153,13 +209,13 @@ pub fn AgentEditor<'a>(
     let mut back = hooks.use_state(|| false);
     // CC `:50` `selectedMenuIndex`.
     let mut selected_menu_index = hooks.use_state(|| 0usize);
-    // CC `:142-149` handleEscape under `:169` `useKeybinding('confirm:no',
-    // …, { context: 'Confirmation' })`, active in every mode: the menu goes
-    // back, an edit view returns to the menu.
+    // Escape in any view leaves the editor. CC's `handleEscape` (`:142-149`)
+    // would take an edit view back to the menu, but the menu's `Dialog`
+    // around it registered first and takes the key (`AgentsMenu.tsx:346-350`;
+    // seen on the official package).
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|value| value.clone());
-    let mut escape_mode = mode;
     let mut escape_back = back;
     let mut escape_error = error;
     use_keybinding(
@@ -170,20 +226,16 @@ pub fn AgentEditor<'a>(
         || true,
         move || {
             escape_error.set(None);
-            if escape_mode.get() == EditMode::Menu {
-                escape_back.set(true);
-            } else {
-                escape_mode.set(EditMode::Menu);
-            }
+            escape_back.set(true);
             true
         },
     );
+    if back.get() {
+        back.set(false);
+        (props.on_back)(());
+    }
     match mode.get() {
         EditMode::Menu => {
-            if back.get() {
-                back.set(false);
-                (props.on_back)(());
-            }
             // CC `:132-140` menuItems and `:171-197` renderMenu: plain rows,
             // the selected one in `suggestion` behind `figures.pointer`, keys
             // from the focused Box's onKeyDown (`:151-167`) — up/down clamp
@@ -238,28 +290,33 @@ pub fn AgentEditor<'a>(
         }
         EditMode::Tools => {
             let mut save = pending_save;
-            let mut cancel = mode;
+            let mut cancel = back;
             element! { ToolSelector(
                 tools: props.tools.clone(), initial_tools: agent.tools.clone(),
                 on_complete: move |tools| save.set(Some(SaveChange::Tools(tools))),
-                on_cancel: move |_| cancel.set(EditMode::Menu),
+                on_cancel: move |_| cancel.set(true),
             ) }
             .into_any()
         }
         EditMode::Color => {
             let mut save = pending_save;
+            // `:203-205`.
+            let current_color = selected_color
+                .read()
+                .clone()
+                .or_else(|| agent.color.clone());
             element! { ColorPicker(
-                agent_name: agent.agent_type.clone(), current_color: agent.color.as_deref().and_then(parse_agent_color_name),
+                agent_name: agent.agent_type.clone(), current_color: current_color.as_deref().and_then(parse_agent_color_name),
                 on_confirm: move |color| save.set(Some(SaveChange::Color(color))),
             ) }.into_any()
         }
         EditMode::Model => {
             let mut save = pending_save;
-            let mut cancel = mode;
+            let mut cancel = back;
             element! { ModelSelector(
                 initial_model: agent.model.clone(),
                 on_complete: move |model| save.set(Some(SaveChange::Model(model))),
-                on_cancel: move |_| cancel.set(EditMode::Menu),
+                on_cancel: move |_| cancel.set(true),
             ) }
             .into_any()
         }

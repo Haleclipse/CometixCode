@@ -10,12 +10,13 @@ use super::new_agent_creation::wizard_steps::choice::WizardChoice;
 use super::tool_selector::AgentToolOption;
 use crate::components::custom_select::SelectOptionData;
 use crate::components::design_system::dialog::Dialog;
+use crate::state::app_state::{use_app_state, use_set_app_state};
 use crate::tools::agent_tool::load_agents_dir::{
     AgentDefinition, AgentDefinitionSource, get_active_agents_from_list,
-    get_agent_definitions_with_overrides,
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 enum MenuMode {
@@ -46,8 +47,6 @@ fn fresh_agent(all: &[AgentDefinition], requested: &AgentDefinition) -> AgentDef
 #[derive(Default, Props)]
 pub struct AgentsMenuProps<'a> {
     pub tools: Vec<AgentToolOption>,
-    pub all_agents: Vec<AgentDefinition>,
-    pub active_agents: Vec<AgentDefinition>,
     /// CC `onExit: (result?, options?) => void`, the command's onDone.
     pub on_exit: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
@@ -57,13 +56,15 @@ pub fn AgentsMenu<'a>(
     props: &mut AgentsMenuProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let initial = props.all_agents.clone();
-    let mut all_agents = hooks.use_state(move || initial);
+    // CC `:44-48`: the session's definitions, which each change writes back.
+    let mut definitions = use_app_state(&mut hooks, |state| state.agent_definitions.clone());
+    let set_app_state = use_set_app_state(&mut hooks);
     let mut mode = hooks.use_state(|| MenuMode::List);
     let mut changes = hooks.use_state(Vec::<String>::new);
     let mut pending_menu = hooks.use_state(|| None::<String>);
     let mut pending_delete = hooks.use_state(|| None::<AgentDefinition>);
     let mut pending_created = hooks.use_state(|| None::<String>);
+    let mut pending_edited = hooks.use_state(|| None::<(String, AgentDefinition)>);
     let mut pending_exit = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
 
     let exit = { pending_exit.read().clone() };
@@ -95,16 +96,17 @@ pub fn AgentsMenu<'a>(
             &crate::utils::env_utils::get_claude_config_home_dir(),
         ) {
             Ok(()) => {
-                let next = all_agents
-                    .read()
-                    .iter()
-                    .filter(|candidate| {
+                // CC `:82-95`. This frame draws the list without it too.
+                definitions = set_app_state.replace_with(|state| {
+                    let mut next = state.agent_definitions.as_ref().clone();
+                    next.all_agents.retain(|candidate| {
                         !(candidate.agent_type == agent.agent_type
                             && candidate.source == agent.source)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                all_agents.set(next);
+                    });
+                    next.active_agents = get_active_agents_from_list(&next.all_agents);
+                    state.agent_definitions = Arc::new(next);
+                    Arc::clone(&state.agent_definitions)
+                });
                 // CC AgentsMenu.tsx:97-100.
                 let mut next_changes = changes.read().clone();
                 next_changes.push(format!(
@@ -126,18 +128,20 @@ pub fn AgentsMenu<'a>(
         let mut next_changes = changes.read().clone();
         next_changes.push(message);
         changes.set(next_changes);
-        let loaded =
-            get_agent_definitions_with_overrides(&crate::bootstrap::state::get_original_cwd());
-        all_agents.set(loaded.all_agents);
         mode.set(MenuMode::List);
     }
+    let edited = { pending_edited.read().clone() };
+    if let Some((message, agent)) = edited {
+        pending_edited.set(None);
+        let mut next_changes = changes.read().clone();
+        next_changes.push(message);
+        changes.set(next_changes);
+        // CC `:354-357`: the change is recorded and the agent's menu is back.
+        mode.set(MenuMode::Agent(agent));
+    }
 
-    let snapshot = all_agents.read().clone();
-    let active = if props.active_agents.is_empty() {
-        get_active_agents_from_list(&snapshot)
-    } else {
-        props.active_agents.clone()
-    };
+    let snapshot = definitions.all_agents.clone();
+    let active = definitions.active_agents.clone();
     let tool_names = props
         .tools
         .iter()
@@ -265,13 +269,14 @@ pub fn AgentsMenu<'a>(
             let agent = fresh_agent(&snapshot, &requested);
             let back_agent = agent.clone();
             let save_agent = agent.clone();
+            let edited_agent = agent.clone();
             let mut back = mode;
-            let mut saved = pending_created;
+            let mut saved = pending_edited;
             element! { Fragment {
                 Dialog(title: format!("Edit agent: {}", agent.agent_type), hide_input_guide: true, on_cancel: move |_| back.set(MenuMode::Agent(back_agent.clone()))) {
                     AgentEditor(
                         agent: Some(agent), tools: props.tools.clone(),
-                        on_saved: move |message| saved.set(Some(message)),
+                        on_saved: move |message| saved.set(Some((message, edited_agent.clone()))),
                         on_back: move |_| back.set(MenuMode::Agent(save_agent.clone())),
                     )
                 }
