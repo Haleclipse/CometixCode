@@ -61,6 +61,7 @@ use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::hooks::use_arrow_key_history::use_arrow_key_history;
 use crate::hooks::use_double_press::use_double_press;
 use crate::hooks::use_history_search::{UseHistorySearchOptions, use_history_search};
+use crate::hooks::use_ide_at_mentioned::{IdeAtMentioned, use_ide_at_mentioned};
 use crate::hooks::use_input_buffer::{UseInputBufferProps, UseInputBufferResult, use_input_buffer};
 use crate::hooks::use_text_input::{HistoryDirection, UseTextInputOptions, use_text_input};
 use crate::hooks::use_typeahead::{SuggestionKind, use_typeahead};
@@ -722,6 +723,11 @@ pub struct PromptInputProps<'a> {
     /// Maps to: CC `PromptInput.tsx:229,317` `ideSelection` — REPL-owned state
     /// (REPL.tsx:1111), prop-drilled to Footer (`:3069`) → Notifications.
     pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
+    /// What the IDE mentions goes to the REPL by the first and comes back by the
+    /// second to be inserted (CC `onIdeAtMentioned`): the REPL keeps it while
+    /// this component is unmounted. Hosts without the REPL have neither.
+    pub on_ide_at_mentioned: Option<async_channel::Sender<IdeAtMentioned>>,
+    pub ide_at_mentions: Option<iocraft::hooks::State<Vec<IdeAtMentioned>>>,
     /// Maps to: CC `PromptInput.tsx:237` `messages` prop (REPL-owned), passed
     /// through `PromptInputFooter` (`:3073`) to `Notifications` for its
     /// component-local tokenUsage derivation.
@@ -985,6 +991,17 @@ pub fn PromptInput<'a>(
         next_paste_id.set(Some(get_initial_paste_id(&props.messages)));
     }
     let mut pending_pastes = hooks.use_state(Vec::<PendingPaste>::new);
+    // CC `:1713` `useIdeAtMentioned(mcpClients, onIdeAtMentioned)`.
+    let mcp_clients = use_app_state(&mut hooks, |state| state.mcp.clients.clone());
+    let no_ide_at_mentioned = hooks.use_const(|| async_channel::unbounded().0);
+    use_ide_at_mentioned(
+        &mut hooks,
+        &mcp_clients,
+        props
+            .on_ide_at_mentioned
+            .clone()
+            .unwrap_or(no_ide_at_mentioned),
+    );
     let mut last_controlled_revision = hooks.use_state(|| Option::<u64>::None);
     let mut last_insert_revision = hooks.use_state(|| Option::<u64>::None);
     if let Some(update) = props.controlled_input.as_ref() {
@@ -1234,6 +1251,48 @@ pub fn PromptInput<'a>(
             match paste {
                 PendingPaste::Text(text) => on_text_paste(text),
                 PendingPaste::Image(image) => on_image_paste(image),
+            }
+        }
+    }
+    // Maps to: CC `onIdeAtMentioned` (`:1693-1712`): "Insert the at-mentioned
+    // reference (the file and, optionally, a line range)".
+    let on_ide_at_mentioned = move |at_mentioned: IdeAtMentioned| {
+        use crate::utils::zod::javascript_number_to_string;
+        let relative_path = crate::utils::path::node_path_relative(
+            &crate::utils::cwd::get_cwd(),
+            std::path::Path::new(&at_mentioned.file_path),
+        );
+        // A line 0 is falsy.
+        let line = |line: Option<f64>| line.filter(|line| *line != 0.0);
+        let mut text = match (line(at_mentioned.line_start), line(at_mentioned.line_end)) {
+            (Some(start), Some(end)) if start == end => {
+                format!("@{relative_path}#L{} ", javascript_number_to_string(start))
+            }
+            (Some(start), Some(end)) => format!(
+                "@{relative_path}#L{}-{} ",
+                javascript_number_to_string(start),
+                javascript_number_to_string(end)
+            ),
+            _ => format!("@{relative_path} "),
+        };
+        let follows_text = {
+            let input = input.read();
+            input[..crate::utils::cursor::clamp_cursor(&input, cursor_offset.get())]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !crate::utils::string_utils::is_js_whitespace(ch))
+        };
+        if follows_text {
+            text.insert(0, ' ');
+        }
+        insert_text_at_cursor(input, cursor_offset, pasted_contents, input_buffer, &text);
+    };
+    if let Some(mut ide_at_mentions) = props.ide_at_mentions {
+        let is_empty = ide_at_mentions.read().is_empty();
+        if !is_empty {
+            let at_mentions = std::mem::take(&mut *ide_at_mentions.write());
+            for at_mentioned in at_mentions {
+                on_ide_at_mentioned(at_mentioned);
             }
         }
     }

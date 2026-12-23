@@ -31,6 +31,7 @@ use crate::components::settings::{Settings, SettingsTab};
 use crate::components::spinner::{BriefIdleStatus, SpinnerMode, SpinnerWithVerb};
 use crate::components::stats::Stats;
 use crate::hooks::use_api_key_verification::use_api_key_verification;
+use crate::hooks::use_ide_at_mentioned::IdeAtMentioned;
 use crate::hooks::use_ide_selection::IdeSelection;
 use crate::query::{
     PendingQueryMessage, QueryCommand, QueryEvent, QueryHandle, StopHookProgressEvent,
@@ -6234,11 +6235,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // live-managed MCP connections ever carry a selection handler. CC passes
     // an empty list for a remote session, which this port has not built. The
     // hook's `onSelect` is this channel, drained into the state below.
-    //
-    // SEAM (recorded, not implemented in this slice): CC's 4-state
-    // `useIdeConnectionStatus` (connected/pending/disconnected/null) and the
-    // disconnected-notification family remain unwired; only the strict
-    // connected gate exists here.
     let ide_selection_channel =
         hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<IdeSelection>()));
     let mcp_clients =
@@ -6247,6 +6243,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         &mut hooks,
         &mcp_clients,
         ide_selection_channel.0.clone(),
+    );
+    // Maps to: CC `REPL.tsx:1136`.
+    //
+    // @cometix offset: the extension is not installed into the editor, so there
+    // is no `ideInstallationStatus` (`REPL.tsx:1116`).
+    crate::hooks::notifs::ide_status_indicator::use_ide_status_indicator(
+        &mut hooks,
+        &mcp_clients,
+        None,
     );
     // Maps to: CC `REPL.tsx:1137` `useMcpConnectivityStatus({ mcpClients })`.
     crate::hooks::notifs::mcp_connectivity_status::use_mcp_connectivity_status(
@@ -6521,6 +6526,24 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
         snapshot.set(text);
     };
+    // What the IDE mentions, until PromptInput inserts it. CC's handler, that of
+    // the last PromptInput, calls `setInputValue` even while a dialog has
+    // PromptInput unmounted, and that counts as typing: the dialog makes way
+    // for the input. So it is kept here, and counts as typing here too.
+    let ide_at_mention_channel =
+        hooks.use_const(|| Arc::new(async_channel::unbounded::<IdeAtMentioned>()));
+    let ide_at_mentions = hooks.use_state(Vec::<IdeAtMentioned>::new);
+    let ide_at_mention_rx = ide_at_mention_channel.1.clone();
+    hooks.use_future(async move {
+        let mut ide_at_mentions = ide_at_mentions;
+        let mut is_prompt_input_active = is_prompt_input_active;
+        let mut prompt_input_last_change = prompt_input_last_change;
+        while let Ok(at_mentioned) = ide_at_mention_rx.recv().await {
+            ide_at_mentions.write().push(at_mentioned);
+            is_prompt_input_active.set(true);
+            prompt_input_last_change.set(Instant::now());
+        }
+    });
     // Maps to: CC `REPL.tsx:1873-1880` `stashedPrompt`: the draft Ctrl+S put
     // aside, which outlives PromptInput's unmounts.
     let stashed_prompt = hooks.use_state(|| Option::<PromptStash>::None);
@@ -12718,6 +12741,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         debug: debug,
                         // Maps to: CC REPL.tsx:6816 `ideSelection={ideSelection}`.
                         ide_selection: ide_selection.read().clone(),
+                        on_ide_at_mentioned: Some(ide_at_mention_channel.0.clone()),
+                        ide_at_mentions: Some(ide_at_mentions),
                         api_key_status: api_key_status,
                         // Maps to: CC REPL.tsx:6830 `autoUpdaterResult={autoUpdaterResult}`.
                         auto_updater_result: auto_updater_result.read().clone(),

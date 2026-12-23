@@ -6,37 +6,25 @@
 //! [`crate::hooks::use_ide_selection`] (CC `useIdeSelection`); this component
 //! receives the already-known status + selection and preserves render copy.
 
-use crate::hooks::notifs::ide_status_indicator::IdeConnectionStatus;
+use crate::hooks::use_ide_connection_status::IdeStatus;
 use iocraft::prelude::*;
 
 pub use crate::hooks::use_ide_selection::IdeSelection;
 
-/// Maps to: CC `useIdeConnectionStatus.ts:15` / `utils/ide.ts:1251`
-/// `getConnectedIdeClient` — IDE MCP client is connected. CC keys strictly on
-/// `client.name === 'ide'` (case-sensitive exact match); `ideName` config
-/// metadata never widens the gate.
-pub fn ide_client_connected(mcp: &crate::state::app_state_store::McpState) -> bool {
-    use crate::services::mcp::types::McpServerConnectionType;
-    mcp.clients.iter().any(|server| {
-        server.connection_type() == McpServerConnectionType::Connected
-            && crate::hooks::use_ide_selection::is_ide_mcp_server_name(server.name())
-    })
-}
-
 #[derive(Default, Props)]
 pub struct IdeStatusIndicatorProps {
-    pub ide_status: Option<IdeConnectionStatus>,
+    pub ide_status: Option<IdeStatus>,
     pub ide_selection: Option<IdeSelection>,
 }
 
 /// Maps to: CC `components/IdeStatusIndicator.tsx#IdeStatusIndicator` render
 /// decision (`connected` plus selected text or file path).
 pub fn ide_status_indicator_text(
-    ide_status: Option<IdeConnectionStatus>,
+    ide_status: Option<IdeStatus>,
     ide_selection: Option<&IdeSelection>,
 ) -> Option<String> {
     let selection = ide_selection?;
-    let should_show_ide_selection = ide_status == Some(IdeConnectionStatus::Connected)
+    let should_show_ide_selection = ide_status == Some(IdeStatus::Connected)
         && (selection
             .file_path
             .as_deref()
@@ -74,7 +62,7 @@ pub fn ide_status_indicator_text(
 
 /// Maps to: CC footer height contribution of `<IdeStatusIndicator />`.
 pub fn ide_hint_row_count(
-    ide_status: Option<IdeConnectionStatus>,
+    ide_status: Option<IdeStatus>,
     ide_selection: Option<&IdeSelection>,
 ) -> usize {
     usize::from(ide_status_indicator_text(ide_status, ide_selection).is_some())
@@ -133,7 +121,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            ide_status_indicator_text(Some(IdeConnectionStatus::Connected), Some(&file)),
+            ide_status_indicator_text(Some(IdeStatus::Connected), Some(&file)),
             Some("⧉ In demo.rs".to_string())
         );
     }
@@ -143,7 +131,7 @@ mod tests {
         // An empty selected text is falsy in JS: nothing is shown.
         assert!(
             ide_status_indicator_text(
-                Some(IdeConnectionStatus::Connected),
+                Some(IdeStatus::Connected),
                 Some(&IdeSelection {
                     text: Some(String::new()),
                     line_count: 1,

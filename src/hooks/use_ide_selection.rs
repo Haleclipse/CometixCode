@@ -42,14 +42,6 @@ pub struct IdeSelection {
 /// Maps to: CC notification method literal `selection_changed`.
 pub const SELECTION_CHANGED_METHOD: &str = "selection_changed";
 
-/// Maps to: CC `getConnectedIdeClient` / `useIdeConnectionStatus` name gate —
-/// strictly `client.name === 'ide'` (utils/ide.ts:1251,
-/// useIdeConnectionStatus.ts:15). Case-sensitive exact match; `ideName` in the
-/// config never widens this gate.
-pub fn is_ide_mcp_server_name(name: &str) -> bool {
-    name == "ide"
-}
-
 /// Maps to: CC `useIdeSelection.ts:77-82` — the reset OBJECT passed to
 /// `onSelect` when the IDE client identity changes. CC stores this empty
 /// selection object (NOT `undefined`); only submit clears the state to
@@ -164,8 +156,8 @@ pub fn use_ide_selection(
     );
 }
 
-/// The connection id of the IDE client [`use_ide_selection`] last saw
-/// (CC `currentIDERef`).
+/// The connection id of the IDE client a hook last saw: CC `currentIDERef`
+/// here, `ideClientRef` in `useIdeAtMentioned`.
 pub(crate) type CurrentIdeConnection = std::sync::Arc<std::sync::Mutex<Option<u64>>>;
 
 /// The body of [`use_ide_selection`]'s effect (CC `useIdeSelection.ts:66-149`)
@@ -251,7 +243,7 @@ mod tests {
         );
         assert!(
             crate::components::ide_status_indicator::ide_status_indicator_text(
-                Some(crate::hooks::notifs::ide_status_indicator::IdeConnectionStatus::Connected),
+                Some(crate::hooks::use_ide_connection_status::IdeStatus::Connected),
                 Some(&reset),
             )
             .is_none(),

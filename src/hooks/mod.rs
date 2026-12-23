@@ -30,6 +30,8 @@ pub mod use_exit_on_ctrl_cd;
 pub mod use_exit_on_ctrl_cd_with_keybindings;
 pub mod use_global_keybindings;
 pub mod use_history_search;
+pub mod use_ide_at_mentioned;
+pub mod use_ide_connection_status;
 pub mod use_ide_integration;
 pub mod use_ide_selection;
 pub mod use_inbox_poller;

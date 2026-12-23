@@ -29,8 +29,8 @@ use crate::components::ide_status_indicator::{
 use crate::components::token_warning::{TokenWarning, token_warning_hint_row_count};
 use crate::context::notifications::use_notifications;
 use crate::context::notifications::{NotificationColor, NotificationSegment};
-use crate::hooks::notifs::ide_status_indicator::IdeConnectionStatus;
 use crate::hooks::use_api_key_verification::VerificationStatus;
+use crate::hooks::use_ide_connection_status::use_ide_connection_status;
 use crate::services::compact::auto_compact::is_auto_compact_enabled;
 use crate::utils::auth::{
     get_api_key_helper_elapsed_ms, get_configured_api_key_helper, get_subscription_type,
@@ -255,8 +255,7 @@ pub fn direct_footer_row_count_from_app(
     if debug {
         count += 1;
     }
-    let ide_connected = crate::components::ide_status_indicator::ide_client_connected(&state.mcp);
-    let ide_status = ide_connected.then_some(IdeConnectionStatus::Connected);
+    let ide_status = use_ide_connection_status(&state.mcp.clients).status;
     let ide_rows = ide_hint_row_count(ide_status, ide_selection);
     count += ide_rows;
     count += auto_update_hint_row_count_from_app(
@@ -366,11 +365,11 @@ pub fn Notifications(
     };
     let main_loop_model = use_notifications_main_loop_model(&mut hooks);
     // Maps to: CC Notifications.tsx:75 — ideSelection arrives as a prop from
-    // the REPL owner; only the connected status derives from AppState.mcp
+    // the REPL owner; only the IDE's status derives from AppState.mcp
     // (CC `useIdeConnectionStatus(mcpClients)`).
     let ide_selection = props.ide_selection.clone();
-    let ide_connected = crate::state::app_state::use_app_state(&mut hooks, |state| {
-        crate::components::ide_status_indicator::ide_client_connected(&state.mcp)
+    let ide_status = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        use_ide_connection_status(&state.mcp.clients).status
     });
     let api_key_status = props.api_key_status;
     let is_in_overage_mode = crate::state::app_state::use_app_state(&mut hooks, |state| {
@@ -525,7 +524,6 @@ pub fn Notifications(
         )));
     }
 
-    let ide_status = ide_connected.then_some(IdeConnectionStatus::Connected);
     let ide_visible = ide_status_indicator_text(ide_status, ide_selection.as_ref()).is_some();
     // Maps to: CC Notifications.tsx:119-122 — gate from the prop-drilled
     // REPL/PromptInput values (no AppState involvement).
