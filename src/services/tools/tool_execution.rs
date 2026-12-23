@@ -196,7 +196,8 @@ pub struct ToolExecutionResult {
     /// tool's PostToolUse ones, which `continuation_messages` carries.
     pub post_tool_model_messages: Vec<Message>,
     /// Maps to CC `ToolResult.newMessages`, yielded after the primary
-    /// tool_result and successful PostToolUse hook results.
+    /// tool_result and successful PostToolUse hook results; for a denied call,
+    /// the PermissionDenied hook's retry message (`:1092-1100`).
     pub new_messages: Vec<Message>,
     /// PreToolUse `continue: false` attachment, emitted only after an allowed
     /// tool has executed and after `ToolResult.newMessages`; then an MCP
@@ -3874,7 +3875,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             )
             .to_string(),
         );
-        run_permission_denied_hooks_with_config(
+        let mut denied = run_permission_denied_hooks_with_config(
             &effective_request,
             response.decision_reason.as_ref(),
             hooks_config,
@@ -3882,7 +3883,12 @@ async fn check_permissions_and_call_tool_with_config_inner(
             base_env.clone(),
             Some(&new_context.abort_controller),
         )
-        .await
+        .await;
+        // The retry message follows the denial (`:1092-1100`). No row goes
+        // with it, so it travels whole, as a returned call's `newMessages`
+        // do; a denied call has none of its own.
+        new_messages.append(&mut denied.model_messages);
+        denied
     } else {
         ToolHookSeamResult::default()
     };
@@ -12243,11 +12249,8 @@ mod hook_stop_and_throw_tests {
                 .any(|row| matches!(row.kind, RenderableMessageKind::Attachment(_))),
             "no `hook_permission_decision` row either"
         );
-        assert!(
-            result.post_tool_model_messages.is_empty(),
-            "no retry message"
-        );
-        assert!(result.new_messages.is_empty());
+        assert!(result.post_tool_model_messages.is_empty());
+        assert!(result.new_messages.is_empty(), "no retry message");
         assert!(result.continuation_messages.is_empty());
         assert!(logged(&wrong_event_error("PermissionDenied")));
     }

@@ -2487,10 +2487,9 @@ impl Message {
 ///   `QueryEvent::AssistantDelta` applied to the entry in place.
 /// - [`HistoryEntry::ModelOnly`]: the history-only half of the same flows —
 ///   the `Message` whose render half arrived (or was seeded) as `Row`
-///   entries. Skipped by the render projection. One message here has no such
-///   half: the PermissionDenied hook's retry message
-///   (`toolExecution.ts:1092-1100`). A tool's own `newMessages` had none
-///   either and are whole `Message` entries now. The post-compact replay and
+///   entries. Skipped by the render projection. A tool's own `newMessages`
+///   and the PermissionDenied hook's retry message had no such half and are
+///   whole `Message` entries now. The post-compact replay and
 ///   the /compact kept-messages legs left this list (task #9): compact flows
 ///   now reset the history to the whole-`Message` post-compact block (CC
 ///   REPL.tsx:3458-3463, query.ts:528-535). The streamed-assistant leg left
@@ -2509,8 +2508,8 @@ pub enum HistoryEntry {
     Message(Message),
     /// Batch-D seam residue: render-only row; never model history.
     Row(RenderableMessage),
-    /// Batch-D seam residue: model-history-only message whose render half, if
-    /// it has one, is carried by `Row` entries; never rendered.
+    /// Batch-D seam residue: model-history-only message whose render half is
+    /// carried by `Row` entries; never rendered.
     ModelOnly(Message),
 }
 

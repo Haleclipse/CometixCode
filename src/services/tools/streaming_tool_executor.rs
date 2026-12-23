@@ -2046,7 +2046,7 @@ mod phase_rs_c_tests {
 
     fn is_retry_message(update: &MessageUpdate) -> bool {
         matches!(
-            &update.model_message,
+            &update.new_message,
             Some(Message::User(user)) if matches!(
                 user.content.as_slice(),
                 [UserContent::MetaText(text)] if text.text == RETRY_TEXT

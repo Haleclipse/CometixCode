@@ -330,14 +330,14 @@ pub enum QueryEvent {
     /// the REPL): consumed like [`Self::Message`] minus the row projection.
     /// Batch-D3 audited residue, paired one-to-one with the [`Self::Row`]
     /// flows listed there (deferred tool results, tool hooks' attachments,
-    /// stop-hook blocking messages); the PermissionDenied hook's retry
-    /// message alone has no row. The post-compact history replay left this
+    /// stop-hook blocking messages). The post-compact history replay left this
     /// list (task #9), and the streamed-assistant flow left it with the
     /// per-block [`Self::Message`] + [`Self::AssistantDelta`] convergence;
     /// nothing streamed remains (a block that never reached
     /// `content_block_stop` is dropped, as `claude.ts` drops it). A tool's own
-    /// `newMessages` left it as well: they had no row. Collapses per-flow as
-    /// each blocker lands, not as a carrier change.
+    /// `newMessages` and the PermissionDenied hook's retry message left it as
+    /// well: they had no row. Collapses per-flow as each blocker lands, not as
+    /// a carrier change.
     ModelMessage(Message),
     /// Typed API-error metadata retained alongside the renderable error row.
     /// Forked consumers use this instead of reparsing display text.
@@ -858,7 +858,7 @@ where
                 {
                     let _ = crate::utils::session_storage::record_content_replacement(
                         &budget_result.newly_replaced,
-                        None,
+                        params.tool_use_context.agent_id.as_deref(),
                     );
                 }
                 budget_result.messages
@@ -2559,7 +2559,7 @@ where
                 && let token_budget::TokenBudgetDecision::Continue(decision) =
                     token_budget::check_token_budget(
                         budget_tracker,
-                        None,
+                        params.tool_use_context.agent_id.as_deref(),
                         params.token_budget,
                         turn_output_tokens,
                     )
@@ -3782,9 +3782,8 @@ fn append_tool_update_to_tool_results(
         }
         // CC's `.filter(_ => _.type === 'user')` drops everything else: an
         // assistant/system message a hook or tool yields is display-only and
-        // never reaches the next request. (Hook model messages are attachments,
-        // PermissionDenied's meta user message and the internal timing row's
-        // system message, which this drops.)
+        // never reaches the next request. (Hook model messages are attachments
+        // and the internal timing row's system message, which this drops.)
         _ => {}
     }
 }

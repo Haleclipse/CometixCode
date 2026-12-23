@@ -359,10 +359,8 @@ mod tests {
                 .unwrap()
                 .clone();
         command.user_facing_name = Some("setup-project".into());
-        let mut context = crate::tool::ToolUseContext::default();
-        context.agent_id = Some(agent.to_string());
         let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6nhsAAAAASUVORK5CYII=";
-        let result = futures::executor::block_on(process_user_input_base(ProcessUserInputParams {
+        let params = ProcessUserInputParams {
             input: crate::utils::process_user_input::PromptValue::Text("/init".to_string()),
             image_metadata_texts: Vec::new(),
             uuid: Some("init-image-submit".to_string()),
@@ -371,7 +369,7 @@ mod tests {
             skip_slash_commands: false,
             is_meta: false,
             commands: std::sync::Arc::new(vec![command]),
-            tool_use_context: context,
+            tool_use_context: crate::tool::ToolUseContext::default(),
             image_content_blocks: vec![UserContent::Image {
                 media_type: "image/png".to_string(),
                 data: image.to_string(),
@@ -380,7 +378,12 @@ mod tests {
             ide_selection: None,
             query_source: crate::constants::query_source::QuerySource::Prompt,
             skip_attachments: false,
-        }));
+        };
+        let result =
+            futures::executor::block_on(crate::utils::agent_context::run_with_agent_context(
+                crate::utils::agent_context::subagent_spawn_context(agent, "probe", false, None),
+                || process_user_input_base(params),
+            ));
         assert!(result.should_query);
         assert_eq!(result.messages.len(), 3);
         // CC processSlashCommand.tsx:1049-1060,1074-1075: canonical name,

@@ -332,12 +332,6 @@ async fn execute_forked_skill(
         .with_get_app_state_override(prepared.modified_get_app_state.clone());
 
     let agent_id = run_agent::create_agent_id(None);
-    crate::bootstrap::state::add_invoked_skill(
-        &command.name,
-        command.file_path.display().to_string(),
-        &prepared.skill_content,
-        Some(&agent_id),
-    );
     let run_result = run_agent::run_agent(RunAgentInput {
         agent_definition: &agent_definition,
         prompt: &prepared.skill_content,
@@ -381,8 +375,8 @@ async fn execute_forked_skill(
         prompt_messages: Some(prepared.prompt_messages),
     })
     .await;
-    // Forked-skill content is scoped to the ephemeral child agent and must not
-    // leak after that execution ends.
+    // CC `:285-288`, its `finally`. The skill's own body is not recorded: the
+    // fork has it as its prompt.
     crate::bootstrap::state::clear_invoked_skills_for_agent(&agent_id);
 
     match run_result {
@@ -813,8 +807,8 @@ mod tests {
         use crate::types::message::{Message, UserContent};
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
+        let agent = format!("skill-builtin-{}", uuid::Uuid::new_v4());
         let mut context = crate::tool::ToolUseContext::default();
-        context.agent_id = Some(format!("skill-builtin-{}", uuid::Uuid::new_v4()));
         // Without the Skill tool, the prompt's attachments list no skills.
         context.tools = Vec::new();
         let args = serde_json::json!({"skill": "/init"});
@@ -835,9 +829,11 @@ mod tests {
             args.clone(),
             crate::types::permissions::PermissionMode::Default,
         );
-        let result = futures::executor::block_on(
-            SkillTool.call(&args, &request, &context, None, None, None),
-        );
+        let result =
+            futures::executor::block_on(crate::utils::agent_context::run_with_agent_context(
+                crate::utils::agent_context::subagent_spawn_context(&*agent, "probe", false, None),
+                || SkillTool.call(&args, &request, &context, None, None, None),
+            ));
         assert!(
             matches!(&result.data, crate::tool::ToolOutput::Skill(Output::Inline {
             success: true, command_name, allowed_tools: None, model: None, status: None, ..
@@ -853,14 +849,11 @@ mod tests {
                 allowed_tools, model: None,
             } if allowed_tools.is_empty()))
         );
-        let invoked =
-            crate::bootstrap::state::get_invoked_skills_for_agent(context.agent_id.as_deref());
+        let invoked = crate::bootstrap::state::get_invoked_skills_for_agent(Some(&agent));
         assert_eq!(invoked.len(), 1);
         assert_eq!(invoked[0].skill_path, "builtin:init");
         assert_eq!(invoked[0].content, expected);
-        crate::bootstrap::state::clear_invoked_skills_for_agent(
-            context.agent_id.as_deref().unwrap(),
-        );
+        crate::bootstrap::state::clear_invoked_skills_for_agent(&agent);
     }
 
     #[test]

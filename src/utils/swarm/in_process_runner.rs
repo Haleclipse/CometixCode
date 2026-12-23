@@ -1393,6 +1393,10 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                 )
             });
 
+    // The spawning context's id, `None` for the main thread, which CC's
+    // `toolUseContext` keeps throughout (`spawnMultiAgent.ts:931`).
+    let spawning_agent_id = tool_use_context.agent_id.clone();
+
     let _ = try_claim_next_task(&identity.parent_session_id, &identity.agent_name);
 
     while !abort_controller.is_aborted() {
@@ -1412,6 +1416,10 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // below, which is the leg `runAgent.ts:370-373` runs
         // `filterIncompleteToolCalls` over.
         let prompt_messages = vec![user_message.clone()];
+        // The turn before left the teammate's identity here (below). CC's
+        // compaction has the spawning context's id (`:1084-1097`), so the
+        // plan, plan mode and skills it restores are that context's.
+        tool_use_context.agent_id = spawning_agent_id.clone();
         if let Err(error) = maybe_compact_teammate_history(
             &identity,
             &task_id,

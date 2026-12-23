@@ -613,12 +613,15 @@ pub fn record_content_replacement(
         return Ok(());
     }
     let session_id = crate::bootstrap::state::get_session_id();
-    let entry = serde_json::json!({
+    // CC's key order (`:1118-1123`); an undefined `agentId` is not written.
+    let mut entry = serde_json::json!({
         "type":"content-replacement",
         "sessionId":session_id,
-        "agentId":agent_id,
-        "replacements":records,
     });
+    if let Some(agent_id) = agent_id {
+        entry["agentId"] = agent_id.into();
+    }
+    entry["replacements"] = serde_json::json!(records);
     append_entry(
         &crate::bootstrap::state::get_original_cwd().to_string_lossy(),
         &session_id,

@@ -52,10 +52,11 @@ pub struct ToolOrchestrationUpdate {
 pub struct MessageUpdate {
     pub message: Option<RenderableMessage>,
     /// The history half of a hook's message, whose row is another update's
-    /// `message` (the PermissionDenied hook's retry message has none).
+    /// `message`.
     pub model_message: Option<Message>,
     /// Maps to: CC `ToolResult.newMessages` (`toolExecution.ts:1566-1570`),
-    /// one of them, whole: no row goes with it.
+    /// one of them, or the PermissionDenied hook's retry message
+    /// (`:1092-1100`), whole: no row goes with it.
     pub new_message: Option<Message>,
     /// Maps to CC progress `Message` values yielded through
     /// `StreamingToolExecutor.pendingProgress` before final tool results.

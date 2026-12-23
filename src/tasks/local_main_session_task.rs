@@ -372,12 +372,9 @@ pub(crate) fn start_background_session_with_deps<D: crate::query::deps::QueryDep
     let sidechain =
         crate::utils::session_storage::SidechainTranscriptRecorder::start(&task_id, &messages);
 
-    // CC `:364-373`. CC wraps the session in this context so a skill it
-    // invokes is scoped to the task's agent id (`SkillTool.ts:1088-1093`,
-    // `processSlashCommand.tsx:1198-1203`) and survives `/clear`; the port
-    // scopes skills by `ToolUseContext.agent_id` instead
-    // (`process_slash_command.rs`), which is the main thread's here, so that
-    // effect is not reproduced (registered).
+    // CC `:364-373`. The session runs in this context so a skill it invokes
+    // is scoped to the task's agent id (`processSlashCommand.tsx:1198-1203`)
+    // and survives `/clear`.
     let agent_context = crate::utils::agent_context::AgentContext::Subagent(
         crate::utils::agent_context::SubagentContext {
             agent_id: task_id.clone(),

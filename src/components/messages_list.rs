@@ -70,12 +70,6 @@ pub(crate) struct MessagesPreparedPipeline {
 /// `${uuid}:${index}`, `"no-thinking"` when a user message that holds no
 /// tool_result — the previous turn — comes first, or `None` when there is
 /// neither.
-///
-/// Seam: the PermissionDenied hook's retry message, a meta user message
-/// (`toolExecution.ts:1092-1100`), is in CC's array and ends the search
-/// there. This port puts it in the history as a model-only entry with no
-/// render row (`HistoryEntry::ModelOnly`), so it is not in these rows and the
-/// search passes it; a resumed session has it as a row.
 pub(crate) fn last_thinking_block_in_turn(normalized: &[RenderableMessage]) -> Option<String> {
     use crate::types::message::{AssistantContent, Message, UserContent};
     for row in normalized.iter().rev() {

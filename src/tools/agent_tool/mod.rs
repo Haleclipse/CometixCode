@@ -565,9 +565,11 @@ fn cleanup_worktree_if_needed(
 /// - `bootstrap/state.ts:1557-1563` `clearInvokedSkillsForAgent` drops every
 ///   `STATE.invokedSkills` entry for the agent. Entries are written by
 ///   `SkillTool.ts:1088` / `processSlashCommand.tsx:1198` with
-///   `getAgentContext()?.agentId` — in this port `skill_tool/mod.rs:451`/`:742`
-///   with `context.agent_id`, which `query.rs` stamps from the turn id for
-///   every agent query source. Each entry holds the skill's ENTIRE rendered
+///   `getAgentContext()?.agentId` — in this port
+///   `prompt_slash_command_messages` with `get_agent_context()`, whose id is
+///   the agent's own for the runs that end here. An in-process teammate's is
+///   its identity, which no terminal clears; `/clear` keeps it while the
+///   teammate lives. Each entry holds the skill's ENTIRE rendered
 ///   body (`InvokedSkillInfo.content`), so the accumulation is measured in
 ///   skill files, not in map slots. Readers are agent-scoped:
 ///   `compact.ts:1497` `getInvokedSkillsForAgent(agentId)` (the post-compact
@@ -577,9 +579,11 @@ fn cleanup_worktree_if_needed(
 ///   "getInvokedSkills\b" rebuild/src/` returns exactly ONE line,
 ///   `bootstrap/state.ts:1526`, its own `export function` — no import, no call
 ///   site. So a leaked entry cannot make a DIFFERENT agent believe a skill was
-///   invoked: the ids are minted per spawn by `createAgentId`. The one id that
-///   repeats is a RESUMED agent, which reuses the recorded id — its next
-///   compaction would re-inject skills from the previous, finished run.
+///   invoked: the ids are minted per spawn by `createAgentId`. One id that
+///   repeats is a RESUMED agent's, which reuses the recorded id — its next
+///   compaction would re-inject skills from the previous, finished run. The
+///   other is a teammate's `name@team`, by which no compaction looks skills
+///   up.
 /// - `dumpPrompts.ts:40-42` `clearDumpState` drops the per-agent
 ///   `{initialized, messageCountSeen, lastInitDataHash, lastInitFingerprint}`
 ///   record. Written by `dump_request_value` on every API request, read only by

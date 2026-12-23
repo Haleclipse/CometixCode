@@ -858,7 +858,6 @@ mod tests {
                 UserContent::Text("inspect @note.txt#L2".into()),
                 UserContent::Text("keep the reference from the first text block".into()),
             ],
-            None,
             vec![UserContent::Image {
                 media_type: "image/png".into(),
                 data: "aW1hZ2U=".into(),

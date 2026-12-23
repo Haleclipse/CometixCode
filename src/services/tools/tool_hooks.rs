@@ -24,9 +24,10 @@ pub struct ToolHookSeamResult {
     /// draws) and the internal timing row.
     pub messages: Vec<RenderableMessage>,
     /// The history half — every yielded attachment and the timing row under
-    /// their rows' uuids, and PermissionDenied's meta retry message — kept
-    /// apart from the rows so execution can preserve their source ordering;
-    /// the normalizer decides which reach the model.
+    /// their rows' uuids — kept apart from the rows so execution can preserve
+    /// their source ordering; the normalizer decides which reach the model.
+    /// PermissionDenied's is its meta retry message alone, with no row: its
+    /// caller sends it with the call's `new_messages`.
     pub model_messages: Vec<Message>,
     pub prevent_continuation: bool,
     /// PostToolUse's last `updatedMCPToolOutput` before any stop: CC

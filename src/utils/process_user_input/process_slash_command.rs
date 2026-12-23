@@ -354,7 +354,6 @@ pub fn mcp_prompt_slash_command_result(
         command,
         submitted_args,
         prompt,
-        None,
         image_content_blocks,
         preceding_input_blocks,
         uuid,
@@ -563,7 +562,6 @@ fn get_messages_for_prompt_slash_command(
         command,
         args,
         prompt,
-        context.agent_id.as_deref(),
         image_content_blocks,
         preceding_input_blocks,
         uuid,
@@ -579,7 +577,6 @@ pub(crate) fn prompt_slash_command_messages(
     command: &Command,
     args: &str,
     prompt: Vec<UserContent>,
-    agent_id: Option<&str>,
     image_content_blocks: Vec<UserContent>,
     preceding_input_blocks: Vec<UserContent>,
     uuid: Option<String>,
@@ -597,11 +594,17 @@ pub(crate) fn prompt_slash_command_messages(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    // CC `:1198-1203` keys it by `getAgentContext()?.agentId`, not by the tool
+    // context's id: an in-process teammate's skills go under its identity and
+    // a backgrounded main session's under its task, which `/clear` keeps; a
+    // skill used inside a forked skill goes under whoever ran the fork.
     crate::bootstrap::state::add_invoked_skill(
         command.name.as_ref(),
         format!("{source}:{}", command.name),
         skill_content,
-        agent_id,
+        crate::utils::agent_context::get_agent_context()
+            .as_ref()
+            .map(crate::utils::agent_context::AgentContext::agent_id),
     );
     let allowed_tools = crate::utils::permissions::permission_setup::parse_tool_list_from_cli(
         &command.allowed_tools,
@@ -2221,22 +2224,31 @@ mod tests {
             .unwrap()
             .clone();
         command.get_prompt_for_command = Some(|_, _, _| anyhow::bail!("fixture prompt failure"));
-        let mut context = crate::tool::ToolUseContext::default();
-        context.agent_id = Some(agent.to_string());
-        let failure =
-            process_prompt_slash_command("init", "", &[command.clone()], &context, Vec::new())
+        let context = crate::tool::ToolUseContext::default();
+        let result = crate::utils::agent_context::AGENT_CONTEXT.sync_scope(
+            crate::utils::agent_context::subagent_spawn_context(agent, "probe", false, None).into(),
+            || {
+                let failure = process_prompt_slash_command(
+                    "init",
+                    "",
+                    &[command.clone()],
+                    &context,
+                    Vec::new(),
+                )
                 .unwrap_err();
-        assert_eq!(failure.to_string(), "fixture prompt failure");
-        let result = process_slash_command_with_context(
-            "/init",
-            None,
-            &[command],
-            &context,
-            vec![UserContent::Image {
-                media_type: "image/png".into(),
-                data: "ignored".into(),
-            }],
-            Vec::new(),
+                assert_eq!(failure.to_string(), "fixture prompt failure");
+                process_slash_command_with_context(
+                    "/init",
+                    None,
+                    &[command],
+                    &context,
+                    vec![UserContent::Image {
+                        media_type: "image/png".into(),
+                        data: "ignored".into(),
+                    }],
+                    Vec::new(),
+                )
+            },
         );
         assert!(!result.should_query);
         // CC :989-1003: the command row and `<local-command-stderr>String(e)`
@@ -2288,16 +2300,25 @@ mod tests {
                 format!("Loaded {args}; preserve <command-message> in prompt content").into(),
             )])
         });
+        let agent = format!("callback-probe-{}", Uuid::new_v4());
+        // The tool context's own id is not the key (`:1202`).
         let mut context = crate::tool::ToolUseContext::default();
-        context.agent_id = Some(format!("callback-probe-{}", Uuid::new_v4()));
-        let result = process_prompt_slash_command(
-            "callback-probe",
-            "payload",
-            &[command],
-            &context,
-            Vec::new(),
-        )
-        .unwrap();
+        context.agent_id = Some(format!("{agent}-turn"));
+        let result = crate::utils::agent_context::AGENT_CONTEXT
+            .sync_scope(
+                crate::utils::agent_context::subagent_spawn_context(&*agent, "probe", false, None)
+                    .into(),
+                || {
+                    process_prompt_slash_command(
+                        "callback-probe",
+                        "payload",
+                        &[command],
+                        &context,
+                        Vec::new(),
+                    )
+                },
+            )
+            .unwrap();
         assert!(result.should_query);
         assert_eq!(result.messages.len(), 3);
         assert_eq!(
@@ -2310,13 +2331,14 @@ mod tests {
                 if text == "Loaded payload; preserve <command-message> in prompt content"))
         );
         assert_eq!(
-            crate::bootstrap::state::get_invoked_skills_for_agent(context.agent_id.as_deref())
-                .len(),
+            crate::bootstrap::state::get_invoked_skills_for_agent(Some(&agent)).len(),
             1
         );
-        crate::bootstrap::state::clear_invoked_skills_for_agent(
-            context.agent_id.as_deref().unwrap(),
+        assert!(
+            crate::bootstrap::state::get_invoked_skills_for_agent(context.agent_id.as_deref())
+                .is_empty()
         );
+        crate::bootstrap::state::clear_invoked_skills_for_agent(&agent);
     }
 
     #[test]
