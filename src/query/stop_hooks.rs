@@ -1135,12 +1135,16 @@ mod tests {
             "CC returns `blockingErrors: []` on abort"
         );
         assert!(result.prevent_continuation);
+        // The two hooks run at once, so the second may answer before the abort.
         let messages = yielded(&events);
-        assert!(matches!(
-            messages.first(),
-            Some(Message::Attachment(attachment))
-                if matches!(attachment.attachment, Attachment::HookCancelled { .. })
-        ));
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Attachment(attachment)
+                    if matches!(attachment.attachment, Attachment::HookCancelled { .. })
+            )),
+            "{messages:?}"
+        );
         assert!(
             matches!(
                 messages.last(),
