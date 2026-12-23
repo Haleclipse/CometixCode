@@ -1306,6 +1306,11 @@ async fn initialize_discovered_servers_as_pending(
     #[cfg(test)]
     record_mcp_discovery_start(&dependencies.session_id, None);
     let project = crate::utils::config::get_current_project_config();
+    // @cometix offset: a bare session connects only the servers its command
+    // line names. CC's hook asks `isStrictMcpConfig` alone (`:774`, `:879`)
+    // and would start the project's `.mcp.json` servers, against what
+    // `main.tsx:2670-2672` says of `--bare`; CC 2.1.286 stops that. It lets
+    // through what `--plugin-dir` and `--channels` name, neither ported yet.
     let loaded = if dependencies.startup.strict || dependencies.startup.bare {
         super::config::McpConfigs::default()
     } else {
@@ -1336,6 +1341,8 @@ async fn load_and_connect_mcp_configs(
     #[cfg(test)]
     record_mcp_discovery_start(&dependencies.session_id, dependencies.auth_version);
     let project = crate::utils::config::get_current_project_config();
+    // @cometix offset: bare counts as strict, as in
+    // `initialize_discovered_servers_as_pending`.
     let strict = dependencies.startup.strict || dependencies.startup.bare;
     // User-authorized L2 (2026-09-15): retain the source two-phase flow with an
     // empty remote result; claudeai.rs stays implemented but is not wired here.

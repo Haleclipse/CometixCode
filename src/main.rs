@@ -702,7 +702,9 @@ fn resolve_mcp_startup_config_with_enterprise(
         McpStartupConfig {
             dynamic: parsed.servers,
             strict: cli.strict_mcp_config,
-            bare: cli.bare,
+            // CC `main.tsx:2674` asks `isBareMode()`: `CLAUDE_CODE_SIMPLE`
+            // counts as the flag does.
+            bare: cli.bare || crate::utils::env_utils::is_bare_mode(),
         },
         warnings,
     ))
