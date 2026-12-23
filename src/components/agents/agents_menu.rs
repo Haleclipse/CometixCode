@@ -285,3 +285,140 @@ pub fn AgentsMenu<'a>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keybindings::keybinding_context::KeybindingRuntime;
+    use crate::state::app_state_store::AppState;
+    use crate::state::store::AppStore;
+    use crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult;
+    use crate::utils::test_env::{TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::test_render::{KeyBatch, play_keys};
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// Plays `batches` on the menu over a session holding the project agents
+    /// `reviewer` and `writer`; returns the session's definitions afterwards.
+    fn definitions_after(batches: Vec<KeyBatch>) -> Arc<AgentDefinitionsResult> {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = TempProjectDir::with_files(&[
+            (".claude/agents/reviewer.md", "---\nname: reviewer\n---\n"),
+            (".claude/agents/writer.md", "---\nname: writer\n---\n"),
+        ]);
+        let agents = ["reviewer", "writer"]
+            .map(|name| {
+                let mut agent =
+                    AgentDefinition::new(name, "Helps", AgentDefinitionSource::ProjectSettings);
+                agent.system_prompt = Some("Help.".to_string());
+                agent.filename = Some(name.to_string());
+                agent
+            })
+            .to_vec();
+        let mut initial = AppState::default();
+        initial.agent_definitions = Arc::new(AgentDefinitionsResult {
+            active_agents: agents.clone(),
+            all_agents: agents,
+            ..Default::default()
+        });
+        let store = AppStore::new(initial, None);
+        let store_for_tree = store.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store_for_tree),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            AgentsMenu(on_exit: move |_| {})
+                        }.into_any()),
+                    )
+                }
+            }
+        }
+        .into_any();
+        play_keys(app, (100, 40), batches);
+        store.get().agent_definitions.clone()
+    }
+
+    /// From the list, down to `reviewer` and into its menu.
+    fn into_reviewers_menu() -> Vec<KeyBatch> {
+        let cursor = format!("{} reviewer", crate::constants::figures::get().pointer);
+        vec![
+            KeyBatch::after("reviewer", vec![key(KeyCode::Down)]),
+            KeyBatch::until(
+                "the cursor on reviewer",
+                move |text| text.contains(&cursor),
+                vec![key(KeyCode::Enter)],
+            ),
+        ]
+    }
+
+    /// CC `AgentsMenu.tsx:82-95`: a delete takes the agent out of the
+    /// session's definitions.
+    #[test]
+    fn deleting_an_agent_takes_it_out_of_the_session() {
+        let mut batches = into_reviewers_menu();
+        batches.extend([
+            KeyBatch::after("Delete agent", vec![key(KeyCode::Char('3'))]),
+            KeyBatch::after("Yes, delete", vec![key(KeyCode::Char('1'))]),
+            KeyBatch::after("Deleted agent:", Vec::new()),
+        ]);
+        let definitions = definitions_after(batches);
+        let types = |agents: &[AgentDefinition]| {
+            agents
+                .iter()
+                .map(|agent| agent.agent_type.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(types(&definitions.all_agents), ["writer"]);
+        assert_eq!(types(&definitions.active_agents), ["writer"]);
+    }
+
+    /// CC `AgentEditor.tsx:101-120`: a saved edit goes into the session's
+    /// definitions.
+    #[test]
+    fn an_edited_color_goes_into_the_session() {
+        let pointer = crate::constants::figures::get().pointer;
+        let edit_color = format!("{pointer} Edit color");
+        let mut batches = into_reviewers_menu();
+        batches.extend([
+            KeyBatch::after("Edit agent", vec![key(KeyCode::Char('2'))]),
+            // A key at a time: the editor's menu moves from the row it last
+            // drew.
+            KeyBatch::after("Edit color", vec![key(KeyCode::Down)]),
+            KeyBatch::new(vec![key(KeyCode::Down)]),
+            KeyBatch::new(vec![key(KeyCode::Down)]),
+            KeyBatch::until(
+                "the cursor on Edit color",
+                move |text| text.contains(&edit_color),
+                vec![key(KeyCode::Enter)],
+            ),
+            KeyBatch::after("Automatic color", vec![key(KeyCode::Down)]),
+            KeyBatch::until(
+                "the cursor on Red",
+                move |text| {
+                    text.lines()
+                        .any(|line| line.contains(pointer) && line.contains("Red"))
+                },
+                vec![key(KeyCode::Enter)],
+            ),
+            KeyBatch::after("Updated agent:", Vec::new()),
+        ]);
+        let definitions = definitions_after(batches);
+        let colors = |agents: &[AgentDefinition]| {
+            agents
+                .iter()
+                .map(|agent| (agent.agent_type.clone(), agent.color.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("reviewer".to_string(), Some("red".to_string())),
+            ("writer".to_string(), None),
+        ];
+        assert_eq!(colors(&definitions.all_agents), expected);
+        assert_eq!(colors(&definitions.active_agents), expected);
+    }
+}

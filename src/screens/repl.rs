@@ -21253,6 +21253,66 @@ mod tests {
         }
     }
 
+    /// @cometix offset: in shell mode an exit word is a command for the shell,
+    /// as 2.1.122 has it; 2.1.88 submits `/exit` there.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_exit_word_in_shell_mode_runs_in_the_shell() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        crate::utils::message_queue_manager::clear_command_queue();
+        let (handle, _events, _commands) = held_query_handle("unused-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("!exit") {
+            keys.try_send(event).unwrap();
+        }
+        let input_tag = format!("<{}>", crate::constants::xml::BASH_INPUT_TAG);
+        eprintln!("shell exit: waiting for the command to finish");
+        let command_row = loop {
+            frames.next().await.expect("the REPL ended");
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            let row = snapshot
+                .model_messages
+                .iter()
+                .map(user_text_of)
+                .find(|text| text.starts_with(&input_tag));
+            if let Some(row) = row
+                && !snapshot.query_active
+            {
+                break row;
+            }
+        };
+        assert_eq!(
+            command_row,
+            format!(
+                "<{tag}>exit</{tag}>",
+                tag = crate::constants::xml::BASH_INPUT_TAG
+            )
+        );
+    }
+
     /// CC `processUserInput` awaits a local-jsx command's `onDone`
     /// (`processSlashCommand.tsx:732-859`) inside `executeUserInput`'s
     /// reservation: the guard is taken while `/help` is open, and a

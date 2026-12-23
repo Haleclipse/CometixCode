@@ -114,4 +114,14 @@ mod tests {
         event.kind = KeyEventKind::Release;
         assert!(key_event_to_keystroke(&event).is_none());
     }
+
+    /// CC's input handler keeps the suspending Ctrl+Z to itself
+    /// (`ink/components/App.tsx:610-612`). No single handler stands in front
+    /// of the components here, so the binding system has to pass it over.
+    #[cfg(unix)]
+    #[test]
+    fn the_suspending_ctrl_z_reaches_no_binding() {
+        let ctrl_z = press(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(key_event_to_keystroke(&ctrl_z).is_none());
+    }
 }

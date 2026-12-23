@@ -4444,7 +4444,7 @@ pub fn PromptInput<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::IsolatedModelOptions;
+    use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK, TempProjectDir};
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use futures::StreamExt;
@@ -5666,5 +5666,61 @@ mod tests {
             );
             assert_eq!(opened, 0);
         }
+    }
+
+    /// `text` as key presses.
+    fn typed(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    /// The prompt in a project holding `alpha.txt` and `beta.txt`: the frame
+    /// left on screen after `batches`.
+    fn prompt_in_a_project_after_batches(batches: Vec<KeyBatch>) -> String {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = TempProjectDir::with_files(&[("alpha.txt", ""), ("beta.txt", "")]);
+        prompt_with_initial_after_batches(None, None, None, Some(false), false, batches)
+    }
+
+    /// The command list while the name is being typed; once arguments are,
+    /// `@` in them lists paths, as `updateSuggestions` does
+    /// (`useTypeahead.tsx:833-997`).
+    #[test]
+    fn an_at_path_in_a_commands_arguments_lists_the_project_files() {
+        let text = prompt_in_a_project_after_batches(vec![
+            KeyBatch::new(typed("/compa")),
+            // Only the command list can show the whole name here.
+            KeyBatch::after("/compact", typed("ct @./")),
+            KeyBatch::after("beta.txt", Vec::new()),
+        ]);
+        assert!(text.contains("❯\u{a0}/compact @./"), "{text}");
+        assert!(text.contains("alpha.txt"), "{text}");
+    }
+
+    /// @cometix offset: a directory list goes once the text has moved off it,
+    /// as in 2.1.246. 2.1.88 leaves it up, and here it would come back at the
+    /// next word.
+    #[test]
+    fn a_path_list_left_behind_does_not_return_at_the_next_word() {
+        let text = prompt_in_a_project_after_batches(vec![
+            KeyBatch::new(typed("@./")),
+            KeyBatch::after("beta.txt", typed(" ")),
+            KeyBatch::new(typed("x")),
+        ]);
+        assert!(text.contains("❯\u{a0}@./ x"), "{text}");
+        assert!(!text.contains("beta.txt"), "{text}");
+    }
+
+    /// CC `handleTab` is done with its rows once a file is accepted
+    /// (`clearSuggestions()`): typing on brings none of the old list back.
+    #[test]
+    fn typing_after_an_accepted_path_brings_no_old_row_back() {
+        let text = prompt_in_a_project_after_batches(vec![
+            KeyBatch::new(typed("@./")),
+            KeyBatch::after("beta.txt", vec![key(KeyCode::Tab)]),
+            KeyBatch::after("❯\u{a0}@alpha.txt", typed("x")),
+        ]);
+        assert!(text.contains("❯\u{a0}@alpha.txt x"), "{text}");
+        assert!(!text.contains("beta.txt"), "{text}");
     }
 }
