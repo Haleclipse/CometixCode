@@ -969,9 +969,9 @@ fn list_footer_text(
     parts.push("Ctrl+R to rename".to_string());
     parts.push("Type to search".to_string());
     parts.push(format!("{cancel} to cancel"));
-    if let Some(hint) = expand_hint.filter(|hint| !hint.is_empty()) {
-        parts.push(hint.to_string());
-    }
+    // CC `:1327-1329` `getExpandCollapseHint() && …`: without a hint the child
+    // is `''`, which `Byline`'s `Children.toArray` keeps, separator and all.
+    parts.push(expand_hint.unwrap_or_default().to_string());
     parts.join(" · ")
 }
 

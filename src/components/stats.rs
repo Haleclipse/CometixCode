@@ -416,14 +416,19 @@ fn chart_colored(symbol: char, series_index: usize) -> String {
 }
 
 fn chart_axis_label(value: f64) -> String {
-    let label = if value >= 1_000_000.0 {
-        format!("{:.1}M", value / 1_000_000.0)
-    } else if value >= 1_000.0 {
-        format!("{:.0}k", value / 1_000.0)
-    } else {
-        format!("{value:.0}")
+    // CC `toFixed`: a tie rounds up, where `{:.0}` rounds it to even.
+    let fixed = |value: f64, digits: u8| {
+        ryu_js::Buffer::new()
+            .format_to_fixed(value, digits)
+            .to_string()
     };
-    label
+    if value >= 1_000_000.0 {
+        format!("{}M", fixed(value / 1_000_000.0, 1))
+    } else if value >= 1_000.0 {
+        format!("{}k", fixed(value / 1_000.0, 0))
+    } else {
+        fixed(value, 0)
+    }
 }
 
 /// Native translation of the `asciichart.plot(...)` dependency used by
@@ -450,7 +455,8 @@ fn compact_chart(series: &[Vec<u64>]) -> (String, usize) {
     // Precompute every coordinate label before allocating the plot. The JS
     // dependency uses a fixed offset and stores a whole label in one grid
     // cell, so a 7-character label beside 6-character labels shifts the axis
-    // by one column. Right-align against the longest rendered label instead.
+    // by one column. Right-align against the longest rendered label instead,
+    // and never less than CC's `label.padStart(6)`.
     let labels = (0..=row_count)
         .map(|row| {
             let value = if row_count > 0 {
@@ -461,7 +467,7 @@ fn compact_chart(series: &[Vec<u64>]) -> (String, usize) {
             chart_axis_label(value)
         })
         .collect::<Vec<_>>();
-    let label_width = labels.iter().map(String::len).max().unwrap_or(0);
+    let label_width = labels.iter().map(String::len).max().unwrap_or(0).max(6);
     // `generate_x_axis_labels` adds one space before its first label. Passing
     // label_width + 1 therefore starts it below the first data column, after
     // `<right-aligned label><space><axis>`.

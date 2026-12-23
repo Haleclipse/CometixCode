@@ -238,6 +238,8 @@ impl Component for MessageRow {
                                 // CC `MessageRow.tsx:201` `tools={tools}`.
                                 tools: Arc::clone(&props.tools),
                                 is_active_collapsed_group: is_active_collapsed_group,
+                                // CC `MessageRow.tsx:212`.
+                                is_user_continuation: props.is_user_continuation,
                                 last_thinking_block_id: props.last_thinking_block_id.clone(),
                                 // CC `MessageRow.tsx:214`.
                                 latest_bash_output_uuid: props.latest_bash_output_uuid.clone(),
@@ -770,6 +772,40 @@ mod tests {
             BTreeSet::from([tool_use_id.to_string()]),
         );
         lookups
+    }
+
+    /// CC `Message.tsx:326-334`, off `MessageRow.tsx:212`: a pasted image
+    /// under the text it came with is joined to it; one that starts the turn
+    /// has a margin instead.
+    #[test]
+    fn an_image_under_its_users_text_is_joined_to_it_like_official() {
+        let messages = Arc::new(vec![
+            user_message("text"),
+            RenderableMessage::user_block(
+                "image",
+                crate::types::message::UserContent::Image {
+                    media_type: "image/png".to_string(),
+                    data: String::new(),
+                },
+            ),
+        ]);
+        let render = |is_user_continuation: bool| {
+            element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    MessageRow(
+                        messages: Arc::clone(&messages),
+                        index: 1usize,
+                        add_margin: true,
+                        is_user_continuation: is_user_continuation,
+                        columns: 40u16,
+                    )
+                }
+            }
+            .render(Some(40))
+            .to_string()
+        };
+        assert_eq!(render(true).trim_end(), "  ⎿ \u{a0}[Image #1]");
+        assert_eq!(render(false).trim_end(), "\n[Image #1]");
     }
 
     #[test]

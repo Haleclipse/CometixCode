@@ -203,6 +203,11 @@ fn image_ref_positions(value: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// CC `PromptInput.tsx:2459` `key.ctrl && char === 'u'`.
+fn is_ctrl_u(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    code == KeyCode::Char('u') && modifiers.contains(KeyModifiers::CONTROL)
+}
+
 /// Maps to: PromptInput.tsx useEffect that snaps a caret strictly inside an
 /// image chip to the nearer boundary (up/down / click landings). Kept local to
 /// PromptInput — not Cursor.snapOutOfImageRef (word-motion `toward` API).
@@ -1446,29 +1451,6 @@ pub fn PromptInput<'a>(
         && raw_footer_selection.is_none()
         && view_selection_mode == crate::state::app_state_store::ViewSelectionMode::None;
 
-    // Exit shell mode from an empty input before TextInput handles the key.
-    // This is official view-local mode behavior rather than a configurable
-    // application action.
-    hooks.use_propagated_terminal_events(move |event| {
-        let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
-            return;
-        };
-        if *kind == KeyEventKind::Release
-            || local_command_ui_active
-            || prompt_dialog_active
-            || input_mode.get() != PromptInputMode::Bash
-            || !input.read().is_empty()
-        {
-            return;
-        }
-        if matches!(code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc) {
-            // CC PromptInput.tsx:2456-2463 changes mode without returning:
-            // the same Escape still reaches doublePressEscFromEmpty below,
-            // and every one of these keys the text input.
-            input_mode.set(PromptInputMode::Prompt);
-        }
-    });
-
     // Maps to CC PromptInput's Chat/Global action registry. Unlike the prior
     // raw-key branch this honors user keybinding overrides and chord ownership.
     let keybinding_runtime = hooks
@@ -2386,6 +2368,41 @@ pub fn PromptInput<'a>(
             !escape_goes_on_to_vim
         },
     );
+    // Exit shell mode with the cursor at offset 0, before TextInput handles
+    // the key. This is official view-local mode behavior rather than a
+    // configurable application action.
+    //
+    // Registered after the history search, footer and autocomplete bindings:
+    // a key one of them takes (Escape accepting a search, say) leaves the
+    // mode alone, as CC's `useInput` never sees it.
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(KeyEvent {
+            code,
+            kind,
+            modifiers,
+            ..
+        }) = event.event()
+        else {
+            return;
+        };
+        if *kind == KeyEventKind::Release
+            || local_command_ui_active
+            || prompt_dialog_active
+            || input_mode.get() != PromptInputMode::Bash
+            || cursor_offset.get() != 0
+        {
+            return;
+        }
+        if matches!(code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc)
+            || is_ctrl_u(*code, *modifiers)
+        {
+            // CC PromptInput.tsx:2456-2463 changes mode without returning:
+            // the same Escape still reaches doublePressEscFromEmpty below,
+            // and every one of these keys the text input.
+            input_mode.set(PromptInputMode::Prompt);
+        }
+    });
+
     // Maps to: CC `:2503-2508`: Escape takes the editable queued commands
     // back into the input, unless it closed the help (`:2490-2494`) or the
     // autocomplete, whose keybinding does not let it get here.
@@ -2687,7 +2704,8 @@ pub fn PromptInput<'a>(
                     // stopped, so it still reaches the submit.
                     help_open.set(false);
                 } else if help_open.get()
-                    && matches!(code, KeyCode::Backspace | KeyCode::Delete)
+                    && (matches!(code, KeyCode::Backspace | KeyCode::Delete)
+                        || is_ctrl_u(*code, *modifiers))
                     && cursor_offset.get() == 0
                 {
                     // CC `:2456-2468`, and not stopped: the key is the text
@@ -5448,6 +5466,73 @@ mod tests {
         );
         let frames = played.frames.iter().map(ToString::to_string).collect();
         (opened.load(Ordering::SeqCst), frames)
+    }
+
+    /// CC `PromptInput.tsx:2456-2463`: with the cursor at offset 0, Ctrl+U
+    /// and Backspace leave shell mode whatever text is there; elsewhere they
+    /// only edit.
+    #[test]
+    fn a_kill_key_at_the_start_leaves_shell_mode_with_its_text_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        for leaving in [
+            key_with_modifiers(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            key(KeyCode::Backspace),
+        ] {
+            let (_, frames) = rewind_escape_frames_after_batches(
+                "",
+                false,
+                false,
+                vec![
+                    vec![key(KeyCode::Char('!'))],
+                    vec![key(KeyCode::Char('l')), key(KeyCode::Char('s'))],
+                    vec![key(KeyCode::Char('x'))],
+                    vec![key(KeyCode::Backspace)],
+                    vec![key(KeyCode::Home)],
+                    vec![leaving],
+                ],
+                None,
+            );
+            // Six keys in: the cursor is home and the mode not yet left.
+            let home = frames.iter().find(|frame| frame.contains("keys=6 "));
+            assert!(
+                home.is_some_and(|frame| frame.contains("! for bash mode")),
+                "{frames:?}"
+            );
+            let last = frames.last().unwrap();
+            assert!(!last.contains("! for bash mode"), "{frames:?}");
+            assert!(last.contains("❯\u{a0}ls"), "{frames:?}");
+        }
+    }
+
+    /// The history search's Escape (`historySearch:accept`) stops there, so
+    /// CC's `useInput` never sees it and shell mode stays.
+    #[test]
+    fn escape_that_ends_a_history_search_keeps_shell_mode_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (_, frames) = rewind_escape_frames_after_batches(
+            "",
+            false,
+            false,
+            vec![
+                vec![key(KeyCode::Char('!'))],
+                vec![key(KeyCode::Char('l')), key(KeyCode::Char('s'))],
+                vec![key(KeyCode::Home)],
+                vec![key_with_modifiers(
+                    KeyCode::Char('r'),
+                    KeyModifiers::CONTROL,
+                )],
+                vec![key(KeyCode::Esc)],
+            ],
+            None,
+        );
+        let searching = frames.iter().find(|frame| frame.contains("keys=5 "));
+        assert!(
+            searching.is_some_and(|frame| frame.contains("prompts:")),
+            "{frames:?}"
+        );
+        let last = frames.last().unwrap();
+        assert!(!last.contains("prompts:"), "{frames:?}");
+        assert!(last.contains("! for bash mode"), "{frames:?}");
     }
 
     #[test]

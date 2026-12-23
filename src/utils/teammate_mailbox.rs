@@ -611,13 +611,14 @@ pub fn create_shutdown_request_message(
         "type": "shutdown_request",
         "requestId": request_id,
         "from": from,
-        "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     // CC sets `reason: params.reason`; an undefined one is left out by
     // `jsonStringify`, where a `null` would fail the schema's optional string.
     if let Some(reason) = reason {
         message["reason"] = Value::from(reason);
     }
+    message["timestamp"] =
+        Value::from(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     message
 }
 
@@ -1353,6 +1354,12 @@ mod tests {
         assert!(is_shutdown_request(&request.to_string()).is_some());
         let with_reason = create_shutdown_request_message("r", "lead", Some("done"));
         assert!(is_shutdown_request(&with_reason.to_string()).is_some());
+        // The keys in CC's order (`:777-783`): the text is what the model
+        // reads.
+        assert_eq!(
+            with_reason.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["type", "requestId", "from", "reason", "timestamp"]
+        );
         let mut no_timestamp = request.clone();
         no_timestamp.as_object_mut().unwrap().remove("timestamp");
         assert!(is_shutdown_request(&no_timestamp.to_string()).is_none());

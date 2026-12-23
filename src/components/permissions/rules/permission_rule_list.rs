@@ -1645,7 +1645,9 @@ mod tests {
         );
         let mut output = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                crate::components::messages::user_local_command_output_message::UserLocalCommandOutputMessage(output: result)
+                crate::components::messages::user_local_command_output_message::UserLocalCommandOutputMessage(
+                    content: format!("<local-command-stdout>{result}</local-command-stdout>"),
+                )
             }
         };
         let canvas = output.render(Some(80));

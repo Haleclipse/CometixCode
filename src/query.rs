@@ -1567,7 +1567,10 @@ where
                                 SeamMessage::Message(message) => {
                                     streamed_assistant_messages.push(message.clone());
                                     if event_tx
-                                        .send(QueryEvent::Message(message))
+                                        .send(QueryEvent::Message(with_backfilled_tool_inputs(
+                                            message,
+                                            &params.tool_use_context,
+                                        )))
                                         .await
                                         .is_err()
                                     {
@@ -1648,7 +1651,10 @@ where
                             SeamMessage::Message(message) => {
                                 streamed_assistant_messages.push(message.clone());
                                 if event_tx
-                                    .send(QueryEvent::Message(message))
+                                    .send(QueryEvent::Message(with_backfilled_tool_inputs(
+                                        message,
+                                        &params.tool_use_context,
+                                    )))
                                     .await
                                     .is_err()
                                 {
@@ -1809,6 +1815,8 @@ where
                             // the history and the transcript record.
                             let whole = Message::Assistant(message.clone());
                             streamed_assistant_messages.push(whole.clone());
+                            let whole =
+                                with_backfilled_tool_inputs(whole, &params.tool_use_context);
                             if event_tx.send(QueryEvent::Message(whole)).await.is_err() {
                                 return Ok(transitions::Terminal::new("aborted_streaming"));
                             }
@@ -1844,7 +1852,10 @@ where
                                     SeamMessage::Message(single) => {
                                         streamed_assistant_messages.push(single.clone());
                                         if event_tx
-                                            .send(QueryEvent::Message(single))
+                                            .send(QueryEvent::Message(with_backfilled_tool_inputs(
+                                                single,
+                                                &params.tool_use_context,
+                                            )))
                                             .await
                                             .is_err()
                                         {
@@ -2127,6 +2138,7 @@ where
                 for assistant_message in &assistant_messages {
                     let whole = Message::Assistant(assistant_message.clone());
                     streamed_assistant_messages.push(whole.clone());
+                    let whole = with_backfilled_tool_inputs(whole, &params.tool_use_context);
                     if event_tx.send(QueryEvent::Message(whole)).await.is_err() {
                         return Ok(transitions::Terminal::new("aborted_streaming"));
                     }
@@ -4114,6 +4126,45 @@ fn partial_streaming_assistant_message(
         stop_reason: Some(crate::types::message::StopReason::ToolUse),
         usage: None,
     }
+}
+
+/// CC `query.ts:742-787`: backfill tool_use inputs on the message about to be
+/// yielded, so SDK stream output and transcript serialization see
+/// legacy/derived fields. The original stays with the query: it flows back to
+/// the API, and changing it would break prompt caching (byte mismatch).
+///
+/// Only when the backfill ADDED fields. One that overwrote existing ones
+/// (file tools expanding `file_path`) would change the serialized transcript
+/// and add nothing the SDK stream needs; hooks get the expanded path from
+/// tool execution.
+fn with_backfilled_tool_inputs(
+    mut message: Message,
+    context: &crate::tool::ToolUseContext,
+) -> Message {
+    let Message::Assistant(assistant) = &mut message else {
+        return message;
+    };
+    for content in &mut assistant.content {
+        let crate::types::message::AssistantContent::ToolUse(block) = content else {
+            continue;
+        };
+        let Some(original) = block.input.as_object() else {
+            continue;
+        };
+        let Some(tool) = crate::types::tools::find_tool_by_name(&context.tools, &block.name)
+            .and_then(|tool| crate::services::tools::tool_execution::find_tool_call(&tool.name))
+        else {
+            continue;
+        };
+        let backfilled = tool.backfill_observable_input(&block.input, context);
+        let added_fields = backfilled
+            .as_object()
+            .is_some_and(|copy| copy.keys().any(|key| !original.contains_key(key)));
+        if added_fields {
+            block.input = backfilled;
+        }
+    }
+    message
 }
 
 /// CC `assistantMessages` for one attempt (`query.ts`): every assistant it
@@ -6397,6 +6448,114 @@ mod tests {
                 .any(|text| text.contains("half written")),
             "{events:?}"
         );
+    }
+
+    /// CC `query.ts:742-787`: what is yielded (and recorded, and streamed to
+    /// an SDK host) has the fields the tool adds to its input; a tool that
+    /// only rewrites a field it was given leaves the message as it came. The
+    /// message that goes back to the API is the original one.
+    #[test]
+    fn a_yielded_tool_use_has_the_fields_its_tool_adds_like_official() {
+        #[derive(Clone, Debug)]
+        struct RecordingDeps {
+            requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::types::message::Message>>>>,
+            first: crate::types::message::AssistantMessage,
+        }
+
+        impl crate::query::deps::QueryDeps for RecordingDeps {
+            fn call_model(
+                &self,
+                request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let call = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(request.messages);
+                    requests.len()
+                };
+                let mut answer = self.first.clone();
+                if call > 1 {
+                    answer.uuid = "answer".to_string();
+                    answer.content = vec![crate::types::message::AssistantContent::Text(
+                        "done".to_string().into(),
+                    )];
+                    answer.stop_reason = Some(crate::types::message::StopReason::EndTurn);
+                }
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::Assistant(answer))
+                        .await
+                        .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let tool_inputs = |message: &crate::types::message::Message| match message {
+            crate::types::message::Message::Assistant(assistant) => {
+                assistant_tool_use_blocks(assistant)
+                    .into_iter()
+                    .map(|block| block.input)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let read = serde_json::json!({ "file_path": "README.md" });
+        // No `summary`: the call stops at its input check and writes nothing.
+        let send = serde_json::json!({ "to": "bob", "message": "hi" });
+        let mut assistant = tool_use_envelope("envelope", "toolu_read");
+        assistant
+            .content
+            .push(crate::types::message::AssistantContent::ToolUse(
+                crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("toolu_send".to_string()),
+                    name: "SendMessage".to_string(),
+                    input: send.clone(),
+                },
+            ));
+        let deps = RecordingDeps {
+            requests: Default::default(),
+            first: assistant,
+        };
+        let requests = deps.requests.clone();
+        let mut params = unstopped_text_params("turn-backfill");
+        params.tool_use_context.tools = vec![
+            crate::tools::file_read_tool::file_read_tool_schema(),
+            crate::tools::send_message_tool::send_message_tool_schema(),
+        ];
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(params, deps, event_tx, command_rx));
+
+        let yielded = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                QueryEvent::Message(message) => Some(tool_inputs(&message)),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<serde_json::Value>>();
+        assert_eq!(
+            yielded,
+            [
+                read.clone(),
+                serde_json::json!({
+                    "to": "bob",
+                    "message": "hi",
+                    "type": "message",
+                    "recipient": "bob",
+                    "content": "hi",
+                }),
+            ]
+        );
+        let resent = requests.lock().unwrap()[1]
+            .iter()
+            .flat_map(tool_inputs)
+            .collect::<Vec<serde_json::Value>>();
+        assert_eq!(resent, [read, send]);
     }
 
     /// A finished tool_use, then the stream fails: the tool_use is answered

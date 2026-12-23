@@ -41,6 +41,9 @@ pub struct MessageProps {
     /// `MessageRow.tsx:142-147` and handed to `CollapsedReadSearchContent` as
     /// `isActiveGroup` (`:277`).
     pub is_active_collapsed_group: bool,
+    /// Maps to: CC `Message.tsx:75` `isUserContinuation`: the row above is
+    /// also a user message.
+    pub is_user_continuation: bool,
     /// Maps to: CC `Message.tsx:77` `lastThinkingBlockId` — on the transcript
     /// screen, the one thinking block left visible (`Messages.tsx:455-481`);
     /// `None` hides none.
@@ -59,6 +62,7 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
                 props.add_margin,
                 props.verbose,
                 props.is_transcript_mode,
+                props.is_user_continuation,
                 props.lookups.as_ref(),
             );
             // Check if this message is the latest bash output - if so, wrap content
@@ -174,6 +178,7 @@ fn render_user(
     add_margin: bool,
     verbose: bool,
     is_transcript_mode: bool,
+    is_user_continuation: bool,
     lookups: Option<&Arc<MessageLookups>>,
 ) -> AnyElement<'static> {
     use crate::types::message::UserContent;
@@ -265,9 +270,16 @@ fn render_user(
                 element! { View(height: 0u32) {} }.into_any()
             }
             UserContent::Image { .. } | UserContent::RawImage { is_meta: false, .. } => {
-                let image_id = image_indices[index];
-                element! { UserImageMessage(image_id: Some(image_id), add_margin: add_margin) }
-                    .into_any()
+                // If previous message is user (text or image), this is a
+                // continuation - use connector. Otherwise this image starts a
+                // new user turn - use margin (CC `Message.tsx:326-334`).
+                element! {
+                    UserImageMessage(
+                        image_id: Some(image_indices[index]),
+                        add_margin: add_margin && !is_user_continuation,
+                    )
+                }
+                .into_any()
             }
             UserContent::Document { .. } | UserContent::RawBlock { is_meta: false, .. } => {
                 // CC `UserMessage`'s switch has only `text`, `image` and

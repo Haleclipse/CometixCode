@@ -156,17 +156,19 @@ fn constrain_dimensions(mut width: u32, mut height: u32) -> (u32, u32) {
     (width.max(1), height.max(1))
 }
 
+/// The channels `sharp` writes for CC's plain resize: 8 bits each, RGBA for
+/// a source with transparency and RGB otherwise, a greyscale one included.
+/// CC's compression steps ask for a palette PNG (`.png({ palette: true })`);
+/// those are not ported, and this encodes them too.
 fn encode_png(image: &image::DynamicImage) -> anyhow::Result<Vec<u8>> {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let (samples, color) = if image.color().has_alpha() {
+        (image.to_rgba8().into_raw(), image::ExtendedColorType::Rgba8)
+    } else {
+        (image.to_rgb8().into_raw(), image::ExtendedColorType::Rgb8)
+    };
     let mut output = Vec::new();
     image::codecs::png::PngEncoder::new(&mut output)
-        .write_image(
-            rgba.as_raw(),
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        )
+        .write_image(&samples, image.width(), image.height(), color)
         .context("encode png")?;
     Ok(output)
 }
@@ -732,6 +734,29 @@ pub(crate) fn png_base64(width: u32, height: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A downscaled PNG comes out of `sharp` with 8 bits a channel, RGBA if
+    /// the source had transparency and RGB if it had none (IHDR bytes 24 and
+    /// 25; measured on CC's `sharp` under Node and Bun).
+    #[test]
+    fn a_downscaled_png_keeps_transparency_and_adds_none_like_official() {
+        let ihdr = |source: image::DynamicImage| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            source
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            let bytes = bytes.into_inner();
+            let resized =
+                maybe_resize_and_downsample_image_buffer(&bytes, bytes.len(), "png").unwrap();
+            (resized.buffer[24], resized.buffer[25])
+        };
+        let (w, h) = (IMAGE_MAX_WIDTH + 100, 20);
+        assert_eq!(ihdr(image::DynamicImage::new_rgb8(w, h)), (8, 2));
+        assert_eq!(ihdr(image::DynamicImage::new_luma8(w, h)), (8, 2));
+        assert_eq!(ihdr(image::DynamicImage::new_rgb16(w, h)), (8, 2));
+        assert_eq!(ihdr(image::DynamicImage::new_rgba8(w, h)), (8, 6));
+        assert_eq!(ihdr(image::DynamicImage::new_luma_a8(w, h)), (8, 6));
+    }
 
     /// CC `imageResizer.ts:445-481`: a base64 image block is rebuilt from
     /// its resized buffer, keeping only `type` and the base64 source, with

@@ -36,6 +36,8 @@ pub struct PersistedStatsCache {
     pub first_session_date: Option<String>,
     pub hour_counts: BTreeMap<u8, u64>,
     pub total_speculation_time_saved_ms: u64,
+    /// Left out when there is none, as CC's merge leaves the key out.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shot_distribution: Option<BTreeMap<u64, u64>>,
 }
 
@@ -291,7 +293,9 @@ pub(crate) fn merge_cache_with_new_stats(
         total_speculation_time_saved_ms: existing
             .total_speculation_time_saved_ms
             .saturating_add(incoming.total_speculation_time_saved_ms),
-        shot_distribution: existing.shot_distribution,
+        // CC `:384-395` adds it only under `feature('SHOT_STATS')`, which the
+        // production build turns off (`scripts/build.ts:122`).
+        shot_distribution: None,
     }
 }
 
@@ -458,5 +462,9 @@ mod tests {
         assert_eq!(merged.total_messages, 8);
         assert_eq!(merged.daily_activity[0].tool_call_count, 2);
         assert_eq!(merged.last_computed_date.as_deref(), Some("2026-07-18"));
+        // CC `statsCache.ts:384-395`: with SHOT_STATS off the merged cache
+        // has no such key, and none is written.
+        let written = serde_json::to_value(&merged).unwrap();
+        assert!(written.get("shotDistribution").is_none(), "{written}");
     }
 }

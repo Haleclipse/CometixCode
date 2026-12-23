@@ -79,21 +79,8 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
     if starts_with_tag(text, LOCAL_COMMAND_STDOUT_TAG)
         || starts_with_tag(text, LOCAL_COMMAND_STDERR_TAG)
     {
-        let stdout = extract_tag(text, LOCAL_COMMAND_STDOUT_TAG).unwrap_or_default();
-        let stderr = extract_tag(text, LOCAL_COMMAND_STDERR_TAG).unwrap_or_default();
-        let mut parts = Vec::new();
-        if !stdout.trim().is_empty() {
-            parts.push(stdout.trim().to_string());
-        }
-        if !stderr.trim().is_empty() {
-            parts.push(stderr.trim().to_string());
-        }
         return element! {
-            UserLocalCommandOutputMessage(
-                output: parts.join("\n"),
-                is_error: !stderr.trim().is_empty(),
-                add_margin: props.add_margin,
-            )
+            UserLocalCommandOutputMessage(content: text)
         }
         .into_any();
     }

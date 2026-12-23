@@ -889,8 +889,10 @@ impl crate::tool::ToolCall for SendMessageTool {
             if let Some(approve) = structured.get("approve") {
                 object.insert("approve".to_string(), approve.clone());
             }
+            // `msg.reason ?? msg.feedback`: a `null` reason is passed over.
             if let Some(content) = structured
                 .get("reason")
+                .filter(|reason| !reason.is_null())
                 .or_else(|| structured.get("feedback"))
             {
                 object.insert("content".to_string(), content.clone());

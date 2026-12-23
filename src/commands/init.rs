@@ -385,7 +385,10 @@ mod tests {
                 || process_user_input_base(params),
             ));
         assert!(result.should_query);
-        assert_eq!(result.messages.len(), 3);
+        // The internal audience has its deferred tools announced too
+        // (`attachments.ts:836-850`), ahead of the permissions.
+        let announces = usize::from(crate::utils::tool_search::is_deferred_tools_delta_enabled());
+        assert_eq!(result.messages.len(), 3 + announces);
         // CC processSlashCommand.tsx:1049-1060,1074-1075: canonical name,
         // no empty command-args tag, independent of userFacingName.
         let RenderableMessageKind::User { message: metadata } = &result.messages[0].kind else {
@@ -441,7 +444,13 @@ mod tests {
             ))
             .is_none()
         );
-        assert!(matches!(&result.messages[2].kind,
+        assert!(result.messages[2..2 + announces].iter().all(|row| matches!(
+            &row.kind,
+            RenderableMessageKind::Attachment(
+                crate::utils::attachments::Attachment::DeferredToolsDelta { .. }
+            )
+        )));
+        assert!(matches!(&result.messages[2 + announces].kind,
             RenderableMessageKind::Attachment(crate::utils::attachments::Attachment::CommandPermissions {
                 allowed_tools, model: None,
             }) if allowed_tools.is_empty()

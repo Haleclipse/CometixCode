@@ -1037,6 +1037,44 @@ mod phase_tp_e_tests {
         assert!(!get_task_path(&list_id, "7").exists());
     }
 
+    /// CC `utils/tasks.ts:284-308`: the next number is read and taken under
+    /// the list's lock, which other processes on the same list take as well.
+    #[test]
+    fn tasks_created_at_once_each_get_a_number_of_their_own_like_official() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _temp = TempTaskConfig::new("create-at-once");
+        let list_id = get_task_list_id();
+
+        let start = std::sync::Barrier::new(4);
+        let mut ids = std::thread::scope(|scope| {
+            let writers = (0..4)
+                .map(|writer| {
+                    let (list_id, start) = (&list_id, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        (0..5)
+                            .map(|n| {
+                                let id = create_task(list_id, new_task(&format!("{writer}-{n}")))
+                                    .unwrap();
+                                id.parse::<u32>().unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            writers
+                .into_iter()
+                .flat_map(|writer| writer.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+
+        assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+        assert_eq!(list_tasks(&list_id).len(), 20);
+        assert!(!get_tasks_dir(&list_id).join(".lock.lock").exists());
+    }
+
     /// CC `utils/tasks.ts:284-293`: in a tasks directory it cannot write,
     /// `createTask` gets no further than its lock, and throws the `mkdir`
     /// error proper-lockfile gives up with once its 30 retries are spent

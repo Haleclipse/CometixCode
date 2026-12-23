@@ -806,15 +806,16 @@ pub(crate) fn assistant_tool_use_is_nonvisual(
         "teamcreate" => crate::tools::team_create_tool::ui::user_facing_name().is_empty(),
         "teamdelete" => crate::tools::team_delete_tool::ui::user_facing_name().is_empty(),
         "sendusermessage" | "brief" => crate::tools::brief_tool::user_facing_name().is_empty(),
-        "sendmessage" => {
-            crate::tools::send_message_tool::ui::render_tool_use_message(input).is_none()
-        }
+        // A question of the input, as below: without one the answer is no.
+        "sendmessage" => input.is_some_and(|input| {
+            crate::tools::send_message_tool::ui::render_tool_use_message(Some(input)).is_none()
+        }),
         "notebookedit" => input.is_some_and(|input| {
             crate::tools::notebook_edit_tool::ui::render_tool_use_message(input, false).is_none()
         }),
-        "structuredoutput" => {
-            crate::tools::synthetic_output_tool::ui::render_tool_use_message(input).is_none()
-        }
+        "structuredoutput" => input.is_some_and(|input| {
+            crate::tools::synthetic_output_tool::ui::render_tool_use_message(Some(input)).is_none()
+        }),
         "todowrite" | "toolsearch" | "askuserquestion" | "enterplanmode" | "exitplanmode" => true,
         // `FileRead` is not an official CC 2.1.88 tool identity.
         "fileread" => true,
@@ -2243,6 +2244,48 @@ mod tests {
                 "{name} is gated but has no ordinary-row case above"
             );
         }
+    }
+
+    /// Both tools decide by their input whether they have a row
+    /// (`SendMessageTool/UI.tsx:7-17`, `SyntheticOutputTool.ts:74-76`), which
+    /// the check made before the input is looked at must leave to them.
+    #[test]
+    fn tools_hidden_by_their_input_have_a_row_for_the_rest_like_official() {
+        let row = |tool_name: &str, input: serde_json::Value| {
+            element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AssistantToolUseMessage(
+                        tool_name: tool_name,
+                        input: Some(input),
+                        status: Some(ToolUseStatus::Running),
+                    )
+                }
+            }
+            .render(Some(80))
+            .to_string()
+        };
+        let answer = row(
+            "SendMessage",
+            serde_json::json!({
+                "to": "bob",
+                "message": { "type": "plan_approval_response", "request_id": "r", "approve": true },
+            }),
+        );
+        assert!(
+            answer.contains("SendMessage(approve plan from: bob)"),
+            "{answer}"
+        );
+        let told = row(
+            "SendMessage",
+            serde_json::json!({ "to": "bob", "message": "hi", "summary": "greeting" }),
+        );
+        assert_eq!(told.trim(), "");
+        let structured = row("StructuredOutput", serde_json::json!({ "answer": 4 }));
+        assert!(
+            structured.contains("StructuredOutput(answer: 4)"),
+            "{structured}"
+        );
+        assert_eq!(row("StructuredOutput", serde_json::json!({})).trim(), "");
     }
 
     /// G12 wiring — `props.is_transcript_mode` must reach the auxiliary
