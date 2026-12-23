@@ -9,8 +9,12 @@ pub async fn call() -> anyhow::Result<String> {
     // Track that user has clicked to install. A failed save fails the command,
     // before the browser, as CC's uncaught throw does.
     crate::utils::config::save_global_config(|current| {
-        current.slack_app_install_count =
-            Some(current.slack_app_install_count.unwrap_or(0).saturating_add(1));
+        current.slack_app_install_count = Some(
+            current
+                .slack_app_install_count
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
     })?;
 
     // CC `openBrowser` answers false rather than throwing.

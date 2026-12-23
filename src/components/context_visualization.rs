@@ -464,6 +464,9 @@ mod tests {
             let square = ContextGridSquare {
                 category_name: "Free space".to_string(),
                 color: Color::Reset,
+                is_filled: true,
+                tokens: 0,
+                percentage: 0,
                 square_fullness: 1.0,
             };
             let data = ContextData {

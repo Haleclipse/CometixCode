@@ -315,11 +315,6 @@ fn item_display_parts(item: &SettingItem) -> (String, Option<&'static str>) {
     }
 }
 
-fn item_display_value(item: &SettingItem) -> String {
-    let (text, dimmed) = item_display_parts(item);
-    text + dimmed.unwrap_or_default()
-}
-
 /// Maps to: CC `Config.tsx:2041-2050`, the EnableAutoUpdates Select.
 fn enable_auto_updates_options() -> Vec<SelectOptionData> {
     [

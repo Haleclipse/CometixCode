@@ -2942,6 +2942,7 @@ fn push_system_notice(
     history_state.set(Arc::new(entries));
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn messages_memo_key(
     messages: &Arc<Vec<RenderableMessage>>,
@@ -3482,6 +3483,7 @@ fn local_command_ui_is_immediate(panel: &LocalCommandPanel) -> bool {
 }
 
 impl ActiveLocalCommandUi {
+    #[cfg(test)]
     fn from_slash_command(
         command: LocalCommandUi,
         invocation: SlashCommandInvocation,

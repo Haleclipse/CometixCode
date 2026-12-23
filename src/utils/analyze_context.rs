@@ -62,6 +62,10 @@ pub struct ContextCategory {
 pub struct ContextGridSquare {
     pub category_name: String,
     pub color: Color,
+    pub is_filled: bool,
+    pub tokens: u64,
+    /// The category's share of the context window, `Math.round`ed percent.
+    pub percentage: u64,
     pub square_fullness: f32,
 }
 
@@ -498,6 +502,8 @@ fn create_grid(
     };
     let total_squares = grid_width * grid_height;
 
+    let percentage_of =
+        |tokens: u64| (tokens as f64 / context_window as f64 * 100.0).round() as u64;
     let make_squares = |category: &ContextCategory| {
         let exact = category.tokens as f64 / context_window as f64 * total_squares as f64;
         let count = if category.name == "Free space" {
@@ -511,6 +517,9 @@ fn create_grid(
             .map(|index| ContextGridSquare {
                 category_name: category.name.clone(),
                 color: category.color,
+                is_filled: true,
+                tokens: category.tokens,
+                percentage: percentage_of(category.tokens),
                 square_fullness: if index == whole && fraction > 0.0 {
                     fraction
                 } else {
@@ -539,13 +548,17 @@ fn create_grid(
 
     let reserved_squares = reserved.map(&make_squares).unwrap_or_default();
     let free_target = total_squares.saturating_sub(reserved_squares.len());
-    let free = categories
+    let free_tokens = categories
         .iter()
-        .find(|category| category.name == "Free space");
+        .find(|category| category.name == "Free space")
+        .map_or(0, |category| category.tokens);
     while squares.len() < free_target {
         squares.push(ContextGridSquare {
             category_name: "Free space".to_string(),
             color: theme.prompt_border,
+            is_filled: true,
+            tokens: free_tokens,
+            percentage: percentage_of(free_tokens),
             square_fullness: 1.0,
         });
     }

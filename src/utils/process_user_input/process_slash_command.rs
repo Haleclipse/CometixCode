@@ -128,9 +128,7 @@ impl SlashCommandInvocation {
 
 /// The async `call` of a `type: 'local'` command that only returns text.
 #[derive(Clone, Copy, Debug)]
-pub struct LocalTextCall(
-    pub fn() -> futures::future::BoxFuture<'static, anyhow::Result<String>>,
-);
+pub struct LocalTextCall(pub fn() -> futures::future::BoxFuture<'static, anyhow::Result<String>>);
 
 impl PartialEq for LocalTextCall {
     fn eq(&self, other: &Self) -> bool {

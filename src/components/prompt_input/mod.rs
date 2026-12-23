@@ -86,8 +86,6 @@ use prompt_input_footer_suggestions::SuggestionList;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const PROMPT_CHAR: &str = "❯";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptDeferredAction {
     Stash,
