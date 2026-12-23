@@ -2241,6 +2241,8 @@ pub fn PromptInput<'a>(
     let typeahead_argument_hint = typeahead.command_argument_hint.clone();
     let typeahead_inline_ghost_text = typeahead.inline_ghost_text.clone();
     let typeahead_dismiss = typeahead.dismiss.clone();
+    let typeahead_rows_for_accept = typeahead.dismiss.clone();
+    let typeahead_rows_for_events = typeahead.dismiss.clone();
     let empty_suggestions = hooks.use_const(Arc::<Vec<_>>::default);
 
     // Track the input text and let a dismissed autocomplete show again when
@@ -2306,11 +2308,13 @@ pub fn PromptInput<'a>(
                         cursor_offset.set(offset);
                         input.set(value.clone());
                         if dismiss {
+                            typeahead_rows_for_accept.clear_suggestions();
                             autocomplete_dismissed_input_for_accept.set(Some(value));
                         }
                         debug_assert!(!submit_action);
                     }
                     crate::hooks::use_typeahead::SuggestionAcceptance::ClearSuggestions => {
+                        typeahead_rows_for_accept.clear_suggestions();
                         autocomplete_dismissed_input_for_accept.set(Some(current_input.clone()));
                     }
                     crate::hooks::use_typeahead::SuggestionAcceptance::SubmitSuggestion
@@ -2817,6 +2821,7 @@ pub fn PromptInput<'a>(
                                 cursor_offset.set(offset);
                                 input.set(value.clone());
                                 if dismiss {
+                                    typeahead_rows_for_events.clear_suggestions();
                                     autocomplete_dismissed_input_for_events
                                         .set(Some(value.clone()));
                                 }
@@ -2874,6 +2879,7 @@ pub fn PromptInput<'a>(
                                 let text = format!("{} ", text.trim_end());
                                 cursor_offset.set(text.len());
                                 input.set(text.clone());
+                                typeahead_rows_for_events.clear_suggestions();
                                 autocomplete_dismissed_input_for_events.set(Some(text.clone()));
                                 typeahead_selected.set(0);
                                 if !requires_arguments {
@@ -2889,6 +2895,7 @@ pub fn PromptInput<'a>(
                                 // passes the all-directory dropdown check. So
                                 // the key goes on to the text input, where
                                 // Ctrl+Enter does nothing, as in CC.
+                                typeahead_rows_for_events.clear_suggestions();
                                 autocomplete_dismissed_input_for_events
                                     .set(Some(current_input.clone()));
                                 typeahead_selected.set(0);
@@ -2897,6 +2904,7 @@ pub fn PromptInput<'a>(
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::ClearSuggestions,
                             ) => {
+                                typeahead_rows_for_events.clear_suggestions();
                                 autocomplete_dismissed_input_for_events
                                     .set(Some(current_input.clone()));
                                 typeahead_selected.set(0);
@@ -2929,6 +2937,7 @@ pub fn PromptInput<'a>(
                                 cursor_offset.set(offset);
                                 input.set(value.clone());
                                 if dismiss {
+                                    typeahead_rows_for_events.clear_suggestions();
                                     autocomplete_dismissed_input_for_events.set(Some(value));
                                 }
                                 debug_assert!(!submit_action);
@@ -2937,6 +2946,7 @@ pub fn PromptInput<'a>(
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::ClearSuggestions,
                             ) => {
+                                typeahead_rows_for_events.clear_suggestions();
                                 autocomplete_dismissed_input_for_events
                                     .set(Some(current_input.clone()));
                                 typeahead_selected.set(0);

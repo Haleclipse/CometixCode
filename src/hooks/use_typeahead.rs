@@ -1174,9 +1174,16 @@ impl TypeaheadDismissHandle {
     /// minus `dismissedForInputRef.current = input`, which PromptInput sets
     /// right after this call (`autocomplete_dismissed_input`).
     pub fn handle_autocomplete_dismiss(&self) {
+        self.clear_suggestions();
+    }
+
+    /// Maps to: CC `clearSuggestions` (`useTypeahead.tsx:553-563`), which the
+    /// branches of `handleTab` and `handleEnter` that are done with their rows
+    /// call: a fetched list left behind shows again at the next word typed.
+    pub fn clear_suggestions(&self) {
         // `debouncedFetchFileSuggestions.cancel()` /
         // `debouncedFetchSlackChannels.cancel()`: bumping the generation makes
-        // the worker discard any result that lands after the dismissal.
+        // the worker discard any result that lands afterwards.
         self.latest_file_request.fetch_add(1, Ordering::AcqRel);
         clear_suggestions(self.file_result);
     }
