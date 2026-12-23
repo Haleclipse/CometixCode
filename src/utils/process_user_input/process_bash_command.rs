@@ -40,8 +40,8 @@ pub fn use_powershell() -> bool {
 /// tool's `call` under `bashModeContext`, and what it returned or threw as
 /// an outcome. Runs on the calling thread.
 ///
-/// `context` is the command's own: the REPL's store and the turn's
-/// controller. Its setter (`:70-76`) keeps what the tool sets for the next
+/// `context` is the turn's, controller included, with a setter of the
+/// command's own (`:70-76`), which keeps what the tool sets for the next
 /// progress render; having one is also what lets Bash register the command
 /// as a foreground task past its threshold (`BashTool.tsx:1427-1445`), whose
 /// cleanup kills it at exit. PowerShell's progress loop is not ported

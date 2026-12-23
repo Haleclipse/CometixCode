@@ -39,8 +39,8 @@ const MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE: &str = "Output token limit hit. Resume
 /// Parameters passed to the query seam.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryParams {
-    /// Stable ID for the submitted prompt/command: the id of its message. A
-    /// query CC starts without `processUserInput` has an id no message carries.
+    /// Stable ID of the turn: a typed prompt's or command's is its message's
+    /// id, any other query has one of its own.
     pub turn_id: String,
     /// User-visible input or demo command name that seeded this query.
     pub input: String,
@@ -80,14 +80,6 @@ pub struct QueryParams {
     /// Maps to: CC `query.ts:192` `QueryParams.skipCacheWrite`, which forked
     /// agents pass (`forkedAgent.ts:555`).
     pub skip_cache_write: bool,
-    /// Maps to: CC `processUserInput`'s `ideSelection`
-    /// (`processUserInput.ts:115`), which the prompt's attachments include:
-    /// the REPL leaves those to the query's start.
-    pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
-    /// The query is one the REPL's `onQuery` starts, which prepares the IDE
-    /// for the prompt (`REPL.tsx:3562-3575`) after `processUserInput` has read
-    /// the attachments, and so here after they are.
-    pub prepares_ide: bool,
     /// Maps to: CC `QueryParams.toolUseContext` — the canonical seeded context
     /// carried into the query loop: its store handle, options, the host's
     /// shared objects and the content-replacement state.
@@ -708,21 +700,6 @@ where
     ))
 }
 
-/// Maps to: CC `REPL.tsx:3562-3575`, the head of `onQueryImpl` when it
-/// queries: the IDE integration is prepared for the new prompt from the fresh
-/// clients — the diagnostic tracker's query start, and
-/// `void closeOpenDiffs(ideClient)`.
-fn prepare_ide_for_prompt(fresh_clients: &[crate::services::mcp::types::McpServerConnection]) {
-    crate::services::diagnostic_tracking::handle_query_start(fresh_clients);
-    if let (Some(ide_client), Some(handle)) = (
-        crate::utils::ide::get_connected_ide_client(fresh_clients),
-        crate::utils::process_runtime::runtime_handle_for_detached_work(),
-    ) {
-        let ide_client = ide_client.clone();
-        handle.spawn(async move { crate::utils::ide::close_open_diffs(&ide_client).await });
-    }
-}
-
 /// Maps to: CC `query.ts` `async function* queryLoop(...)`.
 async fn query_loop<D>(
     mut params: QueryParams,
@@ -742,60 +719,6 @@ where
     } else {
         params.model_messages.clone()
     };
-    // Maps to CC `processAtMentionedFiles(...)`: explicit @file/@dir
-    // attachments are resolved before the initial model request, not after the
-    // first tool batch. Read state updates flow back into the loop context.
-    // CC collects them in `processUserInput`, before the query; the REPL
-    // leaves that to here, and the headless engine, whose source is `sdk`,
-    // has done it as it submitted the input. A query CC starts without
-    // `processUserInput` has none: no message carries its turn id.
-    let prompt = matches!(params.query_source, QuerySource::Prompt)
-        .then(|| {
-            model_messages
-                .iter()
-                .rposition(|message| message.uuid() == params.turn_id)
-        })
-        .flatten();
-    let command_permissions = prompt.and_then(|prompt| {
-        crate::utils::attachments::command_permissions_position(&model_messages[prompt..])
-    });
-    let attachment_input = prompt.and_then(|prompt| {
-        let end = prompt + command_permissions.unwrap_or(1);
-        crate::utils::attachments::submitted_input_text(
-            &params.input,
-            &model_messages[prompt..end],
-            0,
-        )
-    });
-    if let (Some(prompt), Some(attachment_input)) = (prompt, attachment_input) {
-        let attachments = crate::utils::attachments::get_submitted_input_attachments(
-            &attachment_input,
-            &mut params.tool_use_context,
-            // A prompt command passes none (`processSlashCommand.tsx:1229`).
-            params
-                .ide_selection
-                .as_ref()
-                .filter(|_| command_permissions.is_none()),
-            &model_messages[..prompt],
-            &params.query_source,
-        )
-        .await;
-        for attachment in attachments {
-            // One whole `Message` per attachment; the REPL's normalize
-            // projection derives the row from the typed model value.
-            if event_tx
-                .send(QueryEvent::Message(attachment.clone()))
-                .await
-                .is_err()
-            {
-                return Ok(transitions::Terminal::new("aborted_streaming"));
-            }
-            model_messages.push(attachment);
-        }
-    }
-    if params.prepares_ide {
-        prepare_ide_for_prompt(&params.tool_use_context.get_app_state().mcp.clients);
-    }
     // CC `query.ts:280`: `feature('TOKEN_BUDGET') ? createBudgetTracker() :
     // null`, off in the production build.
     let mut budget_tracker = crate::utils::feature_flags::feature_enabled(
@@ -5158,9 +5081,7 @@ mod tests {
         PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK,
-    };
+    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
 
     /// An ask the test answers through `answer` (or never, to leave it
     /// pending).
@@ -5496,8 +5417,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: context,
             system_prompt: Vec::new(),
             user_context: Default::default(),
@@ -5736,8 +5655,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
         };
         let seen_read_file_state = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -5887,8 +5804,6 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6090,8 +6005,6 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6264,8 +6177,6 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6669,8 +6580,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -6725,166 +6634,6 @@ mod tests {
             event,
             QueryEvent::ModelMessage(crate::types::message::Message::Assistant(_))
         )));
-    }
-
-    #[test]
-    fn query_attachments_matches_official_plain_and_image_prompt_input() {
-        #[derive(Clone, Debug)]
-        struct CaptureDeps {
-            seen: std::sync::Arc<std::sync::Mutex<Vec<crate::types::message::Message>>>,
-        }
-        impl crate::query::deps::QueryDeps for CaptureDeps {
-            fn call_model(
-                &self,
-                request: crate::query::deps::CallModelRequest,
-            ) -> crate::query::deps::CallModelStreamFuture {
-                *self.seen.lock().unwrap() = request.messages;
-                Box::pin(async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel(1);
-                    tx.send(
-                        crate::services::api::claude::QueryModelStreamItem::Assistant(
-                            crate::types::message::AssistantMessage {
-                                uuid: uuid::Uuid::new_v4().to_string(),
-                                timestamp: chrono::Utc::now(),
-                                content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string().into(),
-                                )],
-                                model: None,
-                                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                                usage: None,
-                            },
-                        ),
-                    )
-                    .await
-                    .ok();
-                    Ok(rx)
-                })
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "cometix-query-at-mention-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("note.txt"), "alpha\nbeta\n").unwrap();
-        // A main-thread prompt after `cd root`: the `@`-mention resolves
-        // against the cwd state, the original cwd is kept.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
-        crate::bootstrap::state::set_cwd_state(&root);
-        for with_image_prompt in [false, true] {
-            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            // CC processSlashCommand.tsx:1212-1226: the complete prompt's text
-            // drives attachment extraction even after UI normalization splits its
-            // image and multiple text blocks into separate rows.
-            // The command's own message, which has the turn's id, comes before
-            // the expanded prompt, and `command_permissions` after it.
-            let (input, messages, model_messages) = if with_image_prompt {
-                let commands = crate::commands::declared_commands_for_tests();
-                let init = crate::commands::find_command("init", &commands).unwrap();
-                let submitted = crate::utils::process_user_input::process_slash_command::prompt_slash_command_messages(
-                    init,
-                    "",
-                    vec![
-                        UserContent::Text("inspect @note.txt#L2".into()),
-                        UserContent::Text("keep the reference from the first text block".into()),
-                    ],
-                    None,
-                    vec![UserContent::Image {
-                        media_type: "image/png".into(),
-                        data: "aW1hZ2U=".into(),
-                    }],
-                    Vec::new(),
-                    Some("turn-at-mention".to_string()),
-                );
-                let model_messages = submitted
-                    .messages
-                    .into_iter()
-                    .map(|row| match row.kind {
-                        RenderableMessageKind::User { message } => Message::User(message),
-                        RenderableMessageKind::Attachment(attachment) => Message::Attachment(
-                            crate::types::message::AttachmentMessage::new(attachment),
-                        ),
-                        other => panic!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>();
-                let entries = model_messages
-                    .iter()
-                    .cloned()
-                    .map(crate::types::message::HistoryEntry::Message)
-                    .collect::<Vec<_>>();
-                (
-                    "/init".to_string(),
-                    crate::utils::messages::project_history_rows(&entries),
-                    model_messages,
-                )
-            } else {
-                (
-                    "inspect @note.txt#L2".to_string(),
-                    vec![RenderableMessage::user(
-                        "turn-at-mention",
-                        "inspect @note.txt#L2",
-                    )],
-                    Vec::new(),
-                )
-            };
-            let params = QueryParams {
-                turn_id: "turn-at-mention".to_string(),
-                input,
-                messages,
-                model_messages,
-                system_prompt: Vec::new(),
-                user_context: std::collections::BTreeMap::new(),
-                system_context: std::collections::BTreeMap::new(),
-                query_source: QuerySource::Prompt,
-                token_budget: None,
-                task_budget: None,
-                max_turns: None,
-                fallback_model: None,
-                max_output_tokens_override: None,
-                skip_cache_write: false,
-                ide_selection: None,
-                prepares_ide: false,
-                tool_use_context: crate::tool::ToolUseContext::default(),
-            };
-            let (event_tx, event_rx) = async_channel::unbounded();
-            let (_command_tx, command_rx) = async_channel::unbounded();
-            let terminal = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run_query_actor(
-                    params,
-                    CaptureDeps { seen: seen.clone() },
-                    event_tx,
-                    command_rx,
-                ));
-            assert_eq!(terminal.reason, "completed");
-            let seen = seen.lock().unwrap();
-            assert!(seen.iter().any(|message| matches!(
-                message,
-                crate::types::message::Message::Attachment(attachment)
-                    if attachment.attachment_type() == "file"
-                        && attachment.attachment.to_wire()["content"]["file"]["content"] == "beta"
-                        && attachment.attachment.to_wire()["content"]["file"]["startLine"] == 2
-            )));
-            drop(seen);
-            let mut saw_file_attachment_event = false;
-            while let Ok(event) = event_rx.try_recv() {
-                // Batch D3: the attachment travels as one whole `Message` (CC
-                // query.ts `yield attachment`), not a Row+ModelMessage pair.
-                if matches!(
-                    event,
-                    QueryEvent::Message(crate::types::message::Message::Attachment(ref attachment))
-                        if attachment.attachment_type() == "file"
-                ) {
-                    saw_file_attachment_event = true;
-                }
-            }
-            assert!(saw_file_attachment_event);
-        }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6964,8 +6713,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default()
                 .with_content_replacement_state(Some(holder.clone())),
         };
@@ -7229,8 +6976,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
 
@@ -7330,8 +7075,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7474,8 +7217,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7600,8 +7341,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7728,8 +7467,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7848,8 +7585,6 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
-                ide_selection: None,
-                prepares_ide: false,
                 tool_use_context: crate::tool::ToolUseContext {
                     can_use_tool: answering_can_use_tool(|_| {
                         PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
@@ -7980,8 +7715,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         }
     }
@@ -8141,8 +7874,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: seed,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -8302,8 +8033,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8409,8 +8138,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8616,8 +8343,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: host_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8800,8 +8525,6 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
-                ide_selection: None,
-                prepares_ide: false,
                 tool_use_context,
             };
             let deps = AskingWriteDeps {
@@ -8919,8 +8642,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
         };
         let deps = ToolUseDeps {
@@ -9057,8 +8778,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9144,8 +8863,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
@@ -9292,8 +9009,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
@@ -9414,8 +9129,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9527,8 +9240,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9723,8 +9434,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: tool_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9871,8 +9580,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: context,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9955,8 +9662,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -10120,8 +9825,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10284,8 +9987,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()])
@@ -10491,8 +10192,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
         }
     }
@@ -10985,8 +10684,6 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: context,
         };
         let handle = spawn_query(
@@ -11130,8 +10827,6 @@ mod permission_request_resolution_tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();

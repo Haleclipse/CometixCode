@@ -1,7 +1,8 @@
 //! Regular prompt normalization.
 //! Maps to official `utils/processUserInput/processTextPrompt.ts`: create the
 //! visible user message and mark the turn as queryable, including pasted image
-//! blocks when the submission carried any.
+//! blocks when the submission carried any. The prompt's attachments follow its
+//! message (`:83-99`).
 
 use super::ProcessUserInputBaseResult;
 use crate::constants::query_source::QuerySource;
@@ -14,6 +15,7 @@ pub fn process_text_prompt(
     permission_mode: Option<crate::types::permissions::PermissionMode>,
     image_content_blocks: Vec<UserContent>,
     image_paste_ids: Vec<u32>,
+    attachment_messages: Vec<RenderableMessage>,
     is_meta: bool,
 ) -> ProcessUserInputBaseResult {
     use crate::utils::string_utils::JsTrim;
@@ -71,8 +73,10 @@ pub fn process_text_prompt(
             message.image_paste_ids = Some(image_paste_ids);
         }
     }
+    let mut messages = vec![message];
+    messages.extend(attachment_messages);
     ProcessUserInputBaseResult {
-        messages: vec![message],
+        messages,
         should_query: true,
         allowed_tools: None,
         local_action: None,
@@ -110,6 +114,7 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
         );
         let RenderableMessageKind::User { message } = &result.messages[0].kind else {
@@ -129,6 +134,7 @@ mod tests {
             PromptValue::Blocks(blocks[..3].to_vec()),
             Some("u2".to_string()),
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             true,
@@ -156,6 +162,7 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
         );
         let RenderableMessageKind::User { message } = &result.messages[0].kind else {
@@ -174,6 +181,7 @@ mod tests {
             PromptValue::Blocks(Vec::new()),
             Some("u3".to_string()),
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             false,
@@ -201,6 +209,7 @@ mod tests {
             None,
             vec![image("AAAA"), image("BBBB")],
             vec![7, 9],
+            Vec::new(),
             false,
         );
 
@@ -231,6 +240,7 @@ mod tests {
             PromptValue::Text("hello".to_string()),
             Some("u1".to_string()),
             Some(crate::types::permissions::PermissionMode::Plan),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             false,

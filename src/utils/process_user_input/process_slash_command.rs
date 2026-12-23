@@ -341,6 +341,7 @@ pub fn mcp_prompt_slash_command_result(
     command: &Command,
     submitted_args: &str,
     content_blocks: &[Value],
+    image_content_blocks: Vec<UserContent>,
     preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     let prompt = content_blocks
@@ -354,7 +355,7 @@ pub fn mcp_prompt_slash_command_result(
         submitted_args,
         prompt,
         None,
-        Vec::new(),
+        image_content_blocks,
         preceding_input_blocks,
         uuid,
     )
@@ -362,14 +363,17 @@ pub fn mcp_prompt_slash_command_result(
 
 /// CC `processSlashCommand.tsx:705-708` then `:1170` for an MCP prompt
 /// command: its use is recorded, its prompt fetched from the server, and the
-/// answer is the prompt turn or, on a failed fetch, the prompt-command catch
-/// (`:989-1003`). The port's slash dispatch is synchronous, so callers fetch
-/// it here, before the hook tail. `preceding_input_blocks` are a block
-/// input's blocks before its command text (`precedingInputBlocks`).
+/// answer is the prompt turn, with its attachments, or, on a failed fetch,
+/// the prompt-command catch (`:989-1003`). The port's slash dispatch is
+/// synchronous, so callers fetch it here, before the hook tail.
+/// `image_content_blocks` are the pasted images and `preceding_input_blocks`
+/// a block input's blocks before its command text (`precedingInputBlocks`).
 pub(crate) async fn process_mcp_prompt_slash_command(
     uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
+    context: &crate::tool::ToolUseContext,
+    image_content_blocks: Vec<UserContent>,
     preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     if command.user_invocable {
@@ -397,13 +401,19 @@ pub(crate) async fn process_mcp_prompt_slash_command(
     )
     .await
     {
-        Ok(blocks) => mcp_prompt_slash_command_result(
-            uuid,
-            command,
-            submitted_args,
-            &blocks,
-            preceding_input_blocks,
-        ),
+        Ok(blocks) => {
+            let leading_blocks = image_content_blocks.len() + preceding_input_blocks.len();
+            let mut result = mcp_prompt_slash_command_result(
+                uuid,
+                command,
+                submitted_args,
+                &blocks,
+                image_content_blocks,
+                preceding_input_blocks,
+            );
+            add_prompt_command_attachments(&mut result, leading_blocks, context).await;
+            result
+        }
         Err(error) => mcp_prompt_slash_command_error_result(
             uuid,
             command,
@@ -620,10 +630,10 @@ pub(crate) fn prompt_slash_command_messages(
             block => block,
         })
         .collect();
-    // CC `:1217-1235` reads the attachments of the expanded prompt here,
-    // before `command_permissions`. The callers do it instead: the query loop
-    // for the REPL, the headless engine as it submits the input, and the
-    // Skill tool.
+    // CC `:1217-1235` reads the attachments of the expanded prompt here. This
+    // function is synchronous, so its callers await them next
+    // ([`add_prompt_command_attachments`]). The Skill tool reads only what
+    // the prompt mentions (`tool_execution.rs#append_inline_skill_attachments`).
     let model = command
         .prompt_command
         .as_ref()
@@ -657,6 +667,49 @@ pub(crate) fn prompt_slash_command_messages(
             .and_then(|prompt| prompt.effort.clone()),
         result_text: None,
     }
+}
+
+/// Maps to: CC `processSlashCommand.tsx:1217-1252`: what the text of a prompt
+/// command's own prompt mentions, and the rest of a submitted input's
+/// attachments, go before its `command_permissions`. No other command's
+/// `result` has that message, and it stays as it is. `leading_blocks` counts
+/// the pasted images and preceding blocks that open the prompt's message
+/// (`:1212-1215`), which are not read.
+pub(crate) async fn add_prompt_command_attachments(
+    result: &mut ProcessUserInputBaseResult,
+    leading_blocks: usize,
+    context: &crate::tool::ToolUseContext,
+) {
+    let Some(at) = result.messages.iter().position(|row| {
+        matches!(
+            &row.kind,
+            RenderableMessageKind::Attachment(
+                crate::utils::attachments::Attachment::CommandPermissions { .. }
+            )
+        )
+    }) else {
+        return;
+    };
+    let Some(RenderableMessageKind::User { message: prompt }) = at
+        .checked_sub(1)
+        .map(|prompt| &result.messages[prompt].kind)
+    else {
+        return;
+    };
+    let text = prompt
+        .content
+        .iter()
+        .skip(leading_blocks)
+        .filter_map(|block| match block {
+            UserContent::MetaText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `null` for the IDE's selection, and `repl_main_thread` in print too.
+    let attachments =
+        super::get_input_attachment_messages(text, context, None, QuerySource::Prompt).await;
+    result.messages.splice(at..at, attachments);
 }
 
 fn local_command_output_message(
@@ -2335,6 +2388,7 @@ mod tests {
             &command,
             "README.md",
             &[serde_json::json!({"type": "text", "text": "Read README.md"})],
+            Vec::new(),
             preceding.clone(),
         );
         assert!(matches!(

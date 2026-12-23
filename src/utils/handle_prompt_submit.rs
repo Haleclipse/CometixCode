@@ -213,6 +213,9 @@ impl HandlePromptSubmit {
             tool_use_context: tool_use_context.clone(),
             image_content_blocks: Vec::new(),
             image_paste_ids: Vec::new(),
+            ide_selection: None,
+            query_source: crate::constants::query_source::QuerySource::Prompt,
+            skip_attachments: true,
         })
         .await?;
         let query_params = processed.should_query.then(|| QueryParams {
@@ -227,8 +230,6 @@ impl HandlePromptSubmit {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
             system_prompt: Vec::new(),
             user_context: std::collections::BTreeMap::new(),
@@ -280,8 +281,6 @@ impl HandlePromptSubmit {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::with_permission_context(
                 tool_permission_context,
             ),
@@ -426,6 +425,10 @@ impl HandlePromptSubmit {
             tool_use_context: tool_use_context.clone(),
             image_content_blocks,
             image_paste_ids,
+            // `QueryEngine.ts:416-428` passes no `ideSelection`, and `sdk`.
+            ide_selection: None,
+            query_source: crate::constants::query_source::QuerySource::Sdk,
+            skip_attachments: false,
         };
         // Maps to CC `handlePromptSubmit.ts:476` `await processUserInput({...})`
         // — the outer layer, so a `UserPromptSubmit` hook can erase the
@@ -439,43 +442,6 @@ impl HandlePromptSubmit {
         ))
     }
 
-    /// Same, minus the `UserPromptSubmit` hooks.
-    ///
-    /// For the inbox poller, which fires from a synchronous iocraft callback
-    /// with no `.await`. Scheduled tasks and other queued prompts go through
-    /// the queue and [`Self::submit_queued_commands_deferred_query_with_context`]
-    /// instead. CC's `handleIncomingPrompt` (`REPL.tsx:5347-5374`) builds the
-    /// user message and calls `onQuery` without `processUserInput` at all, so
-    /// no hook sees it there either; running `process_user_input_base` here is
-    /// the port's (TaskList #45, `docs/QUERY_GUARD_CENSUS.md`). The name is
-    /// deliberately loud so it cannot be mistaken for the user path. For the
-    /// same reason the message has no attachments: its turn's id is not its
-    /// own ([`QueryParams::turn_id`]).
-    pub fn submit_prompt_deferred_query_with_context_skipping_hooks(
-        &self,
-        input: String,
-        tool_use_context: crate::tool::ToolUseContext,
-        image_content_blocks: Vec<crate::types::message::UserContent>,
-        image_paste_ids: Vec<u32>,
-    ) -> HandlePromptSubmitResult {
-        let turn_id = Uuid::new_v4().to_string();
-        let processed =
-            super::process_user_input::process_user_input_base(ProcessUserInputParams {
-                input: super::process_user_input::PromptValue::Text(input.clone()),
-                image_metadata_texts: Vec::new(),
-                uuid: None,
-                mode: ProcessInputMode::Prompt,
-                pre_expansion_input: None,
-                skip_slash_commands: false,
-                is_meta: false,
-                commands: self.commands.clone(),
-                tool_use_context: tool_use_context.clone(),
-                image_content_blocks,
-                image_paste_ids,
-            });
-        Self::into_deferred_query(input, turn_id, processed, tool_use_context)
-    }
-
     /// Maps to CC `queueProcessor.ts` passing a same-mode batch into
     /// `handlePromptSubmit({ queuedCommands })`. The queue processor isolates
     /// slash and bash commands; this owner still accepts the slash item so its
@@ -486,10 +452,14 @@ impl HandlePromptSubmit {
     /// whose `processUserInput` rejects ends the whole batch with `Err`, the
     /// earlier commands' messages with it: `executeUserInput` has no catch
     /// around the loop (`:430-604`).
+    ///
+    /// The first command alone gets the attachments, `ide_selection` among
+    /// them, and its pasted images (`:480-495`).
     pub async fn submit_queued_commands_deferred_query_with_context(
         &self,
         commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
         tool_use_context: crate::tool::ToolUseContext,
+        mut ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
     ) -> Result<HandlePromptSubmitResult, String> {
         let mut aggregate = HandlePromptSubmitResult {
             messages: Vec::new(),
@@ -544,6 +514,9 @@ impl HandlePromptSubmit {
                 tool_use_context: tool_use_context.clone(),
                 image_content_blocks,
                 image_paste_ids,
+                ide_selection: ide_selection.take(),
+                query_source: crate::constants::query_source::QuerySource::Prompt,
+                skip_attachments: !is_first_command,
             })
             .await?;
             let mut result = result;
@@ -575,8 +548,6 @@ impl HandlePromptSubmit {
                 aggregate.model = result.model.clone();
                 aggregate.effort = result.effort.clone();
                 if result.should_query {
-                    // The attachments are the first command's too: the others
-                    // run with `skipAttachments` (`:495`).
                     let current =
                         Self::into_deferred_query(input, turn_id, result, tool_use_context.clone());
                     aggregate.pending.extend(current.pending);
@@ -609,8 +580,6 @@ impl HandlePromptSubmit {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context,
             system_prompt: Vec::new(),
             user_context: std::collections::BTreeMap::new(),
@@ -754,6 +723,7 @@ mod tests {
             &command,
             "",
             &[serde_json::json!({"type": "text", "text": "the fetched prompt"})],
+            Vec::new(),
             Vec::new(),
         );
         assert!(processed.should_query);
@@ -950,6 +920,7 @@ mod tests {
                     ),
                 ],
                 crate::tool::ToolUseContext::default(),
+                None,
             )
             .await;
         crate::bootstrap::state::clear_registered_hooks();
@@ -1064,6 +1035,7 @@ mod tests {
                     "prompt",
                 )],
                 context,
+                None,
             )
             .await
             .expect("no hook batch throws");

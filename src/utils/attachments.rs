@@ -1369,60 +1369,6 @@ pub(crate) async fn process_user_input_attachments(
         .collect()
 }
 
-/// Where a prompt command's `command_permissions` is among the `messages` of
-/// the input. The command's own message and its expanded body come before it,
-/// and so do its attachments (`processSlashCommand.tsx:1236-1252`). Any other
-/// input has none: its attachments follow its first message
-/// (`processTextPrompt.ts:83-99`).
-pub(crate) fn command_permissions_position(messages: &[Message]) -> Option<usize> {
-    messages.iter().position(|message| {
-        matches!(
-            message,
-            Message::Attachment(attachment)
-                if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
-        )
-    })
-}
-
-/// What CC reads the attachments of a submitted `input` from, `None` if it
-/// has none: the input itself (`processUserInput.ts:495-513`), but the
-/// expanded body of a prompt command (`processSlashCommand.tsx:1222-1235`).
-/// `messages`, ending in the input's own, carry that as meta blocks, after
-/// the pasted images and the `preceding_blocks` a block input had before its
-/// command text, neither of which is read (`:1212-1226`). Any other input
-/// starting with `/`, such as a path that fell back to a prompt
-/// (`:479-489`), has none (`processUserInput.ts:496-499`).
-pub(crate) fn submitted_input_text(
-    input: &str,
-    messages: &[Message],
-    preceding_blocks: usize,
-) -> Option<String> {
-    use crate::types::message::UserContent;
-    if !input.starts_with('/') {
-        return Some(input.to_owned());
-    }
-    let content = messages.iter().rev().find_map(|message| match message {
-        Message::User(message) => Some(&message.content),
-        _ => None,
-    })?;
-    let is_expanded = content.iter().any(|block| {
-        matches!(
-            block,
-            UserContent::MetaText(_)
-                | UserContent::MetaImage { .. }
-                | UserContent::MetaDocument { .. }
-                | UserContent::RawImage { is_meta: true, .. }
-                | UserContent::RawBlock { is_meta: true, .. }
-        )
-    });
-    let text = content.iter().skip(preceding_blocks);
-    let text = text.filter_map(|block| match block {
-        UserContent::MetaText(text) => Some(text.as_str()),
-        _ => None,
-    });
-    is_expanded.then(|| text.collect::<Vec<_>>().join(" "))
-}
-
 /// Maps to: CC `getAttachmentMessages(input, …, ideSelection, [], messages,
 /// querySource)` for a submitted prompt: what `input` mentions, then the changed files,
 /// nested memory, skill listing and the rest of the shared phase. `messages`

@@ -1626,9 +1626,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .input_string()
             .is_some_and(|input| input.starts_with('/')))
     .then(|| prompt.to_json());
-    // `inputString`, which the input's attachments are read from.
-    let input_string = prompt.input_string().map(str::to_owned);
-    let preceding_blocks = prompt.preceding_input_blocks().len();
     // An MCP prompt command: CC awaits its `getPromptForCommand` inside
     // `processUserInput` (`processSlashCommand.tsx:1170`); the port fetches
     // it first, as the REPL does, and the result takes the same hook tail
@@ -1665,6 +1662,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 ),
                 &mcp_command,
                 &args,
+                &context,
+                // Headless input carries no pasted images.
+                Vec::new(),
                 crate::utils::conversation::user_content_from_input_blocks(
                     prompt.preceding_input_blocks().iter().cloned(),
                 ),
@@ -1804,7 +1804,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // with the action — a block input's images' metadata message — follows
     // them, as `addImageMetadataMessage` appends to the command's result
     // (`processUserInput.ts:550`).
-    let mut messages_from_user_input = match local_command_messages {
+    let messages_from_user_input = match local_command_messages {
         Some(mut command_messages) => {
             command_messages.extend(messages_from_user_input(&submitted.messages));
             command_messages
@@ -1813,16 +1813,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     };
     if let Some(base) = submitted.query_params.as_mut() {
         let context = &mut base.tool_use_context;
-        if let Some(input) = input_string {
-            insert_input_attachments(
-                &input,
-                preceding_blocks,
-                context,
-                messages,
-                &mut messages_from_user_input,
-            )
-            .await?;
-        }
         // CC rebuilds the context after `processUserInput`, with new trigger
         // sets (`QueryEngine.ts:492-527`): what the attachments' own reads
         // left in them is not for the query.
@@ -2121,8 +2111,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             fallback_model: fallback_model.clone(),
             max_output_tokens_override: None,
             skip_cache_write: false,
-            ide_selection: None,
-            prepares_ide: false,
             tool_use_context: context.clone(),
             system_prompt: system_prompt.clone(),
             user_context: user_context.clone(),
@@ -3244,75 +3232,6 @@ async fn run_compact_command(
     receiver
         .await
         .map_err(|_| "The compact worker ended without a result".to_string())?
-}
-
-/// Maps to: the attachments `processUserInput` reads from `input` and places
-/// among its messages, `submitted`: after the prompt's own message
-/// (`processUserInput.ts:501-513`, `processTextPrompt.ts:83-99`), or before a
-/// prompt command's `command_permissions` (`processSlashCommand.tsx:1222-1252`,
-/// which passes `repl_main_thread` here too). `history` is what came before
-/// the input, which is what they are measured against.
-///
-/// The skill listing loads the commands, which waits for the plugin readers
-/// on the print executor (A4): the whole pass runs off it, in the ask's async
-/// context (PORTING A5).
-///
-/// CC reads them ahead of the UserPromptSubmit hooks. An input a hook stops
-/// (`preventContinuation`) keeps them in the history there, and counts them
-/// in `num_turns`; one a hook blocks drops them, with the skills already
-/// marked as sent. Here such an input, which queries nothing, reads none.
-async fn insert_input_attachments(
-    input: &str,
-    preceding_blocks: usize,
-    tool_use_context: &mut crate::tool::ToolUseContext,
-    history: &[Message],
-    submitted: &mut Vec<Message>,
-) -> Result<(), String> {
-    use crate::constants::query_source::QuerySource;
-    use crate::utils::attachments::{
-        command_permissions_position, get_submitted_input_attachments, submitted_input_text,
-    };
-    let command_permissions = command_permissions_position(submitted);
-    let at = command_permissions.unwrap_or(1).min(submitted.len());
-    let Some(text) = submitted_input_text(input, &submitted[..at], preceding_blocks) else {
-        return Ok(());
-    };
-    let query_source = match command_permissions {
-        Some(_) => QuerySource::Prompt,
-        None => QuerySource::Sdk,
-    };
-    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-    // The attachments read `history`. The context's own copy of it stays
-    // here, out of the copies of the context made for each of them.
-    let context_messages = std::mem::take(&mut tool_use_context.messages);
-    let mut context = tool_use_context.clone();
-    tool_use_context.messages = context_messages;
-    let history = history.to_vec();
-    let read = tokio::task::spawn_blocking(move || {
-        async_context.sync_scope(|| {
-            crate::utils::process_runtime::block_on_from_sync(async move {
-                // `QueryEngine.ts:416-428` passes no `ideSelection`.
-                let attachments = get_submitted_input_attachments(
-                    &text,
-                    &mut context,
-                    None,
-                    &history,
-                    &query_source,
-                )
-                .await;
-                (context, attachments)
-            })
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    let Some((mut context, attachments)) = read else {
-        return Err("Unable to initialize input processing runtime".to_string());
-    };
-    context.messages = std::mem::take(&mut tool_use_context.messages);
-    *tool_use_context = context;
-    submitted.splice(at..at, attachments);
-    Ok(())
 }
 
 /// CC `messagesFromUserInput` (`QueryEngine.ts:410-431`), the typed messages

@@ -362,7 +362,7 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         context.agent_id = Some(agent.to_string());
         let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6nhsAAAAASUVORK5CYII=";
-        let result = process_user_input_base(ProcessUserInputParams {
+        let result = futures::executor::block_on(process_user_input_base(ProcessUserInputParams {
             input: crate::utils::process_user_input::PromptValue::Text("/init".to_string()),
             image_metadata_texts: Vec::new(),
             uuid: Some("init-image-submit".to_string()),
@@ -377,7 +377,10 @@ mod tests {
                 data: image.to_string(),
             }],
             image_paste_ids: Vec::new(),
-        });
+            ide_selection: None,
+            query_source: crate::constants::query_source::QuerySource::Prompt,
+            skip_attachments: false,
+        }));
         assert!(result.should_query);
         assert_eq!(result.messages.len(), 3);
         // CC processSlashCommand.tsx:1049-1060,1074-1075: canonical name,

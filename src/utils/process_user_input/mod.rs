@@ -190,6 +190,16 @@ pub struct ProcessUserInputParams {
     /// rather than a message of their own.
     pub image_content_blocks: Vec<crate::types::message::UserContent>,
     pub image_paste_ids: Vec<u32>,
+    /// Maps to CC `processUserInput`'s `ideSelection`, which the input's
+    /// attachments include.
+    pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
+    /// Maps to CC `processUserInput`'s `querySource`, handed to the input's
+    /// attachments.
+    pub query_source: QuerySource,
+    /// Maps to CC `processUserInput`'s `skipAttachments`: the commands after
+    /// the first of a turn do not repeat its attachments
+    /// (`handlePromptSubmit.ts:495`).
+    pub skip_attachments: bool,
 }
 
 /// Rust counterpart to official `ProcessUserInputBaseResult`.
@@ -215,7 +225,7 @@ pub struct ProcessUserInputBaseResult {
     pub result_text: Option<String>,
 }
 
-/// Maps to: CC `processUserInput.ts:275` `MAX_HOOK_OUTPUT_LENGTH`.
+/// Maps to: CC `processUserInput.ts:272` `MAX_HOOK_OUTPUT_LENGTH`.
 const MAX_HOOK_OUTPUT_LENGTH: usize = 10_000;
 
 /// Maps to: CC `processUserInput.ts:274-280` `applyTruncation`.
@@ -246,7 +256,7 @@ fn apply_truncation(content: &str) -> String {
 /// Folds `UserPromptSubmit` hook results into the submission.
 ///
 /// Maps to: CC `processUserInput.ts:180-262` — the loop that runs after
-/// `processUserInputBase` and only when `shouldQuery` is still true (`:171-173`
+/// `processUserInputBase` and only when `shouldQuery` is still true (`:174-176`
 /// returns local-command results untouched).
 ///
 /// The four outcomes, in CC's order:
@@ -365,7 +375,7 @@ pub fn apply_user_prompt_submit_hook_results(
 /// already `ProcessUserInputBaseResult`, which belongs to the inner half.
 ///
 /// The hook loop runs only when `should_query` survived the dispatch: CC
-/// returns local-command results untouched at `:171-173`. `Err` is the
+/// returns local-command results untouched at `:174-176`. `Err` is the
 /// rejection a hook batch that throws leaves `processUserInput` with (CC's
 /// `error.message`), for the caller to handle as CC's does.
 pub async fn process_user_input(
@@ -395,7 +405,7 @@ pub async fn process_user_input(
     // CC `hooks.ts:3850`: the hooks run under `toolUseContext.abortController`.
     let abort = params.tool_use_context.abort_controller.clone();
 
-    let result = process_user_input_base(params);
+    let result = process_user_input_base(params).await;
     continue_processed_user_input(
         result,
         &hook_input,
@@ -462,10 +472,76 @@ pub(crate) async fn continue_processed_user_input(
     Ok(result)
 }
 
-/// Maps to: CC `processUserInput.ts:269+` `processUserInputBase(...)` — the
+/// Maps to: CC `toArray(getAttachmentMessages(input, context, ideSelection,
+/// [], messages, querySource))`, as `processUserInputBase` awaits it
+/// (`processUserInput.ts:501-513`) and as a prompt command does
+/// (`processSlashCommand.tsx:1222-1235`). `messages` is `context`'s own: each
+/// caller of `processUserInput` hands it the array its context holds.
+///
+/// The pass reads files and loads the commands, which waits for the plugin
+/// readers (PORTING A4), so it runs off its caller's executor — the REPL's
+/// render loop, or print's. It has a single-threaded runtime of its own:
+/// what it runs at once keeps CC's order of starting and yielding, and the
+/// tasks it spawns see its caller's async context (A5).
+pub(crate) async fn get_input_attachment_messages(
+    input: String,
+    context: &crate::tool::ToolUseContext,
+    ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
+    query_source: QuerySource,
+) -> Vec<RenderableMessage> {
+    let mut context = context.clone();
+    // The history stays out of the copies of the context the pass makes for
+    // each attachment.
+    let messages = std::mem::take(&mut context.messages);
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let (done, attachments) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+                    "Failed to start the attachment runtime: {error}"
+                )));
+                return;
+            }
+        };
+        let _ = done.send(async_context.sync_scope(|| {
+            runtime.block_on(async move {
+                crate::utils::attachments::get_submitted_input_attachments(
+                    &input,
+                    &mut context,
+                    ide_selection.as_ref(),
+                    &messages,
+                    &query_source,
+                )
+                .await
+            })
+        }));
+    });
+    attachments
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|message| match message {
+            crate::types::message::Message::Attachment(message) => Some(RenderableMessage {
+                uuid: message.uuid,
+                kind: crate::types::message::RenderableMessageKind::Attachment(message.attachment),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Maps to: CC `processUserInput.ts:281-589` `processUserInputBase(...)` — the
 /// dispatch half, with no hook awareness. Callers that submit on a user's
-/// behalf want [`process_user_input`] instead.
-pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
+/// behalf want [`process_user_input`] instead. A `!` command does not come
+/// here: the REPL, which renders its progress, awaits its attachments
+/// ([`get_input_attachment_messages`]) and its shell call itself
+/// (`:516-528`, [`process_bash_command`]).
+pub async fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
     // `:337-344`: a block input's command text is its last block's, when
     // that block is text.
     let input_string = params.input.input_string().map(str::to_owned);
@@ -479,35 +555,60 @@ pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInp
                     .as_deref()
                     .is_some_and(|input| input.starts_with('/')) =>
         {
-            process_slash_command::process_slash_command_with_context(
+            let preceding_input_blocks = crate::utils::conversation::user_content_from_input_blocks(
+                params.input.preceding_input_blocks().iter().cloned(),
+            );
+            let leading_blocks = params.image_content_blocks.len() + preceding_input_blocks.len();
+            let mut result = process_slash_command::process_slash_command_with_context(
                 input_string.as_deref().unwrap_or_default(),
                 params.uuid,
                 params.commands.as_slice(),
                 &params.tool_use_context,
                 params.image_content_blocks,
-                crate::utils::conversation::user_content_from_input_blocks(
-                    params.input.preceding_input_blocks().iter().cloned(),
-                ),
+                preceding_input_blocks,
+            );
+            // The input itself has no attachments then (`:495-499`); a prompt
+            // command reads its own, `skipAttachments` or not.
+            process_slash_command::add_prompt_command_attachments(
+                &mut result,
+                leading_blocks,
+                &params.tool_use_context,
             )
+            .await;
+            result
         }
-        ProcessInputMode::Prompt => process_text_prompt::process_text_prompt(
-            params.input,
-            params.uuid,
+        ProcessInputMode::Prompt => {
             // CC `processUserInput` reads
-            // `appState.toolPermissionContext.mode`
+            // `appState.toolPermissionContext.mode` on entry
             // (`processUserInput.ts:151,165`) and threads it into
             // `processTextPrompt`.
-            Some(
-                params
-                    .tool_use_context
-                    .get_app_state()
-                    .tool_permission_context
-                    .mode,
-            ),
-            params.image_content_blocks,
-            params.image_paste_ids,
-            params.is_meta,
-        ),
+            let permission_mode = params
+                .tool_use_context
+                .get_app_state()
+                .tool_permission_context
+                .mode;
+            let attachment_messages = match input_string {
+                Some(input) if !params.skip_attachments => {
+                    get_input_attachment_messages(
+                        input,
+                        &params.tool_use_context,
+                        params.ide_selection,
+                        params.query_source,
+                    )
+                    .await
+                }
+                _ => Vec::new(),
+            };
+            process_text_prompt::process_text_prompt(
+                params.input,
+                params.uuid,
+                Some(permission_mode),
+                params.image_content_blocks,
+                params.image_paste_ids,
+                attachment_messages,
+                params.is_meta,
+            )
+        }
     };
     // `:550`, `:577-588`: after the command's or the prompt's messages.
     add_image_metadata_message(&mut result, params.image_metadata_texts);
@@ -542,7 +643,7 @@ mod tests {
     /// slash command; a leading space makes it a prompt.
     #[test]
     fn slash_input_is_tested_as_given_like_official() {
-        let result = process_user_input_base(params(" /cost"));
+        let result = futures::executor::block_on(process_user_input_base(params(" /cost")));
         assert!(result.should_query);
         assert_eq!(result.result_text, None);
     }
@@ -551,19 +652,7 @@ mod tests {
     fn process_user_input_uses_launch_command_snapshot_instead_of_global_registry() {
         // A registered command whose name is no path under `/` (which would
         // make it a prompt, `processSlashCommand.tsx:430-436`).
-        let result = process_user_input_base(ProcessUserInputParams {
-            input: PromptValue::Text("/cost".to_string()),
-            image_metadata_texts: Vec::new(),
-            uuid: Some("command-snapshot".to_string()),
-            mode: ProcessInputMode::Prompt,
-            pre_expansion_input: None,
-            skip_slash_commands: false,
-            is_meta: false,
-            commands: Arc::new(Vec::new()),
-            tool_use_context: crate::tool::ToolUseContext::default(),
-            image_content_blocks: Vec::new(),
-            image_paste_ids: Vec::new(),
-        });
+        let result = futures::executor::block_on(process_user_input_base(params("/cost")));
 
         // Not in the launch snapshot, so an unknown skill
         // (processSlashCommand.tsx:443-470) after the caveat.
@@ -587,7 +676,75 @@ mod tests {
             tool_use_context: crate::tool::ToolUseContext::default(),
             image_content_blocks: Vec::new(),
             image_paste_ids: Vec::new(),
+            ide_selection: None,
+            query_source: QuerySource::Prompt,
+            skip_attachments: false,
         }
+    }
+
+    /// CC `processUserInput.ts:501-513` and `processTextPrompt.ts:97`: what a
+    /// prompt mentions follows its message. A prompt command's expanded
+    /// prompt is read instead, over all its text blocks, and what it mentions
+    /// goes before `command_permissions` (`processSlashCommand.tsx:1222-1252`).
+    /// The mention resolves against the cwd state after a `cd`.
+    #[test]
+    fn a_mentioned_file_is_placed_among_the_inputs_messages_like_official() {
+        use crate::types::message::UserContent;
+        let root = std::env::temp_dir().join(format!(
+            "cometix-input-at-mention-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.txt"), "alpha\nbeta\n").unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        crate::bootstrap::state::set_cwd_state(&root);
+        let is_the_file = |row: &RenderableMessage| {
+            matches!(&row.kind, RenderableMessageKind::Attachment(attachment)
+                if attachment.wire_type() == "file"
+                    && attachment.to_wire()["content"]["file"]["content"] == "beta"
+                    && attachment.to_wire()["content"]["file"]["startLine"] == 2)
+        };
+
+        let prompt =
+            futures::executor::block_on(process_user_input_base(params("inspect @note.txt#L2")));
+
+        let commands = crate::commands::declared_commands_for_tests();
+        let init = crate::commands::find_command("init", &commands).unwrap();
+        let mut command = process_slash_command::prompt_slash_command_messages(
+            init,
+            "",
+            vec![
+                UserContent::Text("inspect @note.txt#L2".into()),
+                UserContent::Text("keep the reference from the first text block".into()),
+            ],
+            None,
+            vec![UserContent::Image {
+                media_type: "image/png".into(),
+                data: "aW1hZ2U=".into(),
+            }],
+            Vec::new(),
+            Some("command".to_string()),
+        );
+        futures::executor::block_on(process_slash_command::add_prompt_command_attachments(
+            &mut command,
+            1,
+            &crate::tool::ToolUseContext::default(),
+        ));
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(prompt.messages[0].uuid, "outer-layer");
+        assert!(is_the_file(&prompt.messages[1]), "{:?}", prompt.messages);
+        assert_eq!(command.messages[0].uuid, "command");
+        assert!(is_the_file(&command.messages[2]), "{:?}", command.messages);
+        assert!(matches!(
+            &command.messages.last().unwrap().kind,
+            RenderableMessageKind::Attachment(
+                crate::utils::attachments::Attachment::CommandPermissions { .. }
+            )
+        ));
     }
 
     /// CC `processUserInput.ts:337-344` `inputString` (the last block's text
@@ -695,7 +852,7 @@ mod tests {
             serde_json::json!({"type": "text", "text": "/does-not-exist"}),
         ]);
         input.image_metadata_texts = vec!["[Image: a]".to_string()];
-        let result = process_user_input_base(input);
+        let result = futures::executor::block_on(process_user_input_base(input));
 
         assert!(!result.should_query);
         assert_eq!(
@@ -749,7 +906,7 @@ mod tests {
         };
         let mut input = params("unused");
         input.input = PromptValue::Blocks(vec![block("before"), block("/does-not-exist")]);
-        let result = process_user_input_base(input);
+        let result = futures::executor::block_on(process_user_input_base(input));
 
         let rows = result
             .messages
