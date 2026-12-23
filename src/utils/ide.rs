@@ -175,6 +175,19 @@ pub fn get_ide_client_name(
     }
 }
 
+/// Maps to: CC `utils/ide.ts:1179-1186` `getConnectedIdeName`. Without a
+/// connected client it is still the terminal's name when that is a supported
+/// IDE's, as `getIdeClientName(undefined)` answers.
+pub fn get_connected_ide_name(
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
+) -> Option<String> {
+    get_ide_client_name(mcp_clients.iter().find(|client| {
+        client
+            .as_connected()
+            .is_some_and(|client| client.name == "ide")
+    }))
+}
+
 /// Maps to: CC `utils/ide.ts:838-845` `hasAccessToIDEExtensionDiffFeature`:
 /// whether the given MCP clients include a connected one named `ide`.
 pub fn has_access_to_ide_extension_diff_feature(

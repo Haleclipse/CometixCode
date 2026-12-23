@@ -84,13 +84,16 @@ pub fn ide_selection_from_selection_data(data: &SelectionData) -> Option<IdeSele
 }
 
 /// Parse MCP `selection_changed` params (CC `SelectionChangedSchema.params`).
+/// `None` where the schema refuses them, which drops the notification: its
+/// strings are `.optional()`, so a `null` one is refused too.
 pub fn parse_selection_changed_params(params: Option<&serde_json::Value>) -> Option<SelectionData> {
     let obj = params?.as_object()?;
-    let text = obj.get("text").and_then(|v| v.as_str()).map(str::to_string);
-    let file_path = obj
-        .get("filePath")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let optional_string = |key: &str| match obj.get(key) {
+        None => Some(None),
+        Some(value) => value.as_str().map(|value| Some(value.to_string())),
+    };
+    let text = optional_string("text")?;
+    let file_path = optional_string("filePath")?;
 
     let selection = match obj.get("selection") {
         None | Some(serde_json::Value::Null) => None,

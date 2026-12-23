@@ -80,6 +80,10 @@ pub struct QueryParams {
     /// Maps to: CC `query.ts:192` `QueryParams.skipCacheWrite`, which forked
     /// agents pass (`forkedAgent.ts:555`).
     pub skip_cache_write: bool,
+    /// Maps to: CC `processUserInput`'s `ideSelection`
+    /// (`processUserInput.ts:115`), which the prompt's attachments include:
+    /// the REPL leaves those to the query's start.
+    pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
     /// Maps to: CC `QueryParams.toolUseContext` — the canonical seeded context
     /// carried into the query loop: its store handle, options, the host's
     /// shared objects and the content-replacement state.
@@ -733,15 +737,26 @@ where
                 .rposition(|message| message.uuid() == params.turn_id)
         })
         .flatten();
+    let command_permissions = prompt.and_then(|prompt| {
+        crate::utils::attachments::command_permissions_position(&model_messages[prompt..])
+    });
     let attachment_input = prompt.and_then(|prompt| {
-        let submitted = &model_messages[prompt..];
-        let end = crate::utils::attachments::command_permissions_position(submitted).unwrap_or(1);
-        crate::utils::attachments::submitted_input_text(&params.input, &submitted[..end], 0)
+        let end = prompt + command_permissions.unwrap_or(1);
+        crate::utils::attachments::submitted_input_text(
+            &params.input,
+            &model_messages[prompt..end],
+            0,
+        )
     });
     if let (Some(prompt), Some(attachment_input)) = (prompt, attachment_input) {
         let attachments = crate::utils::attachments::get_submitted_input_attachments(
             &attachment_input,
             &mut params.tool_use_context,
+            // A prompt command passes none (`processSlashCommand.tsx:1229`).
+            params
+                .ide_selection
+                .as_ref()
+                .filter(|_| command_permissions.is_none()),
             &model_messages[..prompt],
             &params.query_source,
         )
@@ -3273,8 +3288,10 @@ where
                 messages: &attachment_history,
                 query_source: &params.query_source,
                 queued_commands: queued_commands_snapshot,
-                // CC query.ts's post-tool pass: `getAttachmentMessages(null, …)`.
+                // CC query.ts's post-tool pass: `getAttachmentMessages(null, …,
+                // null, …)`.
                 input: None,
+                ide_selection: None,
             },
         )
         .await
@@ -5457,6 +5474,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
             system_prompt: Vec::new(),
             user_context: Default::default(),
@@ -5695,6 +5713,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context,
         };
         let seen_read_file_state = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -5844,6 +5863,7 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6045,6 +6065,7 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6217,6 +6238,7 @@ mod tests {
             fallback_model: Some("claude-fallback-model".to_string()),
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6620,6 +6642,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -6793,6 +6816,7 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
+                ide_selection: None,
                 tool_use_context: crate::tool::ToolUseContext::default(),
             };
             let (event_tx, event_rx) = async_channel::unbounded();
@@ -6911,6 +6935,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default()
                 .with_content_replacement_state(Some(holder.clone())),
         };
@@ -7174,6 +7199,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
 
@@ -7273,6 +7299,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7415,6 +7442,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7539,6 +7567,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7665,6 +7694,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7783,6 +7813,7 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
+                ide_selection: None,
                 tool_use_context: crate::tool::ToolUseContext {
                     can_use_tool: answering_can_use_tool(|_| {
                         PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
@@ -7913,6 +7944,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         }
     }
@@ -8072,6 +8104,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: seed,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -8231,6 +8264,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8336,6 +8370,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8541,6 +8576,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: host_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8723,6 +8759,7 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
+                ide_selection: None,
                 tool_use_context,
             };
             let deps = AskingWriteDeps {
@@ -8840,6 +8877,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context,
         };
         let deps = ToolUseDeps {
@@ -8976,6 +9014,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9061,6 +9100,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
@@ -9207,6 +9247,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
@@ -9327,6 +9368,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9438,6 +9480,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9632,6 +9675,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: tool_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9778,6 +9822,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9860,6 +9905,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -10023,6 +10069,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context,
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10185,6 +10232,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()])
@@ -10390,6 +10438,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context,
         }
     }
@@ -10882,6 +10931,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
         };
         let handle = spawn_query(
@@ -11025,6 +11075,7 @@ mod permission_request_resolution_tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();

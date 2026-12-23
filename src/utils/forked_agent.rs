@@ -584,6 +584,7 @@ where
         // CC `forkedAgent.ts:553-555`.
         max_output_tokens_override: max_output_tokens,
         skip_cache_write,
+        ide_selection: None,
         tool_use_context: isolated,
     };
 

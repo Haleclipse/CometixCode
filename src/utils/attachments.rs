@@ -716,6 +716,10 @@ pub struct GetAttachmentMessagesParams<'a> {
     /// Maps to: CC `getAttachments` 1st param `input`: the submitted prompt
     /// on the turn-zero pass, `null` on the post-tool pass (query.ts).
     pub input: Option<&'a str>,
+    /// Maps to: CC `getAttachments` 3rd param `ideSelection`: what is
+    /// selected in the IDE as the prompt is submitted, `null` on the
+    /// post-tool pass.
+    pub ide_selection: Option<&'a crate::hooks::use_ide_selection::IdeSelection>,
 }
 
 /// Maps to CC `utils/attachments.ts#generateFileAttachment` `mode`.
@@ -1419,8 +1423,8 @@ pub(crate) fn submitted_input_text(
     is_expanded.then(|| text.collect::<Vec<_>>().join(" "))
 }
 
-/// Maps to: CC `getAttachmentMessages(input, …, [], messages, querySource)`
-/// for a submitted prompt: what `input` mentions, then the changed files,
+/// Maps to: CC `getAttachmentMessages(input, …, ideSelection, [], messages,
+/// querySource)` for a submitted prompt: what `input` mentions, then the changed files,
 /// nested memory, skill listing and the rest of the shared phase. `messages`
 /// is the history before the prompt, as CC passes it: the reminders that come
 /// back every few turns count the turns in it. No queued commands: they are
@@ -1429,6 +1433,7 @@ pub(crate) fn submitted_input_text(
 pub(crate) async fn get_submitted_input_attachments(
     input: &str,
     tool_use_context: &mut ToolUseContext,
+    ide_selection: Option<&crate::hooks::use_ide_selection::IdeSelection>,
     messages: &[Message],
     query_source: &QuerySource,
 ) -> Vec<Message> {
@@ -1440,6 +1445,7 @@ pub(crate) async fn get_submitted_input_attachments(
             query_source,
             queued_commands: Vec::new(),
             input: Some(input),
+            ide_selection,
         })
         .await,
     );
@@ -2198,6 +2204,7 @@ pub async fn get_attachments(
         query_source,
         queued_commands,
         input,
+        ide_selection,
     } = params;
 
     // Maps to: CC `utils/attachments.ts:752-761` — bare/simple mode skips the
@@ -2336,6 +2343,10 @@ pub async fn get_attachments(
     // `verify_plan_reminder` waits on `pendingPlanVerification`, not ported.
     let is_main_thread = tool_use_context.agent_id.is_none();
     if is_main_thread {
+        if let Some(ide_selection) = ide_selection {
+            attachments.extend(get_selected_lines_from_ide(ide_selection, tool_use_context));
+            attachments.extend(get_opened_file_from_ide(ide_selection, tool_use_context).await);
+        }
         attachments.extend(get_output_style_attachment());
     }
     attachments.extend(ide_diagnostics);
@@ -2985,11 +2996,7 @@ async fn get_nested_memory_attachments(
     if triggers.is_empty() {
         return Vec::new();
     }
-    let original_cwd = crate::bootstrap::state::get_original_cwd();
-    // CC `:1801` `pathInAllowedWorkingPath(filePath,
-    // appState.toolPermissionContext)` checks the working directories as they
-    // are — the original cwd and the additional ones (`filesystem.ts:667-674`
-    // `allWorkingDirectories`); the current cwd is not added.
+    // CC `:2179` reads the app state once for the pass.
     let permission_context = tool_use_context
         .get_app_state()
         .tool_permission_context
@@ -3001,59 +3008,152 @@ async fn get_nested_memory_attachments(
     // Read insertion before the terminal step can join this same live pass.
     while let Some(trigger) = triggers.next_or_clear(trigger_index) {
         trigger_index += 1;
-        if !crate::utils::permissions::filesystem::path_in_allowed_working_path(
-            &trigger,
-            &permission_context,
-            None,
-        ) {
-            continue;
-        }
-        let target = crate::utils::path::expand_path(&trigger, None)
-            .unwrap_or_else(|_| std::path::PathBuf::from(&trigger));
-        let mut processed_paths = std::collections::HashSet::new();
-        // Rust's memory discovery helpers are synchronous, so yield explicitly
-        // at CC's first awaited discovery boundary. This lets a changed-file
-        // Read insertion join the live Set before the terminal iterator step.
+        attachments.extend(
+            get_nested_memory_attachments_for_file(&trigger, tool_use_context, &permission_context)
+                .await,
+        );
+    }
+    attachments
+}
+
+/// Maps to: CC `utils/attachments.ts:1792-1862`
+/// `getNestedMemoryAttachmentsForFile`: the managed and user rules for the
+/// file, the memory of the directories from the original cwd down to it, and
+/// the conditional rules of those above.
+async fn get_nested_memory_attachments_for_file(
+    file_path: &str,
+    tool_use_context: &mut ToolUseContext,
+    permission_context: &crate::tool::ToolPermissionContext,
+) -> Vec<AttachmentContinuation> {
+    let mut attachments = Vec::new();
+    // CC `:1801` `pathInAllowedWorkingPath(filePath,
+    // appState.toolPermissionContext)` checks the working directories as they
+    // are — the original cwd and the additional ones (`filesystem.ts:667-674`
+    // `allWorkingDirectories`); the current cwd is not added.
+    if !crate::utils::permissions::filesystem::path_in_allowed_working_path(
+        file_path,
+        permission_context,
+        None,
+    ) {
+        return attachments;
+    }
+    let original_cwd = crate::bootstrap::state::get_original_cwd();
+    let target = crate::utils::path::expand_path(file_path, None)
+        .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
+    let mut processed_paths = std::collections::HashSet::new();
+    // Rust's memory discovery helpers are synchronous, so yield explicitly
+    // at CC's first awaited discovery boundary. This lets a changed-file
+    // Read insertion join the live Set before the terminal iterator step.
+    tokio::task::yield_now().await;
+    let managed_user_rules = crate::utils::claudemd::get_managed_and_user_conditional_rules(
+        &target,
+        &original_cwd,
+        &mut processed_paths,
+    );
+    attachments.extend(memory_files_to_attachments(
+        managed_user_rules,
+        tool_use_context,
+        Some(&target),
+    ));
+    for directory in get_directories_to_process(&target, &original_cwd) {
         tokio::task::yield_now().await;
-        let managed_user_rules = crate::utils::claudemd::get_managed_and_user_conditional_rules(
+        let files = crate::utils::claudemd::get_memory_files_for_nested_directory(
+            &directory,
             &target,
             &original_cwd,
             &mut processed_paths,
         );
         attachments.extend(memory_files_to_attachments(
-            managed_user_rules,
+            files,
             tool_use_context,
             Some(&target),
         ));
-        for directory in get_directories_to_process(&target, &original_cwd) {
-            tokio::task::yield_now().await;
-            let files = crate::utils::claudemd::get_memory_files_for_nested_directory(
-                &directory,
-                &target,
-                &original_cwd,
-                &mut processed_paths,
-            );
-            attachments.extend(memory_files_to_attachments(
-                files,
-                tool_use_context,
-                Some(&target),
-            ));
-        }
-        for directory in get_cwd_level_directories(&original_cwd) {
-            tokio::task::yield_now().await;
-            let files = crate::utils::claudemd::get_conditional_rules_for_cwd_level_directory(
-                &directory,
-                &target,
-                &original_cwd,
-                &mut processed_paths,
-            );
-            attachments.extend(memory_files_to_attachments(
-                files,
-                tool_use_context,
-                Some(&target),
-            ));
-        }
     }
+    for directory in get_cwd_level_directories(&original_cwd) {
+        tokio::task::yield_now().await;
+        let files = crate::utils::claudemd::get_conditional_rules_for_cwd_level_directory(
+            &directory,
+            &target,
+            &original_cwd,
+            &mut processed_paths,
+        );
+        attachments.extend(memory_files_to_attachments(
+            files,
+            tool_use_context,
+            Some(&target),
+        ));
+    }
+    attachments
+}
+
+/// Maps to: CC `utils/attachments.ts:1614-1644` `getSelectedLinesFromIDE` —
+/// the text selected in the connected IDE, unless its file may not be read.
+fn get_selected_lines_from_ide(
+    ide_selection: &crate::hooks::use_ide_selection::IdeSelection,
+    tool_use_context: &ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::utils::process_env::JsTruthy as _;
+    let ide_name = crate::utils::ide::get_connected_ide_name(&tool_use_context.mcp_clients);
+    let (Some(ide_name), Some(line_start), Some(content), Some(filename)) = (
+        ide_name.truthy(),
+        ide_selection.line_start,
+        ide_selection.text.clone().truthy(),
+        ide_selection.file_path.clone().truthy(),
+    ) else {
+        return Vec::new();
+    };
+    let cwd = crate::utils::cwd::get_cwd();
+    let app_state = tool_use_context.get_app_state();
+    if is_file_read_denied(&filename, &app_state.tool_permission_context, &cwd) {
+        return Vec::new();
+    }
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::SelectedLinesInIde {
+            ide_name,
+            line_start: u64::from(line_start),
+            line_end: (u64::from(line_start) + u64::from(ide_selection.line_count))
+                .saturating_sub(1),
+            display_path: crate::utils::path::node_path_relative(
+                &cwd,
+                std::path::Path::new(&filename),
+            ),
+            filename,
+            content,
+        },
+    ))]
+}
+
+/// Maps to: CC `utils/attachments.ts:1864-1892` `getOpenedFileFromIDE` — the
+/// file open in the IDE with nothing selected in it, after the memory files
+/// that apply to it.
+async fn get_opened_file_from_ide(
+    ide_selection: &crate::hooks::use_ide_selection::IdeSelection,
+    tool_use_context: &mut ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::utils::process_env::JsTruthy as _;
+    let Some(filename) = ide_selection.file_path.clone().truthy() else {
+        return Vec::new();
+    };
+    if ide_selection.text.clone().truthy().is_some() {
+        return Vec::new();
+    }
+    let permission_context = tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .clone();
+    if is_file_read_denied(
+        &filename,
+        &permission_context,
+        &crate::utils::cwd::get_cwd(),
+    ) {
+        return Vec::new();
+    }
+    let mut attachments =
+        get_nested_memory_attachments_for_file(&filename, tool_use_context, &permission_context)
+            .await;
+    attachments.push(attachment_continuation(AttachmentMessage::new(
+        Attachment::OpenedFileInIde { filename },
+    )));
     attachments
 }
 
@@ -4364,6 +4464,7 @@ mod tests {
             query_source: &QuerySource::Agent,
             queued_commands: Vec::new(),
             input: None,
+            ide_selection: None,
         })
         .await;
         let queued = attachments
@@ -4425,6 +4526,7 @@ mod tests {
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
             input: None,
+            ide_selection: None,
         })
         .await;
         assert!(!attachments.iter().any(|attachment| matches!(
@@ -4458,6 +4560,7 @@ mod tests {
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
             input: None,
+            ide_selection: None,
         })
         .await;
 
@@ -4735,6 +4838,7 @@ mod tests {
                 query_source: &source,
                 queued_commands: Vec::new(),
                 input: None,
+                ide_selection: None,
             })
             .await;
             assert_eq!(mailbox_texts(&attachments), expected, "{source:?}");
@@ -4828,6 +4932,7 @@ mod tests {
                 query_source: &QuerySource::Prompt,
                 queued_commands: Vec::new(),
                 input: None,
+                ide_selection: None,
             })
             .await,
         )
@@ -4868,6 +4973,7 @@ mod tests {
             query_source: &QuerySource::Agent,
             queued_commands: Vec::new(),
             input: None,
+            ide_selection: None,
         })
         .await;
         assert!(async_hook_responses(&attachments).is_empty());

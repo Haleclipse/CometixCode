@@ -2188,6 +2188,11 @@ struct ExecuteUserInputParams {
     /// CC `onSubmit`'s `stashedPrompt` where a slash command holds it back
     /// (`REPL.tsx:4705`): it returns to the input when this is done.
     held_stash: Option<PromptStash>,
+    /// CC `handlePromptSubmit`'s `ideSelection`, for the first command's
+    /// attachments (`handlePromptSubmit.ts:491`): the selection as a typed
+    /// submit found it, before clearing it (`REPL.tsx:4525`, `:4681`), or as
+    /// it is when a group is dequeued (`:5160`).
+    ide_selection: Option<IdeSelection>,
 }
 
 /// What `processUserInput` still holds while it awaits a local command's
@@ -5878,6 +5883,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     fallback_model: None,
                     max_output_tokens_override: None,
                     skip_cache_write: false,
+                    ide_selection: None,
                     tool_use_context: context,
                 };
                 // `:3700-3725`: both kill switches settle before the query.
@@ -6134,6 +6140,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         fallback_model: None,
                         max_output_tokens_override: None,
                         skip_cache_write: false,
+                        ide_selection: None,
                         tool_use_context: context,
                     };
                     // `:3700-3725`: both kill switches settle before the query.
@@ -6213,13 +6220,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // an empty list for a remote session, which this port has not built. The
     // hook's `onSelect` is this channel, drained into the state below.
     //
-    // SEAM (recorded, not implemented in this slice):
-    // - CC feeds `ideSelection` into handlePromptSubmit → processUserInput →
-    //   attachments (getSelectedLinesFromIDE / getOpenedFileFromIDE,
-    //   attachments.ts:1615-1629); Cometix's selection is display-only today.
-    // - CC's 4-state `useIdeConnectionStatus` (connected/pending/disconnected/
-    //   null) and the disconnected-notification family remain unwired; only
-    //   the strict connected gate exists here.
+    // SEAM (recorded, not implemented in this slice): CC's 4-state
+    // `useIdeConnectionStatus` (connected/pending/disconnected/null) and the
+    // disconnected-notification family remain unwired; only the strict
+    // connected gate exists here.
     let ide_selection_channel =
         hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<IdeSelection>()));
     let mcp_clients =
@@ -7355,6 +7359,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         fallback_model: None,
                         max_output_tokens_override: None,
                         skip_cache_write: false,
+                        ide_selection: None,
                         tool_use_context: context,
                     },
                     &terminal_title,
@@ -8525,6 +8530,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     from_keybinding,
                     is_query_active_for_immediate,
                     held_stash: mut stash_to_restore,
+                    ide_selection,
                 } = request;
                 let mut held_stash = held_stash;
                 // CC `REPL.tsx:4664-4665`: SessionStart hook context is in
@@ -9475,6 +9481,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let command_permission_context =
                             apply_repl_command_allowed_tools(&app_store_for_submit, &allowed_tools);
                         if let Some(mut params) = query_params {
+                            params.ide_selection = ide_selection;
                             // C3c-4: the submitted user rows already entered the
                             // ONE history as `Message` entries; both query views
                             // are projections of it. Pasted images are blocks of
@@ -9567,12 +9574,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let execute_queued_input = {
         let execute_user_input = execute_user_input.clone();
         Handler::<Vec<crate::utils::message_queue_manager::QueuedCommand>>::from(move |commands| {
+            // Read before the call, which must not run under the read guard.
+            let ide_selection = ide_selection.read().clone();
             execute_user_input(ExecuteUserInputParams {
                 commands,
                 typed: false,
                 from_keybinding: false,
                 is_query_active_for_immediate: false,
                 held_stash: None,
+                ide_selection,
             })
         })
     };
@@ -9827,12 +9837,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 from_keybinding,
                 is_query_active_for_immediate: false,
                 held_stash: stash_to_restore,
+                // A `!` command collects no attachments yet.
+                ide_selection: None,
             });
             return;
         }
         let is_query_active_for_immediate = query_guard_for_on_submit.is_active()
             || is_external_loading_state.get()
             || !pending_responses.read().is_empty();
+        // The prompt's attachments take the selection cleared here.
+        let submitted_ide_selection = ide_selection_for_submit.read().clone();
         // Everything but the immediate local-jsx path (`REPL.tsx:4302-4430`)
         // processes now and clears here, before the SessionStart wait and
         // whatever the submit then does (`:4525-4528`).
@@ -9879,6 +9893,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             from_keybinding,
             is_query_active_for_immediate,
             held_stash: stash_to_restore,
+            ide_selection: submitted_ide_selection,
         });
     };
 
@@ -16934,6 +16949,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
         };
 
@@ -17195,6 +17211,7 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
+                ide_selection: None,
                 tool_use_context: ToolUseContext::default(),
             };
             apply_repl_query_turn_context(
@@ -17350,6 +17367,7 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context,
         };
 

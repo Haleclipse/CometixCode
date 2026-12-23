@@ -1132,6 +1132,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         fallback_model: None,
         max_output_tokens_override: None,
         skip_cache_write: false,
+        ide_selection: None,
         tool_use_context: agent_tool_use_context.clone(),
     };
     // A4: spawn_query synchronously hydrates an empty native tool pool before
@@ -3850,6 +3851,7 @@ mod tests {
                 fallback_model: None,
                 max_output_tokens_override: None,
                 skip_cache_write: false,
+                ide_selection: None,
                 tool_use_context: ToolUseContext::default(),
             },
             StreamedTurnDeps {

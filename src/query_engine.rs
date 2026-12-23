@@ -2121,6 +2121,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             fallback_model: fallback_model.clone(),
             max_output_tokens_override: None,
             skip_cache_write: false,
+            ide_selection: None,
             tool_use_context: context.clone(),
             system_prompt: system_prompt.clone(),
             user_context: user_context.clone(),
@@ -3289,9 +3290,15 @@ async fn insert_input_attachments(
     let read = tokio::task::spawn_blocking(move || {
         async_context.sync_scope(|| {
             crate::utils::process_runtime::block_on_from_sync(async move {
-                let attachments =
-                    get_submitted_input_attachments(&text, &mut context, &history, &query_source)
-                        .await;
+                // `QueryEngine.ts:416-428` passes no `ideSelection`.
+                let attachments = get_submitted_input_attachments(
+                    &text,
+                    &mut context,
+                    None,
+                    &history,
+                    &query_source,
+                )
+                .await;
                 (context, attachments)
             })
         })

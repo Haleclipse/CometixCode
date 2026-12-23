@@ -160,6 +160,7 @@ where
         fallback_model: None,
         max_output_tokens_override: None,
         skip_cache_write: false,
+        ide_selection: None,
         tool_use_context: context,
     };
     let mut turn_count = 0;
