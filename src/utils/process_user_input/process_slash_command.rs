@@ -70,6 +70,9 @@ pub enum LocalCommandUi {
     Skills,
     Stats,
     Mobile,
+    Feedback {
+        initial_description: String,
+    },
     Doctor,
     Diff,
     Sandbox,
@@ -1218,6 +1221,22 @@ pub(crate) fn call_usage(
 define_local_ui_call!(call_help, LocalCommandUi::Help);
 define_local_ui_call!(call_hooks, LocalCommandUi::Hooks);
 define_local_ui_call!(call_mobile, LocalCommandUi::Mobile);
+/// Maps to: CC `commands/feedback/feedback.tsx:38-50` `call`: the arguments
+/// start the description.
+pub(crate) fn call_feedback(
+    command: &Command,
+    args: &str,
+    _uuid: Option<String>,
+    _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
+) -> ProcessUserInputBaseResult {
+    open_local_command_ui(
+        LocalCommandUi::Feedback {
+            initial_description: args.to_string(),
+        },
+        invocation(command, args),
+    )
+}
 /// Maps to: CC `commands/fast/fast.tsx:227-260` `call`. The org status CC
 /// awaits first (`prefetchFastModeStatus`, :239) has no counterpart here
 /// (Cometix-specific deviation, `utils/fast_mode.rs`).

@@ -49,6 +49,9 @@ pub struct TextInputProps<'a> {
     pub on_change: Handler<String>,
     pub on_submit: HandlerMut<'a, String>,
     pub on_exit: HandlerMut<'a, ()>,
+    /// Maps to CC `onExitMessage` as it is called with `true`: the first
+    /// Ctrl+C, or Ctrl+D on an empty input.
+    pub on_exit_message: HandlerMut<'a, ()>,
     pub on_history_up: HandlerMut<'a, ()>,
     pub on_history_down: HandlerMut<'a, ()>,
     pub on_clear_input: Handler<()>,
@@ -140,6 +143,14 @@ pub fn TextInput<'a>(
     }
     if state.exit.take_should_exit() {
         (props.on_exit)(());
+    }
+    let exit_pending = state.exit.ctrl_c.is_pending() || state.exit.ctrl_d.is_pending();
+    let mut exit_was_pending = hooks.use_state(|| false);
+    if exit_pending != exit_was_pending.get() {
+        exit_was_pending.set(exit_pending);
+        if exit_pending {
+            (props.on_exit_message)(());
+        }
     }
 
     element! {

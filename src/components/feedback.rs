@@ -1,11 +1,21 @@
 //! Maps to: CC `components/Feedback.tsx`.
 //!
-//! This file ports the feedback dialog state rendering and pure data helpers.
-//! Telemetry is intentionally not implemented. The network/OAuth submission path
-//! is represented by an explicit safe-disabled seam because this repository's
-//! standing safety policy forbids executing OAuth/apiKeyHelper/external login
-//! flows outside a dedicated auth/network slice.
+//! @cometix offset: a report goes to this repository's GitHub issues and
+//! nowhere else. Nothing is posted to Anthropic (`submitFeedback` stays a
+//! closed stub), so no transcript or git metadata is collected, and the
+//! consent screen names what the issue carries.
 
+use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
+use crate::components::design_system::byline::Byline;
+use crate::components::design_system::dialog::Dialog;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
+use crate::components::text_input::TextInput;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::ExitState;
+use crate::keybindings::keybinding_context::KeybindingRuntime;
+use crate::keybindings::types::ContextName;
+use crate::keybindings::use_keybinding::use_keybinding;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
+use crate::types::message::AssistantContent;
 use crate::utils::string_utils::encode_uri_component;
 use iocraft::prelude::*;
 use regex::Regex;
@@ -13,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 pub const GITHUB_URL_LIMIT: usize = 7250;
-pub const GITHUB_ISSUES_REPO_URL: &str = "https://github.com/anthropics/claude-code/issues";
+pub const GITHUB_ISSUES_REPO_URL: &str = "https://github.com/Haleclipse/CometixCode/issues";
 
 static QUOTED_ANTHROPIC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""(sk-ant[^\s"']{24,})""#).expect("valid anthropic quoted key regex")
@@ -58,27 +68,36 @@ static GENERIC_SECRET_ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid generic secret env regex")
 });
 
+/// CC's patterns look around their boundaries without consuming them; these
+/// match them, so a key right after a redacted one needs another pass.
+fn replace_until_stable(pattern: &Regex, mut text: String, replacement: &str) -> String {
+    loop {
+        match pattern.replace_all(&text, replacement) {
+            std::borrow::Cow::Borrowed(_) => return text,
+            std::borrow::Cow::Owned(next) => text = next,
+        }
+    }
+}
+
 /// Maps to: CC `Feedback.tsx#redactSensitiveInfo`.
 pub fn redact_sensitive_info(text: &str) -> String {
     let mut redacted = text.to_string();
     redacted = QUOTED_ANTHROPIC_KEY_RE
         .replace_all(&redacted, r#""[REDACTED_API_KEY]""#)
         .into_owned();
-    redacted = ANTHROPIC_KEY_RE
-        .replace_all(&redacted, "${1}[REDACTED_API_KEY]${3}")
-        .into_owned();
+    redacted = replace_until_stable(&ANTHROPIC_KEY_RE, redacted, "${1}[REDACTED_API_KEY]${3}");
     redacted = AWS_LABEL_KEY_RE
         .replace_all(&redacted, r#"AWS key: "[REDACTED_AWS_KEY]""#)
         .into_owned();
     redacted = AWS_AKIA_RE
         .replace_all(&redacted, "[REDACTED_AWS_KEY]")
         .into_owned();
-    redacted = GCP_KEY_RE
-        .replace_all(&redacted, "${1}[REDACTED_GCP_KEY]${3}")
-        .into_owned();
-    redacted = GCP_SERVICE_ACCOUNT_RE
-        .replace_all(&redacted, "${1}[REDACTED_GCP_SERVICE_ACCOUNT]${3}")
-        .into_owned();
+    redacted = replace_until_stable(&GCP_KEY_RE, redacted, "${1}[REDACTED_GCP_KEY]${3}");
+    redacted = replace_until_stable(
+        &GCP_SERVICE_ACCOUNT_RE,
+        redacted,
+        "${1}[REDACTED_GCP_SERVICE_ACCOUNT]${3}",
+    );
     redacted = X_API_KEY_RE
         .replace_all(&redacted, "${1}[REDACTED_API_KEY]")
         .into_owned();
@@ -129,10 +148,19 @@ pub struct FeedbackIssueEnvironment {
 }
 
 impl Default for FeedbackIssueEnvironment {
+    /// CC `env.platform` (`process.platform`) and `env.terminal`.
     fn default() -> Self {
+        let env = crate::utils::env::get();
+        let platform = match env.platform {
+            crate::utils::env::Platform::MacOS => "darwin",
+            crate::utils::env::Platform::Linux => "linux",
+            crate::utils::env::Platform::Windows => "win32",
+        };
         Self {
-            platform: std::env::consts::OS.to_string(),
-            terminal: crate::utils::process_env::var("TERM")
+            platform: platform.to_string(),
+            terminal: env
+                .terminal
+                .clone()
                 .unwrap_or_else(|| "unknown".to_string()),
             version: option_env!("CARGO_PKG_VERSION").map(ToOwned::to_owned),
         }
@@ -166,8 +194,14 @@ pub fn create_github_issue_url_with_env(
     let sanitized_title = redact_sensitive_info(title);
     let sanitized_description = redact_sensitive_info(description);
     let version = env.version.as_deref().unwrap_or("unknown");
+    // No submission, so no ID: the line CC would leave empty is left out.
+    let id_line = if feedback_id.is_empty() {
+        String::new()
+    } else {
+        format!("- Feedback ID: {feedback_id}\n")
+    };
     let body_prefix = format!(
-        "**Bug Description**\n{sanitized_description}\n\n**Environment Info**\n- Platform: {}\n- Terminal: {}\n- Version: {}\n- Feedback ID: {feedback_id}\n\n**Errors**\n```json\n",
+        "**Bug Description**\n{sanitized_description}\n\n**Environment Info**\n- Platform: {}\n- Terminal: {}\n- Version: {}\n{id_line}\n**Errors**\n```json\n",
         env.platform, env.terminal, version
     );
     let error_suffix = "\n```\n";
@@ -225,24 +259,33 @@ pub fn create_github_issue_url_with_env(
     )
 }
 
-/// Maps to: CC `Feedback.tsx#createFallbackTitle`.
+/// Maps to: CC `Feedback.tsx#createFallbackTitle`. Lengths and positions are
+/// JS string lengths (UTF-16 units).
 pub fn create_fallback_title(description: &str) -> String {
+    let units = |text: &str| text.encode_utf16().count();
     let first_line = description.split('\n').next().unwrap_or("");
-    if first_line.len() <= 60 && first_line.len() > 5 {
+    if units(first_line) <= 60 && units(first_line) > 5 {
         return first_line.to_string();
     }
 
-    let mut truncated = first_line.chars().take(60).collect::<String>();
-    if first_line.chars().count() > 60 {
-        if let Some(last_space) = truncated.rfind(' ') {
-            if last_space > 30 {
-                truncated.truncate(last_space);
-            }
+    let mut used = 0;
+    let mut truncated: String = first_line
+        .chars()
+        .take_while(|character| {
+            used += character.len_utf16();
+            used <= 60
+        })
+        .collect();
+    if units(first_line) > 60 {
+        if let Some(last_space) = truncated.rfind(' ')
+            && units(&truncated[..last_space]) > 30
+        {
+            truncated.truncate(last_space);
         }
         truncated.push_str("...");
     }
 
-    if truncated.len() < 10 {
+    if units(&truncated) < 10 {
         "Bug Report".to_string()
     } else {
         truncated
@@ -289,10 +332,9 @@ pub struct FeedbackSubmitResult {
 
 /// Maps to: CC `Feedback.tsx#submitFeedback`.
 ///
-/// Current safe behavior: returns `disabled_by_policy=true` and performs no
-/// OAuth refresh, auth-header lookup, or network POST. Follow-up parity work
-/// should wire this to `services/api`/auth once the active slice explicitly
-/// permits external feedback submission.
+/// @cometix offset: reports go to this repository's issues, so this returns
+/// `disabled_by_policy=true` and performs no OAuth refresh, auth-header
+/// lookup, or network POST.
 pub async fn submit_feedback_safe_disabled(
     _data: FeedbackData,
     _signal_cancelled: bool,
@@ -313,181 +355,313 @@ pub enum FeedbackStep {
     Done,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FeedbackGitState {
-    pub branch_name: String,
-    pub commit_hash: Option<String>,
-    pub remote_url: Option<String>,
-    pub is_head_on_remote: bool,
-    pub is_clean: bool,
-}
+/// Maps to: CC `generateTitle`'s system prompt (`Feedback.tsx:592-605`).
+const TITLE_SYSTEM_PROMPT: [&str; 12] = [
+    "Generate a concise, technical issue title (max 80 chars) for a public GitHub issue based on this bug report for Claude Code.",
+    "Claude Code is an agentic coding CLI based on the Anthropic API.",
+    "The title should:",
+    "- Include the type of issue [Bug] or [Feature Request] as the first thing in the title",
+    "- Be concise, specific and descriptive of the actual problem",
+    "- Use technical terminology appropriate for a software issue",
+    "- For error messages, extract the key error (e.g., \"Missing Tool Result Block\" rather than the full message)",
+    "- Be direct and clear for developers to understand the problem",
+    "- If you cannot determine a clear issue, use \"Bug Report: [brief description]\"",
+    "- Any LLM API errors are from the Anthropic API, not from any other model provider",
+    "Your response will be directly used as the title of the Github issue, and as such should not contain any other commentary or explaination",
+    "Examples of good titles include: \"[Bug] Auto-Compact triggers to soon\", \"[Bug] Anthropic API Error: Missing Tool Result Block\", \"[Bug] Error: Invalid Model Name for Opus\"",
+];
 
-/// Maps to: CC `Feedback.tsx` consent git metadata string.
-pub fn feedback_git_state_summary(git_state: &FeedbackGitState) -> String {
-    let mut summary = git_state.branch_name.clone();
-    if let Some(commit_hash) = git_state.commit_hash.as_deref() {
-        summary.push_str(", ");
-        summary.push_str(&commit_hash.chars().take(7).collect::<String>());
-    }
-    if let Some(remote_url) = git_state.remote_url.as_deref() {
-        summary.push_str(" @ ");
-        summary.push_str(remote_url);
-    }
-    if !git_state.is_head_on_remote {
-        summary.push_str(", not synced");
-    }
-    if !git_state.is_clean {
-        summary.push_str(", has local changes");
-    }
-    summary
-}
+/// Maps to: CC `generateTitle` (`Feedback.tsx:586-634`).
+async fn generate_title(description: &str) -> String {
+    let system_prompt: crate::services::api::claude::SystemPrompt = TITLE_SYSTEM_PROMPT
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    let mut options = crate::services::api::claude::Options::new(
+        crate::utils::model::model::get_small_fast_model(),
+        "feedback".to_string(),
+    );
+    options.agents = Vec::new();
+    options.mcp_tools = Vec::new();
+    options.is_non_interactive_session = false;
+    options.has_append_system_prompt = false;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FeedbackViewData {
-    pub step: FeedbackStep,
-    pub description: String,
-    pub error: Option<String>,
-    pub feedback_id: Option<String>,
-    pub title: Option<String>,
-    pub platform: String,
-    pub terminal: String,
-    pub version: Option<String>,
-    pub git_state: Option<FeedbackGitState>,
-    pub exit_pending: bool,
-    pub exit_key_name: String,
-}
-
-impl Default for FeedbackViewData {
-    fn default() -> Self {
-        let env = FeedbackIssueEnvironment::default();
-        Self {
-            step: FeedbackStep::UserInput,
-            description: String::new(),
-            error: None,
-            feedback_id: None,
-            title: None,
-            platform: env.platform,
-            terminal: env.terminal,
-            version: env.version,
-            git_state: None,
-            exit_pending: false,
-            exit_key_name: "Esc".to_string(),
+    match crate::services::api::claude::query_haiku(&system_prompt, description, None, &options)
+        .await
+    {
+        Ok(response) => {
+            let title = match response.content.first() {
+                Some(AssistantContent::Text(text)) => text.as_str().to_string(),
+                _ => "Bug Report".to_string(),
+            };
+            if crate::services::api::errors::starts_with_api_error_prefix(&title) {
+                create_fallback_title(description)
+            } else {
+                title
+            }
+        }
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            create_fallback_title(description)
         }
     }
 }
 
-/// Maps to: CC `Feedback.tsx` `Dialog.inputGuide` branches.
-pub fn feedback_input_guide(data: &FeedbackViewData) -> Option<String> {
-    if data.exit_pending {
-        return Some(format!("Press {} again to exit", data.exit_key_name));
-    }
-    match data.step {
-        FeedbackStep::UserInput => Some("Enter to continue · Esc to cancel".to_string()),
-        FeedbackStep::Consent => Some("Enter to submit · Esc to cancel".to_string()),
-        FeedbackStep::Submitting | FeedbackStep::Done => None,
-    }
+/// Maps to: CC `getSanitizedErrorLogs` (`Feedback.tsx:150-168`).
+fn sanitized_error_logs() -> Vec<FeedbackErrorLog> {
+    let errors = crate::utils::log::get_in_memory_errors()
+        .into_iter()
+        .map(|entry| FeedbackErrorLog {
+            error: Some(entry.error),
+            timestamp: Some(entry.timestamp),
+        })
+        .collect::<Vec<_>>();
+    sanitize_error_logs(&errors)
 }
 
 #[derive(Default, Props)]
-pub struct FeedbackProps {
-    pub data: FeedbackViewData,
+pub struct FeedbackProps<'a> {
+    pub initial_description: String,
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
 }
 
-/// Maps to: CC `components/Feedback.tsx#Feedback` render states.
+/// Maps to: CC `components/Feedback.tsx#Feedback` (`:187-491`).
 #[component]
-pub fn Feedback(props: &FeedbackProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    // CC's `<Text dimColor>` (`Feedback.tsx:410/451/478`, Dialog's input
-    // guide `Dialog.tsx:87`) is ThemedText: the `inactive` foreground, not
-    // SGR dim.
-    let inactive = hooks
+pub fn Feedback<'a>(props: &mut FeedbackProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'a>> {
+    // CC's `<Text dimColor>` is ThemedText's `inactive` foreground.
+    let (inactive, success, permission) = hooks
         .try_use_context::<crate::utils::theme::Theme>()
-        .map(|theme| theme.inactive)
-        .unwrap_or_else(|| crate::utils::theme::current().inactive);
-    let data = props.data.clone();
-    let guide = feedback_input_guide(&data);
-    let version = data.version.as_deref().unwrap_or("unknown").to_string();
+        .map(|theme| (theme.inactive, theme.success, theme.permission))
+        .unwrap_or_else(|| {
+            let theme = crate::utils::theme::current();
+            (theme.inactive, theme.success, theme.permission)
+        });
+    let initial_description = props.initial_description.clone();
+    let description = hooks.use_state(move || initial_description);
+    let cursor_offset = hooks.use_state(|| 0usize);
+    let mut step = hooks.use_state(FeedbackStep::default);
+    let title = hooks.use_state(|| Option::<String>::None);
+    // The `onDone` text, delivered by the next render.
+    let mut closing = hooks.use_state(|| Option::<&'static str>::None);
+    // Set by the key that closes the last screen; later keys do nothing.
+    let mut finished = hooks.use_state(|| false);
+    let columns = hooks.use_terminal_size().0 as usize;
+    let environment = hooks.use_const(FeedbackIssueEnvironment::default);
+    // Read once, so the count the consent screen shows is what the issue
+    // carries (CC reads again at submit and at the link).
+    let errors = hooks.use_const(sanitized_error_logs);
+
+    // `submitReport` (`:218-293`): only the title is asked for.
+    let generate = hooks.use_async_handler(move |description: String| {
+        let mut title = title;
+        let mut step = step;
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+        async_context.clone().scope(async move {
+            // @cometix offset: `submitFeedback` (`:257`) is not run.
+            const SUBMIT_TO_ANTHROPIC: bool = false;
+            if SUBMIT_TO_ANTHROPIC {
+                let _ = submit_feedback_safe_disabled(FeedbackData::default(), false).await;
+            }
+            let request = description.clone();
+            let generated = match crate::utils::process_runtime::runtime_handle_for_detached_work()
+            {
+                Some(runtime) => runtime
+                    .spawn(async_context.scope(async move { generate_title(&request).await }))
+                    .await
+                    .ok(),
+                None => None,
+            };
+            title.set(Some(
+                generated.unwrap_or_else(|| create_fallback_title(&description)),
+            ));
+            step.set(FeedbackStep::Done);
+        })
+    });
+
+    // Typing is the one place `n` must not cancel (`:311-316`).
+    let runtime = hooks
+        .try_use_context::<KeybindingRuntime>()
+        .map(|value| value.clone());
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:no",
+        ContextName::Settings,
+        move || step.get() == FeedbackStep::UserInput,
+        move || {
+            closing.set(Some("Feedback / bug report cancelled"));
+            true
+        },
+    );
+
+    // `useInput` (`:318-353`). The text field stops its own Enter, so the key
+    // that leaves it does not also confirm.
+    hooks.use_propagated_terminal_events({
+        let generate = generate.clone();
+        let errors = errors.clone();
+        move |event| {
+            if event.is_propagation_stopped() || finished.get() {
+                return;
+            }
+            let (enter, space) = match event.event() {
+                TerminalEvent::Key(key)
+                    if key.kind != KeyEventKind::Release && !crate::main::is_suspend_key(key) =>
+                {
+                    (key.code == KeyCode::Enter, key.code == KeyCode::Char(' '))
+                }
+                // A paste is input too: it closes the last screen.
+                TerminalEvent::Paste(_) => (false, false),
+                _ => return,
+            };
+            match step.get() {
+                FeedbackStep::Consent if enter || space => {
+                    step.set(FeedbackStep::Submitting);
+                    let text = description.read().clone();
+                    generate(text);
+                    event.stop_propagation();
+                }
+                FeedbackStep::Done => {
+                    let ready = title.read().clone().filter(|_| enter);
+                    let opened = ready.is_some();
+                    if let Some(ready) = ready {
+                        let text = description.read().clone();
+                        let url = create_github_issue_url("", &ready, &text, &errors);
+                        if let Some(runtime) =
+                            crate::utils::process_runtime::runtime_handle_for_detached_work()
+                        {
+                            runtime.spawn(async move {
+                                let _ = crate::utils::browser::open_browser(&url).await;
+                            });
+                        }
+                    }
+                    finished.set(true);
+                    closing.set(Some(if opened {
+                        "Feedback / bug report opened as a draft GitHub issue"
+                    } else {
+                        "Feedback / bug report not submitted"
+                    }));
+                    event.stop_propagation();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    if let Some(result) = closing.get() {
+        closing.set(None);
+        (props.on_done)(LocalCommandUiDone {
+            result: Some(result.to_string()),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        });
+    }
+
+    // `Dialog.inputGuide` (`:360-384`).
+    let render_input_guide = move |exit_state: ExitState| {
+        if exit_state.pending {
+            element! {
+                Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")), color: inactive, italic: true)
+            }
+            .into_any()
+        } else {
+            match step.get() {
+                FeedbackStep::UserInput | FeedbackStep::Consent => {
+                    element! {
+                        Byline {
+                            KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "continue".to_string())
+                            ConfigurableShortcutHint(action: "confirm:no".to_string(), context: "Confirmation".to_string(),
+                                fallback: "Esc".to_string(), description: "cancel".to_string())
+                        }
+                    }
+                    .into_any()
+                }
+                FeedbackStep::Submitting | FeedbackStep::Done => element! { Fragment }.into_any(),
+            }
+        }
+    };
+
+    let typed = description.read().clone();
+    let environment_line = format!(
+        "{}, {}, v{}",
+        environment.platform,
+        environment.terminal,
+        environment.version.as_deref().unwrap_or("unknown")
+    );
+    let dimmed = |label: &str, value: String| {
+        let mut value = StyledSegment::new(value);
+        value.styles.color = Some(inactive);
+        vec![StyledSegment::new(label.to_string()), value]
+    };
+    let mut enter = StyledSegment::new("Enter ");
+    enter.styles.bold = Some(true);
 
     element! {
-        View(flex_direction: FlexDirection::Column, border_style: BorderStyle::Round, border_color: Color::Cyan, padding_left: 1u32, padding_right: 1u32) {
-            // CC `Dialog.tsx:76-90`: the title and the input guide take the
-            // default `wrap`.
-            Text(content: "Submit Feedback / Bug Report", weight: Weight::Bold, color: Color::Cyan, wrap: TextWrap::Wrap)
-            #(match data.step {
+        Dialog(
+            title: "Submit Feedback / Bug Report".to_string(),
+            color: Some(permission),
+            is_cancel_active: Some(step.get() != FeedbackStep::UserInput),
+            input_guide_renderer: Some(std::sync::Arc::new(render_input_guide) as crate::components::design_system::dialog::DialogInputGuide),
+            on_cancel: move |_| {
+                // `handleCancel` (`:296-309`).
+                closing.set(Some(if step.get() == FeedbackStep::Done {
+                    "Feedback / bug report not submitted"
+                } else {
+                    "Feedback / bug report cancelled"
+                }));
+            },
+        ) {
+            #(match step.get() {
                 FeedbackStep::UserInput => element! {
-                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                    View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                         Text(content: "Describe the issue below:")
-                        Text(content: data.description.clone(), wrap: TextWrap::Wrap)
-                        #(data.error.as_ref().map(|error| element! {
-                            View(flex_direction: FlexDirection::Column) {
-                                Text(content: error.clone(), color: Color::Red, wrap: TextWrap::Wrap)
-                                // CC `:409-411`: `<Text dimColor>`, default `wrap`.
-                                Text(content: "Edit and press Enter to retry, or Esc to cancel", color: inactive, wrap: TextWrap::Wrap)
-                            }
-                        }))
+                        TextInput(
+                            value: Some(description),
+                            cursor_offset: Some(cursor_offset),
+                            focus: true,
+                            show_cursor: true,
+                            columns: columns.saturating_sub(4),
+                            escape_event_passthrough: true,
+                            disable_escape_double_press: true,
+                            on_submit: move |_: String| step.set(FeedbackStep::Consent),
+                            // `onExitMessage` (`:400`): the first press.
+                            on_exit_message: move |_| closing.set(Some("Feedback cancelled")),
+                        )
                     }
                 }.into_any(),
                 FeedbackStep::Consent => element! {
-                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                    View(flex_direction: FlexDirection::Column) {
                         Text(content: "This report will include:")
                         View(flex_direction: FlexDirection::Column, margin_left: 2u32) {
-                            // CC `:420-446`: each line one default-`wrap`
-                            // `<Text>` flow with its value a nested
-                            // `<Text dimColor>`.
-                            Text(
-                                segments: Some({
-                                    let mut value = StyledSegment::new(data.description.clone());
-                                    value.styles.color = Some(inactive);
-                                    vec![StyledSegment::new("- Your feedback / bug description: "), value]
-                                }),
-                                wrap: TextWrap::Wrap,
-                            )
-                            Text(
-                                segments: Some({
-                                    let mut values = StyledSegment::new(format!("{}, {}, v{}", data.platform, data.terminal, version));
-                                    values.styles.color = Some(inactive);
-                                    vec![StyledSegment::new("- Environment info: "), values]
-                                }),
-                                wrap: TextWrap::Wrap,
-                            )
-                            #(data.git_state.as_ref().map(|git_state| element! {
-                                Text(
-                                    segments: Some({
-                                        let mut value = StyledSegment::new(feedback_git_state_summary(git_state));
-                                        value.styles.color = Some(inactive);
-                                        vec![StyledSegment::new("- Git repo metadata: "), value]
-                                    }),
-                                    wrap: TextWrap::Wrap,
-                                )
-                            }))
-                            Text(content: "- Current session transcript")
+                            Text(segments: Some(dimmed("- Your feedback / bug description: ", typed)), wrap: TextWrap::Wrap)
+                            Text(segments: Some(dimmed("- Environment info: ", environment_line)), wrap: TextWrap::Wrap)
+                            Text(segments: Some(dimmed("- Recent error messages: ", errors.len().to_string())), wrap: TextWrap::Wrap)
                         }
-                        Text(content: "We will use your feedback to debug related issues or to improve Claude Code's functionality (eg. to reduce the risk of bugs occurring in the future).", color: inactive, wrap: TextWrap::Wrap)
-                        Text(content: "Press Enter to confirm and submit.")
+                        View(margin_top: 1u32) {
+                            Text(content: "Your description goes to the model to write the title. The issue at github.com/Haleclipse/CometixCode is created only when you submit it in your browser; opening the link sends the description, environment and error messages to github.com in its address.", color: inactive, wrap: TextWrap::Wrap)
+                        }
+                        View(margin_top: 1u32) {
+                            Text(segments: Some({
+                                vec![StyledSegment::new("Press "), enter.clone(), StyledSegment::new("to confirm and continue.")]
+                            }), wrap: TextWrap::Wrap)
+                        }
                     }
                 }.into_any(),
                 FeedbackStep::Submitting => element! {
-                    View(flex_direction: FlexDirection::Row, margin_top: 1u32) {
-                        Text(content: "Submitting report…")
+                    View(flex_direction: FlexDirection::Row, column_gap: 1u32) {
+                        Text(content: "Writing the issue title…")
                     }
                 }.into_any(),
                 FeedbackStep::Done => element! {
-                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                        #(if let Some(error) = data.error.as_ref() {
-                            element! { Text(content: error.clone(), color: Color::Red, wrap: TextWrap::Wrap) }
-                        } else {
-                            element! { Text(content: "Thank you for your report!", color: Color::Green, wrap: TextWrap::Wrap) }
-                        })
-                        // CC `:478`: `<Text dimColor>`, default `wrap`.
-                        #(data.feedback_id.as_ref().map(|feedback_id| element! {
-                            Text(content: format!("Feedback ID: {feedback_id}"), color: inactive, wrap: TextWrap::Wrap)
-                        }))
-                        Text(content: "Press Enter to open your browser and draft a GitHub issue, or any other key to close.", wrap: TextWrap::Wrap)
+                    View(flex_direction: FlexDirection::Column) {
+                        Text(content: "Your report is ready. It is not submitted yet.", color: success, wrap: TextWrap::Wrap)
+                        View(margin_top: 1u32) {
+                            Text(segments: Some({
+                                vec![StyledSegment::new("Press "), enter.clone(), StyledSegment::new("to open your browser and draft a GitHub issue, or any other key to close.")]
+                            }), wrap: TextWrap::Wrap)
+                        }
                     }
                 }.into_any(),
             })
-            #(guide.map(|guide| element! {
-                Text(content: guide, color: inactive, italic: true, wrap: TextWrap::Wrap)
-            }))
         }
     }
 }
@@ -535,7 +709,7 @@ mod tests {
             &sanitize_error_logs(&errors),
             &env,
         );
-        assert!(url.starts_with("https://github.com/anthropics/claude-code/issues/new?"));
+        assert!(url.starts_with("https://github.com/Haleclipse/CometixCode/issues/new?"));
         assert!(url.contains("labels=user-reported,bug"));
         assert!(url.contains("fb_123"));
         assert!(!url.contains("sk-ant"), "{url}");

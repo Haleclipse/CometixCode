@@ -1549,6 +1549,9 @@ enum LocalCommandPanel {
     Skills,
     Stats,
     Mobile,
+    Feedback {
+        initial_description: String,
+    },
     Doctor,
     Diff,
     Sandbox,
@@ -3438,6 +3441,11 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Skills => LocalCommandPanel::Skills,
         LocalCommandUi::Stats => LocalCommandPanel::Stats,
         LocalCommandUi::Mobile => LocalCommandPanel::Mobile,
+        LocalCommandUi::Feedback {
+            initial_description,
+        } => LocalCommandPanel::Feedback {
+            initial_description,
+        },
         LocalCommandUi::Doctor => LocalCommandPanel::Doctor,
         LocalCommandUi::Diff => LocalCommandPanel::Diff,
         LocalCommandUi::Sandbox => LocalCommandPanel::Sandbox,
@@ -12571,6 +12579,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
+                    LocalCommandPanel::Feedback { ref initial_description } => Some(element! {
+                        crate::components::feedback::Feedback(
+                            initial_description: initial_description.clone(),
+                            on_done: on_local_command_ui_done.clone(),
+                        )
+                    }.into_any()),
                     // `onDone` only resolves spawnMultiAgent's Promise; the
                     // tool then calls `setToolJSX(null)` (`:350-360`).
                     LocalCommandPanel::It2Setup { request } => {
@@ -12794,6 +12808,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Mobile => Some(element! {
                         crate::commands::mobile::mobile::MobileQRCode(
+                            on_done: on_local_command_ui_done.clone(),
+                        )
+                    }.into_any()),
+                    LocalCommandPanel::Feedback { ref initial_description } => Some(element! {
+                        crate::components::feedback::Feedback(
+                            initial_description: initial_description.clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),

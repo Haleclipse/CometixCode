@@ -913,7 +913,8 @@ fn commands() -> Vec<Command> {
         Command::local_ui("feedback", "Submit feedback about Claude Code")
             .aliases(&["bug"])
             .argument_hint("[report]")
-            .enabled_when(feedback_enabled),
+            .enabled_when(feedback_enabled)
+            .executable(execution::call_feedback),
         review::command(),
         Command::local_ui(
             "ultrareview",
