@@ -124,10 +124,7 @@ pub fn discover_claude_md_files() -> Vec<ClaudeMdFile> {
     }
 
     let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
-    let include_default_discovery = !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
-    );
-    let files = discover_claude_md_files_with_options(include_default_discovery, &additional_dirs);
+    let files = discover_claude_md_files_with_external_policy(&additional_dirs, false);
 
     #[cfg(not(test))]
     if let Ok(mut cache) = MEMORY_FILES_CACHE.write() {
@@ -154,14 +151,7 @@ pub fn discover_claude_md_files_force_include_external() -> Vec<ClaudeMdFile> {
     }
 
     let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
-    let include_default_discovery = !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
-    );
-    let files = discover_claude_md_files_with_external_policy(
-        include_default_discovery,
-        &additional_dirs,
-        true,
-    );
+    let files = discover_claude_md_files_with_external_policy(&additional_dirs, true);
 
     #[cfg(not(test))]
     if let Ok(mut cache) = FORCE_INCLUDE_EXTERNAL_MEMORY_FILES_CACHE.write() {
@@ -211,27 +201,15 @@ pub(crate) fn memory_files_cache_is_populated_for_test() -> bool {
         .unwrap_or(false)
 }
 
-/// Maps to CC `utils/claudemd.ts` `getMemoryFiles()` default discovery plus
-/// additional `--add-dir` discovery.
+/// Maps to CC `getMemoryFiles(forceIncludeExternal)` (`claudemd.ts:790-1075`).
 ///
-/// `include_default_discovery=false` is the Rust equivalent of CC bare mode's
-/// "skip what I didn't ask for" behavior. Explicit add-dir CLAUDE.md loading
-/// remains controlled by `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`, just
-/// like upstream.
-pub fn discover_claude_md_files_with_options(
-    include_default_discovery: bool,
-    additional_dirs: &[PathBuf],
-) -> Vec<ClaudeMdFile> {
-    discover_claude_md_files_with_external_policy(include_default_discovery, additional_dirs, false)
-}
-
-/// Maps to CC `getMemoryFiles(forceIncludeExternal)`.
+/// It has no bare-mode branch: `--bare` is asked about by the readers, the
+/// user context (`context.ts:165-167`) and `/context` (`analyzeContext.ts:325`).
 ///
 /// When `force_include_external` is true, `@include` targets outside the
 /// original CWD are loaded even if the project has not approved them — used
 /// only by the external-includes approval check, not for context building.
 pub fn discover_claude_md_files_with_external_policy(
-    include_default_discovery: bool,
     additional_dirs: &[PathBuf],
     force_include_external: bool,
 ) -> Vec<ClaudeMdFile> {
@@ -246,13 +224,34 @@ pub fn discover_claude_md_files_with_external_policy(
             .has_claude_md_external_includes_approved
             .unwrap_or(false);
 
-    if include_default_discovery {
-        // Managed policy is always enabled, but its external includes use the
-        // same approval-derived gate as upstream project policy.
+    // Managed policy is always enabled, but its external includes use the
+    // same approval-derived gate as upstream project policy.
+    process_memory_file(
+        &config::get_memory_path("Managed"),
+        ClaudeMdSource::Managed,
+        include_project_external,
+        0,
+        None,
+        &cwd,
+        &mut processed,
+        &mut files,
+    );
+    load_rules_recursively(
+        &config::get_managed_claude_rules_dir(),
+        ClaudeMdSource::Managed,
+        include_project_external,
+        &cwd,
+        &mut processed,
+        &mut files,
+    );
+
+    if crate::utils::settings::constants::is_setting_source_enabled(
+        crate::utils::settings::constants::SettingSource::User,
+    ) {
         process_memory_file(
-            &config::get_memory_path("Managed"),
-            ClaudeMdSource::Managed,
-            include_project_external,
+            &config_home.join("CLAUDE.md"),
+            ClaudeMdSource::UserGlobal,
+            true,
             0,
             None,
             &cwd,
@@ -260,99 +259,76 @@ pub fn discover_claude_md_files_with_external_policy(
             &mut files,
         );
         load_rules_recursively(
-            &config::get_managed_claude_rules_dir(),
-            ClaudeMdSource::Managed,
-            include_project_external,
+            &config_home.join("rules"),
+            ClaudeMdSource::UserGlobal,
+            true,
             &cwd,
             &mut processed,
             &mut files,
         );
+    }
 
+    // Official discovery walks from filesystem root down to the original
+    // CWD so parent memories precede more specific child memories. CC
+    // `claudemd.ts:854-857` stops before `parse(currentDir).root`, so the
+    // root directory itself is never visited.
+    let mut directories = cwd
+        .ancestors()
+        .filter(|directory| directory.parent().is_some())
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    directories.reverse();
+    let git_root = crate::utils::git::find_git_root(&cwd);
+    let canonical_root = crate::utils::git::find_canonical_git_root(&cwd);
+    // CC `claudemd.ts:868-875`: the two roots differ under
+    // `normalizePathForComparison`, and the worktree is inside the main
+    // one by the literal `pathInWorkingPath`.
+    let path_in_working_path = |path: &Path, working_path: &Path| {
+        crate::utils::permissions::filesystem::path_in_working_path(
+            &path.to_string_lossy(),
+            &working_path.to_string_lossy(),
+        )
+    };
+    let is_nested_worktree = git_root.as_ref().is_some_and(|git_root| {
+        canonical_root.as_ref().is_some_and(|canonical_root| {
+            crate::utils::file::normalize_path_for_comparison(git_root)
+                != crate::utils::file::normalize_path_for_comparison(canonical_root)
+                && path_in_working_path(git_root, canonical_root)
+        })
+    });
+    for directory in directories {
+        let skip_project = is_nested_worktree
+            && canonical_root.as_ref().is_some_and(|canonical_root| {
+                path_in_working_path(&directory, canonical_root)
+                    && !git_root
+                        .as_ref()
+                        .is_some_and(|git_root| path_in_working_path(&directory, git_root))
+            });
         if crate::utils::settings::constants::is_setting_source_enabled(
-            crate::utils::settings::constants::SettingSource::User,
+            crate::utils::settings::constants::SettingSource::Project,
+        ) && !skip_project
+        {
+            load_project_claude_md_files(
+                &directory,
+                include_project_external,
+                &cwd,
+                &mut processed,
+                &mut files,
+            );
+        }
+        if crate::utils::settings::constants::is_setting_source_enabled(
+            crate::utils::settings::constants::SettingSource::Local,
         ) {
             process_memory_file(
-                &config_home.join("CLAUDE.md"),
-                ClaudeMdSource::UserGlobal,
-                true,
+                &directory.join("CLAUDE.local.md"),
+                ClaudeMdSource::Local,
+                include_project_external,
                 0,
                 None,
                 &cwd,
                 &mut processed,
                 &mut files,
             );
-            load_rules_recursively(
-                &config_home.join("rules"),
-                ClaudeMdSource::UserGlobal,
-                true,
-                &cwd,
-                &mut processed,
-                &mut files,
-            );
-        }
-
-        // Official discovery walks from filesystem root down to the original
-        // CWD so parent memories precede more specific child memories. CC
-        // `claudemd.ts:854-857` stops before `parse(currentDir).root`, so the
-        // root directory itself is never visited.
-        let mut directories = cwd
-            .ancestors()
-            .filter(|directory| directory.parent().is_some())
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>();
-        directories.reverse();
-        let git_root = crate::utils::git::find_git_root(&cwd);
-        let canonical_root = crate::utils::git::find_canonical_git_root(&cwd);
-        // CC `claudemd.ts:868-875`: the two roots differ under
-        // `normalizePathForComparison`, and the worktree is inside the main
-        // one by the literal `pathInWorkingPath`.
-        let path_in_working_path = |path: &Path, working_path: &Path| {
-            crate::utils::permissions::filesystem::path_in_working_path(
-                &path.to_string_lossy(),
-                &working_path.to_string_lossy(),
-            )
-        };
-        let is_nested_worktree = git_root.as_ref().is_some_and(|git_root| {
-            canonical_root.as_ref().is_some_and(|canonical_root| {
-                crate::utils::file::normalize_path_for_comparison(git_root)
-                    != crate::utils::file::normalize_path_for_comparison(canonical_root)
-                    && path_in_working_path(git_root, canonical_root)
-            })
-        });
-        for directory in directories {
-            let skip_project = is_nested_worktree
-                && canonical_root.as_ref().is_some_and(|canonical_root| {
-                    path_in_working_path(&directory, canonical_root)
-                        && !git_root
-                            .as_ref()
-                            .is_some_and(|git_root| path_in_working_path(&directory, git_root))
-                });
-            if crate::utils::settings::constants::is_setting_source_enabled(
-                crate::utils::settings::constants::SettingSource::Project,
-            ) && !skip_project
-            {
-                load_project_claude_md_files(
-                    &directory,
-                    include_project_external,
-                    &cwd,
-                    &mut processed,
-                    &mut files,
-                );
-            }
-            if crate::utils::settings::constants::is_setting_source_enabled(
-                crate::utils::settings::constants::SettingSource::Local,
-            ) {
-                process_memory_file(
-                    &directory.join("CLAUDE.local.md"),
-                    ClaudeMdSource::Local,
-                    include_project_external,
-                    0,
-                    None,
-                    &cwd,
-                    &mut processed,
-                    &mut files,
-                );
-            }
         }
     }
 
@@ -373,7 +349,7 @@ pub fn discover_claude_md_files_with_external_policy(
     // CC `claudemd.ts:979-991`, after the add-dir files: the memdir entrypoint
     // is read on its own, with no exclusion check, no `@include` expansion and
     // no symlink target in the processed set, and is kept even when empty.
-    if include_default_discovery && crate::memdir::paths::is_auto_memory_enabled() {
+    if crate::memdir::paths::is_auto_memory_enabled() {
         if let Some(memdir_entry) = safely_read_memory_file(
             &crate::memdir::paths::get_auto_mem_entrypoint(),
             ClaudeMdSource::UserGlobal,
@@ -517,34 +493,66 @@ pub fn should_show_claude_md_external_includes_warning() -> bool {
     has_external_claude_md_includes(&discover_claude_md_files_force_include_external())
 }
 
-pub fn build_claude_md_context() -> String {
-    let files = discover_claude_md_files();
-    if files.is_empty() {
-        return String::new();
-    }
+/// Maps to: CC `utils/claudemd.ts:89-90` `MEMORY_INSTRUCTION_PROMPT`.
+const MEMORY_INSTRUCTION_PROMPT: &str = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
 
-    let mut parts = Vec::new();
-    for file in &files {
-        // CC `getClaudeMds` (`claudemd.ts:1167`): `if (file.content)`; the
-        // memdir entrypoint is listed even when empty.
+/// Maps to: CC `utils/claudemd.ts:1142-1151` `filterInjectedMemoryFiles`:
+/// with `tengu_moth_copse` on, the relevant memories come as attachments, so
+/// the memory indexes are not injected.
+pub fn filter_injected_memory_files(files: Vec<ClaudeMdFile>) -> Vec<ClaudeMdFile> {
+    if !crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::MemorySkipIndex,
+    ) {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|file| !matches!(file.kind, ClaudeMdKind::AutoMem | ClaudeMdKind::TeamMem))
+        .collect()
+}
+
+/// Maps to: CC `utils/claudemd.ts:1153-1195` `getClaudeMds`: the memory files
+/// as the model reads them, `claudeMd` in the user context. Its `filter`
+/// parameter has no caller.
+pub fn get_claude_mds(memory_files: &[ClaudeMdFile]) -> String {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    use crate::utils::string_utils::JsTrim;
+
+    let skip_project_level = feature_enabled(FeatureFlag::SkipProjectLevelMemory);
+    let mut memories = Vec::new();
+    for file in memory_files {
+        if skip_project_level && matches!(file.kind, ClaudeMdKind::Project | ClaudeMdKind::Local) {
+            continue;
+        }
+        // `:1167`: an empty memdir entrypoint is among the files, but is not
+        // written out.
         if file.content.is_empty() {
             continue;
         }
-        let source_label = match file.source {
-            ClaudeMdSource::Managed => "managed",
-            ClaudeMdSource::UserGlobal => "user global",
-            ClaudeMdSource::Project => "project",
-            ClaudeMdSource::Local => "local",
+        let is_team_memory =
+            feature_enabled(FeatureFlag::TeamMem) && file.kind == ClaudeMdKind::TeamMem;
+        let description = match file.kind {
+            ClaudeMdKind::Project => " (project instructions, checked into the codebase)",
+            ClaudeMdKind::Local => " (user's private project instructions, not checked in)",
+            _ if is_team_memory => " (shared team memory, synced across the organization)",
+            ClaudeMdKind::AutoMem => " (user's auto-memory, persists across conversations)",
+            _ => " (user's private global instructions for all projects)",
         };
-        parts.push(format!(
-            "# Source: {} ({})\n\n{}",
-            file.path.display(),
-            source_label,
-            file.content
-        ));
+        let path = file.path.display();
+        let content = file.content.js_trim();
+        memories.push(if is_team_memory {
+            format!(
+                "Contents of {path}{description}:\n\n<team-memory-content source=\"shared\">\n{content}\n</team-memory-content>"
+            )
+        } else {
+            format!("Contents of {path}{description}:\n\n{content}")
+        });
     }
 
-    parts.join("\n\n---\n\n")
+    if memories.is_empty() {
+        return String::new();
+    }
+    format!("{MEMORY_INSTRUCTION_PROMPT}\n\n{}", memories.join("\n\n"))
 }
 
 /// Maps to CC `utils/claudemd.ts:getMemoryFilesForNestedDirectory`
@@ -1593,7 +1601,7 @@ mod tests {
                 GlobalConfigGuard::set(crate::utils::config::GlobalConfig::default());
             crate::bootstrap::state::set_allowed_setting_sources(Vec::new());
 
-            let unapproved = discover_claude_md_files_with_external_policy(true, &[], false);
+            let unapproved = discover_claude_md_files_with_external_policy(&[], false);
             assert!(
                 unapproved.iter().any(|file| {
                     realpath_or_literal(&file.path)
@@ -1608,7 +1616,7 @@ mod tests {
                 })
             );
 
-            let approval_probe = discover_claude_md_files_with_external_policy(true, &[], true);
+            let approval_probe = discover_claude_md_files_with_external_policy(&[], true);
             assert!(
                 approval_probe.iter().any(|file| {
                     realpath_or_literal(&file.path) == realpath_or_literal(&external)
@@ -1668,7 +1676,7 @@ mod tests {
             crate::bootstrap::state::set_allowed_setting_sources(vec![
                 "projectSettings".to_string(),
             ]);
-            let files = discover_claude_md_files_with_options(true, &[]);
+            let files = discover_claude_md_files_with_external_policy(&[], false);
             assert!(files.iter().any(|file| {
                 realpath_or_literal(&file.path) == realpath_or_literal(&nested.join("CLAUDE.md"))
             }));

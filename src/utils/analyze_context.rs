@@ -224,6 +224,7 @@ fn extract_section_name(content: &str) -> String {
     }
 }
 
+/// CC's `file.type` (`analyzeContext.ts:355`), a `MemoryType` as it is.
 fn memory_type_name(kind: crate::utils::claudemd::ClaudeMdKind) -> &'static str {
     use crate::utils::claudemd::ClaudeMdKind;
     match kind {
@@ -231,8 +232,8 @@ fn memory_type_name(kind: crate::utils::claudemd::ClaudeMdKind) -> &'static str 
         ClaudeMdKind::User => "User",
         ClaudeMdKind::Project => "Project",
         ClaudeMdKind::Local => "Local",
-        ClaudeMdKind::AutoMem => "Auto memory",
-        ClaudeMdKind::TeamMem => "Team memory",
+        ClaudeMdKind::AutoMem => "AutoMem",
+        ClaudeMdKind::TeamMem => "TeamMem",
     }
 }
 
@@ -600,7 +601,18 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
         .map(|section| section.tokens)
         .sum::<u64>();
 
-    let memory_files = crate::utils::claudemd::discover_claude_md_files()
+    // CC `analyzeContext.ts:324-329` counts none in simple mode, even where
+    // `--add-dir` has them loaded into the context (`context.ts:165-167`).
+    let memory_files = if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
+    ) {
+        Vec::new()
+    } else {
+        crate::utils::claudemd::filter_injected_memory_files(
+            crate::utils::claudemd::discover_claude_md_files(),
+        )
+    };
+    let memory_files = memory_files
         .into_iter()
         .map(|file| ContextMemoryFileInfo {
             path: file.path.display().to_string(),

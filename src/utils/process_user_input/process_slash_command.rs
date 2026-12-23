@@ -1234,7 +1234,20 @@ pub(crate) fn call_export(
     }
 }
 define_local_ui_call!(call_permissions, LocalCommandUi::Permissions);
-define_local_ui_call!(call_memory, LocalCommandUi::Memory);
+
+/// Maps to: CC `commands/memory/memory.tsx:96-102` `call`: the memory files are
+/// read again, so one added or removed since is in the list. The selector
+/// reads them as it mounts, CC's `await getMemoryFiles()`.
+pub(crate) fn call_memory(
+    command: &Command,
+    args: &str,
+    _uuid: Option<String>,
+    _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
+) -> ProcessUserInputBaseResult {
+    crate::utils::claudemd::clear_memory_file_caches();
+    open_local_command_ui(LocalCommandUi::Memory, invocation(command, args))
+}
 define_local_ui_call!(call_agents, LocalCommandUi::Agents);
 define_local_ui_call!(call_skills, LocalCommandUi::Skills);
 define_local_ui_call!(call_doctor, LocalCommandUi::Doctor);

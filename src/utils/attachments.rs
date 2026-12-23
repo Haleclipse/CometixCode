@@ -3035,14 +3035,23 @@ async fn get_nested_memory_attachments_for_file(
         tool_use_context,
         Some(&target),
     ));
+    // CC `:1823-1826`, filtering the two loops below.
+    let skip_project_level = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::SkipProjectLevelMemory,
+    );
+    let is_injected = |file: &crate::utils::claudemd::ClaudeMdFile| {
+        use crate::utils::claudemd::ClaudeMdKind;
+        !skip_project_level || !matches!(file.kind, ClaudeMdKind::Project | ClaudeMdKind::Local)
+    };
     for directory in get_directories_to_process(&target, &original_cwd) {
         tokio::task::yield_now().await;
-        let files = crate::utils::claudemd::get_memory_files_for_nested_directory(
+        let mut files = crate::utils::claudemd::get_memory_files_for_nested_directory(
             &directory,
             &target,
             &original_cwd,
             &mut processed_paths,
         );
+        files.retain(is_injected);
         attachments.extend(memory_files_to_attachments(
             files,
             tool_use_context,
@@ -3051,12 +3060,13 @@ async fn get_nested_memory_attachments_for_file(
     }
     for directory in get_cwd_level_directories(&original_cwd) {
         tokio::task::yield_now().await;
-        let files = crate::utils::claudemd::get_conditional_rules_for_cwd_level_directory(
+        let mut files = crate::utils::claudemd::get_conditional_rules_for_cwd_level_directory(
             &directory,
             &target,
             &original_cwd,
             &mut processed_paths,
         );
+        files.retain(is_injected);
         attachments.extend(memory_files_to_attachments(
             files,
             tool_use_context,

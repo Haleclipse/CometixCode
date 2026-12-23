@@ -106,7 +106,13 @@ pub fn get_user_context() -> BTreeMap<String, String> {
     let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
     let context = build_user_context(
         |key| crate::utils::process_env::var(key),
-        || crate::utils::claudemd::build_claude_md_context(),
+        || {
+            crate::utils::claudemd::get_claude_mds(
+                &crate::utils::claudemd::filter_injected_memory_files(
+                    crate::utils::claudemd::discover_claude_md_files(),
+                ),
+            )
+        },
         crate::constants::common::get_local_iso_date,
         !additional_dirs.is_empty(),
     );
@@ -157,21 +163,22 @@ pub fn get_system_context() -> BTreeMap<String, String> {
 #[cfg(not(test))]
 fn build_user_context(
     get_env: impl Fn(&str) -> Option<String>,
-    build_claude_md_context: impl Fn() -> String,
+    get_claude_mds: impl Fn() -> String,
     get_local_iso_date: impl Fn() -> String,
     has_explicit_add_dir: bool,
 ) -> BTreeMap<String, String> {
     let mut context = BTreeMap::new();
 
-    // Maps to CC `context.ts` `shouldDisableClaudeMd`: hard-disable wins;
-    // bare/simple mode skips auto-discovery but still honors explicit add-dir.
+    // Maps to CC `context.ts:165-167` `shouldDisableClaudeMd`: hard-disable
+    // wins; bare mode leaves the memory files out unless `--add-dir` was
+    // given, which brings in all of them, not only its own.
     let should_disable_claude_md = crate::utils::env_utils::is_env_truthy(
         get_env("CLAUDE_CODE_DISABLE_CLAUDE_MDS").as_deref(),
     ) || (crate::utils::env_utils::is_env_truthy(
         get_env("CLAUDE_CODE_SIMPLE").as_deref(),
     ) && !has_explicit_add_dir);
     if !should_disable_claude_md {
-        let claude_md = build_claude_md_context();
+        let claude_md = get_claude_mds();
         // CC uses string truthiness for both context and classifier cache.
         if !claude_md.is_empty() {
             context.insert("claudeMd".to_string(), claude_md);

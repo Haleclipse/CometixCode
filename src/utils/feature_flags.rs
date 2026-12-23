@@ -229,6 +229,9 @@ pub enum FeatureFlag {
     ChannelAllowlistLedger,
     /// Maps to CC GrowthBook `tengu_herring_clock` team-memory cohort gate.
     TeamMemory,
+    /// Maps to CC GrowthBook `tengu_paper_halyard`: project and local memory
+    /// files are left out (`claudemd.ts:1158`, `attachments.ts:1823`).
+    SkipProjectLevelMemory,
     /// Maps to CC GrowthBook `tengu_lapis_finch` plugin hint-recommendation gate.
     PluginHintRecommendation,
     /// Maps to CC GrowthBook dynamic config `tengu_desktop_upsell`.
@@ -869,6 +872,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_herring_clock",
         enabled: false,
         note: "Official default false; team-memory paths stay unrecognized and the auto-memory setting alone cannot enable them.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::SkipProjectLevelMemory,
+        cc_growthbook_name: "tengu_paper_halyard",
+        enabled: false,
+        note: "Official default false; CLAUDE.md, CLAUDE.local.md and the project's rules reach the model.",
     },
     FeatureSwitch {
         flag: FeatureFlag::PluginHintRecommendation,
