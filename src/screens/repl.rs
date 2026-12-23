@@ -9905,12 +9905,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // `REPL.tsx:4664`), so a submit made then is not queued here: it
         // waits as well, and `execute_user_input` queues it after the wait
         // (`:313`) once an earlier submit has reserved.
-        let bash_submission = submission.input_mode
+        let is_bash_mode = submission.input_mode
             == crate::components::prompt_input::input_modes::PromptInputMode::Bash;
         // CC `handlePromptSubmit.ts:194-211`: an exit word goes on as
         // `/exit`. What the REPL shows and keeps is still what was typed.
+        // @cometix offset: not in shell mode, where the word is a command for
+        // the shell, as 2.1.122 has it. 2.1.88 submits `/exit` there: with no
+        // turn running the shell does not find it, and over a running one the
+        // immediate branch leaves.
         let exit_word =
-            crate::utils::handle_prompt_submit::is_exit_word(&submission.text, bash_submission);
+            !is_bash_mode && crate::utils::handle_prompt_submit::is_exit_word(&submission.text);
         if exit_word && crate::commands::find_command("exit", &commands_for_submit).is_none() {
             // `exit()` (`:35-37`): `gracefulShutdownSync(0)`, its reason the
             // default.
@@ -9918,15 +9922,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             should_exit.set(true);
             return;
         }
-        // The mode stays, so shell mode runs `/exit` as a command. Over a
-        // running turn the immediate branch (`:251-300`) takes it before the
-        // mode is looked at.
-        let is_bash_mode =
-            bash_submission && !(exit_word && (query_guard_active || external_loading));
-        let input = match (exit_word, is_bash_mode) {
-            (false, _) => submission.text.clone(),
-            (true, true) => "!/exit".to_string(),
-            (true, false) => "/exit".to_string(),
+        let input = if exit_word {
+            "/exit".to_string()
+        } else {
+            submission.text.clone()
         };
         let text = crate::utils::prompt_history::expand_pasted_text_refs(
             &input,
