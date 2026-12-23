@@ -10,9 +10,8 @@
 
 use crate::utils::sandbox::sandbox_adapter::{
     add_to_excluded_commands, are_sandbox_settings_locked_by_policy,
-    are_unsandboxed_commands_allowed, check_dependencies_readonly,
-    is_auto_allow_bash_if_sandboxed_enabled, is_platform_in_enabled_list, is_sandboxing_enabled,
-    is_supported_platform,
+    are_unsandboxed_commands_allowed, check_dependencies, is_auto_allow_bash_if_sandboxed_enabled,
+    is_platform_in_enabled_list, is_sandboxing_enabled, is_supported_platform,
 };
 use crate::utils::settings::constants::SettingSource;
 use crate::utils::settings::{get_initial_settings, get_settings_file_path_for_source};
@@ -20,7 +19,7 @@ use crate::utils::settings::{get_initial_settings, get_settings_file_path_for_so
 /// Maps to: CC `commands/sandbox-toggle/index.ts:7-37` `get description()`.
 pub fn description() -> String {
     let figures = crate::constants::figures::figures();
-    let icon = if !check_dependencies_readonly().errors.is_empty() {
+    let icon = if !check_dependencies().errors.is_empty() {
         figures.warning
     } else if is_sandboxing_enabled() {
         figures.tick

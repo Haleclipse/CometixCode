@@ -1007,7 +1007,7 @@ mod tests {
         let platform = crate::utils::platform::get_platform().as_str();
         let on = title_with(serde_json::json!({ "enabled": true, "enabledPlatforms": [platform] }));
         if crate::utils::sandbox::sandbox_adapter::is_supported_platform()
-            && crate::utils::sandbox::sandbox_adapter::check_dependencies_readonly()
+            && crate::utils::sandbox::sandbox_adapter::check_dependencies()
                 .errors
                 .is_empty()
         {

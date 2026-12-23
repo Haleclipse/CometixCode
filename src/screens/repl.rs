@@ -3600,6 +3600,51 @@ fn notify_resume_agent_failed(
     );
 }
 
+/// Maps to: CC `REPL.tsx:3058-3085`, the mount effect that says why the
+/// sandbox the settings turned on is not running: the reason in the debug
+/// log, and a notification that points to /sandbox. With
+/// `sandbox.failIfUnavailable` the session ends instead, with exit code 1.
+/// CC writes why to stderr then, but Ink has that stream while it is mounted
+/// and puts what is written to it in the debug log (`ink/ink.tsx:1866-1900`),
+/// so it is not on the screen; nor is it here.
+fn surface_sandbox_unavailable_reason(store: crate::state::store::AppStore) {
+    use crate::context::notifications::{
+        Notification, NotificationColor, NotificationPriority, NotificationSegment,
+        NotificationsWriter,
+    };
+    use crate::utils::sandbox::sandbox_adapter::{
+        get_sandbox_unavailable_reason, is_sandbox_required,
+    };
+    let Some(reason) = get_sandbox_unavailable_reason() else {
+        return;
+    };
+    if is_sandbox_required(&crate::utils::settings::get_initial_settings()) {
+        crate::utils::debug::log_for_debugging_with_level(
+            &format!(
+                "[stderr] \nError: sandbox required but unavailable: {reason}\n  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n"
+            ),
+            crate::utils::debug::DebugLogLevel::Warn,
+        );
+        crate::utils::graceful_shutdown::graceful_shutdown(1, "other");
+        return;
+    }
+    crate::utils::debug::log_for_debugging_with_level(
+        &format!("sandbox disabled: {reason}"),
+        crate::utils::debug::DebugLogLevel::Warn,
+    );
+    NotificationsWriter::new(store).add_notification(
+        Notification::text(
+            "sandbox-unavailable",
+            "sandbox disabled · /sandbox",
+            NotificationPriority::Medium,
+        )
+        .with_segments(vec![
+            NotificationSegment::text("sandbox disabled").with_color(NotificationColor::Warning),
+            NotificationSegment::text(" · /sandbox").with_dim(true),
+        ]),
+    );
+}
+
 /// The REPL's `setToolJSX` as tools receive it in their `ToolUseContext`
 /// (CC `REPL.tsx:1489-1527`, handed out by `getToolUseContext`). Tools call
 /// it from their own threads; a call that leaves the UI as it is does not
@@ -5507,6 +5552,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
     });
+    // `REPL.tsx:3058-3085`.
+    hooks.use_effect(
+        {
+            let store = app_store.clone();
+            move || surface_sandbox_unavailable_reason(store)
+        },
+        (),
+    );
     // Maps to: CC `SandboxManager.initialize(sandboxAskCallback)`
     // (REPL.tsx:3087-3094) + the callback's local-queue branch
     // (REPL.tsx:2979-2994). The ask callback runs on producer threads (network

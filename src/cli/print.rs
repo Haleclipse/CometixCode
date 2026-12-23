@@ -469,6 +469,22 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(commands) => commands,
         Err(error) => return fail(&error),
     };
+    // CC `print.ts:598-614`, as `runHeadless` starts: why the sandbox the
+    // settings turned on is not running, "so users know their security config
+    // isn't being enforced".
+    if let Some(reason) = crate::utils::sandbox::sandbox_adapter::get_sandbox_unavailable_reason() {
+        if crate::utils::sandbox::sandbox_adapter::is_sandbox_required(
+            &crate::utils::settings::get_initial_settings(),
+        ) {
+            eprint!(
+                "\nError: sandbox required but unavailable: {reason}\n  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n"
+            );
+            return turn_until_exit(&runtime, headless_shutdown(1));
+        }
+        eprint!(
+            "\n⚠ Sandbox disabled: {reason}\n  Commands will run WITHOUT sandboxing. Network and filesystem restrictions will NOT be enforced.\n\n"
+        );
+    }
     // `runHeadless`'s `loadInitialMessages` (`print.ts:686`, `:4893-5197`). A4: the
     // source headless restore is awaited. Its retained synchronous Rust
     // readers may await plugins on this process executor, so the

@@ -6,15 +6,10 @@
 //! equivalents: no sandbox runtime is initialized and no commands are wrapped.
 
 use crate::utils::sandbox::sandbox_adapter::{
-    SandboxDependencyCheck, check_dependencies_readonly, get_sandbox_enabled_setting,
+    SandboxDependencyCheck, check_dependencies, get_sandbox_enabled_setting, is_supported_platform,
 };
 use crate::utils::settings::types::SettingsJson;
 use iocraft::prelude::*;
-
-/// Maps to CC `SandboxManager.isSupportedPlatform()` as consumed by Doctor.
-pub fn sandbox_doctor_is_supported_platform() -> bool {
-    cfg!(target_os = "macos") || cfg!(target_os = "linux")
-}
 
 /// Maps to CC `SandboxDoctorSection` render gating.
 pub fn sandbox_doctor_should_render(
@@ -46,7 +41,7 @@ pub fn SandboxDoctorSection(
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let supported_platform = props
         .supported_platform
-        .unwrap_or_else(sandbox_doctor_is_supported_platform);
+        .unwrap_or_else(is_supported_platform);
     let settings = props
         .settings
         .clone()
@@ -55,7 +50,7 @@ pub fn SandboxDoctorSection(
     let dep_check = props
         .dependency_check
         .clone()
-        .unwrap_or_else(check_dependencies_readonly);
+        .unwrap_or_else(check_dependencies);
 
     if !sandbox_doctor_should_render(supported_platform, sandbox_enabled, &dep_check) {
         return element! { View {} }.into_any();

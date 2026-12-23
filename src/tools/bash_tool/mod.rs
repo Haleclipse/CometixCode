@@ -1588,7 +1588,7 @@ mod tests {
             (true, true)
         );
         let sandboxed = crate::utils::sandbox::sandbox_adapter::is_supported_platform()
-            && crate::utils::sandbox::sandbox_adapter::check_dependencies_readonly()
+            && crate::utils::sandbox::sandbox_adapter::check_dependencies()
                 .errors
                 .is_empty();
         assert_eq!(

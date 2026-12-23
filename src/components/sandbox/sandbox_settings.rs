@@ -20,7 +20,7 @@ use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::utils::sandbox::sandbox_adapter::{
     SandboxDependencyCheck, SandboxSettingsUpdate, are_sandbox_settings_locked_by_policy,
-    are_unsandboxed_commands_allowed, check_dependencies_readonly, get_sandbox_enabled_setting,
+    are_unsandboxed_commands_allowed, check_dependencies, get_sandbox_enabled_setting,
     is_auto_allow_bash_if_sandboxed_enabled, is_platform_in_enabled_list, is_supported_platform,
     set_sandbox_settings,
 };
@@ -169,7 +169,7 @@ pub fn SandboxSettings<'a>(
     // than on every render.
     let dep_check = hooks.use_const({
         let provided = props.dep_check.clone();
-        move || provided.unwrap_or_else(check_dependencies_readonly)
+        move || provided.unwrap_or_else(check_dependencies)
     });
     // CC :30-45. `SandboxManager.isSandboxingEnabled()` is
     // `sandbox_adapter::is_sandboxing_enabled`, spelled out so this

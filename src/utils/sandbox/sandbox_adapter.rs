@@ -272,21 +272,43 @@ pub struct SandboxDependencyCheck {
     pub warnings: Vec<String>,
 }
 
-/// Maps to CC `SandboxManager.checkDependencies()`.
-pub fn check_dependencies_readonly() -> SandboxDependencyCheck {
-    let mut errors = Vec::new();
-    if !command_exists("rg") {
-        errors.push("ripgrep (rg) not found".to_string());
+/// Maps to: CC `utils/sandbox/sandbox-adapter.ts:447-457` `checkDependencies`
+/// over sandbox-runtime's (`sandbox-manager.js:249-267`): what is missing for
+/// the sandbox to run. The ripgrep looked for is the one searches use, the
+/// packaged one first (`ripgrepCommand()`), so a host without its own `rg`
+/// has a sandbox all the same. `whichSync` is Bun.which, as `utils/which.rs`.
+///
+/// Memoized, as CC's: whether commands are sandboxed must not change under a
+/// session because a file did, the packaged ripgrep among them, which an
+/// upgrade or a sandboxed command may take away. On Linux sandbox-runtime
+/// also warns when its seccomp helper is missing, which is built into this
+/// binary.
+pub fn check_dependencies() -> SandboxDependencyCheck {
+    static CHECK: OnceLock<SandboxDependencyCheck> = OnceLock::new();
+    CHECK.get_or_init(detect_dependencies).clone()
+}
+
+fn detect_dependencies() -> SandboxDependencyCheck {
+    use crate::utils::which::which_sync;
+    if !is_supported_platform() {
+        return SandboxDependencyCheck {
+            errors: vec!["Unsupported platform".to_string()],
+            warnings: Vec::new(),
+        };
     }
+    let mut errors = Vec::new();
+    let rg_path = crate::utils::ripgrep::ripgrep_command().rg_path;
+    if which_sync(&rg_path).is_none() {
+        errors.push(format!("ripgrep ({rg_path}) not found"));
+    }
+    // `linux-sandbox-utils.js:284-297`.
     if cfg!(target_os = "linux") {
-        if !command_exists("bwrap") {
-            errors.push("bwrap not installed".to_string());
+        if which_sync("bwrap").is_none() {
+            errors.push("bubblewrap (bwrap) not installed".to_string());
         }
-        if !command_exists("socat") {
+        if which_sync("socat").is_none() {
             errors.push("socat not installed".to_string());
         }
-    } else if cfg!(target_os = "macos") && !Path::new("/usr/bin/sandbox-exec").is_file() {
-        errors.push("sandbox-exec not installed".to_string());
     }
     SandboxDependencyCheck {
         errors,
@@ -294,17 +316,14 @@ pub fn check_dependencies_readonly() -> SandboxDependencyCheck {
     }
 }
 
-/// sandbox-runtime's `whichSync` (`utils/which.js`) is Bun.which, which reads
-/// the startup PATH, as `utils/which.rs` does.
-fn command_exists(command: &str) -> bool {
-    crate::utils::process_env::startup_snapshot()
-        .var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(command).is_file()))
-}
-
-/// Maps to: CC `utils/sandbox/sandbox-adapter.ts:491-493` `isSupportedPlatform`.
+/// Maps to: CC `utils/sandbox/sandbox-adapter.ts:487-493` `isSupportedPlatform`
+/// (`sandbox-manager.js:232-239`): macOS, Linux and WSL2+; WSL1 has no
+/// bubblewrap.
 pub fn is_supported_platform() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
+    if cfg!(target_os = "linux") {
+        return crate::utils::platform::get_wsl_version() != Some("1");
+    }
+    cfg!(target_os = "macos")
 }
 
 /// Maps to: CC `utils/sandbox/sandbox-adapter.ts:505-526` `isPlatformInEnabledList`.
@@ -336,13 +355,62 @@ pub fn is_sandboxing_enabled() -> bool {
     if !is_supported_platform() {
         return false;
     }
-    if !check_dependencies_readonly().errors.is_empty() {
+    if !check_dependencies().errors.is_empty() {
         return false;
     }
     if !is_platform_in_enabled_list() {
         return false;
     }
     get_sandbox_enabled_setting(&get_initial_settings())
+}
+
+/// Maps to: CC `utils/sandbox/sandbox-adapter.ts:548-592`
+/// `getSandboxUnavailableReason`: why the sandbox the user turned on
+/// (`sandbox.enabled`) cannot run, which [`is_sandboxing_enabled`] alone does
+/// not tell: they would believe their restrictions were enforced. `None` when
+/// it can, or was never turned on. For the launch to surface, once.
+pub fn get_sandbox_unavailable_reason() -> Option<String> {
+    use crate::utils::platform::{Platform, get_platform};
+    // Only warn if user explicitly asked for sandbox. If they didn't enable
+    // it, missing deps are irrelevant.
+    if !get_sandbox_enabled_setting(&get_initial_settings()) {
+        return None;
+    }
+
+    let platform = get_platform();
+    if !is_supported_platform() {
+        if platform == Platform::Wsl {
+            return Some(
+                "sandbox.enabled is set but WSL1 is not supported (requires WSL2)".to_string(),
+            );
+        }
+        return Some(format!(
+            "sandbox.enabled is set but {} is not supported (requires macOS, Linux, or WSL2)",
+            platform.as_str()
+        ));
+    }
+
+    if !is_platform_in_enabled_list() {
+        return Some(format!(
+            "sandbox.enabled is set but {} is not in sandbox.enabledPlatforms",
+            platform.as_str()
+        ));
+    }
+
+    let deps = check_dependencies();
+    if !deps.errors.is_empty() {
+        let hint = if platform == Platform::MacOS {
+            "run /sandbox or /doctor for details"
+        } else {
+            "install missing tools (e.g. apt install bubblewrap socat) or run /sandbox for details"
+        };
+        return Some(format!(
+            "sandbox.enabled is set but dependencies are missing: {} · {hint}",
+            deps.errors.join(", ")
+        ));
+    }
+
+    None
 }
 
 /// Maps to CC `utils/sandbox/sandbox-adapter.ts:798-803#refreshConfig`.
@@ -1190,7 +1258,7 @@ fn wrap_shell_command_linux(
     config: &SandboxRuntimeConfig,
     network: &super::network_proxy::NetworkProxyEndpoints,
 ) -> Result<SandboxedShellCommand, String> {
-    if !command_exists("bwrap") {
+    if crate::utils::which::which_sync("bwrap").is_none() {
         return Err("Sandbox is enabled but bwrap is unavailable".to_string());
     }
     let mut args = vec![
@@ -3099,8 +3167,7 @@ mod tests {
                 &root.join("missing-managed-settings.json"),
             );
 
-            let expected =
-                is_supported_platform() && check_dependencies_readonly().errors.is_empty();
+            let expected = is_supported_platform() && check_dependencies().errors.is_empty();
             assert_eq!(is_sandboxing_enabled(), expected);
 
             std::fs::write(
