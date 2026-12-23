@@ -1390,6 +1390,7 @@ enum FocusedInputDialog {
     ToolPermission,
     WorkerSandboxPermission,
     Elicitation,
+    IdeOnboarding,
     RemoteCallout,
     PluginHint,
     DesktopUpsell,
@@ -1405,6 +1406,7 @@ impl FocusedInputDialog {
             Self::ToolPermission => "tool-permission",
             Self::WorkerSandboxPermission => "worker-sandbox-permission",
             Self::Elicitation => "elicitation",
+            Self::IdeOnboarding => "ide-onboarding",
             Self::RemoteCallout => "remote-callout",
             Self::PluginHint => "plugin-hint",
             Self::DesktopUpsell => "desktop-upsell",
@@ -1434,6 +1436,7 @@ struct FocusedInputDialogInput {
     has_worker_sandbox_permission: bool,
     /// `elicitation.queue[0]`
     has_elicitation: bool,
+    show_ide_onboarding: bool,
     show_remote_callout: bool,
     /// `hintRecommendation`
     has_hint_recommendation: bool,
@@ -1472,6 +1475,9 @@ fn get_focused_input_dialog(input: &FocusedInputDialogInput) -> Option<FocusedIn
     }
     if allow && input.has_elicitation {
         return Some(Elicitation);
+    }
+    if allow && input.show_ide_onboarding {
+        return Some(IdeOnboarding);
     }
     if allow && input.show_remote_callout {
         return Some(RemoteCallout);
@@ -6220,11 +6226,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // servers of `--mcp-config` and, once found, the IDE. A new value runs the
     // manager's connection effects again (`:6136`).
     let dynamic_mcp_config = hooks.use_state(|| props.mcp_startup.clone());
-    // Maps to: CC `REPL.tsx:2334-2341`.
+    // Maps to: CC `REPL.tsx:1118`, `:2334-2341`.
+    let mut show_ide_onboarding = hooks.use_state(|| false);
     crate::hooks::use_ide_integration::use_ide_integration(
         &mut hooks,
         props.auto_connect_ide_flag,
         dynamic_mcp_config,
+        show_ide_onboarding,
     );
     // Maps to: CC REPL.tsx:1110-1113 `const [ideSelection, setIDESelection] =
     // useState<IDESelection | undefined>(undefined)` — REPL-local ownership.
@@ -9957,6 +9965,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         && classifier_approvals.read().checking().is_none()
         && !message_selector_visible.get()
         && !exit_flow_active.get()
+        && !show_ide_onboarding.get()
         && !show_remote_callout
         && !show_desktop_upsell_startup.get()
         && hint_recommendation.read().is_none()
@@ -11293,6 +11302,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         has_tool_use_confirm: current_permission.is_some(),
         has_worker_sandbox_permission: current_sandbox_permission.is_some(),
         has_elicitation: elicitation_queued,
+        show_ide_onboarding: show_ide_onboarding.get(),
         show_remote_callout,
         has_hint_recommendation: hint_recommendation_snapshot.is_some(),
         show_desktop_upsell_startup: show_desktop_upsell_startup.get(),
@@ -12610,9 +12620,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             #(worker_sandbox_permission_dialog)
             #(elicitation_dialog)
 
-            // Maps to: CC REPL.tsx:6607-6653 `{focusedInputDialog ===
-            // 'remote-callout' / 'plugin-hint' / 'desktop-upsell' && ...}`.
+            // Maps to: CC REPL.tsx:6564-6569, :6607-6653 `{focusedInputDialog
+            // === 'ide-onboarding' / 'remote-callout' / 'plugin-hint' /
+            // 'desktop-upsell' && ...}`.
             #(match mounted_input_dialog {
+                Some(FocusedInputDialog::IdeOnboarding) => Some(element! {
+                    crate::components::ide_onboarding_dialog::IdeOnboardingDialog(
+                        on_done: move |()| show_ide_onboarding.set(false),
+                    )
+                }.into_any()),
                 Some(FocusedInputDialog::RemoteCallout) => Some(element! {
                     RemoteCallout(on_done: on_remote_callout_done)
                 }.into_any()),

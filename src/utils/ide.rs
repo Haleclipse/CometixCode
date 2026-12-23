@@ -1,9 +1,9 @@
 //! Maps to: CC `utils/ide.ts`: naming the IDEs, finding the running ones by
 //! the lockfiles their extensions leave, and the connected one's client. Not
-//! ported: installing the extension (`:590-622`, `:847-1048`, `:1392-1494`)
+//! ported: installing the extension (`:590-622`, `:855-872`, `:879-1048`,
+//! `:1392-1494`)
 //! and listing the IDEs that are installed or run without it (`:1051-1177`).
 
-use crate::utils::config::GlobalConfig;
 use crate::utils::ide_path_conversion::{WindowsToWslConverter, check_wsl_distro_match};
 use crate::utils::process_env::JsTruthy as _;
 use crate::utils::string_utils::JsTrim;
@@ -126,10 +126,9 @@ pub fn to_ide_display_name(terminal: Option<&str>) -> String {
 }
 
 /// Maps to: CC `utils/ide.ts:275-277` `isSupportedJetBrainsTerminal`. CC
-/// reads `envDynamic.terminal` and memoizes; `env.terminal` and no memo here,
-/// as in [`is_supported_terminal`].
+/// memoizes it, as the two around it; none is here.
 pub fn is_supported_jetbrains_terminal() -> bool {
-    is_jetbrains_ide(crate::utils::env::get().terminal.as_deref())
+    is_jetbrains_ide(crate::utils::env_dynamic::terminal())
 }
 
 /// Maps to: CC `utils/ide.ts:271-273` `isSupportedVSCodeTerminal`.
@@ -145,20 +144,10 @@ pub fn get_terminal_ide_type() -> Option<String> {
     crate::utils::env::get().terminal.clone()
 }
 
-/// Maps to: CC `utils/ide.ts:271-285` `isSupportedTerminal`: the terminal is a
-/// supported VS Code or JetBrains one, or `FORCE_CODE_TERMINAL` is set.
-///
-/// CC reads the JetBrains half off `envDynamic.terminal`, which is not ported;
-/// both halves read `env.terminal` here. The two differ only off macOS when
-/// `TERMINAL_EMULATOR=JetBrains-JediTerm` and an earlier `detectTerminal`
-/// branch matched first (`CURSOR_TRACE_ID`, `VSCODE_GIT_ASKPASS_MAIN`,
-/// `__CFBundleIdentifier`, `VisualStudioVersion`): `envDynamic` then says
-/// `pycharm`. CC memoizes the result; it is computed on every call here.
+/// Maps to: CC `utils/ide.ts:279-285` `isSupportedTerminal`.
 pub fn is_supported_terminal() -> bool {
-    use crate::utils::process_env::JsTruthy as _;
-    let terminal = crate::utils::env::get().terminal.as_deref();
-    is_vscode_ide(terminal)
-        || is_jetbrains_ide(terminal)
+    is_supported_vscode_terminal()
+        || is_supported_jetbrains_terminal()
         || crate::utils::process_env::var("FORCE_CODE_TERMINAL")
             .truthy()
             .is_some()
@@ -480,15 +469,15 @@ pub async fn find_available_ide() -> Option<DetectedIdeInfo> {
 pub(crate) const INSTALL_IDE_EXTENSION: bool = false;
 
 /// Maps to: CC `utils/ide.ts:1288-1348` `initializeIdeIntegration`, returning
-/// what its `onIdeDetected` gets. The search runs to its end whoever still
-/// waits for it.
+/// what its `onIdeDetected` gets. The search, and the check for the JetBrains
+/// plugin, run to their end whoever still waits for them.
 ///
 /// @cometix offset: the extension is not installed into the editor
 /// ([`INSTALL_IDE_EXTENSION`]). CC does that by itself in an IDE's terminal
-/// (`:1299-1334`), then searches again and shows the onboarding. The JetBrains
-/// half only checks that the plugin is there (`:1335-1345`), which is not
-/// ported.
-pub fn initialize_ide_integration() -> impl Future<Output = Option<DetectedIdeInfo>> + Send {
+/// (`:1306-1334`), then searches again and shows the onboarding.
+pub fn initialize_ide_integration(
+    on_show_ide_onboarding: impl FnOnce() + Send + 'static,
+) -> impl Future<Output = Option<DetectedIdeInfo>> + Send {
     let search = crate::utils::process_runtime::run_to_end(find_available_ide());
 
     let should_auto_install = crate::utils::config::load_global_config()
@@ -497,14 +486,35 @@ pub fn initialize_ide_integration() -> impl Future<Output = Option<DetectedIdeIn
     let skip_auto_install = crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL").as_deref(),
     );
-    if INSTALL_IDE_EXTENSION && !skip_auto_install && should_auto_install {
-        let ide_type = get_terminal_ide_type();
-        if is_vscode_ide(ide_type.as_deref()) {
-            maybe_install_ide_extension();
+    if !skip_auto_install
+        && should_auto_install
+        && let Some(ide_type) = get_terminal_ide_type()
+    {
+        if is_vscode_ide(Some(&ide_type)) {
+            if INSTALL_IDE_EXTENSION {
+                maybe_install_ide_extension();
+            }
+        } else if is_jetbrains_ide(Some(&ide_type)) {
+            // "Always check installation to populate the sync cache used by
+            // status notices".
+            let is_installed = is_ide_extension_installed(&ide_type);
+            drop(crate::utils::process_runtime::run_to_end(async move {
+                use crate::components::ide_onboarding_dialog::has_ide_onboarding_dialog_been_shown;
+                if is_installed.await && !has_ide_onboarding_dialog_been_shown() {
+                    on_show_ide_onboarding();
+                }
+            }));
         }
     }
 
     async move { search.await.ok().flatten() }
+}
+
+/// Maps to: CC `utils/ide.ts:852-877` `isIDEExtensionInstalled`, its JetBrains
+/// half. The other one asks a VS Code for its extensions, only to install ours
+/// ([`INSTALL_IDE_EXTENSION`]).
+fn is_ide_extension_installed(ide_type: &str) -> crate::utils::jetbrains::PluginCheck {
+    crate::utils::jetbrains::is_jetbrains_plugin_installed_cached(ide_type)
 }
 
 /// CC `maybeInstallIDEExtension` (`utils/ide.ts:590-622`), left out
@@ -575,7 +585,7 @@ pub async fn detect_ides(include_invalid: bool) -> Vec<DetectedIdeInfo> {
 
         let name = info.ide_name.unwrap_or_else(|| {
             if is_supported_terminal() {
-                to_ide_display_name(crate::utils::env::get().terminal.as_deref())
+                to_ide_display_name(crate::utils::env_dynamic::terminal())
             } else {
                 "IDE".to_string()
             }
@@ -711,8 +721,7 @@ async fn default_gateway_ip() -> Option<String> {
 
 /// Maps to: CC `utils/ide.ts:1188-1196` `getIdeClientName`: an IDE
 /// transport's configured `ideName`, else the supported terminal's display
-/// name. The terminal is `env.terminal`, standing in for CC's
-/// `envDynamic.terminal` as in [`is_supported_terminal`].
+/// name.
 pub fn get_ide_client_name(
     ide_client: Option<&crate::services::mcp::types::McpServerConnection>,
 ) -> Option<String> {
@@ -722,7 +731,7 @@ pub fn get_ide_client_name(
             config.ide_name.clone()
         }
         _ => is_supported_terminal()
-            .then(|| to_ide_display_name(crate::utils::env::get().terminal.as_deref())),
+            .then(|| to_ide_display_name(crate::utils::env_dynamic::terminal())),
     }
 }
 
@@ -777,31 +786,4 @@ pub async fn close_open_diffs(ide_client: &crate::services::mcp::types::Connecte
         ide_client,
     )
     .await;
-}
-
-/// Maps to: CC `components/IdeOnboardingDialog.tsx`
-/// `hasIdeOnboardingDialogBeenShown`.
-pub fn has_ide_onboarding_dialog_been_shown(config: &GlobalConfig, terminal: Option<&str>) -> bool {
-    let terminal = terminal.unwrap_or("unknown");
-    config
-        .has_ide_onboarding_been_shown
-        .as_ref()
-        .and_then(|seen: &HashMap<String, bool>| seen.get(terminal))
-        == Some(&true)
-}
-
-/// Maps to: CC `components/IdeOnboardingDialog.tsx` shortcut selection.
-pub fn ide_mention_shortcut(platform: Option<&str>) -> &'static str {
-    let platform = platform.unwrap_or(if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "windows") {
-        "win32"
-    } else {
-        "linux"
-    });
-    if platform == "darwin" {
-        "Cmd+Option+K"
-    } else {
-        "Ctrl+Alt+K"
-    }
 }

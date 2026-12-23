@@ -66,6 +66,8 @@ fn evaluate_import_time_constants() {
     std::sync::LazyLock::force(&crate::bootstrap::state::COST_STATE);
     // `env.ts:316-333`: `isCI`, `platform`, `terminal`.
     crate::utils::env::get();
+    // `envDynamic.ts:145`: `terminal`.
+    crate::utils::env_dynamic::terminal();
     // `BashTool.tsx:332`, `AgentTool.tsx:145`.
     std::sync::LazyLock::force(&crate::tools::bash_tool::IS_BACKGROUND_TASKS_DISABLED);
     std::sync::LazyLock::force(&crate::tools::agent_tool::IS_BACKGROUND_TASKS_DISABLED);

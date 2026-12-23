@@ -67,6 +67,7 @@ pub mod editor;
 pub mod effort;
 pub mod embedded_tools;
 pub mod env;
+pub mod env_dynamic;
 pub mod env_utils;
 pub mod env_validation;
 pub mod error_log_sink;

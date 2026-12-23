@@ -1,82 +1,33 @@
 //! Maps to: CC `components/IdeOnboardingDialog.tsx`.
-//!
-//! Safety boundary: official `markDialogAsShown()` writes
-//! `hasIdeOnboardingBeenShown[terminal] = true` while rendering. Cometix keeps
-//! the visible onboarding UI and emits a one-shot `on_mark_shown(terminal)`
-//! callback for future runtime wiring; it does not write global config.
 
 use crate::components::design_system::dialog::Dialog;
+use crate::utils::env::Platform;
 use crate::utils::ide::{
-    IDEExtensionInstallationStatus, ide_mention_shortcut, is_jetbrains_ide, to_ide_display_name,
+    IDEExtensionInstallationStatus, get_terminal_ide_type, is_jetbrains_ide, to_ide_display_name,
 };
+use crate::utils::process_env::JsTruthy as _;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
 pub struct IdeOnboardingDialogProps<'a> {
     pub on_done: HandlerMut<'a, ()>,
-    pub on_mark_shown: HandlerMut<'a, String>,
     pub installation_status: Option<IDEExtensionInstallationStatus>,
-    /// Already-known terminal IDE type. Maps to official `getTerminalIdeType()`
-    /// fallback without process/env probing from the component.
-    pub terminal_ide_type: Option<String>,
-    /// Runtime platform string (`darwin`, `linux`, `win32`) used only for the
-    /// official mention shortcut copy.
-    pub platform: Option<String>,
-    /// Already-known terminal name used by `markDialogAsShown`; defaults to
-    /// official `unknown` when absent.
-    pub terminal: Option<String>,
 }
 
-/// Maps to: CC `IdeOnboardingDialog.tsx` IDE metadata derivation.
-pub fn ide_onboarding_metadata(
-    installation_status: Option<&IDEExtensionInstallationStatus>,
-    terminal_ide_type: Option<&str>,
-    platform: Option<&str>,
-) -> (String, Option<String>, &'static str, &'static str) {
-    let ide_type = installation_status
-        .and_then(|status| status.ide_type.as_deref())
-        .or(terminal_ide_type);
-    let ide_name = to_ide_display_name(ide_type);
-    let plugin_or_extension = if is_jetbrains_ide(ide_type) {
-        "plugin"
-    } else {
-        "extension"
-    };
-    // CC `installedVersion ? … : undefined` — JS truthiness, so an empty
-    // version gives no subtitle.
-    let subtitle = installation_status
-        .and_then(|status| status.installed_version.as_deref())
-        .filter(|version| !version.is_empty())
-        .map(|version| format!("installed {plugin_or_extension} v{version}"));
-    (
-        ide_name,
-        subtitle,
-        plugin_or_extension,
-        ide_mention_shortcut(platform),
-    )
-}
-
-/// Maps to: CC `components/IdeOnboardingDialog.tsx` `IdeOnboardingDialog`.
+/// Maps to: CC `IdeOnboardingDialog` (`:20-88`): the welcome in an editor's
+/// terminal, once for each kind of terminal.
 #[component]
 pub fn IdeOnboardingDialog<'a>(
     props: &mut IdeOnboardingDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    hooks.use_const(mark_dialog_as_shown);
     let mut pending_done = hooks.use_state(|| false);
-    let mut marked_shown = hooks.use_state(|| false);
 
-    if !marked_shown.get() {
-        marked_shown.set(true);
-        (props.on_mark_shown)(
-            props
-                .terminal
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-        );
-    }
-
+    // CC `:27-33` `useKeybindings({ 'confirm:yes', 'confirm:no' })`; the
+    // Dialog's own `confirm:no` calls the same `onDone`.
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
@@ -91,52 +42,63 @@ pub fn IdeOnboardingDialog<'a>(
             true
         },
     );
-
     if pending_done.get() {
         pending_done.set(false);
         (props.on_done)(());
     }
 
-    let (ide_name, subtitle, _plugin_or_extension, mention_shortcut) = ide_onboarding_metadata(
-        props.installation_status.as_ref(),
-        props.terminal_ide_type.as_deref(),
-        props.platform.as_deref(),
-    );
-    // CC `:47-52`: `<Text color="claude">✻ </Text>` then the welcome text,
-    // one flow in Dialog's bold `ide` title.
-    let mut star = StyledSegment::new("✻ ");
-    star.styles.color = Some(theme.claude);
-    let title = vec![
-        star,
-        StyledSegment::new(format!("Welcome to Claude Code for {ide_name}")),
-    ];
-    // CC `:63-80`: each bullet is one default-`wrap` `<Text>` flow with its
-    // colored or dimmed spans nested inside it.
+    let installation_status = props.installation_status.as_ref();
+    let ide_type = installation_status
+        .and_then(|status| status.ide_type.clone())
+        .or_else(get_terminal_ide_type);
+    let ide_name = to_ide_display_name(ide_type.as_deref());
+    let plugin_or_extension = if is_jetbrains_ide(ide_type.as_deref()) {
+        "plugin"
+    } else {
+        "extension"
+    };
+    let subtitle = installation_status
+        .and_then(|status| status.installed_version.as_deref())
+        .truthy()
+        .map(|version| format!("installed {plugin_or_extension} v{version}"));
+    let mention_shortcut = if crate::utils::env::get().platform == Platform::MacOS {
+        "Cmd+Option+K"
+    } else {
+        "Ctrl+Alt+K"
+    };
+
+    // Each `<Text>` is one flow, its colored spans nested inside it.
     let tinted = |text: &str, color: Color| {
         let mut segment = StyledSegment::new(text);
         segment.styles.color = Some(color);
         segment
     };
-    let context_bullet = vec![
-        StyledSegment::new("• Claude has context of "),
-        tinted("⧉ open files", theme.suggestion),
-        StyledSegment::new(" and "),
-        tinted("⧉ selected lines", theme.suggestion),
+    let title = vec![
+        tinted("✻ ", theme.claude),
+        StyledSegment::new(format!("Welcome to Claude Code for {ide_name}")),
     ];
-    let review_bullet = vec![
-        StyledSegment::new("• Review Claude Code's changes "),
-        tinted("+11", theme.diff_added_word),
-        StyledSegment::new(" "),
-        tinted("-22", theme.diff_removed_word),
-        StyledSegment::new(" in the comfort of your IDE"),
-    ];
-    let quick_launch_bullet = vec![
-        StyledSegment::new("• Cmd+Esc"),
-        tinted(" for Quick Launch", theme.inactive),
-    ];
-    let mention_bullet = vec![
-        StyledSegment::new(format!("• {mention_shortcut}")),
-        tinted(" to reference files or lines in your input", theme.inactive),
+    let bullets = [
+        vec![
+            StyledSegment::new("• Claude has context of "),
+            tinted("⧉ open files", theme.suggestion),
+            StyledSegment::new(" and "),
+            tinted("⧉ selected lines", theme.suggestion),
+        ],
+        vec![
+            StyledSegment::new("• Review Claude Code's changes "),
+            tinted("+11", theme.diff_added_word),
+            StyledSegment::new(" "),
+            tinted("-22", theme.diff_removed_word),
+            StyledSegment::new(" in the comfort of your IDE"),
+        ],
+        vec![
+            StyledSegment::new("• Cmd+Esc"),
+            tinted(" for Quick Launch", theme.inactive),
+        ],
+        vec![
+            StyledSegment::new(format!("• {mention_shortcut}")),
+            tinted(" to reference files or lines in your input", theme.inactive),
+        ],
     ];
 
     element! {
@@ -149,13 +111,11 @@ pub fn IdeOnboardingDialog<'a>(
                 on_cancel: move |_| pending_done.set(true),
             ) {
                 View(flex_direction: FlexDirection::Column, gap: 1u32) {
-                    Text(segments: Some(context_bullet), wrap: TextWrap::Wrap)
-                    Text(segments: Some(review_bullet), wrap: TextWrap::Wrap)
-                    Text(segments: Some(quick_launch_bullet), wrap: TextWrap::Wrap)
-                    Text(segments: Some(mention_bullet), wrap: TextWrap::Wrap)
+                    #(bullets.into_iter().map(|bullet| element! {
+                        Text(segments: Some(bullet), wrap: TextWrap::Wrap)
+                    }))
                 }
             }
-            // CC `:81-85`: `<Text dimColor italic>`, default `wrap`.
             View(padding_left: 1u32, padding_right: 1u32) {
                 Text(
                     content: "Press Enter to continue".to_string(),
@@ -166,4 +126,31 @@ pub fn IdeOnboardingDialog<'a>(
             }
         }
     }
+}
+
+/// `envDynamic.terminal || 'unknown'`.
+fn shown_for() -> &'static str {
+    crate::utils::env_dynamic::terminal()
+        .truthy()
+        .unwrap_or("unknown")
+}
+
+/// Maps to: CC `hasIdeOnboardingDialogBeenShown` (`:90-94`).
+pub fn has_ide_onboarding_dialog_been_shown() -> bool {
+    crate::utils::config::load_global_config()
+        .has_ide_onboarding_been_shown
+        .is_some_and(|shown| shown.get(shown_for()) == Some(&true))
+}
+
+/// Maps to: CC `markDialogAsShown` (`:96-108`).
+fn mark_dialog_as_shown() {
+    if has_ide_onboarding_dialog_been_shown() {
+        return;
+    }
+    let _ = crate::utils::config::save_global_config(|current| {
+        current
+            .has_ide_onboarding_been_shown
+            .get_or_insert_default()
+            .insert(shown_for().to_string(), true);
+    });
 }

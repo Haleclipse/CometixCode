@@ -26,7 +26,8 @@ pub struct StatusNoticesProps {
 /// Maps to: CC `StatusNotices.tsx:21-43`. The context is put together as it
 /// renders: the global config, the agent definitions it is handed and
 /// `use(getMemoryFiles())`. That read runs on a thread from mount; until it
-/// arrives nothing is drawn, as LogoHeader's `<Suspense fallback={null}>`
+/// arrives (and, in a JetBrains terminal, the plugin has been looked for)
+/// nothing is drawn, as LogoHeader's `<Suspense fallback={null}>`
 /// draws nothing (`Messages.tsx:90-92`).
 #[component]
 pub fn StatusNotices(
@@ -47,9 +48,19 @@ pub fn StatusNotices(
         Arc::new(receiver)
     });
     hooks.use_future(async move {
-        if let Ok(files) = memory_files_receiver.recv().await {
-            memory_files.set(Some(files));
+        let Ok(files) = memory_files_receiver.recv().await else {
+            return;
+        };
+        // The notices are drawn once, and whether the JetBrains one is among
+        // them is for the plugin check to say, which the REPL starts as it
+        // mounts. CC does not wait for it: as a rule it is over by then, and
+        // when it is slow the notice shows with the plugin there.
+        if let Some(ide_type) = crate::utils::ide::get_terminal_ide_type()
+            && let Some(check) = crate::utils::jetbrains::started_plugin_check(&ide_type)
+        {
+            check.await;
         }
+        memory_files.set(Some(files));
     });
 
     let Some(memory_files) = memory_files.read().clone() else {
