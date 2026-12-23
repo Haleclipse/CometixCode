@@ -231,6 +231,10 @@ pub fn get_all_model_betas(model: &str) -> Vec<String> {
         }
     }
 
+    if crate::utils::auth::is_claude_ai_subscriber() {
+        beta_headers.push(crate::constants::oauth::OAUTH_BETA_HEADER.to_string());
+    }
+
     if has_1m_context(model) {
         beta_headers.push(CONTEXT_1M_BETA_HEADER.to_string());
     }
@@ -300,46 +304,38 @@ fn bedrock_extra_params_header(header: &str) -> bool {
         || header == TOOL_SEARCH_BETA_HEADER_3P
 }
 
-/// Maps to: CC `utils/betas.ts:371-377` memoized `getModelBetas`.
+/// Maps to: CC `utils/betas.ts:371-377` memoized `getModelBetas`. The lock is
+/// held until the list is in: a login's or logout's [`clear_betas_caches`]
+/// waits, rather than have a list from before it stored after it.
 pub fn get_model_betas(model: &str) -> Vec<String> {
-    if let Some(betas) = MODEL_BETAS_CACHE
+    let mut cache = MODEL_BETAS_CACHE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(model)
-        .cloned()
-    {
-        return betas;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(betas) = cache.get(model) {
+        return betas.clone();
     }
     let mut beta_headers = get_all_model_betas(model);
     if get_api_provider() == ApiProvider::Bedrock {
         beta_headers.retain(|header| !bedrock_extra_params_header(header));
     }
-    MODEL_BETAS_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(model.to_string(), beta_headers.clone());
+    cache.insert(model.to_string(), beta_headers.clone());
     beta_headers
 }
 
 /// Maps to: CC `utils/betas.ts:379-385` memoized
 /// `getBedrockExtraBodyParamsBetas`.
 pub fn get_bedrock_extra_body_params_betas(model: &str) -> Vec<String> {
-    if let Some(betas) = BEDROCK_EXTRA_BODY_BETAS_CACHE
+    let mut cache = BEDROCK_EXTRA_BODY_BETAS_CACHE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(model)
-        .cloned()
-    {
-        return betas;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(betas) = cache.get(model) {
+        return betas.clone();
     }
     let beta_headers = get_all_model_betas(model)
         .into_iter()
         .filter(|header| bedrock_extra_params_header(header))
         .collect::<Vec<_>>();
-    BEDROCK_EXTRA_BODY_BETAS_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(model.to_string(), beta_headers.clone());
+    cache.insert(model.to_string(), beta_headers.clone());
     beta_headers
 }
 
