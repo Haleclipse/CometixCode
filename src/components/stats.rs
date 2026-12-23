@@ -43,7 +43,7 @@ pub fn get_next_date_range(current: StatsDateRange) -> StatsDateRange {
     DATE_RANGE_ORDER[(index + 1) % DATE_RANGE_ORDER.len()]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StatsResult {
     Success(ClaudeCodeStats),
     Error(String),
@@ -339,7 +339,7 @@ pub fn date_range_selector_display(
 
 pub const VISIBLE_MODELS: usize = 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelsWindow {
     pub visible_models: Vec<(String, ModelUsageStats)>,
     pub left_models: Vec<(String, ModelUsageStats)>,
@@ -762,7 +762,7 @@ pub fn render_stats_to_ansi(stats: &ClaudeCodeStats, active_tab: StatsTab) -> St
     lines.join("\n")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StatsViewData {
     pub result: StatsResult,
     pub all_time_stats: Option<ClaudeCodeStats>,
@@ -1643,7 +1643,7 @@ mod tests {
             ModelUsageStats {
                 input_tokens: 120_000,
                 output_tokens: 30_000,
-                cache_read_input_tokens: 0,
+                ..Default::default()
             },
         );
         model_usage.insert(
@@ -1653,7 +1653,7 @@ mod tests {
             ModelUsageStats {
                 input_tokens: 10_000,
                 output_tokens: 5_000,
-                cache_read_input_tokens: 0,
+                ..Default::default()
             },
         );
         let mut day1 = BTreeMap::new();

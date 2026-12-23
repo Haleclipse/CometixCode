@@ -46,12 +46,35 @@ pub struct DailyModelTokens {
     pub tokens_by_model: BTreeMap<String, u64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// CC's `ModelUsage` (`entrypoints/agentSdkTypes.ts`), whole: the stats cache
+/// file is shared with an installed Claude Code, which adds these numbers up
+/// without checking that they are there. One missing makes the sum `NaN`, in
+/// the file `null`, which JS counts as 0 from then on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelUsageStats {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
+    #[serde(deserialize_with = "null_as_zero")]
+    pub cache_creation_input_tokens: u64,
+    #[serde(deserialize_with = "null_as_zero")]
+    pub web_search_requests: u64,
+    /// `costUSD`, not camelCase's `costUsd`.
+    #[serde(rename = "costUSD", deserialize_with = "null_as_zero")]
+    pub cost_usd: f64,
+    #[serde(deserialize_with = "null_as_zero")]
+    pub context_window: u64,
+    #[serde(deserialize_with = "null_as_zero")]
+    pub max_output_tokens: u64,
+}
+
+fn null_as_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +95,7 @@ pub struct StreakStats {
     pub longest_streak_end: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeCodeStats {
     pub total_sessions: u64,
     pub total_messages: u64,
@@ -181,6 +204,12 @@ fn add_usage(target: &mut ModelUsageStats, usage: &Value) {
     target.cache_read_input_tokens = target.cache_read_input_tokens.saturating_add(
         usage
             .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+    target.cache_creation_input_tokens = target.cache_creation_input_tokens.saturating_add(
+        usage
+            .get("cache_creation_input_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
     );

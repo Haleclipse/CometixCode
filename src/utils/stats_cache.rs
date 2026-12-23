@@ -22,7 +22,7 @@ const MIN_MIGRATABLE_VERSION: u64 = 1;
 const STATS_CACHE_FILENAME: &str = "stats-cache.json";
 static STATS_CACHE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PersistedStatsCache {
     pub version: u64,
@@ -195,6 +195,15 @@ fn merge_model_usage(
         current.cache_read_input_tokens = current
             .cache_read_input_tokens
             .saturating_add(usage.cache_read_input_tokens);
+        current.cache_creation_input_tokens = current
+            .cache_creation_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        current.web_search_requests = current
+            .web_search_requests
+            .saturating_add(usage.web_search_requests);
+        current.cost_usd += usage.cost_usd;
+        current.context_window = current.context_window.max(usage.context_window);
+        current.max_output_tokens = current.max_output_tokens.max(usage.max_output_tokens);
     }
 }
 
