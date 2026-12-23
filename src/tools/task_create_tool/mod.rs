@@ -703,8 +703,9 @@ mod phase_tp_e_tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
 
     /// CC `TaskCreateTool.ts:81` lets `createTask`'s error through: a tasks
-    /// directory it cannot write fails the call with Node's `writeFile` text
-    /// (`utils/tasks.ts:284-300`), no `Failed to create task:` prefix.
+    /// directory it cannot write, where the file to lock cannot be made
+    /// either, fails the call with the lock's text (`utils/tasks.ts:284-293`;
+    /// measured in Node and Bun), no `Failed to create task:` prefix.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_read_only_tasks_dir_fails_the_call_with_nodes_error_like_official() {
@@ -715,6 +716,7 @@ mod phase_tp_e_tests {
         let _temp = crate::utils::tasks::TempTaskConfig::new("create-tool-read-only");
         let list_id = crate::utils::tasks::get_task_list_id();
         let dir = crate::utils::tasks::get_tasks_dir(&list_id);
+        std::fs::remove_file(dir.join(".lock")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let args = serde_json::json!({ "subject": "Review auth", "description": "d" });
         let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
@@ -739,8 +741,8 @@ mod phase_tp_e_tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let expected = format!(
-            "EACCES: permission denied, open '{}'",
-            crate::utils::tasks::get_task_path(&list_id, "1").display()
+            "ENOENT: no such file or directory, lstat '{}'",
+            dir.canonicalize().unwrap().join(".lock").display()
         );
         assert_eq!(
             super::TaskCreateTool

@@ -187,7 +187,7 @@ async fn run_task_completed_hooks_with_config(
 }
 
 /// The update `TaskUpdateTool.call` makes after its hooks (CC
-/// `TaskUpdateTool.ts:145-361`). `Err` is a task file that could not be
+/// `TaskUpdateTool.ts:145-361`). `Err` is a task that could not be locked or
 /// written, which CC's `updateTask`/`blockTask` throw (`utils/tasks.ts:354-391`).
 pub(crate) fn task_update_output(input: &serde_json::Value) -> Result<TaskUpdateOutput, String> {
     use crate::utils::tasks::{
@@ -244,7 +244,7 @@ pub(crate) fn task_update_output(input: &serde_json::Value) -> Result<TaskUpdate
     if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
         && input.get("status").and_then(|value| value.as_str()) == Some("in_progress")
         && owner_given.is_none()
-        && existing.owner.is_none()
+        && existing.owner.as_deref().is_none_or(str::is_empty)
     {
         if let Some(agent_name) = crate::utils::teammate::get_agent_name() {
             patch.owner = Some(Some(agent_name));
@@ -955,7 +955,8 @@ mod phase_tp_e_tests {
     /// CC `TaskUpdateTool.ts:273` awaits `updateTask`, whose `writeFile`
     /// throws Node's own error (`utils/tasks.ts:354-368`); toolExecution's
     /// catch answers with it bare, records `Error: …` and runs
-    /// PostToolUseFailure (`toolExecution.ts:1691-1726`).
+    /// PostToolUseFailure (`toolExecution.ts:1691-1726`). The directory stays
+    /// writable, so that the task's lock is had.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_task_file_that_cannot_be_written_fails_the_update_with_nodes_error_like_official() {
@@ -967,7 +968,6 @@ mod phase_tp_e_tests {
         let list_id = crate::utils::tasks::get_task_list_id();
         let path = crate::utils::tasks::get_task_path(&list_id, "4");
         let _file_mode = ModeGuard::set(&path, 0o444);
-        let _dir_mode = ModeGuard::set(&crate::utils::tasks::get_tasks_dir(&list_id), 0o555);
         let scratch = std::env::temp_dir().join(format!(
             "cometix-task-update-eacces-{}",
             uuid::Uuid::new_v4().simple()

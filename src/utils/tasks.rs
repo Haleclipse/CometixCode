@@ -12,8 +12,10 @@ use crate::utils::process_env::JsTruthy;
 use crate::utils::string_utils::{JsTrim, js_parse_int};
 #[cfg(test)]
 use crate::utils::test_env::{EnvVarGuard, TestStateLock};
+use crate::utils::zod;
 use crate::utils::zod::javascript_number_to_string;
 
+/// High water mark file name - stores the maximum task ID ever assigned
 const HIGH_WATER_MARK_FILE: &str = ".highwatermark";
 
 /// Maps to: CC `utils/tasks.ts:69` `TASK_STATUSES`.
@@ -23,9 +25,27 @@ pub const TASK_STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
 ///
 /// `TaskUpdateTool` widens this with `.or(z.literal('deleted'))`; the base set
 /// stays here, where CC keeps it.
-pub fn task_status_schema() -> &'static crate::utils::zod::Schema {
-    static SCHEMA: std::sync::LazyLock<crate::utils::zod::Schema> =
-        std::sync::LazyLock::new(|| crate::utils::zod::enumeration(TASK_STATUSES.to_vec()));
+pub fn task_status_schema() -> &'static zod::Schema {
+    static SCHEMA: LazyLock<zod::Schema> =
+        LazyLock::new(|| zod::enumeration(TASK_STATUSES.to_vec()));
+    &SCHEMA
+}
+
+/// Maps to: CC `utils/tasks.ts:76-88` `TaskSchema`.
+fn task_schema() -> &'static zod::Schema {
+    static SCHEMA: LazyLock<zod::Schema> = LazyLock::new(|| {
+        zod::object(vec![
+            ("id", zod::string()),
+            ("subject", zod::string()),
+            ("description", zod::string()),
+            ("activeForm", zod::string().optional()),
+            ("owner", zod::string().optional()),
+            ("status", task_status_schema().clone()),
+            ("blocks", zod::array(zod::string())),
+            ("blockedBy", zod::array(zod::string())),
+            ("metadata", zod::record(zod::any()).optional()),
+        ])
+    });
     &SCHEMA
 }
 
@@ -45,9 +65,9 @@ pub fn on_tasks_updated(
 }
 
 /// Maps to: CC `utils/tasks.ts:61-67` `notifyTasksUpdated`: called after
-/// every task list mutation, some under the task list lock. A listener's
-/// panic is swallowed, as CC's try/catch swallows a throw, so the mutation
-/// still succeeds for its caller and the lock is not poisoned.
+/// every task list mutation, some with its lock held. A listener's panic is
+/// swallowed, as CC's try/catch swallows a throw, so the mutation still
+/// succeeds for its caller.
 pub fn notify_tasks_updated() {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         TASKS_UPDATED.emit(&());
@@ -131,7 +151,6 @@ fn read_high_water_mark(task_list_id: &str) -> f64 {
 
 /// Maps to: CC `utils/tasks.ts#writeHighWaterMark`.
 fn write_high_water_mark(task_list_id: &str, value: f64) -> std::io::Result<()> {
-    ensure_tasks_dir(task_list_id);
     let path = high_water_mark_path(task_list_id);
     // A failed write reads as Node's `writeFile` error (`:125-131`).
     std::fs::write(&path, javascript_number_to_string(value)).map_err(|error| {
@@ -173,32 +192,76 @@ pub fn get_task_path(task_list_id: &str, task_id: &str) -> std::path::PathBuf {
     get_tasks_dir(task_list_id).join(format!("{}.json", sanitize_path_component(task_id)))
 }
 
-/// Process-local serialization for create/update/delete (CC uses proper-lockfile).
-static TASK_LIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Maps to: CC `LOCK_OPTIONS` (`utils/tasks.ts:102-108`) and the `try {
+/// release = await lockfile.lock(file, LOCK_OPTIONS); … } finally { await
+/// release?.() }` each mutation wraps its reads and writes in: the lock keeps
+/// the other processes on the list out, Claude Code's included, and other
+/// threads of this one. It is waited for up to about 2.6 s, for the 10 or
+/// more agents of a swarm. The callers are sync (PORTING A4), so the wait goes
+/// through [`crate::utils::process_runtime::block_on_from_sync`]. A release
+/// that fails is the error, over whatever `body` returned, as `finally` has
+/// it.
+fn with_lock<T>(
+    file: std::path::PathBuf,
+    body: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use crate::utils::lockfile::{LockOptions, Retries, RetryOptions};
+    let options = LockOptions {
+        retries: Some(Retries::Options(RetryOptions {
+            retries: Some(30),
+            min_timeout: Some(5.0),
+            max_timeout: Some(100.0),
+        })),
+        ..LockOptions::default()
+    };
+    let release = crate::utils::process_runtime::block_on_from_sync(async move {
+        crate::utils::lockfile::lock(&file, options).await
+    })
+    .ok_or_else(|| std::io::Error::other("no runtime to wait for the task lock on"))?
+    .map_err(std::io::Error::other)?;
+    let result = body();
+    release.release_sync().map_err(std::io::Error::other)?;
+    result
+}
 
-/// Maps to: CC `utils/tasks.ts#resetTaskList`.
-pub fn reset_task_list(task_list_id: &str) -> std::io::Result<()> {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
+/// Maps to: CC `utils/tasks.ts:501-523` `getTaskListLockPath` and
+/// `ensureTaskListLockFile`: the file the list-level lock is taken on, which
+/// has to exist. "The first one to create wins silently."
+fn ensure_task_list_lock_file(task_list_id: &str) -> std::path::PathBuf {
     ensure_tasks_dir(task_list_id);
-    let current_highest = find_highest_task_id_from_files(task_list_id);
-    if current_highest > 0.0 {
-        let existing_mark = read_high_water_mark(task_list_id);
-        if current_highest > existing_mark {
-            write_high_water_mark(task_list_id, current_highest)?;
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            if name.ends_with(".json") && !name.starts_with('.') {
-                let _ = std::fs::remove_file(entry.path());
+    let lock_path = get_tasks_dir(task_list_id).join(".lock");
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path);
+    lock_path
+}
+
+/// Maps to: CC `utils/tasks.ts:147-188` `resetTaskList`.
+pub fn reset_task_list(task_list_id: &str) -> std::io::Result<()> {
+    with_lock(ensure_task_list_lock_file(task_list_id), || {
+        // Find the current highest ID and save it to the high water mark file
+        let current_highest = find_highest_task_id_from_files(task_list_id);
+        if current_highest > 0.0 {
+            let existing_mark = read_high_water_mark(task_list_id);
+            if current_highest > existing_mark {
+                write_high_water_mark(task_list_id, current_highest)?;
             }
         }
-    }
-    notify_tasks_updated();
-    Ok(())
+        // Delete all task files
+        if let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                if name.ends_with(".json") && !name.starts_with('.') {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        notify_tasks_updated();
+        Ok(())
+    })
 }
 
 /// Maps to: CC `utils/tasks.ts:133-139` `isTodoV2Enabled()`.
@@ -254,48 +317,87 @@ pub(crate) struct NewTaskData {
     pub(crate) metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// Maps to: CC `utils/tasks.ts#createTask`.
+/// Maps to: CC `utils/tasks.ts:284-308` `createTask`.
 pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Result<String> {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
-    ensure_tasks_dir(task_list_id);
-    let id = javascript_number_to_string(find_highest_task_id(task_list_id) + 1.0);
-    let task = TaskRecord {
-        id: id.clone(),
-        subject: data.subject,
-        description: data.description,
-        active_form: data.active_form,
-        status: data.status,
-        owner: data.owner,
-        blocks: data.blocks,
-        blocked_by: data.blocked_by,
-        metadata: data.metadata,
-    };
-    let path = get_task_path(task_list_id, &id);
-    let json = serde_json::to_string_pretty(&task)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    // A failed write reads as Node's `writeFile` error (`:300`).
-    std::fs::write(&path, json).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            crate::utils::errors::format_native_file_error(&error, "open", Some(&path)),
-        )
-    })?;
-    notify_tasks_updated();
-    Ok(id)
+    with_lock(ensure_task_list_lock_file(task_list_id), || {
+        // Read highest ID from disk while holding the lock
+        let id = javascript_number_to_string(find_highest_task_id(task_list_id) + 1.0);
+        write_task(
+            task_list_id,
+            &TaskRecord {
+                id: id.clone(),
+                subject: data.subject,
+                description: data.description,
+                active_form: data.active_form,
+                status: data.status,
+                owner: data.owner,
+                blocks: data.blocks,
+                blocked_by: data.blocked_by,
+                metadata: data.metadata,
+            },
+        )?;
+        Ok(id)
+    })
 }
 
-/// Maps to: CC `utils/tasks.ts#getTask`.
+/// Maps to: CC `utils/tasks.ts:310-350` `getTask`. A task whose file is not
+/// one is `None` too, and logged.
 pub(crate) fn get_task(task_list_id: &str, task_id: &str) -> Option<TaskRecord> {
+    use crate::utils::build_profile::{InternalCapability, has_internal_capability};
     let path = get_task_path(task_list_id, task_id);
-    let content = std::fs::read_to_string(path).ok()?;
-    crate::utils::json::parse_json_as(&content).ok()
+    let failed = |message: String| {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Tasks] Failed to read task {task_id}: {message}"
+        ));
+        crate::utils::log::log_error(crate::utils::log::LogError::new(message));
+        None
+    };
+    let content = match std::fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return failed(crate::utils::errors::format_native_file_error(
+                &error,
+                "open",
+                Some(&path),
+            ));
+        }
+    };
+    let mut data = match crate::utils::json::parse_json_value(&String::from_utf8_lossy(&content)) {
+        Ok(data) => data,
+        Err(error) => return failed(error.to_string()),
+    };
+    // TEMPORARY: Migrate old status names for existing sessions (ant-only)
+    if has_internal_capability(InternalCapability::Tools)
+        && let Some(status) = data.get_mut("status")
+    {
+        let migrated = match status.as_str() {
+            Some("open") => Some("pending"),
+            Some("resolved") => Some("completed"),
+            // Migrate development task statuses to in_progress
+            Some("planning" | "implementing" | "reviewing" | "verifying") => Some("in_progress"),
+            _ => None,
+        };
+        if let Some(migrated) = migrated {
+            *status = migrated.into();
+        }
+    }
+    match zod::safe_parse(task_schema(), &data) {
+        Ok(task) => serde_json::from_value(task).ok(),
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[Tasks] Task {task_id} failed schema validation: {}",
+                error.message()
+            ));
+            None
+        }
+    }
 }
 
-/// The write half of CC `updateTaskUnsafe` (`:354-368`), the one path every
-/// update takes (`updateTask`, `blockTask`, `claimTask`, the blocker cleanup
-/// of `deleteTask`), notifying once the file is written.
+/// `await writeFile(path, jsonStringify(task, null, 2))` and
+/// `notifyTasksUpdated()`, as `createTask` (`:299-301`) and
+/// `updateTaskUnsafe` (`:364-366`) do under the lock.
 fn write_task(task_list_id: &str, task: &TaskRecord) -> std::io::Result<()> {
-    ensure_tasks_dir(task_list_id);
     let path = get_task_path(task_list_id, &task.id);
     let json = serde_json::to_string_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -331,74 +433,86 @@ pub(crate) fn list_tasks(task_list_id: &str) -> Vec<TaskRecord> {
         .collect()
 }
 
-/// Maps to: CC `utils/tasks.ts#deleteTask`.
+/// Maps to: CC `utils/tasks.ts:393-441` `deleteTask`: locked only where it
+/// updates the other tasks. What throws on the way is its catch's `false`.
 pub(crate) fn delete_task(task_list_id: &str, task_id: &str) -> bool {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
-    let path = get_task_path(task_list_id, task_id);
-    let numeric_id = js_parse_int(task_id, Some(10));
-    if !numeric_id.is_nan() {
-        let current_mark = read_high_water_mark(task_list_id);
-        if numeric_id > current_mark {
-            let _ = write_high_water_mark(task_list_id, numeric_id);
+    let delete = || -> std::io::Result<bool> {
+        // Update high water mark before deleting to prevent ID reuse
+        let numeric_id = js_parse_int(task_id, Some(10));
+        if !numeric_id.is_nan() && numeric_id > read_high_water_mark(task_list_id) {
+            write_high_water_mark(task_list_id, numeric_id)?;
         }
-    }
-    if std::fs::remove_file(&path).is_err() {
-        return false;
-    }
-    let all = list_tasks(task_list_id);
-    let mut cleanup_succeeded = true;
-    for task in all {
-        let new_blocks: Vec<String> = task
-            .blocks
-            .iter()
-            .filter(|id| *id != task_id)
-            .cloned()
-            .collect();
-        let new_blocked_by: Vec<String> = task
-            .blocked_by
-            .iter()
-            .filter(|id| *id != task_id)
-            .cloned()
-            .collect();
-        if new_blocks.len() != task.blocks.len() || new_blocked_by.len() != task.blocked_by.len() {
-            let mut updated = task;
-            updated.blocks = new_blocks;
-            updated.blocked_by = new_blocked_by;
-            if write_task(task_list_id, &updated).is_err() {
-                cleanup_succeeded = false;
+
+        // Delete the task file; one that is not there is `false` too
+        std::fs::remove_file(get_task_path(task_list_id, task_id))?;
+
+        // Remove references to this task from other tasks
+        for task in list_tasks(task_list_id) {
+            let without_deleted = |ids: &[String]| -> Vec<String> {
+                ids.iter().filter(|id| *id != task_id).cloned().collect()
+            };
+            let new_blocks = without_deleted(&task.blocks);
+            let new_blocked_by = without_deleted(&task.blocked_by);
+            if new_blocks.len() != task.blocks.len()
+                || new_blocked_by.len() != task.blocked_by.len()
+            {
+                update_task(
+                    task_list_id,
+                    &task.id,
+                    TaskUpdatePatch {
+                        blocks: Some(new_blocks),
+                        blocked_by: Some(new_blocked_by),
+                        ..Default::default()
+                    },
+                )?;
             }
         }
-    }
-    // CC `:435-437`: notified once the references are cleaned up; a failed
-    // cleanup lands in its catch, which returns false without notifying.
-    if cleanup_succeeded {
+
         notify_tasks_updated();
-    }
-    cleanup_succeeded
+        Ok(true)
+    };
+    delete().unwrap_or(false)
 }
 
-/// Maps to: CC `utils/tasks.ts#blockTask`.
+/// Maps to: CC `utils/tasks.ts:458-486` `blockTask`.
 /// `Ok(false)` when either task does not exist (CC's `false`, `:467-469`);
-/// `Err` is a write that failed, which CC's `updateTask` throws.
+/// `Err` is what CC's `updateTask` throws: a lock not had, or a failed write.
 pub(crate) fn block_task(
     task_list_id: &str,
     from_task_id: &str,
     to_task_id: &str,
 ) -> std::io::Result<bool> {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
-    let Some(mut from_task) = get_task(task_list_id, from_task_id) else {
+    let Some(from_task) = get_task(task_list_id, from_task_id) else {
         return Ok(false);
     };
-    let Some(mut to_task) = get_task(task_list_id, to_task_id) else {
+    let Some(to_task) = get_task(task_list_id, to_task_id) else {
         return Ok(false);
     };
+    // Update source task: A blocks B
     if !from_task.blocks.iter().any(|id| id == to_task_id) {
-        from_task.blocks.push(to_task_id.to_string());
-        write_task(task_list_id, &from_task)?;
+        let mut blocks = from_task.blocks;
+        blocks.push(to_task_id.to_string());
+        update_task(
+            task_list_id,
+            from_task_id,
+            TaskUpdatePatch {
+                blocks: Some(blocks),
+                ..Default::default()
+            },
+        )?;
     }
+    // Update target task: B is blockedBy A
     if !to_task.blocked_by.iter().any(|id| id == from_task_id) {
-        to_task.blocked_by.push(from_task_id.to_string());
-        write_task(task_list_id, &to_task)?;
+        let mut blocked_by = to_task.blocked_by;
+        blocked_by.push(from_task_id.to_string());
+        update_task(
+            task_list_id,
+            to_task_id,
+            TaskUpdatePatch {
+                blocked_by: Some(blocked_by),
+                ..Default::default()
+            },
+        )?;
     }
     Ok(true)
 }
@@ -414,11 +528,11 @@ pub(crate) struct ClaimTaskResult {
 }
 
 impl ClaimTaskResult {
-    fn success(task: TaskRecord) -> Self {
+    fn success(task: Option<TaskRecord>) -> Self {
         Self {
             success: true,
             reason: None,
-            task: Some(task),
+            task,
             busy_with_tasks: Vec::new(),
             blocked_by_tasks: Vec::new(),
         }
@@ -435,50 +549,75 @@ impl ClaimTaskResult {
     }
 }
 
-/// Maps to: CC `utils/tasks.ts#claimTask` (process-local lock; no file lock).
+/// Maps to: CC `utils/tasks.ts:541-612` `claimTask`. Its
+/// `options.checkAgentBusy`, and the `claimTaskWithBusyCheck` (`:618-692`)
+/// behind it, have no caller in CC and are not ported.
 pub(crate) fn claim_task(
     task_list_id: &str,
     task_id: &str,
     claimant_agent_id: &str,
 ) -> ClaimTaskResult {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
-    let Some(task) = get_task(task_list_id, task_id) else {
-        return ClaimTaskResult::failure("task_not_found", None);
-    };
-    if task
-        .owner
-        .as_deref()
-        .is_some_and(|owner| owner != claimant_agent_id)
-    {
-        return ClaimTaskResult::failure("already_claimed", Some(task));
-    }
-    if task.status == "completed" {
-        return ClaimTaskResult::failure("already_resolved", Some(task));
-    }
-
-    let unresolved_task_ids = list_tasks(task_list_id)
-        .into_iter()
-        .filter(|task| task.status != "completed")
-        .map(|task| task.id)
-        .collect::<std::collections::HashSet<_>>();
-    let blocked_by_tasks = task
-        .blocked_by
-        .iter()
-        .filter(|id| unresolved_task_ids.contains(*id))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !blocked_by_tasks.is_empty() {
-        let mut result = ClaimTaskResult::failure("blocked", Some(task));
-        result.blocked_by_tasks = blocked_by_tasks;
-        return result;
-    }
-
-    let mut claimed = task;
-    claimed.owner = Some(claimant_agent_id.to_string());
-    if write_task(task_list_id, &claimed).is_err() {
+    // Check existence before locking: the lock needs the file
+    if get_task(task_list_id, task_id).is_none() {
         return ClaimTaskResult::failure("task_not_found", None);
     }
-    ClaimTaskResult::success(claimed)
+    with_lock(get_task_path(task_list_id, task_id), || {
+        // Read current task state
+        let Some(task) = get_task(task_list_id, task_id) else {
+            return Ok(ClaimTaskResult::failure("task_not_found", None));
+        };
+
+        // Check if already claimed by another agent
+        if task
+            .owner
+            .as_deref()
+            .truthy()
+            .is_some_and(|owner| owner != claimant_agent_id)
+        {
+            return Ok(ClaimTaskResult::failure("already_claimed", Some(task)));
+        }
+
+        // Check if already resolved
+        if task.status == "completed" {
+            return Ok(ClaimTaskResult::failure("already_resolved", Some(task)));
+        }
+
+        // Check for unresolved blockers (open or in_progress tasks block)
+        let unresolved_task_ids = list_tasks(task_list_id)
+            .into_iter()
+            .filter(|task| task.status != "completed")
+            .map(|task| task.id)
+            .collect::<std::collections::HashSet<_>>();
+        let blocked_by_tasks = task
+            .blocked_by
+            .iter()
+            .filter(|id| unresolved_task_ids.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !blocked_by_tasks.is_empty() {
+            let mut result = ClaimTaskResult::failure("blocked", Some(task));
+            result.blocked_by_tasks = blocked_by_tasks;
+            return Ok(result);
+        }
+
+        // Claim the task (already holding its lock - use unsafe variant)
+        let updated = update_task_unsafe(
+            task_list_id,
+            task_id,
+            TaskUpdatePatch {
+                owner: Some(Some(claimant_agent_id.to_string())),
+                ..Default::default()
+            },
+        )?;
+        Ok(ClaimTaskResult::success(updated))
+    })
+    .unwrap_or_else(|error| {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Tasks] Failed to claim task {task_id}: {error}"
+        ));
+        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+        ClaimTaskResult::failure("task_not_found", None)
+    })
 }
 
 /// Patch shape for `update_task`; maps to TS `Partial<Omit<Task, 'id'>>`.
@@ -494,18 +633,35 @@ pub(crate) struct TaskUpdatePatch {
     pub(crate) metadata: Option<Option<serde_json::Map<String, serde_json::Value>>>,
 }
 
-/// Maps to: CC `utils/tasks.ts#updateTask` (`:370-391`): `Ok(None)` for a
-/// task that does not exist (CC's `null`), `Err` for a write that failed
-/// (CC throws).
+/// Maps to: CC `utils/tasks.ts:370-391` `updateTask`: `Ok(None)` for a task
+/// that does not exist (CC's `null`), `Err` for a lock that was not had or a
+/// write that failed (CC throws).
 pub(crate) fn update_task(
     task_list_id: &str,
     task_id: &str,
     patch: TaskUpdatePatch,
 ) -> std::io::Result<Option<TaskRecord>> {
-    let _guard = TASK_LIST_LOCK.lock().unwrap();
+    // Check existence before locking: the lock needs the file
+    if get_task(task_list_id, task_id).is_none() {
+        return Ok(None);
+    }
+    with_lock(get_task_path(task_list_id, task_id), || {
+        update_task_unsafe(task_list_id, task_id, patch)
+    })
+}
+
+/// Maps to: CC `utils/tasks.ts:352-368` `updateTaskUnsafe`: "Internal: no
+/// lock. Callers already holding a lock on taskPath must use this to avoid
+/// deadlock".
+fn update_task_unsafe(
+    task_list_id: &str,
+    task_id: &str,
+    patch: TaskUpdatePatch,
+) -> std::io::Result<Option<TaskRecord>> {
     let Some(mut task) = get_task(task_list_id, task_id) else {
         return Ok(None);
     };
+    task.id = task_id.to_string();
     if let Some(subject) = patch.subject {
         task.subject = subject;
     }
@@ -513,7 +669,7 @@ pub(crate) fn update_task(
         task.description = description;
     }
     if let Some(active_form) = patch.active_form {
-        task.active_form = (!active_form.trim().is_empty()).then_some(active_form);
+        task.active_form = Some(active_form);
     }
     if let Some(status) = patch.status {
         task.status = status;
@@ -551,13 +707,14 @@ pub(crate) enum TeammateExitReason {
 
 /// Maps to: CC `utils/tasks.ts:818-858` `unassignTeammateTasks`: the
 /// teammate's unfinished tasks go back to pending with no owner, and the
-/// leader is told who left and what came free.
+/// leader is told who left and what came free. `Err` is what `updateTask`
+/// throws, at the first task it does so for.
 pub(crate) fn unassign_teammate_tasks(
     team_name: &str,
     teammate_id: &str,
     teammate_name: &str,
     reason: TeammateExitReason,
-) -> UnassignTasksResult {
+) -> std::io::Result<UnassignTasksResult> {
     let unresolved_assigned_tasks = list_tasks(team_name)
         .into_iter()
         .filter(|task| {
@@ -566,13 +723,9 @@ pub(crate) fn unassign_teammate_tasks(
                     || task.owner.as_deref() == Some(teammate_name))
         })
         .collect::<Vec<_>>();
-    // CC `:832-834`. Cometix-specific deviation: a failed write throws out of
-    // CC's function (and so out of the inbox poller's teammate cleanup,
-    // `useInboxPoller.ts:733-741`); here it is passed over, and the task
-    // still shows as unassigned. Registered in
-    // `docs/research/tool-failure-path-census-2026-12-15.md`.
+    // Unassign each task and reset status to open
     for task in &unresolved_assigned_tasks {
-        let _ = update_task(
+        update_task(
             team_name,
             &task.id,
             TaskUpdatePatch {
@@ -580,7 +733,7 @@ pub(crate) fn unassign_teammate_tasks(
                 status: Some("pending".to_string()),
                 ..Default::default()
             },
-        );
+        )?;
     }
     if !unresolved_assigned_tasks.is_empty() {
         crate::utils::debug::log_for_debugging(&format!(
@@ -605,13 +758,13 @@ pub(crate) fn unassign_teammate_tasks(
             unresolved_assigned_tasks.len()
         ));
     }
-    UnassignTasksResult {
+    Ok(UnassignTasksResult {
         unassigned_tasks: unresolved_assigned_tasks
             .into_iter()
             .map(|task| (task.id, task.subject))
             .collect(),
         notification_message,
-    }
+    })
 }
 
 /// Test/compat helper: clear the current session task list on disk.
@@ -884,12 +1037,13 @@ mod phase_tp_e_tests {
         assert!(!get_task_path(&list_id, "7").exists());
     }
 
-    /// CC `utils/tasks.ts:284-300`: `createTask`'s `writeFile` into a tasks
-    /// directory it cannot write throws Node's own error, which
-    /// `TaskCreateTool.ts:81` lets through unwrapped.
+    /// CC `utils/tasks.ts:284-293`: in a tasks directory it cannot write,
+    /// `createTask` gets no further than its lock, and throws the `mkdir`
+    /// error proper-lockfile gives up with once its 30 retries are spent
+    /// (measured in Node and Bun).
     #[cfg(unix)]
     #[test]
-    fn creating_a_task_in_a_read_only_directory_throws_nodes_open_error_like_official() {
+    fn creating_a_task_in_a_read_only_directory_throws_the_locks_error_like_official() {
         use std::os::unix::fs::PermissionsExt;
         let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -904,17 +1058,19 @@ mod phase_tp_e_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "EACCES: permission denied, open '{}'",
-                get_task_path(&list_id, "1").display()
+                "EACCES: permission denied, mkdir '{}'",
+                dir.canonicalize().unwrap().join(".lock.lock").display()
             )
         );
     }
 
     /// CC `utils/tasks.ts:233-241`: `ensureTasksDir` swallows a failed
-    /// `mkdir`, and the write after it reports the failure — here a regular
-    /// file standing where the `tasks` directory should be.
+    /// `mkdir`, and the lock after it reports the failure — here a regular
+    /// file standing where the `tasks` directory should be. The path is
+    /// Node's, whose `realpath` stops at the first component it cannot stat
+    /// (Bun names the whole path).
     #[test]
-    fn a_tasks_dir_that_cannot_be_made_is_reported_by_the_write_like_official() {
+    fn a_tasks_dir_that_cannot_be_made_is_reported_by_the_lock_like_official() {
         let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let temp = TempTaskConfig::new("create-no-dir");
@@ -929,8 +1085,12 @@ mod phase_tp_e_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "ENOTDIR: not a directory, open '{}'",
-                get_task_path(&list_id, "1").display()
+                "ENOTDIR: not a directory, lstat '{}'",
+                tasks_root
+                    .canonicalize()
+                    .unwrap()
+                    .join("create-no-dir")
+                    .display()
             )
         );
     }

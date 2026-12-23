@@ -2687,12 +2687,16 @@ fn get_teammate_mailbox_attachments(
                 Some(&teammate_id),
                 Some(&teammate_to_remove),
             );
-            crate::utils::tasks::unassign_teammate_tasks(
+            // What it throws, `maybe` catches (`:1005-1040`): no attachment.
+            if let Err(error) = crate::utils::tasks::unassign_teammate_tasks(
                 team_name,
                 &teammate_id,
                 &teammate_to_remove,
                 crate::utils::tasks::TeammateExitReason::Shutdown,
-            );
+            ) {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                return Vec::new();
+            }
             // `:3735-3750`, with its two `return prev` branches.
             tool_use_context.set_app_state_decided(|prev| {
                 if !prev

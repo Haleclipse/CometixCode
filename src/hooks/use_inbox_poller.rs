@@ -439,13 +439,19 @@ pub fn begin_inbox_read(store: &AppStore, config: &InboxPollerConfig) -> Option<
 pub fn poll_inbox_once(
     store: &AppStore,
     config: &InboxPollerConfig,
-    on_submit_message: &dyn Fn(String) -> bool,
+    on_submit_message: &(dyn Fn(String) -> bool + Send + Sync),
 ) -> InboxPollOutcome {
     let Some(read) = begin_inbox_read(store, config) else {
         return InboxPollOutcome::default();
     };
     let unread = read_unread_messages(&read.agent_name, read.team_name.as_deref());
-    let mut outcome = process_unread_messages(store, config, on_submit_message, &read, unread);
+    let mut outcome = futures::executor::block_on(process_unread_messages(
+        store,
+        config,
+        on_submit_message,
+        &read,
+        unread,
+    ));
     for write in std::mem::take(&mut outcome.deferred_writes) {
         let mark = matches!(write, DeferredMailboxWrite::MarkRead { .. });
         let changed = write.run();
@@ -465,10 +471,10 @@ pub fn poll_inbox_once(
 /// is idle, and are queued when it refuses or the session is busy
 /// (`:843-858`). Pane kills and the writes CC voids come back in the outcome
 /// for the caller to spawn.
-pub fn process_unread_messages(
+pub async fn process_unread_messages(
     store: &AppStore,
     config: &InboxPollerConfig,
-    on_submit_message: &dyn Fn(String) -> bool,
+    on_submit_message: &(dyn Fn(String) -> bool + Send + Sync),
     read: &InboxRead,
     unread: Vec<TeammateMessage>,
 ) -> InboxPollOutcome {
@@ -529,14 +535,15 @@ pub fn process_unread_messages(
         &mut groups.regular_messages,
     );
     let mut pane_kills = Vec::new();
-    handle_shutdown_approvals(
+    let shutdown_approvals = handle_shutdown_approvals(
         store,
         &mut pane_kills,
         &current_app_state,
         &groups.shutdown_approvals,
         is_team_lead,
         &mut groups.regular_messages,
-    );
+    )
+    .await;
 
     let mut outcome = InboxPollOutcome {
         pane_kills,
@@ -554,6 +561,14 @@ pub fn process_unread_messages(
         notifications,
         ..InboxPollOutcome::default()
     };
+
+    // `:733-741`: what `unassignTeammateTasks` throws ends the poll there.
+    // Nothing is delivered or marked read, so the next poll takes the
+    // messages up again.
+    if let Err(error) = shutdown_approvals {
+        tracing::warn!(%error, "failed to unassign a teammate's tasks; the poll starts over");
+        return outcome;
+    }
 
     if groups.regular_messages.is_empty() {
         outcome.deferred_writes.push(mark_read());
@@ -788,7 +803,8 @@ pub fn use_inbox_poller(hooks: &mut iocraft::Hooks, props: UseInboxPollerProps) 
                     &*polled.on_submit_message,
                     &polled.read,
                     polled.unread,
-                );
+                )
+                .await;
                 for notif in outcome.notifications {
                     spawn_send_notification(notif, terminal.clone());
                 }
@@ -1345,17 +1361,19 @@ fn handle_shutdown_requests(
 
 /// Maps to: CC `useInboxPoller.ts:677-800`: the team lead removes a teammate
 /// that approved its shutdown. The teammate is looked up in the poll's
-/// `teamContext` snapshot (`:718-721`), as CC reads `currentAppState`.
-fn handle_shutdown_approvals(
+/// `teamContext` snapshot (`:718-721`), as CC reads `currentAppState`. `Err`
+/// is what `unassignTeammateTasks` throws: the teammate stays in
+/// `teamContext`, and the approvals after it are not looked at.
+async fn handle_shutdown_approvals(
     store: &AppStore,
     pane_kills: &mut Vec<PaneKillRequest>,
     current_app_state: &AppState,
     messages: &[TeammateMessage],
     is_team_lead: bool,
     regular_messages: &mut Vec<TeammateMessage>,
-) {
+) -> std::io::Result<()> {
     if !is_team_lead {
-        return;
+        return Ok(());
     }
     let team_context = current_app_state.team_context.as_deref();
     for message in messages {
@@ -1414,13 +1432,25 @@ fn handle_shutdown_approvals(
                     Some(&teammate_id),
                     Some(teammate_name),
                 );
-                crate::utils::tasks::unassign_teammate_tasks(
-                    &team_name,
-                    &teammate_id,
-                    teammate_name,
-                    crate::utils::tasks::TeammateExitReason::Shutdown,
-                )
-                .notification_message
+                // Awaited in CC, its event loop free: the tasks' locks may
+                // take seconds to get, so off the render thread.
+                let (sender, unassigned) = futures::channel::oneshot::channel();
+                spawn_off_render_thread({
+                    let teammate_id = teammate_id.clone();
+                    let teammate_name = teammate_name.to_string();
+                    move || {
+                        let _ = sender.send(crate::utils::tasks::unassign_teammate_tasks(
+                            &team_name,
+                            &teammate_id,
+                            &teammate_name,
+                            crate::utils::tasks::TeammateExitReason::Shutdown,
+                        ));
+                    }
+                });
+                unassigned
+                    .await
+                    .map_err(std::io::Error::other)??
+                    .notification_message
             };
             // CC `:743-790`: one `setAppState(prev => …)` drops the teammate,
             // completes its in-process task and queues the notice — all on
@@ -1442,6 +1472,7 @@ fn handle_shutdown_approvals(
         }
         regular_messages.push(message.clone());
     }
+    Ok(())
 }
 
 #[cfg(test)]

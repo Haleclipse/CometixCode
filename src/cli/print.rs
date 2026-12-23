@@ -2843,12 +2843,22 @@ impl HeadlessStreaming {
                         crate::utils::debug::log_for_debugging(&format!(
                             "[print.ts] Removed {name} from team file"
                         ));
-                        crate::utils::tasks::unassign_teammate_tasks(
+                        // Deviation: what it throws rejects CC's `void run()`,
+                        // which leaves the messages, marked read above,
+                        // unqueued, and with the input closed the session
+                        // with nothing to end it. Here the teammate goes and
+                        // the messages are queued all the same; its tasks
+                        // stay as they were.
+                        if let Err(error) = crate::utils::tasks::unassign_teammate_tasks(
                             team_name,
                             &teammate_id,
                             name,
                             crate::utils::tasks::TeammateExitReason::Shutdown,
-                        );
+                        ) {
+                            crate::utils::log::log_error(crate::utils::log::LogError::new(
+                                error.to_string(),
+                            ));
+                        }
                         store.set_state(|prev| {
                             let Some(team_context) =
                                 prev.team_context.as_ref().filter(|team_context| {

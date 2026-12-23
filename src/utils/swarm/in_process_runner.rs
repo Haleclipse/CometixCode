@@ -619,7 +619,7 @@ pub(crate) fn find_available_task(
         .iter()
         .find(|task| {
             task.status == "pending"
-                && task.owner.is_none()
+                && task.owner.as_deref().is_none_or(str::is_empty)
                 && task
                     .blocked_by
                     .iter()

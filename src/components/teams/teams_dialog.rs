@@ -723,14 +723,20 @@ async fn kill_teammate(teammate: TeammateStatus, team_name: &str, set_app_state:
     }
     // CC `:620`.
     crate::utils::swarm::team_helpers::remove_member_from_team(team_name, pane_id);
-    // CC `:623-628`.
-    let notification_message = crate::utils::tasks::unassign_teammate_tasks(
+    // CC `:623-628`. What it throws ends the `void`ed call there: the
+    // teammate stays in `teamContext`, and the lead is told nothing.
+    let notification_message = match crate::utils::tasks::unassign_teammate_tasks(
         team_name,
         &teammate.agent_id,
         &teammate.name,
         crate::utils::tasks::TeammateExitReason::Terminated,
-    )
-    .notification_message;
+    ) {
+        Ok(result) => result.notification_message,
+        Err(error) => {
+            tracing::warn!(%error, "failed to unassign a killed teammate's tasks");
+            return;
+        }
+    };
     // CC `:631-658`.
     set_app_state.set_state(|prev| {
         let Some(team_context) = prev.team_context.as_ref() else {
