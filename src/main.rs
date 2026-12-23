@@ -45,6 +45,9 @@ struct InteractiveLaunch {
     /// CC `main.tsx:3069-3071` `resolvedInitialModel`, the SessionStart
     /// ('startup') hooks' model.
     resolved_initial_model: String,
+    /// CC `main.tsx:2190-2213` `permissionMode`, the mode the launch asked
+    /// for: what `setup()` and `showSetupScreens` look at.
+    permission_mode: crate::types::permissions::PermissionMode,
 }
 
 /// Atomic result of CC `main.tsx`'s paired `thinkingEnabled` /
@@ -224,6 +227,7 @@ fn build_interactive_launch_with_system_prompts(
             .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model),
     );
     let permission = resolve_permission_launch(settings, cli)?;
+    let permission_mode = permission.permission_mode;
     let mut initial_state = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
@@ -286,6 +290,7 @@ fn build_interactive_launch_with_system_prompts(
             ..ReplProps::default()
         },
         resolved_initial_model,
+        permission_mode,
     })
 }
 
@@ -416,6 +421,9 @@ pub(crate) fn apply_headless_launch_model(
 pub(crate) struct ResolvedPermissionLaunch {
     tool_permission_context: crate::tool::ToolPermissionContext,
     notification: Option<String>,
+    /// CC `permissionMode`: `initialPermissionModeFromCLI`'s, which the
+    /// context's own mode may already have moved from.
+    pub(crate) permission_mode: crate::types::permissions::PermissionMode,
 }
 
 /// Maps to: CC `main.tsx:2190-2213` and `:2566-2634`, the action's tool
@@ -528,7 +536,9 @@ pub(crate) fn resolve_permission_launch(
         }
     }
 
-    if cli.dangerously_skip_permissions
+    // Maps to: CC `permissionSetup.ts:939-943` `isBypassPermissionsModeAvailable`.
+    if (cli_mode == crate::types::permissions::PermissionMode::BypassPermissions
+        || cli.allow_dangerously_skip_permissions)
         && !crate::utils::permissions::permission_setup::is_bypass_permissions_mode_disabled()
     {
         permission_ctx.is_bypass_permissions_mode_available = true;
@@ -541,6 +551,7 @@ pub(crate) fn resolve_permission_launch(
     Ok(ResolvedPermissionLaunch {
         tool_permission_context: permission_ctx,
         notification: permission_notification,
+        permission_mode: cli_mode,
     })
 }
 
@@ -1042,6 +1053,10 @@ struct MainProps {
     /// CC `main.tsx:2338-2340` `enableClaudeInChrome`, worked out before
     /// setup and handed to `showSetupScreens` (`:3250-3257`).
     claude_in_chrome: bool,
+    /// CC `permissionMode` and `allowDangerouslySkipPermissions`, handed to
+    /// `showSetupScreens` too (`:3252-3253`).
+    permission_mode: crate::types::permissions::PermissionMode,
+    allow_dangerously_skip_permissions: bool,
     /// CC `main.tsx:2949-2961` `commands`: loaded before `showSetupScreens`,
     /// which hands them to TrustDialog (`:3250-3254`), and the same list
     /// `launchRepl` gets.
@@ -1070,6 +1085,8 @@ impl Default for MainProps {
                 policy_settings: None,
             }),
             claude_in_chrome: false,
+            permission_mode: crate::types::permissions::PermissionMode::Default,
+            allow_dangerously_skip_permissions: false,
             commands: Arc::new(Vec::new()),
             repl_props: ReplProps::default(),
             resolved_initial_model: None,
@@ -1414,6 +1431,8 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let commands = props.commands.clone();
         show_setup_screens(
             props.startup_settings.clone(),
+            props.permission_mode,
+            props.allow_dangerously_skip_permissions,
             commands,
             props.claude_in_chrome,
             {
@@ -2347,6 +2366,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     let store = AppStore::new(launch.initial_state, None);
     let repl_props = launch.repl_props;
     let resolved_initial_model = launch.resolved_initial_model;
+    let permission_mode = launch.permission_mode;
     initialize_lsp_if_trusted(workspace_trusted);
     // L1 equivalent of `useClaudeAiLimits()` + the warning notification hook:
     // one launch-owned listener projects the service snapshot into AppState and
@@ -2379,6 +2399,15 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
             utils::logo_v2_utils::get_recent_activity();
         }
     }
+    // Maps to: CC `setup.ts:395-415`.
+    if let Some(message) = crate::setup::bypass_permissions_refusal(
+        permission_mode,
+        config.allow_dangerously_skip_permissions,
+        &utils::process_env::snapshot(),
+    ) {
+        eprintln!("{message}");
+        utils::cleanup_registry::exit_process(1);
+    }
 
     utils::debug::log_for_debugging(&format!(
         "[STARTUP] setup() completed in {}ms",
@@ -2396,6 +2425,8 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
                 app_store: store.clone(),
                 startup_settings: startup_settings.clone(),
                 claude_in_chrome: enable_claude_in_chrome,
+                permission_mode: permission_mode,
+                allow_dangerously_skip_permissions: config.allow_dangerously_skip_permissions,
                 commands: commands.clone(),
                 repl_props: repl_props.clone(),
                 resolved_initial_model: Some(resolved_initial_model.clone()),

@@ -269,8 +269,10 @@ pub fn run(config: &CliConfig) -> i32 {
     }
     // Print mode bypasses the trust dialog and is documented as trusted, so
     // the FULL merged settings env (including project-scoped sources) applies
-    // here. Maps to: CC `main.tsx:3657-3660` (and the equivalent
-    // non-interactive apply at `main.tsx:2866-2879`).
+    // here. Maps to: CC `main.tsx:2866-2879` (again at `:3657-3660`), which
+    // comes after `setup()`: what `setup()` decides by the environment has to
+    // see it as it is before this.
+    let setup_env = crate::utils::process_env::snapshot();
     crate::utils::managed_env::apply_config_environment_variables();
     // Node writes every `process.env` assignment to the real environment; the
     // carrier does it this once, before the runtime. Print mode has applied
@@ -385,6 +387,15 @@ pub fn run(config: &CliConfig) -> i32 {
     // session-file access analytics hooks register.
     if !crate::utils::env_utils::is_bare_mode() {
         crate::utils::session_file_access_hooks::register_session_file_access_hooks();
+    }
+    // CC `setup.ts:395-415`, as in `main::run`.
+    if let Some(message) = crate::setup::bypass_permissions_refusal(
+        launch_permission.permission_mode,
+        config.allow_dangerously_skip_permissions,
+        &setup_env,
+    ) {
+        eprintln!("{message}");
+        return 1;
     }
     // Maps to CC `main.tsx:3001-3002`, `:3052-3071`, after the tool permission
     // context: the main-thread agent type and the launch model override, in

@@ -200,6 +200,9 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             "--fork-session" => config.fork_session = true,
             "--no-session-persistence" => config.session_persistence = Some(false),
             "--dangerously-skip-permissions" => config.dangerously_skip_permissions = true,
+            "--allow-dangerously-skip-permissions" => {
+                config.allow_dangerously_skip_permissions = true;
+            }
             "--disable-slash-commands" => config.disable_slash_commands = true,
             "--plan-mode-required" => config.plan_mode_required = true,
             "--mcp-debug" => config.mcp_debug = true,

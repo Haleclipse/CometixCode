@@ -9,17 +9,24 @@ use crate::components::claude_md_external_includes_dialog::{
     ClaudeMdExternalIncludesChoice, ClaudeMdExternalIncludesDialog,
 };
 use crate::components::trust_dialog::TrustDialog;
+use crate::types::permissions::PermissionMode;
+use crate::utils::auth_portable::normalize_api_key_for_config;
 use crate::utils::claudemd::{
     ExternalClaudeMdInclude, discover_claude_md_files_force_include_external,
     get_external_claude_md_includes, should_show_claude_md_external_includes_warning,
 };
 use crate::utils::config::load_global_config;
-use crate::utils::config::{check_has_trust_dialog_accepted, save_current_project_config};
-use crate::utils::env_utils::is_env_truthy;
+use crate::utils::config::{
+    CustomApiKeyStatus, check_has_trust_dialog_accepted, get_custom_api_key_status,
+    save_current_project_config,
+};
+use crate::utils::env_utils::{is_env_truthy, is_running_on_homespace};
 use crate::utils::process_env::{self, JsTruthy};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+use crate::components::approve_api_key::ApproveApiKey;
+use crate::components::bypass_permissions_mode_dialog::BypassPermissionsModeDialog;
 use crate::components::claude_in_chrome_onboarding::ClaudeInChromeOnboarding;
 use crate::components::onboarding::Onboarding;
 use crate::services::mcp_server_approval::handle_mcpjson_server_approvals;
@@ -49,6 +56,10 @@ struct SetupScreensHostProps<'a> {
     /// main AppStore (Contract B clause 4b: no pre-mount store reads). The
     /// `.mcp.json` step reads its own (`getSettingsWithAllErrors()`, `:218`).
     pub startup_settings: Arc<SettingsWithErrors>,
+    /// CC `showSetupScreens`' `permissionMode` and
+    /// `allowDangerouslySkipPermissions` parameters (`:149-150`).
+    pub permission_mode: PermissionMode,
+    pub allow_dangerously_skip_permissions: bool,
     /// CC `showSetupScreens`' `commands` parameter (`:151`), passed on to
     /// TrustDialog (`:200`).
     pub commands: Arc<Vec<crate::commands::Command>>,
@@ -102,6 +113,8 @@ fn ExitMessage(props: &ExitMessageProps, hooks: Hooks) -> impl Into<AnyElement<'
 
 pub fn show_setup_screens(
     startup_settings: Arc<SettingsWithErrors>,
+    permission_mode: PermissionMode,
+    allow_dangerously_skip_permissions: bool,
     commands: Arc<Vec<crate::commands::Command>>,
     claude_in_chrome: bool,
     on_done: impl FnMut(bool) + Send + Sync + 'static,
@@ -109,6 +122,8 @@ pub fn show_setup_screens(
     element! {
         SetupScreensHost(
             startup_settings: startup_settings,
+            permission_mode: permission_mode,
+            allow_dangerously_skip_permissions: allow_dangerously_skip_permissions,
             commands: commands,
             claude_in_chrome: claude_in_chrome,
             on_done: on_done,
@@ -118,7 +133,9 @@ pub fn show_setup_screens(
 }
 
 /// Component implementation for [`show_setup_screens`].
-/// Gate order: onboarding → trust → mcpjson → ClaudeMd → chrome → complete.
+/// Gate order: onboarding → trust → mcpjson → ClaudeMd → API key → bypass
+/// permissions → chrome → complete. Not mounted: Grove (`:260-274`), the
+/// auto mode opt-in (`:312-329`) and the development channels (`:331-388`).
 #[component]
 fn SetupScreensHost<'a>(
     props: &mut SetupScreensHostProps<'a>,
@@ -155,6 +172,8 @@ fn SetupScreensHost<'a>(
     let mut chrome_dismissed = hooks.use_state(|| false);
     let mut trust_dismissed = hooks.use_state(|| false);
     let mut claude_md_dismissed = hooks.use_state(|| false);
+    let mut api_key_dismissed = hooks.use_state(|| false);
+    let mut bypass_permissions_accepted = hooks.use_state(|| false);
     // `None` until the CLAUDE.md step is reached; see below.
     let mut claude_md_external_includes = hooks.use_state(|| None::<Vec<ExternalClaudeMdInclude>>);
     // The Onboarding store's settings seed, built once (see the Onboarding
@@ -182,6 +201,22 @@ fn SetupScreensHost<'a>(
     // inside the not-CLAUBBIT block.
     let show_trust_dialog =
         !claubbit && !check_has_trust_dialog_accepted() && !trust_dismissed.get();
+
+    // Maps to: CC `interactiveHelpers.tsx:191-206`: once the trust step is
+    // behind (the dialog accepted, or the workspace already trusted), outside
+    // CLAUBBIT, `setSessionTrustAccepted(true)`. Trust then no longer depends on
+    // the persisted entry having been written or on the cwd it is checked from.
+    // Demo mode returned before the trust step (`:154-161`).
+    let mut session_trust_signalled = hooks.use_state(|| false);
+    if !session_trust_signalled.get()
+        && !demo
+        && !claubbit
+        && !show_onboarding
+        && !show_trust_dialog
+    {
+        session_trust_signalled.set(true);
+        crate::bootstrap::state::set_session_trust_accepted(true);
+    }
 
     // CC `:216-221`, inside the not-CLAUBBIT block (`:191`): once the trust
     // dialog is behind, the `.mcp.json` servers are asked about when the
@@ -223,18 +258,63 @@ fn SetupScreensHost<'a>(
             .read()
             .as_ref()
             .is_some_and(|includes| !includes.is_empty());
-    // CC `:390-393`: whether Claude in Chrome's onboarding shows is read when
-    // setup gets there, after the steps before it, and once: the dialog
-    // records its completion as it mounts.
-    let mut claude_in_chrome_onboarding = hooks.use_state(|| None::<bool>);
-    if claude_in_chrome_onboarding.get().is_none()
-        && !demo
+    let trust_steps_behind = !demo
         && !show_onboarding
         && !show_trust_dialog
         && mcpjson_approvals_behind
         && claude_md_external_includes.read().is_some()
-        && !show_claude_md_external_includes
-    {
+        && !show_claude_md_external_includes;
+
+    // Maps to: CC `interactiveHelpers.tsx:248-252`. The full settings env,
+    // potentially dangerous variables included, applies once trust is settled.
+    // That is after the trust dialog, the `.mcp.json` approvals and the
+    // CLAUDE.md external-includes warning, and before the steps that follow,
+    // the API key's among them, which reads it. It applies whether or not the
+    // trust dialog showed, as CC's call does, but not in demo mode, which
+    // returns first.
+    if trust_steps_behind && !config_env_applied.get() {
+        config_env_applied.set(true);
+        // Settings may have changed on disk during the dialogs, so reset the
+        // cache first. `Main`'s completion resets it again and re-reads them,
+        // after the steps below, one of which writes the user settings.
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::utils::managed_env::apply_config_environment_variables();
+    }
+
+    // CC `:276-284`: the API key of the environment is asked about when it
+    // was not answered for yet. Read when setup gets here, and once: `None`
+    // until then.
+    let mut custom_api_key = hooks.use_state(|| None::<Option<String>>);
+    if trust_steps_behind && custom_api_key.read().is_none() {
+        custom_api_key.set(Some(custom_api_key_needing_approval()));
+    }
+    let api_key_to_approve = custom_api_key
+        .read()
+        .clone()
+        .flatten()
+        .filter(|_| !api_key_dismissed.get());
+    let api_key_step_behind = custom_api_key.read().is_some() && api_key_to_approve.is_none();
+
+    // CC `:299-303`: bypass permissions mode, on or allowed to be switched
+    // to, is confirmed until it was accepted once. Read as above.
+    let mut confirm_bypass_permissions = hooks.use_state(|| None::<bool>);
+    if api_key_step_behind && confirm_bypass_permissions.get().is_none() {
+        confirm_bypass_permissions.set(Some(
+            (props.permission_mode == PermissionMode::BypassPermissions
+                || props.allow_dangerously_skip_permissions)
+                && !crate::utils::settings::has_skip_dangerous_mode_permission_prompt(),
+        ));
+    }
+    let show_bypass_permissions =
+        confirm_bypass_permissions.get() == Some(true) && !bypass_permissions_accepted.get();
+    let bypass_permissions_step_behind =
+        confirm_bypass_permissions.get().is_some() && !show_bypass_permissions;
+
+    // CC `:390-393`: whether Claude in Chrome's onboarding shows is read when
+    // setup gets there, after the steps before it, and once: the dialog
+    // records its completion as it mounts.
+    let mut claude_in_chrome_onboarding = hooks.use_state(|| None::<bool>);
+    if bypass_permissions_step_behind && claude_in_chrome_onboarding.get().is_none() {
         claude_in_chrome_onboarding.set(Some(
             props.claude_in_chrome
                 && load_global_config().has_completed_claude_in_chrome_onboarding != Some(true),
@@ -252,49 +332,11 @@ fn SetupScreensHost<'a>(
             show_trust_dialog,
             show_mcpjson_approvals,
             show_claude_md_external_includes,
+            api_key_to_approve.is_some(),
+            show_bypass_permissions,
             show_claude_in_chrome_onboarding,
         )
     };
-
-    // Maps to: CC `interactiveHelpers.tsx:191-206`: once the trust step is
-    // behind (the dialog accepted, or the workspace already trusted), outside
-    // CLAUBBIT, `setSessionTrustAccepted(true)`. Trust then no longer depends on
-    // the persisted entry having been written or on the cwd it is checked from.
-    // Demo mode returned before the trust step (`:154-161`).
-    let mut session_trust_signalled = hooks.use_state(|| false);
-    if !session_trust_signalled.get()
-        && !demo
-        && !claubbit
-        && !matches!(
-            setup_gate,
-            SetupScreenGate::Onboarding | SetupScreenGate::Trust
-        )
-    {
-        session_trust_signalled.set(true);
-        crate::bootstrap::state::set_session_trust_accepted(true);
-    }
-
-    // Maps to: CC `interactiveHelpers.tsx:248-252`. The full settings env,
-    // potentially dangerous variables included, applies once trust is settled.
-    // That is after the trust dialog, the `.mcp.json` approvals and the
-    // CLAUDE.md external-includes warning, and before the dialogs that follow,
-    // among them Claude in Chrome (:390-400). It applies whether or not the
-    // trust dialog showed, as CC's call does, but not in demo mode, which
-    // returns first.
-    if matches!(
-        setup_gate,
-        SetupScreenGate::ClaudeInChrome | SetupScreenGate::Ready
-    ) && !config_env_applied.get()
-        && !demo
-    {
-        config_env_applied.set(true);
-        // Settings may have changed on disk during the dialogs. `Main`'s
-        // completion re-reads them right after this, so reset the cache
-        // first. The env applied here and AppState.settings then come from
-        // the same read, as in CC, where both read one cache.
-        crate::utils::settings::settings_cache::reset_settings_cache();
-        crate::utils::managed_env::apply_config_environment_variables();
-    }
 
     // The gates that carry (or need) no wrapper here: onboarding owns its
     // `showSetupDialog` pair, the `.mcp.json` approvals their own
@@ -348,40 +390,44 @@ fn SetupScreensHost<'a>(
             if !setup_screens_completed_logged.get() {
                 setup_screens_completed_logged.set(true);
                 crate::utils::debug::log_for_debugging("[STARTUP] showSetupScreens() completed");
-                (props.on_done)(onboarding_shown);
+                // CC `main.tsx:3341-3350`: with a shutdown initiated in one
+                // of the dialogs (`process.exitCode` set), nothing that could
+                // trigger code execution goes on.
+                if !crate::utils::graceful_shutdown::is_shutting_down() {
+                    (props.on_done)(onboarding_shown);
+                }
             }
             element! { Fragment }.into_any()
         }
-        // Trust, CLAUDE.md and Claude in Chrome are built inside their
-        // `showSetupDialog` pair below.
+        // The others are built inside their `showSetupDialog` pair below.
         SetupScreenGate::Trust
         | SetupScreenGate::ClaudeMdExternalIncludes
+        | SetupScreenGate::ApproveApiKey
+        | SetupScreenGate::BypassPermissions
         | SetupScreenGate::ClaudeInChrome => element! { Fragment }.into_any(),
     };
-    if !matches!(
+    if matches!(
         setup_gate,
-        SetupScreenGate::Trust
-            | SetupScreenGate::ClaudeMdExternalIncludes
-            | SetupScreenGate::ClaudeInChrome
+        SetupScreenGate::Onboarding | SetupScreenGate::Mcpjson | SetupScreenGate::Ready
     ) {
         return gate_element;
     }
     // Maps to: CC `interactiveHelpers.tsx:121-131` `showSetupDialog`: the
     // dialog inside `<AppStateProvider><KeybindingSetup>` (`:127-128`), no
-    // `onChangeAppState`. Its children are rebuilt each time the provider
-    // renders, so the dialog is built in there.
+    // `onChangeAppState` — CC gives it to the API key's (`:286-295`), whose
+    // dialog writes the config and no AppState. Its children are rebuilt each
+    // time the provider renders, so the dialog is built in there.
     //
     // CC's `showDialog` re-renders the same Ink root (`:66-74`, `ink.tsx`
     // `render`), so one provider — with the store the first setup dialog
     // made, onboarding's when it showed — and one KeybindingSetup run through
     // the consecutive setup dialogs. Here each `element!` call site is its
     // own component, so onboarding's pair, the `.mcp.json` approvals' pair
-    // and this one are separate; this provider runs through the trust,
-    // CLAUDE.md and Chrome steps when they follow each other, and the
-    // KeybindingSetup is keyed by gate. Nothing in these dialogs reads
-    // AppState, they write only overlays and notifications, which
-    // `onChangeAppState` does not handle, and the settings watcher starts
-    // after setup, so the split is not observable.
+    // and this one are separate; this provider runs through the other steps
+    // when they follow each other, and the KeybindingSetup is keyed by gate.
+    // Nothing in these dialogs reads AppState, they write only overlays and
+    // notifications, which `onChangeAppState` does not handle, and the
+    // settings watcher starts after setup, so the split is not observable.
     let keybinding_key = format!("{setup_gate:?}");
     let commands = props.commands.clone();
     let includes = claude_md_external_includes
@@ -411,6 +457,21 @@ fn SetupScreensHost<'a>(
                         )
                     }
                     .into_any(),
+                    // CC `:286-295`; what it is answered goes to the config.
+                    SetupScreenGate::ApproveApiKey => element! {
+                        ApproveApiKey(
+                            custom_api_key_truncated: api_key_to_approve.clone().unwrap_or_default(),
+                            on_done: move |_| api_key_dismissed.set(true),
+                        )
+                    }
+                    .into_any(),
+                    // CC `:307-309` `<BypassPermissionsModeDialog onAccept={done} />`.
+                    SetupScreenGate::BypassPermissions => element! {
+                        BypassPermissionsModeDialog(
+                            on_accept: move |_| bypass_permissions_accepted.set(true),
+                        )
+                    }
+                    .into_any(),
                     // CC `:394-399` `<ClaudeInChromeOnboarding onDone={done} />`.
                     _ => element! {
                         ClaudeInChromeOnboarding(on_done: move |_| chrome_dismissed.set(true))
@@ -436,8 +497,23 @@ pub enum SetupScreenGate {
     Trust,
     Mcpjson,
     ClaudeMdExternalIncludes,
+    ApproveApiKey,
+    BypassPermissions,
     ClaudeInChrome,
     Ready,
+}
+
+/// Maps to: CC `interactiveHelpers.tsx:276-284`: the end of the custom API
+/// key in the environment, if it was neither approved nor rejected. On
+/// homespace the key is kept for child processes but ignored by Claude Code
+/// itself.
+fn custom_api_key_needing_approval() -> Option<String> {
+    let api_key = process_env::var("ANTHROPIC_API_KEY").truthy()?;
+    if is_running_on_homespace() {
+        return None;
+    }
+    let truncated = normalize_api_key_for_config(&api_key);
+    (get_custom_api_key_status(&truncated) == CustomApiKeyStatus::New).then_some(truncated)
 }
 
 /// The external `@include` targets, as CC's
@@ -463,6 +539,8 @@ pub fn resolve_setup_screen_gate(
     show_trust: bool,
     pending_mcpjson: bool,
     show_claude_md_external: bool,
+    show_approve_api_key: bool,
+    show_bypass_permissions: bool,
     show_chrome: bool,
 ) -> SetupScreenGate {
     if show_onboarding {
@@ -473,6 +551,10 @@ pub fn resolve_setup_screen_gate(
         SetupScreenGate::Mcpjson
     } else if show_claude_md_external {
         SetupScreenGate::ClaudeMdExternalIncludes
+    } else if show_approve_api_key {
+        SetupScreenGate::ApproveApiKey
+    } else if show_bypass_permissions {
+        SetupScreenGate::BypassPermissions
     } else if show_chrome {
         SetupScreenGate::ClaudeInChrome
     } else {
@@ -570,6 +652,8 @@ mod tests {
             EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
             EnvVarGuard::set("HOME", root.join("home")),
             EnvVarGuard::set("USERPROFILE", root.join("home")),
+            // An unanswered key would be asked about.
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
             if claubbit {
                 EnvVarGuard::set("CLAUBBIT", "1")
             } else {
@@ -605,6 +689,8 @@ mod tests {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 #(show_setup_screens(
                     Arc::new(SettingsWithErrors::default()),
+                    PermissionMode::Default,
+                    false,
                     Arc::new(Vec::new()),
                     claude_in_chrome,
                     move |shown| done_in_callback.lock().unwrap().push(shown),
@@ -798,6 +884,8 @@ mod tests {
         futures::executor::block_on(async move {
             show_setup_screens(
                 Arc::new(SettingsWithErrors::default()),
+                PermissionMode::Default,
+                false,
                 Arc::new(Vec::new()),
                 false,
                 |_| {},
@@ -849,6 +937,8 @@ mod tests {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                     #(show_setup_screens(
                         Arc::new(SettingsWithErrors::default()),
+                        PermissionMode::Default,
+                        false,
                         commands,
                         false,
                         |_| {},
@@ -900,6 +990,8 @@ mod tests {
         std::fs::write(root.join(".claude.json"), onboarded_json().to_string()).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _probe = EnvVarGuard::unset("COMETIX_SETUP_ENV_PROBE");
+        // An unanswered key would be asked about.
+        let _api_key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
         // `.mcp.json` approvals walk up from the cwd; keep a host's out.
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -918,6 +1010,8 @@ mod tests {
         futures::executor::block_on(async move {
             show_setup_screens(
                 Arc::new(SettingsWithErrors::default()),
+                PermissionMode::Default,
+                false,
                 Arc::new(Vec::new()),
                 false,
                 move |_| done_in_callback.store(true, Ordering::SeqCst),

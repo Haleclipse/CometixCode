@@ -36,6 +36,7 @@ pub mod repl_launcher;
 pub mod schemas;
 pub mod screens;
 pub mod services;
+pub mod setup;
 pub mod skills;
 pub mod state;
 pub mod task;

@@ -1102,10 +1102,10 @@ fn start_headless_store_watchers(store: &crate::state::store::AppStore) {
     let context = store.get().tool_permission_context.clone();
     // CC `void`s both checks: detached work (PORTING.md A3).
     let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work();
-    // `:3735-3740`. `--allow-dangerously-skip-permissions`, CC's other leg,
-    // is not a flag the port parses.
+    // `:3735-3740`: bypass mode asked for, or allowed. The check does nothing
+    // unless that made it available, which is what the context says.
     if let Some(runtime) = runtime.as_ref()
-        && context.mode == crate::types::permissions::PermissionMode::BypassPermissions
+        && context.is_bypass_permissions_mode_available
     {
         let context = context.clone();
         runtime.spawn(async move {

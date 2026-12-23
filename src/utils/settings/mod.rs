@@ -522,7 +522,11 @@ fn load_settings_for_source_uncached(source: SettingSource) -> Option<SettingsJs
     }
 }
 
-/// Maps to: CC `utils/settings/settings.ts#hasSkipDangerousModePermissionPrompt`.
+/// Maps to: CC `utils/settings/settings.ts:877-889`
+/// `hasSkipDangerousModePermissionPrompt`: any trusted source, whether or not
+/// `--setting-sources` left it enabled. The project settings are left out on
+/// purpose: "a malicious project could otherwise auto-bypass the dialog (RCE
+/// risk)".
 pub fn has_skip_dangerous_mode_permission_prompt() -> bool {
     [
         SettingSource::User,
@@ -531,7 +535,6 @@ pub fn has_skip_dangerous_mode_permission_prompt() -> bool {
         SettingSource::Policy,
     ]
     .into_iter()
-    .filter(|source| is_setting_source_enabled(*source))
     .any(|source| {
         get_settings_for_source(source)
             .and_then(|settings| settings.skip_dangerous_mode_permission_prompt)
