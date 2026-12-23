@@ -183,10 +183,9 @@ mod tests {
 
     /// `query.ts:377` / `claude.ts:1067` `querySource.startsWith('agent:')`:
     /// every agent source answers yes, and no main-thread or service source
-    /// does. Widening the enum without widening this predicate would move
-    /// every subagent turn onto the main-thread branch of `query.rs:540`
-    /// (diagnostic reset), `:2882` (`agent_id` on the tool context), `:3818`
-    /// (tool-use summaries) and `attachments.rs:1890`/`:2587` (diagnostics).
+    /// does. Widening the enum without widening this predicate would leave
+    /// that agent's tool context in `query.rs` without its `agent_id`, which
+    /// is what CC's main-thread checks read.
     #[test]
     fn is_agent_covers_every_agent_source_and_nothing_else() {
         for source in [

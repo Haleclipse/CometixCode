@@ -1126,17 +1126,36 @@ struct AtMentionWorkerResult {
     attachments: Vec<AttachmentContinuation>,
 }
 
-/// Set when the file phase's deadline passes, for a test whose slow mention
-/// must outlast it.
+/// Set when the pass's second is up, for a test whose slow mention must
+/// outlast it.
 #[cfg(test)]
-pub(crate) static AT_MENTION_DEADLINE_PASSED: crate::utils::test_env::Latch =
+pub(crate) static ATTACHMENT_TIMEOUT_PASSED: crate::utils::test_env::Latch =
     crate::utils::test_env::Latch::new();
 
-/// Notified as each mention's worker completes before the deadline, for a
-/// test that lets the deadline pass only after its fast mention is in.
+/// Notified as each mention's worker completes, for a test that lets the
+/// second pass only after its fast mention is in.
 #[cfg(test)]
 pub(crate) static AT_MENTION_WORKER_DONE: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Maps to: CC `utils/attachments.ts:766-767`: the controller one
+/// `getAttachments` runs under, which its own timer aborts after a second and
+/// nothing else does — an Escape aborts the turn's. The aborted reads give up;
+/// what completed is kept. Dropping the timer is CC's `clearTimeout`.
+fn start_attachment_timeout() -> (crate::tool::AbortController, tokio::task::JoinSet<()>) {
+    let attachment_abort = crate::tool::AbortController::default();
+    let mut timer = tokio::task::JoinSet::new();
+    timer.spawn({
+        let attachment_abort = attachment_abort.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            attachment_abort.abort();
+            #[cfg(test)]
+            ATTACHMENT_TIMEOUT_PASSED.set();
+        }
+    });
+    (attachment_abort, timer)
+}
 
 /// Rust async-borrow adapter for CC `getAttachments`' concurrent file phase.
 /// Worker clones retain the same Read-visible handles; no completion replay is
@@ -1144,7 +1163,6 @@ pub(crate) static AT_MENTION_WORKER_DONE: std::sync::LazyLock<tokio::sync::Notif
 async fn process_at_mentioned_files_concurrently(
     input: &str,
     context: &mut ToolUseContext,
-    deadline: tokio::time::Instant,
     attachment_abort: &crate::tool::AbortController,
 ) -> Vec<AttachmentContinuation> {
     let mentions = extract_at_mentioned_files(input);
@@ -1166,26 +1184,11 @@ async fn process_at_mentioned_files_concurrently(
     }
 
     let mut completed = Vec::new();
-    while !workers.is_empty() {
-        match tokio::time::timeout_at(deadline, workers.join_next()).await {
-            Ok(Some(Ok(result))) => {
-                completed.push(result);
-                #[cfg(test)]
-                AT_MENTION_WORKER_DONE.notify_one();
-            }
-            Ok(Some(Err(_))) => {}
-            Ok(None) => break,
-            Err(_) => {
-                attachment_abort.abort();
-                #[cfg(test)]
-                AT_MENTION_DEADLINE_PASSED.set();
-                while let Some(result) = workers.join_next().await {
-                    if let Ok(result) = result {
-                        completed.push(result);
-                    }
-                }
-                break;
-            }
+    while let Some(result) = workers.join_next().await {
+        if let Ok(result) = result {
+            completed.push(result);
+            #[cfg(test)]
+            AT_MENTION_WORKER_DONE.notify_one();
         }
     }
 
@@ -1196,15 +1199,10 @@ async fn process_at_mentioned_files_concurrently(
         ordered_attachments.push((result.index, result.attachments));
     }
     ordered_attachments.sort_by_key(|(index, _)| *index);
-    let attachments = ordered_attachments
+    ordered_attachments
         .into_iter()
         .flat_map(|(_, attachments)| attachments)
-        .collect::<Vec<_>>();
-    // The caller now runs the shared all-thread attachment pass after these
-    // user-input attachments, matching CC's Promise.all phase boundary. That
-    // pass consumes nested-memory/dynamic-skill triggers and emits the skill
-    // listing in canonical order after changed_files.
-    attachments
+        .collect()
 }
 
 /// Maps to: CC `utils/attachments.ts:1995-2061`
@@ -1290,31 +1288,24 @@ struct UserInputAttachmentWorkerResult {
     attachments: Vec<AttachmentContinuation>,
 }
 
-/// Maps to CC `getAttachments(...)`' user-input `Promise.all` phase. File,
-/// MCP-resource, and agent mentions share one one-second boundary; completed
-/// producers retain input order while Read effects mutate shared identities.
-pub(crate) async fn process_user_input_attachments(
+/// Maps to CC `getAttachments(...)`' user-input `Promise.all` phase
+/// (`utils/attachments.ts:773-819`). File, MCP-resource, and agent mentions
+/// run under the pass's controller; completed producers retain input order
+/// while Read effects mutate shared identities.
+async fn process_user_input_attachments(
     input: &str,
     context: &mut ToolUseContext,
+    attachment_abort: &crate::tool::AbortController,
 ) -> Vec<AttachmentContinuation> {
-    if attachments_disabled() {
-        return Vec::new();
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    let attachment_abort = crate::tool::AbortController::default();
     let mut workers = tokio::task::JoinSet::new();
     let mut file_context = context.clone();
     file_context.abort_controller = attachment_abort.clone();
     let file_input = input.to_string();
     let file_abort = attachment_abort.clone();
     workers.spawn(async move {
-        let attachments = process_at_mentioned_files_concurrently(
-            &file_input,
-            &mut file_context,
-            deadline,
-            &file_abort,
-        )
-        .await;
+        let attachments =
+            process_at_mentioned_files_concurrently(&file_input, &mut file_context, &file_abort)
+                .await;
         UserInputAttachmentWorkerResult {
             index: 0,
             attachments,
@@ -1340,27 +1331,11 @@ pub(crate) async fn process_user_input_attachments(
         }
     });
 
-    let mut completed = Vec::new();
-    while !workers.is_empty() {
-        match tokio::time::timeout_at(deadline, workers.join_next()).await {
-            Ok(Some(Ok(result))) => completed.push(result),
-            Ok(Some(Err(_))) => {}
-            Ok(None) => break,
-            Err(_) => {
-                attachment_abort.abort();
-                while let Some(result) = workers.join_next().await {
-                    if let Ok(result) = result {
-                        completed.push(result);
-                    }
-                }
-                break;
-            }
-        }
-    }
-
     let mut ordered = Vec::new();
-    for result in completed {
-        ordered.push((result.index, result.attachments));
+    while let Some(result) = workers.join_next().await {
+        if let Ok(result) = result {
+            ordered.push((result.index, result.attachments));
+        }
     }
     ordered.sort_by_key(|(index, _)| *index);
     ordered
@@ -1383,22 +1358,18 @@ pub(crate) async fn get_submitted_input_attachments(
     messages: &[Message],
     query_source: &QuerySource,
 ) -> Vec<Message> {
-    let mut attachments = process_user_input_attachments(input, tool_use_context).await;
-    attachments.extend(
-        get_attachments(GetAttachmentMessagesParams {
-            tool_use_context,
-            messages,
-            query_source,
-            queued_commands: Vec::new(),
-            input: Some(input),
-            ide_selection,
-        })
-        .await,
-    );
-    attachments
-        .into_iter()
-        .map(|attachment| attachment.model_message)
-        .collect()
+    get_attachments(GetAttachmentMessagesParams {
+        tool_use_context,
+        messages,
+        query_source,
+        queued_commands: Vec::new(),
+        input: Some(input),
+        ide_selection,
+    })
+    .await
+    .into_iter()
+    .map(|attachment| attachment.model_message)
+    .collect()
 }
 
 /// The condition of CC `getAttachments`' early return
@@ -2140,7 +2111,7 @@ fn get_max_budget_usd_attachment(max_budget_usd: Option<f64>) -> Vec<AttachmentC
     ))]
 }
 
-/// Maps to: CC `utils/attachments.ts:743-994` `getAttachments`.
+/// Maps to: CC `utils/attachments.ts:743-1003` `getAttachments`.
 pub async fn get_attachments(
     params: GetAttachmentMessagesParams<'_>,
 ) -> Vec<AttachmentContinuation> {
@@ -2167,8 +2138,24 @@ pub async fn get_attachments(
         attachments: Vec<AttachmentContinuation>,
     }
 
+    let (attachment_abort, timer) = start_attachment_timeout();
+
+    // `:773-819`: what the input mentions first, so its files' nested memory
+    // triggers are in before the rest.
+    let user_input_attachments = match input.filter(|input| !input.is_empty()) {
+        Some(input) => {
+            process_user_input_attachments(input, tool_use_context, &attachment_abort).await
+        }
+        None => Vec::new(),
+    };
+
+    // CC `:768` `const context = { ...toolUseContext, abortController }`,
+    // which the changed files, nested memory and dynamic skills get
+    // (`:871-874`).
+    let mut pass_context = tool_use_context.clone();
+    pass_context.abort_controller = attachment_abort;
     let mut workers = tokio::task::JoinSet::new();
-    let changed_context = tool_use_context.clone();
+    let changed_context = pass_context.clone();
     workers.spawn(async move {
         let mut context = changed_context;
         let attachments = get_changed_files(&mut context).await;
@@ -2178,7 +2165,7 @@ pub async fn get_attachments(
         }
     });
 
-    let nested_context = tool_use_context.clone();
+    let nested_context = pass_context.clone();
     workers.spawn(async move {
         let mut context = nested_context;
         // Adds the paths it loads to the context's shared Set
@@ -2190,7 +2177,7 @@ pub async fn get_attachments(
         }
     });
 
-    let dynamic_context = tool_use_context.clone();
+    let dynamic_context = pass_context;
     workers.spawn(async move {
         let mut context = dynamic_context;
         let attachments = get_dynamic_skill_attachments(&mut context).await;
@@ -2200,15 +2187,19 @@ pub async fn get_attachments(
         }
     });
 
-    let ide_context = tool_use_context.clone();
-    let ide_query_source = query_source.clone();
-    workers.spawn(async move {
-        let attachments = get_diagnostic_attachments(&ide_context, &ide_query_source).await;
-        WorkerResult {
-            index: 3,
-            attachments,
-        }
-    });
+    // `isMainThread = !toolUseContext.agentId` (`:770`), whatever the query
+    // source: an agent's Skill call passes `repl_main_thread`.
+    let is_main_thread = tool_use_context.agent_id.is_none();
+    if is_main_thread {
+        let ide_context = tool_use_context.clone();
+        workers.spawn(async move {
+            let attachments = get_diagnostic_attachments(&ide_context).await;
+            WorkerResult {
+                index: 3,
+                attachments,
+            }
+        });
+    }
 
     let mut completed = Vec::new();
     while let Some(result) = workers.join_next().await {
@@ -2223,7 +2214,7 @@ pub async fn get_attachments(
     let dynamic_skills = completed.next().map(|(_, value)| value).unwrap_or_default();
     let ide_diagnostics = completed.next().map(|(_, value)| value).unwrap_or_default();
 
-    let mut attachments = Vec::new();
+    let mut attachments = user_input_attachments;
     attachments.extend(get_queued_command_attachments(&queued_commands));
     attachments.extend(get_date_change_attachments());
     attachments.extend(
@@ -2285,22 +2276,16 @@ pub async fn get_attachments(
     // the two are parallel chains, not an either/or on query source.
     attachments.extend(get_agent_pending_message_attachments(tool_use_context));
     attachments.extend(get_critical_system_reminder_attachments(tool_use_context));
-    // The main thread's own (`isMainThread = !agentId`, `:770`, `:944-987`).
-    // `verify_plan_reminder` waits on `pendingPlanVerification`, not ported.
-    let is_main_thread = tool_use_context.agent_id.is_none();
+    // The main thread's own (`:944-987`). `verify_plan_reminder` waits on
+    // `pendingPlanVerification`, not ported.
     if is_main_thread {
         if let Some(ide_selection) = ide_selection {
             attachments.extend(get_selected_lines_from_ide(ide_selection, tool_use_context));
             attachments.extend(get_opened_file_from_ide(ide_selection, tool_use_context).await);
         }
         attachments.extend(get_output_style_attachment());
-    }
-    attachments.extend(ide_diagnostics);
-    attachments.extend(get_lsp_diagnostic_attachments(
-        tool_use_context,
-        query_source,
-    ));
-    if is_main_thread {
+        attachments.extend(ide_diagnostics);
+        attachments.extend(get_lsp_diagnostic_attachments(tool_use_context));
         attachments.extend(get_unified_task_attachments(tool_use_context));
         attachments.extend(get_async_hook_response_attachments().await);
         attachments.extend(get_token_usage_attachment(messages, &model));
@@ -2308,6 +2293,8 @@ pub async fn get_attachments(
             tool_use_context.max_budget_usd,
         ));
     }
+    // `clearTimeout(timeoutId)` (`:996`).
+    drop(timer);
     attachments
 }
 
@@ -2366,13 +2353,11 @@ async fn get_async_hook_response_attachments() -> Vec<AttachmentContinuation> {
 /// `getDiagnosticAttachments`.
 async fn get_diagnostic_attachments(
     tool_use_context: &ToolUseContext,
-    query_source: &QuerySource,
 ) -> Vec<AttachmentContinuation> {
-    if query_source.is_agent()
-        || !tool_use_context
-            .tools
-            .iter()
-            .any(|tool| tool_matches_name(tool, BASH_TOOL_NAME))
+    if !tool_use_context
+        .tools
+        .iter()
+        .any(|tool| tool_matches_name(tool, BASH_TOOL_NAME))
     {
         return Vec::new();
     }
@@ -3355,22 +3340,7 @@ fn reset_sent_skill_names_for_test() {
 /// `getLSPDiagnosticAttachments`.
 fn get_lsp_diagnostic_attachments(
     tool_use_context: &ToolUseContext,
-    query_source: &QuerySource,
 ) -> Vec<AttachmentContinuation> {
-    // CC gates these under `mainThreadAttachments`, whose predicate is
-    // `attachments.ts:770` `const isMainThread = !toolUseContext.agentId`. This
-    // port stands in with the query source (CC's `startsWith('agent:')` shape)
-    // and excludes it without draining the pending registry. The two are not
-    // interchangeable: forked queries carry an id from
-    // `create_subagent_context` (or set their own, as the hook agent does)
-    // under a source that is not an agent source — hook agent, speculation,
-    // side question, prompt suggestion, compact — so swapping the operand
-    // here would change which turns lose LSP diagnostics; it is a separate
-    // ruling.
-    if query_source.is_agent() {
-        return Vec::new();
-    }
-
     // LSP diagnostics are only useful if the agent has Bash available to act on
     // them. This mirrors the official preflight before `checkForLSPDiagnostics()`.
     if !tool_use_context
@@ -3729,9 +3699,13 @@ mod tests {
         };
         let mut context =
             ToolUseContext::default().with_agent_definitions(std::sync::Arc::new(definitions));
-        let attachments =
-            process_user_input_attachments("inspect @note.txt with @agent-reviewer", &mut context)
-                .await;
+        let (attachment_abort, _timer) = start_attachment_timeout();
+        let attachments = process_user_input_attachments(
+            "inspect @note.txt with @agent-reviewer",
+            &mut context,
+            &attachment_abort,
+        )
+        .await;
         assert_eq!(attachments.len(), 2);
         assert!(matches!(
             &attachments[0].model_message,
@@ -3746,9 +3720,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The one-second deadline runs on a paused clock. While a blocking read
-    /// runs (the pipe's read never ends by itself) tokio does not move a
-    /// paused clock on its own, so the deadline passes only when the test
+    /// The pass's one-second timer runs on a paused clock. While a blocking
+    /// read runs (the pipe's read never ends by itself) tokio does not move a
+    /// paused clock on its own, so the second passes only when the test
     /// advances it, once the plain file's worker is in.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -3767,9 +3741,9 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         // The pipe is held open, read and write, so the mention's open waits
         // for no peer and its read then has no data; it is closed only once
-        // the deadline has passed (on Linux a close before it would end the
-        // read with end of file, and the mention would complete). A deadline
-        // that never passes leaves the test to the harness timeout.
+        // the second is up (on Linux a close before it would end the read
+        // with end of file, and the mention would complete). A timer that
+        // never fires leaves the test to the harness timeout.
         let fifo_for_writer = fifo.clone();
         let writer = std::thread::spawn(move || {
             let held = std::fs::OpenOptions::new()
@@ -3777,21 +3751,26 @@ mod tests {
                 .write(true)
                 .open(&fifo_for_writer)
                 .unwrap();
-            eprintln!("at-mention: waiting for the file phase's deadline to pass");
-            AT_MENTION_DEADLINE_PASSED.wait();
+            eprintln!("at-mention: waiting for the pass's second to be up");
+            ATTACHMENT_TIMEOUT_PASSED.wait();
             drop(held);
         });
 
         let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
-        let pass_deadline = async {
+        let let_the_second_pass = async {
             eprintln!("at-mention: waiting for the plain file's worker to complete");
             AT_MENTION_WORKER_DONE.notified().await;
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
         };
+        let (attachment_abort, _timer) = start_attachment_timeout();
         let (attachments, ()) = tokio::join!(
-            process_user_input_attachments("inspect @a.txt and @z.pipe", &mut context),
-            pass_deadline
+            process_user_input_attachments(
+                "inspect @a.txt and @z.pipe",
+                &mut context,
+                &attachment_abort,
+            ),
+            let_the_second_pass
         );
 
         assert_eq!(attachments.len(), 1);

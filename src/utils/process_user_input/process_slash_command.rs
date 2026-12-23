@@ -631,9 +631,8 @@ pub(crate) fn prompt_slash_command_messages(
         })
         .collect();
     // CC `:1217-1235` reads the attachments of the expanded prompt here. This
-    // function is synchronous, so its callers await them next
-    // ([`add_prompt_command_attachments`]). The Skill tool reads only what
-    // the prompt mentions (`tool_execution.rs#append_inline_skill_attachments`).
+    // function is synchronous, so its callers, the Skill tool among them,
+    // await them next ([`add_prompt_command_attachments`]).
     let model = command
         .prompt_command
         .as_ref()

@@ -667,12 +667,18 @@ impl crate::tool::ToolCall for SkillTool {
             // CC SkillTool.ts:633-644,754-759: this shared owner performs
             // callback -> hooks -> invocation -> metadata/meta/permissions.
             // Do not independently repeat any of those side effects here.
-            let processed = match crate::utils::process_user_input::process_slash_command::process_prompt_slash_command(
+            let mut processed = match crate::utils::process_user_input::process_slash_command::process_prompt_slash_command(
                 &command_name, skill_args.unwrap_or_default(), &commands, context, Vec::new(),
             ) {
                 Ok(processed) => processed,
                 Err(error) => return skill_tool_error(error.to_string()),
             };
+            // The rest of that owner: the expanded prompt's attachments, a
+            // submitted input's whole pass (`processSlashCommand.tsx:1222-1252`).
+            crate::utils::process_user_input::process_slash_command::add_prompt_command_attachments(
+                &mut processed, 0, context,
+            )
+            .await;
             if !processed.should_query {
                 return skill_tool_error("Command processing failed");
             }
@@ -809,6 +815,8 @@ mod tests {
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
         let mut context = crate::tool::ToolUseContext::default();
         context.agent_id = Some(format!("skill-builtin-{}", uuid::Uuid::new_v4()));
+        // Without the Skill tool, the prompt's attachments list no skills.
+        context.tools = Vec::new();
         let args = serde_json::json!({"skill": "/init"});
         assert!(SkillTool.validate_input(&args, &context).is_ok());
         assert!(matches!(
@@ -971,9 +979,10 @@ mod tests {
         std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
         let mut file = std::fs::File::create(&skill_file).unwrap();
         file.write_all(
-            b"---\ndescription: Commit changes\nallowed-tools: Bash, Read\narguments: message\nmodel: opus\n---\nCreate commit: $message\nDir: ${CLAUDE_SKILL_DIR}\nSession: ${CLAUDE_SESSION_ID}",
+            b"---\ndescription: Commit changes\nallowed-tools: Bash, Read\narguments: message\nmodel: opus\n---\nCreate commit: $message\nDir: ${CLAUDE_SKILL_DIR}\nSession: ${CLAUDE_SESSION_ID}\nFollow @guide.txt",
         )
         .unwrap();
+        std::fs::write(root.join("guide.txt"), "commit guide\n").unwrap();
 
         let old_session = crate::bootstrap::state::get_session_id();
         let project = PinnedProjectDir::at(&root);
@@ -988,10 +997,13 @@ mod tests {
             crate::types::permissions::PermissionMode::Default,
         );
 
+        // Without the Skill tool, the prompt's attachments list no skills.
+        let mut context = crate::tool::ToolUseContext::default();
+        context.tools = Vec::new();
         let result = futures::executor::block_on(SkillTool.call(
             &request.input,
             &request,
-            &crate::tool::ToolUseContext::default(),
+            &context,
             None,
             None,
             None,
@@ -1024,7 +1036,7 @@ mod tests {
         );
         // The inline main shape carries no status (SkillTool.ts:768-773).
         assert_eq!(status, None);
-        assert_eq!(result.new_messages.len(), 2);
+        assert_eq!(result.new_messages.len(), 3);
         let crate::types::message::Message::User(message) = &result.new_messages[0] else {
             panic!("expected user message");
         };
@@ -1034,8 +1046,15 @@ mod tests {
         assert!(text.contains("Create commit: fix"));
         assert!(text.contains("Session: session-skill-test"));
         assert!(text.contains("Base directory for this skill:"));
+        // What the prompt mentions goes before the permissions
+        // (`processSlashCommand.tsx:1236-1252`).
         assert!(
             matches!(&result.new_messages[1], crate::types::message::Message::Attachment(attachment)
+            if attachment.attachment_type() == "file"
+                && attachment.attachment.to_wire()["content"]["file"]["content"] == "commit guide\n")
+        );
+        assert!(
+            matches!(&result.new_messages[2], crate::types::message::Message::Attachment(attachment)
             if matches!(&attachment.attachment, crate::utils::attachments::Attachment::CommandPermissions { allowed_tools, model }
                 if allowed_tools == &vec!["Bash".to_string(), "Read".to_string()]
                     && model == &Some(crate::utils::model::model::parse_user_specified_model("opus"))))

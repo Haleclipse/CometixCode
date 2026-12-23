@@ -3509,7 +3509,6 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     if let Some(output) = execution_result.structured_output {
         push_structured_output_attachment(&mut new_messages, &output);
     }
-    append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
     // This compatibility path has no HooksConfig; configured actor execution
     // below calls the canonical async run_* hook owners.
     let post_hook_result = ToolHookSeamResult::default();
@@ -3844,7 +3843,6 @@ async fn check_permissions_and_call_tool_with_config_inner(
     if let Some(output) = execution_result.structured_output {
         push_structured_output_attachment(&mut new_messages, &output);
     }
-    append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
     let mut ran_post_tool_use_hooks = false;
     // A call that threw has returned above (`:1483-1493`).
     let post_hook_result = if returned {
@@ -4045,45 +4043,6 @@ fn push_structured_output_attachment(new_messages: &mut Vec<Message>, output: &s
             },
         ),
     ));
-}
-
-async fn append_inline_skill_attachments(
-    request: &PermissionRequest,
-    context: &mut ToolUseContext,
-    new_messages: &mut Vec<Message>,
-) {
-    if request.tool_name != "Skill" {
-        return;
-    }
-    let prompt = new_messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::User(user) => Some(
-                user.content
-                    .iter()
-                    .filter_map(|content| match content {
-                        UserContent::MetaText(text) | UserContent::Text(text) => {
-                            Some(text.as_str())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            _ => None,
-        })
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prompt.is_empty() {
-        return;
-    }
-    let attachments =
-        crate::utils::attachments::process_user_input_attachments(&prompt, context).await;
-    new_messages.extend(
-        attachments
-            .into_iter()
-            .map(|attachment| attachment.model_message),
-    );
 }
 
 /// Maps to: CC `services/tools/toolExecution.ts:1075-1078` — PermissionDenied
@@ -4554,9 +4513,7 @@ mod tests {
     use crate::types::message::{RenderableMessage, RenderableMessageKind};
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
     use crate::utils::permissions::permissions::mock_permission_request;
-    use crate::utils::test_env::{
-        EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK,
-    };
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
 
     /// What a tool's `inputSchema.parse` does with a key outside its shape is
     /// decided by the root object kind — `z.strictObject` rejects it,
@@ -6630,76 +6587,6 @@ mod tests {
             result.hook_messages
         );
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The same expansion for a Skill an agent with its own `cwd` invoked:
-    /// the `@`-mention resolves with `expandPath` against `getCwd()`, the
-    /// agent's override (`AgentTool.tsx:913-917`), while the main thread's
-    /// cwd state stays elsewhere. The expansion runs where an agent's tool
-    /// call does, on a runtime whose base is the agent's override (the query
-    /// actor's and tool workers' `AsyncContextSnapshot::sync_scope`), so the
-    /// mention workers it spawns locally see it too (PORTING A5).
-    #[test]
-    fn inline_skill_expansion_in_an_agent_resolves_mentions_in_its_directory() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-inline-skill-agent-attachment-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("reference.txt"), "agent skill reference\n").unwrap();
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "permission-skill-agent-attachment".to_string(),
-            "toolu-skill-agent-attachment".to_string(),
-            "Skill".to_string(),
-            "Skill".to_string(),
-            serde_json::json!({"skill": "demo"}),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
-        let agent_id = format!("agent-inline-skill-{}", uuid::Uuid::new_v4().simple());
-        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&root), None);
-        let mut context = crate::tool::ToolUseContext::default().with_agent_id(Some(agent_id));
-        let mut messages = vec![Message::User(crate::types::message::UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![UserContent::MetaText(
-                "Follow the guidance in @reference.txt".to_string().into(),
-            )],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })];
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
-            runtime.block_on(append_inline_skill_attachments(
-                &request,
-                &mut context,
-                &mut messages,
-            ))
-        });
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert!(
-            messages.iter().any(|message| matches!(
-                message,
-                Message::Attachment(attachment)
-                    if attachment.attachment_type() == "file"
-                        && attachment.attachment.to_wire()["content"]["file"]["content"]
-                            == "agent skill reference\n"
-            )),
-            "{messages:?}"
-        );
     }
 
     #[cfg(unix)]

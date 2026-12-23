@@ -617,7 +617,8 @@ pub(crate) async fn continue_processed_user_input(
 ///
 /// The pass reads files and loads the commands, which waits for the plugin
 /// readers (PORTING A4), so it runs off its caller's executor — the REPL's
-/// render loop, or print's. It has a single-threaded runtime of its own:
+/// render loop, print's, or a tool call's. It has a single-threaded runtime
+/// of its own:
 /// what it runs at once keeps CC's order of starting and yielding, and the
 /// tasks it spawns see its caller's async context (A5).
 pub(crate) async fn get_input_attachment_messages(
@@ -882,6 +883,49 @@ mod tests {
                 crate::utils::attachments::Attachment::CommandPermissions { .. }
             )
         ));
+    }
+
+    /// A Skill an agent with its own `cwd` invoked: a mention in the expanded
+    /// prompt resolves with `expandPath` against `getCwd()`, the agent's
+    /// override (`AgentTool.tsx:913-917`), while the main thread's cwd state
+    /// stays elsewhere. The pass has a thread of its own, which the override
+    /// goes with (PORTING A5).
+    #[test]
+    fn the_attachment_pass_of_an_agent_resolves_mentions_in_its_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-agent-attachment-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("reference.txt"), "agent skill reference\n").unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        let agent_id = format!("agent-attachment-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&root), None);
+        let context = crate::tool::ToolUseContext::default().with_agent_id(Some(agent_id));
+
+        let attachments = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            futures::executor::block_on(get_input_attachment_messages(
+                "Follow the guidance in @reference.txt".to_string(),
+                &context,
+                None,
+                QuerySource::Prompt,
+            ))
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            attachments.iter().any(|row| matches!(
+                &row.kind,
+                RenderableMessageKind::Attachment(attachment)
+                    if attachment.wire_type() == "file"
+                        && attachment.to_wire()["content"]["file"]["content"]
+                            == "agent skill reference\n"
+            )),
+            "{attachments:?}"
+        );
     }
 
     /// CC `processUserInput.ts:337-344` `inputString` (the last block's text
