@@ -3915,6 +3915,19 @@ mod runtime {
         request_with_options(client, peer, request, MCP_REQUEST_TIMEOUT, None, None).await
     }
 
+    /// CC `recursivelySanitizeUnicode(result.tools)` and `(result.prompts)`
+    /// (`client.ts:1758`, `:2051`): the list a server sent, without the
+    /// characters that hide instructions from the user, over the SDK's types.
+    fn sanitize_server_list<T>(list: Vec<T>) -> anyhow::Result<Vec<T>>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let sanitized =
+            crate::utils::sanitization::recursively_sanitize_unicode(serde_json::to_value(list)?)
+                .map_err(anyhow::Error::msg)?;
+        Ok(serde_json::from_value(sanitized)?)
+    }
+
     /// Maps to: CC `client.ts:1743-1998` `fetchToolsForClient`'s request: one
     /// `tools/list`, no cursor; a failure is logged and yields `[]`.
     async fn fetch_tools(client: McpClient) -> Vec<crate::types::tools::Tool> {
@@ -3931,18 +3944,20 @@ mod runtime {
             params: None,
             extensions: Default::default(),
         });
-        match request_with_default_timeout(&client, peer, request).await {
+        let tools = match request_with_default_timeout(&client, peer, request).await {
             Ok(rmcp::model::ServerResult::ListToolsResult(result)) => {
-                mcp_tools_from_server_tools(&connected, result.tools)
+                sanitize_server_list(result.tools)
             }
-            Ok(_) => {
-                tracing::warn!(server = %client.name(), "unexpected response to MCP tools/list");
-                Vec::new()
-            }
+            Ok(_) => Err(sdk_error(ServiceError::UnexpectedResponse.into())),
+            Err(error) => Err(request_failed(&client, error.into())),
+        };
+        match tools {
+            Ok(tools) => mcp_tools_from_server_tools(&connected, tools),
             Err(error) => {
-                let error = anyhow::Error::new(error);
-                on_connection_error(&client, &error);
-                tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP tools");
+                crate::utils::log::log_mcp_error(
+                    client.name(),
+                    Value::String(format!("Failed to fetch tools: {error}")),
+                );
                 Vec::new()
             }
         }
@@ -3966,23 +3981,22 @@ mod runtime {
                 params: None,
                 extensions: Default::default(),
             });
-        match request_with_default_timeout(&client, peer, request).await {
-            Ok(rmcp::model::ServerResult::ListResourcesResult(result)) => result
-                .resources
-                .into_iter()
-                .map(|resource| resource_snapshot(resource, client.name()))
-                .collect(),
-            Ok(_) => {
-                tracing::warn!(server = %client.name(), "unexpected response to MCP resources/list");
-                Vec::new()
+        let error = match request_with_default_timeout(&client, peer, request).await {
+            Ok(rmcp::model::ServerResult::ListResourcesResult(result)) => {
+                return result
+                    .resources
+                    .into_iter()
+                    .map(|resource| resource_snapshot(resource, client.name()))
+                    .collect();
             }
-            Err(error) => {
-                let error = anyhow::Error::new(error);
-                on_connection_error(&client, &error);
-                tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP resources");
-                Vec::new()
-            }
-        }
+            Ok(_) => sdk_error(ServiceError::UnexpectedResponse.into()),
+            Err(error) => request_failed(&client, error.into()),
+        };
+        crate::utils::log::log_mcp_error(
+            client.name(),
+            Value::String(format!("Failed to fetch resources: {error}")),
+        );
+        Vec::new()
     }
 
     /// Maps to: CC `client.ts:2033-2107` `fetchCommandsForClient`'s request:
@@ -4002,20 +4016,23 @@ mod runtime {
                 params: None,
                 extensions: Default::default(),
             });
-        match request_with_default_timeout(&client, peer, request).await {
-            Ok(rmcp::model::ServerResult::ListPromptsResult(result)) => result
-                .prompts
+        let prompts = match request_with_default_timeout(&client, peer, request).await {
+            Ok(rmcp::model::ServerResult::ListPromptsResult(result)) => {
+                sanitize_server_list(result.prompts)
+            }
+            Ok(_) => Err(sdk_error(ServiceError::UnexpectedResponse.into())),
+            Err(error) => Err(request_failed(&client, error.into())),
+        };
+        match prompts {
+            Ok(prompts) => prompts
                 .into_iter()
                 .map(|prompt| prompt_command(&connected, prompt))
                 .collect(),
-            Ok(_) => {
-                tracing::warn!(server = %client.name(), "unexpected response to MCP prompts/list");
-                Vec::new()
-            }
             Err(error) => {
-                let error = anyhow::Error::new(error);
-                on_connection_error(&client, &error);
-                tracing::warn!(server = %client.name(), error = %error, "failed to fetch MCP prompts");
+                crate::utils::log::log_mcp_error(
+                    client.name(),
+                    Value::String(format!("Failed to fetch commands: {error}")),
+                );
                 Vec::new()
             }
         }

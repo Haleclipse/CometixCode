@@ -185,6 +185,7 @@ pub mod release_notes;
 pub mod render_options;
 pub mod ripgrep;
 pub mod sandbox;
+pub mod sanitization;
 pub mod sdk_event_queue;
 pub mod secure_storage;
 pub mod semantic_boolean;
