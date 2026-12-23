@@ -37,6 +37,22 @@ pub fn should_queue_submitted_input(
         && matches!(mode, "prompt" | "bash")
 }
 
+/// Maps to CC `handlePromptSubmit.ts:196-199`: whether the input is a bare
+/// exit word. CC's input has no `!` in shell mode, the mode coming beside it;
+/// here the submitted text carries it, so it is set aside for the look.
+pub fn is_exit_word(input: &str, is_bash_mode: bool) -> bool {
+    use crate::utils::string_utils::JsTrim;
+    let typed = input
+        .js_trim_start()
+        .strip_prefix('!')
+        .filter(|_| is_bash_mode)
+        .unwrap_or(input);
+    matches!(
+        typed.js_trim(),
+        "exit" | "quit" | ":q" | ":q!" | ":wq" | ":wq!"
+    )
+}
+
 /// Maps to CC `processSlashCommand`'s command lookup immediately before the
 /// `queryGuard.isActive` branch.  Keeping this predicate in the submit owner
 /// prevents the REPL from redispatching an active `local-jsx` command merely to

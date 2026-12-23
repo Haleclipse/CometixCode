@@ -6574,6 +6574,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC REPL.tsx:1811-1815 `frozenTranscriptState`.
     let frozen_transcript_state = hooks.use_state(|| Option::<FrozenTranscriptState>::None);
     let mut should_exit = hooks.use_state(|| false);
+    // The reason `should_exit` shuts down with: CC's `'prompt_input_exit'`
+    // but for the submit's direct `exit()`.
+    let mut exit_reason = hooks.use_state(|| "prompt_input_exit");
     let process_exit_code = hooks
         .try_use_context::<Arc<std::sync::atomic::AtomicI32>>()
         .map(|code| code.clone());
@@ -9877,10 +9880,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             .read()
             .clone()
             .filter(|_| is_slash_command_submission(&submission));
-        let text = crate::utils::prompt_history::expand_pasted_text_refs(
-            &submission.text,
-            &submission.pasted_contents,
-        );
         // CC `queryGuard.isActive || isExternalLoading`
         // (`handlePromptSubmit.ts:251,313`), the two halves kept apart as
         // the submit predicates take them. The test runtime's loading queue
@@ -9898,8 +9897,33 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // `REPL.tsx:4664`), so a submit made then is not queued here: it
         // waits as well, and `execute_user_input` queues it after the wait
         // (`:313`) once an earlier submit has reserved.
-        let is_bash_mode = submission.input_mode
+        let bash_submission = submission.input_mode
             == crate::components::prompt_input::input_modes::PromptInputMode::Bash;
+        // CC `handlePromptSubmit.ts:194-211`: an exit word goes on as
+        // `/exit`. What the REPL shows and keeps is still what was typed.
+        let exit_word =
+            crate::utils::handle_prompt_submit::is_exit_word(&submission.text, bash_submission);
+        if exit_word && crate::commands::find_command("exit", &commands_for_submit).is_none() {
+            // `exit()` (`:35-37`): `gracefulShutdownSync(0)`, its reason the
+            // default.
+            exit_reason.set("other");
+            should_exit.set(true);
+            return;
+        }
+        // The mode stays, so shell mode runs `/exit` as a command. Over a
+        // running turn the immediate branch (`:251-300`) takes it before the
+        // mode is looked at.
+        let is_bash_mode =
+            bash_submission && !(exit_word && (query_guard_active || external_loading));
+        let input = match (exit_word, is_bash_mode) {
+            (false, _) => submission.text.clone(),
+            (true, true) => "!/exit".to_string(),
+            (true, false) => "/exit".to_string(),
+        };
+        let text = crate::utils::prompt_history::expand_pasted_text_refs(
+            &input,
+            &submission.pasted_contents,
+        );
         let input_mode = if is_bash_mode { "bash" } else { "prompt" };
         let immediate_local_ui =
             crate::utils::handle_prompt_submit::is_immediate_local_ui_submission(
@@ -9933,7 +9957,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
             if let Some(queued) = crate::utils::handle_prompt_submit::queued_command_for_submission(
                 &text,
-                &submission.text,
+                &input,
                 submission.pasted_contents.clone(),
                 input_mode,
             ) {
@@ -10038,9 +10062,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // CC `REPL.tsx:4529-4544`: a prompt that is not a slash command shows
         // as the input being processed from this render on, as typed
         // (`processUserInput` later shows the expanded input). `!` commands
-        // and an accepted speculation returned above.
+        // and an accepted speculation returned above. An exit word over a
+        // running turn does not submit now, so it shows nothing.
         use crate::utils::string_utils::JsTrim;
-        if !is_bash_mode && !submission.text.js_trim().starts_with('/') {
+        if !is_bash_mode && !immediate_local_ui && !submission.text.js_trim().starts_with('/') {
             // CC `setUserInputOnProcessing` (`REPL.tsx:1701-1709`) captures
             // the baseline with the input.
             let baseline = history_state.read().len();
@@ -10057,7 +10082,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // The immediate path (`:251-300`) has no `processUserInput` and does
         // nothing with them.
         let mut command = crate::utils::message_queue_manager::QueuedCommand::new(text, "prompt");
-        command.pre_expansion_value = Some(submission.text.clone());
+        command.pre_expansion_value = Some(input);
         let has_images = submission
             .pasted_contents
             .values()
@@ -10827,7 +10852,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             code.store(0, std::sync::atomic::Ordering::SeqCst);
         }
         crate::utils::graceful_shutdown::set_render_exit(
-            crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("prompt_input_exit"),
+            crate::utils::graceful_shutdown::RenderExit::GracefulShutdown(exit_reason.get()),
         );
         hooks.use_context_mut::<SystemContext>().exit();
     }
