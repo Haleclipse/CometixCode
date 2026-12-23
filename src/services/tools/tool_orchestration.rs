@@ -51,9 +51,12 @@ pub struct ToolOrchestrationUpdate {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessageUpdate {
     pub message: Option<RenderableMessage>,
-    /// Typed model message yielded by CC `ToolResult.newMessages`. The UI
-    /// transcript projection remains separate in `message`.
+    /// The history half of a hook's message, whose row is another update's
+    /// `message` (the PermissionDenied hook's retry message has none).
     pub model_message: Option<Message>,
+    /// Maps to: CC `ToolResult.newMessages` (`toolExecution.ts:1566-1570`),
+    /// one of them, whole: no row goes with it.
+    pub new_message: Option<Message>,
     /// Maps to CC progress `Message` values yielded through
     /// `StreamingToolExecutor.pendingProgress` before final tool results.
     pub progress: Option<crate::types::tools::ToolProgress>,
@@ -99,6 +102,7 @@ pub fn run_tools(
                     updates.push(MessageUpdate {
                         message: update.message,
                         model_message: None,
+                        new_message: None,
                         progress: None,
                         tool_result: update.tool_result,
                         new_context: current_context.clone(),
@@ -119,6 +123,7 @@ pub fn run_tools(
                 updates.push(MessageUpdate {
                     message: update.message,
                     model_message: None,
+                    new_message: None,
                     progress: None,
                     tool_result: update.tool_result,
                     new_context: current_context.clone(),
@@ -143,6 +148,7 @@ pub fn run_tools(
             updates.push(MessageUpdate {
                 message: None,
                 model_message: None,
+                new_message: None,
                 progress: None,
                 tool_result: None,
                 new_context: current_context.clone(),
@@ -267,6 +273,7 @@ pub fn run_tools_serially(
         updates.push(MessageUpdate {
             message: update.message,
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result: update.tool_result,
             new_context: current_context.clone(),

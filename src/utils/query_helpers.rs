@@ -842,6 +842,7 @@ async fn run_orphaned_tool_use(
     for update in updates {
         messages.extend(update.tool_result.map(Message::User));
         messages.extend(update.model_message);
+        messages.extend(update.new_message);
         let Some(request) = update.permission_request else {
             continue;
         };

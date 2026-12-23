@@ -329,13 +329,15 @@ pub enum QueryEvent {
     /// History-only half of the dual carrier (`HistoryEntry::ModelOnly` at
     /// the REPL): consumed like [`Self::Message`] minus the row projection.
     /// Batch-D3 audited residue, paired one-to-one with the [`Self::Row`]
-    /// flows listed there (deferred tool results, stop-hook blocking
-    /// messages). The post-compact history replay left this list (task #9),
-    /// and the streamed-assistant flow left it with the per-block
-    /// [`Self::Message`] + [`Self::AssistantDelta`] convergence; nothing
-    /// streamed remains (a block that never reached `content_block_stop` is
-    /// dropped, as `claude.ts` drops it). Collapses per-flow as each blocker
-    /// lands, not as a carrier change.
+    /// flows listed there (deferred tool results, tool hooks' attachments,
+    /// stop-hook blocking messages); the PermissionDenied hook's retry
+    /// message alone has no row. The post-compact history replay left this
+    /// list (task #9), and the streamed-assistant flow left it with the
+    /// per-block [`Self::Message`] + [`Self::AssistantDelta`] convergence;
+    /// nothing streamed remains (a block that never reached
+    /// `content_block_stop` is dropped, as `claude.ts` drops it). A tool's own
+    /// `newMessages` left it as well: they had no row. Collapses per-flow as
+    /// each blocker lands, not as a carrier change.
     ModelMessage(Message),
     /// Typed API-error metadata retained alongside the renderable error row.
     /// Forked consumers use this instead of reparsing display text.
@@ -1286,7 +1288,9 @@ where
             .as_ref()
             .map(|executor| executor.wakeup_receiver());
         let mut streaming_executor_tool_use_ids = std::collections::HashSet::<String>::new();
-        let mut streaming_deferred_model_messages = Vec::<crate::types::message::Message>::new();
+        // What the tools that ran while the model streamed yielded, in order,
+        // held until every assistant block of the response is in the history.
+        let mut streaming_deferred_events = Vec::<QueryEvent>::new();
         let mut tool_results = Vec::<crate::types::message::UserMessage>::new();
         // Maps to CC `query.ts` `toolResults: (UserMessage | AttachmentMessage)[]`.
         // Tool execution returns user tool_result messages; typed attachment
@@ -1340,14 +1344,8 @@ where
                                 // `streamingToolExecutor.getRemainingResults()`
                                 // so streamed tool_use blocks keep matching
                                 // tool_result blocks even when interrupted.
-                                for user_message in &tool_results {
-                                    if event_tx
-                                        .send(QueryEvent::ModelMessage(Message::User(
-                                            user_message.clone(),
-                                        )))
-                                        .await
-                                        .is_err()
-                                    {
+                                for event in streaming_deferred_events.drain(..) {
+                                    if event_tx.send(event).await.is_err() {
                                         return Ok(transitions::Terminal::new("aborted_streaming"));
                                     }
                                 }
@@ -1385,6 +1383,11 @@ where
                                             .await
                                             .is_err()
                                         {
+                                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                                        }
+                                    }
+                                    if let Some(new_message) = update.new_message {
+                                        if event_tx.send(QueryEvent::Message(new_message)).await.is_err() {
                                             return Ok(transitions::Terminal::new("aborted_streaming"));
                                         }
                                     }
@@ -1450,7 +1453,7 @@ where
                             &event_tx,
                             &mut tool_results,
                             &mut processed_tool_use_ids,
-                            &mut streaming_deferred_model_messages,
+                            &mut streaming_deferred_events,
                         )
                         .await
                         {
@@ -1491,7 +1494,7 @@ where
                 tool_results.clear();
                 processed_tool_use_ids.clear();
                 streaming_executor_tool_use_ids.clear();
-                streaming_deferred_model_messages.clear();
+                streaming_deferred_events.clear();
                 streaming_text_message_uuid = None;
                 streaming_thinking_message_uuid = None;
                 emitted_assistant_content = false;
@@ -1686,6 +1689,12 @@ where
                     // turn.
                     let attempt_assistants =
                         attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
+                    // What its finished tools yielded stays as well.
+                    for event in streaming_deferred_events.drain(..) {
+                        if event_tx.send(event).await.is_err() {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
+                    }
                     // `:894-896`: only with a `fallbackModel` parameter, and
                     // `currentModel` becomes that parameter.
                     let retry_model = params
@@ -1959,7 +1968,13 @@ where
                 {
                     // Maps to CC `APIUserAbortError` mid-stream: do not treat as
                     // model_error / stop-failure — interruption UI is owned by
-                    // query.ts / REPL (`[Request interrupted by user]`).
+                    // query.ts / REPL (`[Request interrupted by user]`). What
+                    // finished tools yielded is in CC's history by now.
+                    for event in streaming_deferred_events.drain(..) {
+                        if event_tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
                 crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
@@ -1997,14 +2012,8 @@ where
                         if let Some(executor) = streaming_tool_executor.as_ref() {
                             executor.abort_started_tools();
                         }
-                        for user_message in &tool_results {
-                            if event_tx
-                                .send(QueryEvent::ModelMessage(Message::User(
-                                    user_message.clone(),
-                                )))
-                                .await
-                                .is_err()
-                            {
+                        for event in streaming_deferred_events.drain(..) {
+                            if event_tx.send(event).await.is_err() {
                                 return Ok(transitions::Terminal::new("aborted_streaming"));
                             }
                         }
@@ -2071,7 +2080,7 @@ where
                     &event_tx,
                     &mut tool_results,
                     &mut processed_tool_use_ids,
-                    &mut streaming_deferred_model_messages,
+                    &mut streaming_deferred_events,
                 )
                 .await
                 {
@@ -2146,23 +2155,8 @@ where
             // Streaming preapproved tool results can be displayed before the model
             // finishes, but typed model history must preserve API order:
             // all assistant blocks before user(tool_result).
-            for user_message in &tool_results {
-                if event_tx
-                    .send(QueryEvent::ModelMessage(Message::User(
-                        user_message.clone(),
-                    )))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
-            for model_message in streaming_deferred_model_messages.drain(..) {
-                if event_tx
-                    .send(QueryEvent::ModelMessage(model_message))
-                    .await
-                    .is_err()
-                {
+            for event in streaming_deferred_events.drain(..) {
+                if event_tx.send(event).await.is_err() {
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
             }
@@ -2220,6 +2214,15 @@ where
         if abort_controller.is_aborted() {
             if let Some(executor) = streaming_tool_executor.as_mut() {
                 for update in executor.get_remaining_results() {
+                    if let Some(progress) = update.progress {
+                        if event_tx
+                            .send(QueryEvent::ToolProgress(progress))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
+                    }
                     if let Some(message) = update.message {
                         if emit_tool_result_renderable_message(&event_tx, message)
                             .await
@@ -2237,6 +2240,13 @@ where
                             .await
                             .is_err()
                         {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
+                    }
+                    let model_message = update.model_message.map(QueryEvent::ModelMessage);
+                    let new_message = update.new_message.map(QueryEvent::Message);
+                    for event in model_message.into_iter().chain(new_message) {
+                        if event_tx.send(event).await.is_err() {
                             return Ok(transitions::Terminal::new("aborted_streaming"));
                         }
                     }
@@ -2725,6 +2735,16 @@ where
                     }
                     append_tool_update_to_tool_results(model_message, &mut tool_results);
                 }
+                if let Some(new_message) = update.new_message {
+                    if event_tx
+                        .send(QueryEvent::Message(new_message.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(transitions::Terminal::new("aborted_tools"));
+                    }
+                    append_tool_update_to_tool_results(new_message, &mut tool_results);
+                }
 
                 let Some(mut permission_request) = update.permission_request else {
                     continue;
@@ -3075,8 +3095,10 @@ where
                 }
 
                 for new_message in result.new_messages {
+                    // Whole, as CC yields them: no row stands in for it, and
+                    // what draws (a skill's attachments) is drawn from it.
                     if event_tx
-                        .send(QueryEvent::ModelMessage(new_message.clone()))
+                        .send(QueryEvent::Message(new_message.clone()))
                         .await
                         .is_err()
                     {
@@ -3992,7 +4014,7 @@ async fn drain_streaming_executor_updates(
     event_tx: &QueryEventSender,
     tool_results: &mut Vec<crate::types::message::UserMessage>,
     processed_tool_use_ids: &mut std::collections::HashSet<String>,
-    streaming_deferred_model_messages: &mut Vec<crate::types::message::Message>,
+    streaming_deferred_events: &mut Vec<QueryEvent>,
 ) -> Option<transitions::Terminal> {
     if abort_controller.is_aborted() {
         return None;
@@ -4006,7 +4028,7 @@ async fn drain_streaming_executor_updates(
             event_tx,
             tool_results,
             processed_tool_use_ids,
-            streaming_deferred_model_messages,
+            streaming_deferred_events,
         )
         .await
         {
@@ -4021,7 +4043,7 @@ async fn process_streaming_completed_tool_update(
     event_tx: &QueryEventSender,
     tool_results: &mut Vec<crate::types::message::UserMessage>,
     processed_tool_use_ids: &mut std::collections::HashSet<String>,
-    streaming_deferred_model_messages: &mut Vec<crate::types::message::Message>,
+    streaming_deferred_events: &mut Vec<QueryEvent>,
 ) -> Option<transitions::Terminal> {
     // Maps to CC `query.ts` streaming loop draining
     // `streamingToolExecutor.getCompletedResults()` and yielding completed
@@ -4047,29 +4069,22 @@ async fn process_streaming_completed_tool_update(
         if let Some(tool_use_id) = model_tool_result_tool_use_id(&user_message) {
             processed_tool_use_ids.insert(tool_use_id);
         }
+        streaming_deferred_events.push(QueryEvent::ModelMessage(Message::User(
+            user_message.clone(),
+        )));
         tool_results.push(user_message);
     }
+    // A streamed tool may finish while the response goes on, whose assistant
+    // blocks all come before any result, so what it yielded waits for the
+    // last of them; the next request takes the projection of it
+    // (`query.ts:847-861`).
     if let Some(model_message) = update.model_message {
-        // Maps to CC `toolExecution.ts` `ToolResult.newMessages`: streamed
-        // tool execution may finish before the final assistant message is
-        // committed to typed history, so defer non-primary model messages
-        // until immediately after `assistantMessages` are yielded. User
-        // messages join `tool_results` because the next API turn includes
-        // normalized user/tool_result continuation blocks.
-        match model_message {
-            Message::User(user_message) => tool_results.push(user_message),
-            Message::Attachment(attachment) => {
-                tool_results.extend(crate::utils::messages::normalize_attachment_for_api(
-                    &attachment,
-                    None,
-                ));
-                // Preserve the typed attachment for transcript/event recovery;
-                // the normalized User messages above are what the next API
-                // request consumes.
-                streaming_deferred_model_messages.push(Message::Attachment(attachment));
-            }
-            other => streaming_deferred_model_messages.push(other),
-        }
+        streaming_deferred_events.push(QueryEvent::ModelMessage(model_message.clone()));
+        append_tool_update_to_tool_results(model_message, tool_results);
+    }
+    if let Some(new_message) = update.new_message {
+        streaming_deferred_events.push(QueryEvent::Message(new_message.clone()));
+        append_tool_update_to_tool_results(new_message, tool_results);
     }
     None
 }
@@ -5306,6 +5321,7 @@ mod tests {
         let update = crate::services::tools::tool_orchestration::MessageUpdate {
             message: None,
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: crate::tool::ToolUseContext::default(),
@@ -5516,7 +5532,8 @@ mod tests {
         };
         let update = crate::services::tools::tool_orchestration::MessageUpdate {
             message: None,
-            model_message: Some(Message::User(extra_user_message.clone())),
+            model_message: None,
+            new_message: Some(Message::User(extra_user_message.clone())),
             progress: None,
             tool_result: Some(primary_tool_result.clone()),
             new_context: crate::tool::ToolUseContext::default(),
@@ -5527,7 +5544,7 @@ mod tests {
         };
         let mut tool_results = Vec::new();
         let mut processed_tool_use_ids = std::collections::HashSet::new();
-        let mut deferred_model_messages = Vec::new();
+        let mut deferred_events = Vec::new();
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5538,21 +5555,19 @@ mod tests {
                 &event_tx.clone().into(),
                 &mut tool_results,
                 &mut processed_tool_use_ids,
-                &mut deferred_model_messages,
+                &mut deferred_events,
             ));
 
+        assert!(matches!(
+            deferred_events.as_slice(),
+            [
+                QueryEvent::ModelMessage(Message::User(result)),
+                QueryEvent::Message(Message::User(extra)),
+            ] if *result == primary_tool_result && *extra == extra_user_message
+        ));
         assert_eq!(tool_results, vec![primary_tool_result, extra_user_message]);
-        assert!(deferred_model_messages.is_empty());
         assert!(processed_tool_use_ids.contains("toolu_stream_new_messages"));
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::ModelMessage(_)))
-        );
+        assert!(event_rx.try_recv().is_err(), "nothing is sent yet");
     }
 
     #[test]

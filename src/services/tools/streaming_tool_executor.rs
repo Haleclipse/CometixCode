@@ -833,6 +833,7 @@ async fn run_tool_use_in_worker(
         let update = MessageUpdate {
             message: gate.message,
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result: gate.tool_result,
             new_context: context,
@@ -878,6 +879,7 @@ async fn run_tool_use_in_worker(
             results.push(MessageUpdate {
                 message: Some(hook_message),
                 model_message: None,
+                new_message: None,
                 progress: None,
                 tool_result: None,
                 new_context: context.clone(),
@@ -891,6 +893,7 @@ async fn run_tool_use_in_worker(
             results.push(MessageUpdate {
                 message: None,
                 model_message: Some(model_message),
+                new_message: None,
                 progress: None,
                 tool_result: None,
                 new_context: context.clone(),
@@ -914,6 +917,7 @@ async fn run_tool_use_in_worker(
         let update = MessageUpdate {
             message: Some(message),
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result,
             new_context: context,
@@ -1011,6 +1015,7 @@ async fn run_tool_use_in_worker(
             results.push(MessageUpdate {
                 message: failed.message,
                 model_message: None,
+                new_message: None,
                 progress: None,
                 tool_result: failed.tool_result,
                 new_context: context,
@@ -1068,6 +1073,7 @@ async fn run_tool_use_in_worker(
         results.push(MessageUpdate {
             message: Some(hook_message),
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1081,6 +1087,7 @@ async fn run_tool_use_in_worker(
         results.push(MessageUpdate {
             message: None,
             model_message: Some(model_message),
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1094,6 +1101,7 @@ async fn run_tool_use_in_worker(
     let update = MessageUpdate {
         message: result.message,
         model_message: None,
+        new_message: None,
         progress: None,
         tool_result: result.tool_result,
         new_context: context.clone(),
@@ -1123,6 +1131,7 @@ async fn run_tool_use_in_worker(
         results.push(MessageUpdate {
             message: Some(trailing_message),
             model_message: None,
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1136,6 +1145,7 @@ async fn run_tool_use_in_worker(
         results.push(MessageUpdate {
             message: None,
             model_message: Some(model_message),
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1149,7 +1159,8 @@ async fn run_tool_use_in_worker(
     for new_message in result.new_messages {
         results.push(MessageUpdate {
             message: None,
-            model_message: Some(new_message),
+            model_message: None,
+            new_message: Some(new_message),
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1163,6 +1174,7 @@ async fn run_tool_use_in_worker(
         results.push(MessageUpdate {
             message: None,
             model_message: Some(model_message),
+            new_message: None,
             progress: None,
             tool_result: None,
             new_context: context.clone(),
@@ -1195,6 +1207,7 @@ fn progress_update(
     MessageUpdate {
         message: None,
         model_message: None,
+        new_message: None,
         progress: Some(progress),
         tool_result: None,
         new_context: context.clone(),
@@ -1266,6 +1279,7 @@ fn synthetic_error_update(
     MessageUpdate {
         message: Some(message),
         model_message: None,
+        new_message: None,
         progress: None,
         tool_result,
         new_context: context.clone(),

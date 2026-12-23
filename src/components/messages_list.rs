@@ -71,11 +71,11 @@ pub(crate) struct MessagesPreparedPipeline {
 /// tool_result — the previous turn — comes first, or `None` when there is
 /// neither.
 ///
-/// Seam: a tool's `newMessages` (a Skill's body, a Read's file metadata —
-/// meta user messages without a tool_result) are in CC's array and end the
-/// search there. This port puts them in the history as model-only entries
-/// with no render row (`HistoryEntry::ModelOnly`), so they are not in these
-/// rows and the search passes them; a resumed session has them as rows.
+/// Seam: the PermissionDenied hook's retry message, a meta user message
+/// (`toolExecution.ts:1092-1100`), is in CC's array and ends the search
+/// there. This port puts it in the history as a model-only entry with no
+/// render row (`HistoryEntry::ModelOnly`), so it is not in these rows and the
+/// search passes it; a resumed session has it as a row.
 pub(crate) fn last_thinking_block_in_turn(normalized: &[RenderableMessage]) -> Option<String> {
     use crate::types::message::{AssistantContent, Message, UserContent};
     for row in normalized.iter().rev() {
