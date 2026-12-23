@@ -673,6 +673,8 @@ pub struct GlobalConfig {
     )]
     pub env: Option<IndexMap<String, String>>,
     pub queued_command_up_hint_count: Option<u32>,
+    /// Maps to CC `utils/config.ts:378` `GlobalConfig.slackAppInstallCount`.
+    pub slack_app_install_count: Option<u32>,
     pub diff_tool: Option<String>,
     pub file_checkpointing_enabled: Option<bool>,
     pub terminal_progress_bar_enabled: Option<bool>,
@@ -908,6 +910,7 @@ impl Default for GlobalConfig {
             show_turn_duration: None,
             env: None,
             queued_command_up_hint_count: None,
+            slack_app_install_count: None,
             diff_tool: None,
             file_checkpointing_enabled: None,
             terminal_progress_bar_enabled: None,

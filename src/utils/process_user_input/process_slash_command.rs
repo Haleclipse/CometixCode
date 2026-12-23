@@ -125,8 +125,49 @@ impl SlashCommandInvocation {
     }
 }
 
+/// The async `call` of a `type: 'local'` command that only returns text.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalTextCall(
+    pub fn() -> futures::future::BoxFuture<'static, anyhow::Result<String>>,
+);
+
+impl PartialEq for LocalTextCall {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+/// CC `await mod.call()` (`processSlashCommand.tsx:860-872`): the synchronous
+/// dispatcher hands the call to REPL, which awaits it and lands its text.
+/// REPL only: print's loop does not run the action, and no command using it
+/// supports non-interactive sessions.
+pub(crate) fn defer_local_text_call(
+    command: &crate::commands::Command,
+    args: &str,
+    preceding_input_blocks: &[crate::types::message::UserContent],
+    call: LocalTextCall,
+) -> ProcessUserInputBaseResult {
+    let invocation = SlashCommandInvocation::new(command.name.as_ref(), args);
+    let user_message = local_text_command_input(&invocation, preceding_input_blocks);
+    ProcessUserInputBaseResult {
+        messages: Vec::new(),
+        should_query: false,
+        allowed_tools: None,
+        local_action: Some(SlashCommandAction::LocalTextCall { call, user_message }),
+        query_source: QuerySource::Prompt,
+        model: None,
+        effort: None,
+        result_text: None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SlashCommandAction {
+    /// See [`defer_local_text_call`].
+    LocalTextCall {
+        call: LocalTextCall,
+        user_message: crate::types::message::UserMessage,
+    },
     /// Carries the local request declared by CC `commands/advisor.ts`.
     /// The business callback remains owned by `commands/advisor/advisor.rs`;
     /// this carrier retains its input envelope until async validation finishes.

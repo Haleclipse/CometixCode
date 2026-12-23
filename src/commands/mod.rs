@@ -24,6 +24,7 @@ pub mod compact;
 pub mod context;
 pub mod copy;
 pub mod cost;
+pub mod create_moved_to_plugin_command;
 pub mod diff;
 pub mod doctor;
 pub mod effort;
@@ -33,6 +34,7 @@ pub mod help;
 pub mod hooks;
 pub mod ide;
 pub mod init;
+pub mod install_slack_app;
 pub mod keybindings;
 pub mod login;
 pub mod logout;
@@ -44,6 +46,7 @@ pub mod output_style;
 pub mod permissions;
 pub mod plan;
 pub mod plugin;
+pub mod pr_comments;
 pub mod reload_plugins;
 pub mod rename;
 pub mod resume;
@@ -52,6 +55,7 @@ pub mod sandbox;
 pub mod skills;
 pub mod stats;
 pub mod statusline;
+pub mod stickers;
 pub mod tasks;
 pub mod terminal_setup;
 pub mod theme;
@@ -853,8 +857,7 @@ fn commands() -> Vec<Command> {
         )
         .availability(&[ClaudeAi, Console])
         .enabled_when(install_github_app_enabled),
-        Command::local("install-slack-app", "Install the Claude Slack app")
-            .availability(&[ClaudeAi]),
+        install_slack_app::command(),
         mcp::command(),
         Command::local_ui("memory", "Edit Claude memory files")
             .executable(execution::call_memory),
@@ -875,8 +878,7 @@ fn commands() -> Vec<Command> {
         .enabled_when(remote_env_enabled)
         .hidden_when(|| !remote_env_enabled()),
         plugin::command(),
-        Command::prompt("pr-comments", "Get comments from a GitHub pull request")
-            .prompt_metadata("fetching PR comments", 0),
+        pr_comments::command(),
         Command::local("release-notes", "View release notes").supports_non_interactive(),
         reload_plugins::command(),
         Command::local_ui("rename", "Rename the current conversation")
@@ -901,7 +903,7 @@ fn commands() -> Vec<Command> {
         .immediate()
         .executable(execution::call_status),
         statusline::command(),
-        Command::local("stickers", "Order Claude Code stickers"),
+        stickers::command(),
         Command::local_ui("tag", "Toggle a searchable tag on the current session")
             .argument_hint("<tag-name>")
             .enabled_when(is_internal_build),

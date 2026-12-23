@@ -8291,6 +8291,41 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
     });
 
+    // Maps to: CC `processSlashCommand.tsx:859-947`, `await mod.call()` of a
+    // local command that returns text, and its catch.
+    let local_text_call_action = hooks.use_async_handler({
+        let mock_pump = mock_pump_tx.clone();
+        move |(call, user_message, work_done): (
+            crate::utils::process_user_input::process_slash_command::LocalTextCall,
+            crate::types::message::UserMessage,
+            async_channel::Sender<LocalCommandResult>,
+        )| {
+            let mock_pump = mock_pump.clone();
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            async_context.clone().scope(async move {
+                let work_done = work_done;
+                let output = match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                    Some(runtime) => runtime
+                        .spawn(async_context.scope((call.0)()))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result),
+                    None => Err(anyhow::anyhow!("Process runtime unavailable for the command")),
+                };
+                let output = output.map_err(|error| {
+                    crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                    format!("Error: {error}")
+                });
+                let _ = work_done.try_send(
+                    crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                        user_message, output)
+                    .into(),
+                );
+                let _ = mock_pump.try_send(());
+            })
+        }
+    });
+
     // Maps to: CC commands/reload-plugins/reload-plugins.ts async call and
     // processSlashCommand.tsx:859-947 local text/catch. A3/A6: the process
     // runtime owns refresh work; only the completion consumer is UI-bound.
@@ -8599,6 +8634,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let terminal_setup_action_for_submit = terminal_setup_action.clone();
         let export_action_for_submit = export_action.clone();
         let reload_plugins_action_for_submit = reload_plugins_action.clone();
+        let local_text_call_action_for_submit = local_text_call_action.clone();
         let advisor_action_for_submit = advisor_action.clone();
         let mock_pump_tx_for_submit = mock_pump_tx.clone();
         let context_terminal_cols_for_submit = terminal_cols;
@@ -8678,6 +8714,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let terminal_setup_action_for_submit = terminal_setup_action_for_submit.clone();
             let export_action_for_submit = export_action_for_submit.clone();
             let reload_plugins_action_for_submit = reload_plugins_action_for_submit.clone();
+            let local_text_call_action_for_submit = local_text_call_action_for_submit.clone();
             let advisor_action_for_submit = advisor_action_for_submit.clone();
             let mock_pump_tx_for_submit = mock_pump_tx_for_submit.clone();
             let has_interruptible_tool_in_progress =
@@ -9259,6 +9296,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         user_message,
                     }) => {
                         advisor_action_for_submit((args, context, invocation, user_message, done));
+                    }
+                    Some(SlashCommandAction::LocalTextCall { call, user_message }) => {
+                        local_text_call_action_for_submit((call, user_message, done));
                     }
                     Some(SlashCommandAction::ReloadPlugins { user_message, .. }) => {
                         reload_plugins_action_for_submit((user_message, done));
