@@ -56,8 +56,9 @@ pub fn is_process_running(pid: i32) -> bool {
     is_process_running_platform(pid)
 }
 
+/// Node `process.kill(pid, 0)` not throwing.
 #[cfg(unix)]
-fn is_process_running_platform(pid: i32) -> bool {
+pub(crate) fn is_process_running_platform(pid: i32) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -66,8 +67,40 @@ fn is_process_running_platform(pid: i32) -> bool {
     unsafe { kill(pid, 0) == 0 }
 }
 
-#[cfg(not(unix))]
-fn is_process_running_platform(_pid: i32) -> bool {
+/// libuv's `uv_kill(pid, 0)`: the process opens and has not ended. An exit
+/// code of 259 looks like none, so the handle is asked too.
+#[cfg(windows)]
+pub(crate) fn is_process_running_platform(pid: i32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const STILL_ACTIVE: u32 = 259;
+    const WAIT_TIMEOUT: u32 = 258;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let access = PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | SYNCHRONIZE;
+    unsafe {
+        let process = OpenProcess(access, 0, pid as u32);
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let is_running = GetExitCodeProcess(process, &mut code) != 0
+            && code == STILL_ACTIVE
+            && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        is_running
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn is_process_running_platform(_pid: i32) -> bool {
     false
 }
 
