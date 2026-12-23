@@ -227,7 +227,7 @@ fn is_concurrency_safe_tool_use_in_context(
     };
     // `isConcurrencySafe(parsedInput.data)`: the parse result, so a stray key
     // a plain `z.object` strips does not turn a read into a serial batch.
-    let normalized = tool.normalize_input_with_context(&tool_use.input, context);
+    let normalized = tool.normalize_input(&tool_use.input);
     let Ok(parsed_input) = crate::utils::zod::safe_parse(schema, &normalized) else {
         return false;
     };

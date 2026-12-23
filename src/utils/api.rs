@@ -433,12 +433,11 @@ pub fn split_sys_prompt_prefix(
     result
 }
 
-/// Maps to: CC `utils/api.ts:565-679#normalizeToolInput`, run on every
+/// Maps to: CC `utils/api.ts:566-681#normalizeToolInput`, run on every
 /// `tool_use` block as it comes back from the API (`normalizeContentFromAPI`,
-/// `messages.ts:2698-2713`), so the stored message, the transcript and the
-/// execution all see the corrected input. The ExitPlanMode, Bash and
-/// TaskOutput branches live here; the FileEdit and FileWrite branches are
-/// applied by their ToolCall adapters at execution (`normalize_input`).
+/// `messages.ts:2699-2714`), so the stored message, the transcript and the
+/// execution all see the corrected input. An input changed later, by a hook or
+/// in the permission dialog, does not pass here again.
 pub fn normalize_tool_input(
     tool_name: &str,
     input: &serde_json::Value,
@@ -449,6 +448,8 @@ pub fn normalize_tool_input(
             normalize_exit_plan_mode_input(input, agent_id)
         }
         crate::tools::bash_tool::tool_name::BASH_TOOL_NAME => normalize_bash_input(input),
+        crate::tools::file_edit_tool::FILE_EDIT_TOOL_NAME => normalize_edit_input(input),
+        crate::tools::file_write_tool::prompt::FILE_WRITE_TOOL_NAME => normalize_write_input(input),
         crate::tools::task_output_tool::constants::TASK_OUTPUT_TOOL_NAME => {
             normalize_task_output_input(input)
         }
@@ -456,28 +457,35 @@ pub fn normalize_tool_input(
     }
 }
 
-/// Maps to: CC `api.ts:581-621`, the Bash branch. `BashTool.inputSchema.parse`
-/// runs first ("Validated upstream, won't throw" — it does throw on an input
-/// the schema rejects, and `messages.ts:2708-2711` catches it, logs, and keeps
-/// the input as it came). Then the command loses the first `cd <cwd> && `
-/// wherever it stands (a string `replace`, not anchored; also in POSIX form
-/// on Windows) and every `\\;` becomes `\;`, the escape `find -exec` needs
-/// once. That rewrite is not idempotent (`\\\;` → `\\;` → `\;`), so this
+/// `inputSchema.parse(input)`, by which the Bash, Edit and Write branches
+/// begin: "Validated upstream, won't throw". It does throw on an input the
+/// schema rejects, and `messages.ts:2709-2712` catches it, logs, and keeps the
+/// input as it came: `None` here.
+fn parse_tool_input(
+    schema: &crate::utils::zod::Schema,
+    input: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    crate::utils::zod::safe_parse(schema, input)
+        .inspect_err(|error| {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+                "Error normalizing tool input: ZodError: {}",
+                error.message()
+            )));
+        })
+        .ok()
+}
+
+/// Maps to: CC `api.ts:581-621`, the Bash branch. The command loses the first
+/// `cd <cwd> && ` wherever it stands (a string `replace`, not anchored; also in
+/// POSIX form on Windows) and every `\\;` becomes `\;`, the escape `find -exec`
+/// needs once. That rewrite is not idempotent (`\\\;` → `\\;` → `\;`), so this
 /// stays the input's one pass, as `normalizeContentFromAPI` is in CC. The
 /// rebuilt input carries only the schema's fields that are set, in CC's key
 /// order. The simple-echo `logEvent` is analytics, which this port does not
 /// emit.
 fn normalize_bash_input(input: &serde_json::Value) -> serde_json::Value {
-    let parsed = match crate::utils::zod::safe_parse(crate::tools::bash_tool::input_schema(), input)
-    {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
-                "Error normalizing tool input: {}",
-                error.message()
-            )));
-            return input.clone();
-        }
+    let Some(parsed) = parse_tool_input(crate::tools::bash_tool::input_schema(), input) else {
+        return input.clone();
     };
     let command = parsed
         .get("command")
@@ -516,6 +524,46 @@ fn normalize_bash_input(input: &serde_json::Value) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(normalized)
+}
+
+/// Maps to: CC `api.ts:622-645`, the Edit branch: "a workaround for tokens
+/// claude can't see", then the input rebuilt in CC's key order.
+fn normalize_edit_input(input: &serde_json::Value) -> serde_json::Value {
+    use crate::tools::file_edit_tool::{input_schema, types::EditInput, utils};
+    let Some(parsed) = parse_tool_input(input_schema(), input) else {
+        return input.clone();
+    };
+    let text = |key: &str| parsed[key].as_str().unwrap_or_default().to_string();
+    let edit = EditInput {
+        old_string: text("old_string"),
+        new_string: text("new_string"),
+        // The schema fills in the default.
+        replace_all: parsed["replace_all"].as_bool().unwrap_or_default(),
+    };
+    let (file_path, edits) = utils::normalize_file_edit_input(&text("file_path"), &[edit]);
+    serde_json::json!({
+        "replace_all": edits[0].replace_all,
+        "file_path": file_path,
+        "old_string": edits[0].old_string,
+        "new_string": edits[0].new_string,
+    })
+}
+
+/// Maps to: CC `api.ts:646-660`, the Write branch.
+fn normalize_write_input(input: &serde_json::Value) -> serde_json::Value {
+    use crate::tools::file_edit_tool::utils;
+    let Some(parsed) = parse_tool_input(crate::tools::file_write_tool::input_schema(), input)
+    else {
+        return input.clone();
+    };
+    let file_path = parsed["file_path"].as_str().unwrap_or_default();
+    let content = parsed["content"].as_str().unwrap_or_default();
+    let content = if utils::is_markdown(file_path) {
+        content.to_string()
+    } else {
+        utils::strip_trailing_whitespace(content)
+    };
+    serde_json::json!({ "file_path": file_path, "content": content })
 }
 
 /// Maps to: CC `api.ts:661-677`, the TaskOutput branch: the legacy
@@ -579,23 +627,35 @@ fn normalize_exit_plan_mode_input(
     }
 }
 
-/// Maps to: CC `utils/api.ts:685–703#normalizeToolInputForAPI`, ExitPlanMode branch.
-/// Only the API copy loses the fields injected for execution/transcript recovery.
+/// Maps to: CC `utils/api.ts:685-718` `normalizeToolInputForAPI`: only the API
+/// copy loses these fields. ExitPlanMode's plan was put in for hooks and the
+/// SDK. An Edit input with `edits` comes from the transcript of an old session,
+/// whose other fields were put in too: whole-file copies.
 pub fn normalize_tool_input_for_api(
     tool: &crate::types::tools::Tool,
     input: &serde_json::Value,
 ) -> serde_json::Value {
-    if tool.name == crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME {
-        if let Some(input) = input.as_object() {
-            if input.contains_key("plan") || input.contains_key("planFilePath") {
-                let mut rest = input.clone();
-                rest.remove("plan");
-                rest.remove("planFilePath");
-                return rest.into();
-            }
+    let has = |key: &str| {
+        input
+            .as_object()
+            .is_some_and(|input| input.contains_key(key))
+    };
+    let added: &[&str] = match tool.name.as_str() {
+        crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME
+            if has("plan") || has("planFilePath") =>
+        {
+            &["plan", "planFilePath"]
         }
+        crate::tools::file_edit_tool::FILE_EDIT_TOOL_NAME if has("edits") => {
+            &["old_string", "new_string", "replace_all"]
+        }
+        _ => &[],
+    };
+    let mut input = input.clone();
+    if let Some(fields) = input.as_object_mut() {
+        fields.retain(|key, _| !added.contains(&key.as_str()));
     }
-    input.clone()
+    input
 }
 
 #[cfg(test)]

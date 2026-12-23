@@ -471,42 +471,6 @@ impl crate::tool::ToolCall for FileEditTool {
         parsed
     }
 
-    /// Maps to CC `utils/api.ts#normalizeToolInput` Edit branch.
-    fn normalize_input_with_context(
-        &self,
-        args: &serde_json::Value,
-        _context: &crate::tool::ToolUseContext,
-    ) -> serde_json::Value {
-        let mut parsed = self.normalize_input(args);
-        let Ok(input) = FileEditInput::from_args(&parsed) else {
-            return parsed;
-        };
-        let edits = [EditInput {
-            old_string: input.old_string.clone(),
-            new_string: input.new_string.clone(),
-            replace_all: input.replace_all,
-        }];
-        let (_, normalized_edits) = utils::normalize_file_edit_input(&input.file_path, &edits);
-        let Some(edit) = normalized_edits.first() else {
-            return parsed;
-        };
-        if let Some(object) = parsed.as_object_mut() {
-            object.insert(
-                "old_string".to_string(),
-                serde_json::Value::String(edit.old_string.clone()),
-            );
-            object.insert(
-                "new_string".to_string(),
-                serde_json::Value::String(edit.new_string.clone()),
-            );
-            object.insert(
-                "replace_all".to_string(),
-                serde_json::Value::Bool(edit.replace_all),
-            );
-        }
-        parsed
-    }
-
     fn backfill_observable_input(
         &self,
         args: &serde_json::Value,
@@ -1117,7 +1081,7 @@ mod tests {
             crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
                 (
                     FileEditTool.backfill_observable_input(&args, &context),
-                    FileEditTool.normalize_input_with_context(&args, &context),
+                    crate::utils::api::normalize_tool_input(FILE_EDIT_TOOL_NAME, &args, None),
                 )
             });
         assert_eq!(observable["file_path"], path.display().to_string());

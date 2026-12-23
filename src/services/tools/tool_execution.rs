@@ -663,7 +663,7 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
             // `callInput`. Read validates that initial value before backfill;
             // observers receive a separate absolute-path clone afterward.
             let mut parsed_input = find_tool_call(&tool.name)
-                .map(|tool_call| tool_call.normalize_input_with_context(&tool_use.input, context))
+                .map(|tool_call| tool_call.normalize_input(&tool_use.input))
                 .unwrap_or_else(|| tool_use.input.clone());
             match parse_tool_input_for_execution(tool, &parsed_input) {
                 Err(error) => {
@@ -1886,7 +1886,7 @@ fn revalidate_glob_grep_hook_input(
     if !matches!(tool.name(), "Glob" | "Grep") {
         return HookInputRevalidation::Accepted(updated_input.clone());
     }
-    let normalized = tool.normalize_input_with_context(updated_input, context);
+    let normalized = tool.normalize_input(updated_input);
     if crate::utils::zod::safe_parse(tool.input_schema(), &normalized).is_err() {
         return HookInputRevalidation::Accepted(updated_input.clone());
     }

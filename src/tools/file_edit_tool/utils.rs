@@ -455,26 +455,29 @@ fn byte_index_at_utf16_units(value: &str, max_units: usize) -> usize {
     value.len()
 }
 
-/// Maps to: CC `utils.ts#normalizeFileEditInput`.
+/// CC's `/\.(md|mdx)$/i.test(file_path)`: two blanks at the end of a line are a
+/// hard line break in Markdown, so what is written there keeps them.
+pub fn is_markdown(file_path: &str) -> bool {
+    let file_path = file_path.to_ascii_lowercase();
+    file_path.ends_with(".md") || file_path.ends_with(".mdx")
+}
+
+/// Maps to: CC `utils.ts:581-657` `normalizeFileEditInput`.
 pub fn normalize_file_edit_input(file_path: &str, edits: &[EditInput]) -> (String, Vec<EditInput>) {
     if edits.is_empty() {
         return (file_path.to_string(), edits.to_vec());
     }
-    let is_markdown = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("mdx"));
+    let is_markdown = is_markdown(file_path);
     // CC `utils.ts:600` `expandPath(file_path)`, against `getCwd()`.
-    let full_path = crate::utils::path::expand_path(file_path, None)
-        .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
-    let file_content = match crate::utils::file_read::read_file_sync(&full_path) {
+    let file_content = crate::utils::path::expand_path(file_path, None)
+        .map_err(std::io::Error::other)
+        .and_then(|full_path| crate::utils::file::read_file_sync_cached(&full_path));
+    let file_content = match file_content {
         Ok(content) => content,
         Err(error) => {
+            // "ENOENT is expected when the file doesn't exist yet".
             if error.kind() != std::io::ErrorKind::NotFound {
-                crate::utils::debug::log_for_debugging(&format!(
-                    "Unable to normalize Edit input from {}: {error}",
-                    full_path.display()
-                ));
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
             }
             return (file_path.to_string(), edits.to_vec());
         }
@@ -553,7 +556,8 @@ pub fn are_file_edits_inputs_equivalent(
     }
     // CC `utils.ts:767` `readFileSyncCached(input1.file_path)`: the path as
     // given, not expanded against `getCwd()`.
-    let file_content = match crate::utils::file_read::read_file_sync(std::path::Path::new(path1)) {
+    let file_content = match crate::utils::file::read_file_sync_cached(std::path::Path::new(path1))
+    {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),

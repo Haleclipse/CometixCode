@@ -80,6 +80,7 @@ pub mod file;
 pub mod file_history;
 pub mod file_persistence;
 pub mod file_read;
+pub mod file_read_cache;
 pub mod file_state_cache;
 pub mod fingerprint;
 pub mod forked_agent;

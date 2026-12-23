@@ -192,8 +192,7 @@ impl StreamingToolExecutor {
             let schema =
                 crate::services::tools::tool_execution::tool_input_schema(&tool_definition);
             tool.zip(schema).is_some_and(|(tool, schema)| {
-                let normalized =
-                    tool.normalize_input_with_context(&block.input, &self.tool_use_context);
+                let normalized = tool.normalize_input(&block.input);
                 crate::utils::zod::safe_parse(schema, &normalized).is_ok_and(|parsed_input| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         tool.is_concurrency_safe(&parsed_input)

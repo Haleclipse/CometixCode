@@ -2390,17 +2390,6 @@ pub trait ToolCall: Sync {
         args.clone()
     }
 
-    /// Context-aware projection of CC `utils/api.ts#normalizeToolInput`.
-    /// Most schemas only need the context-free semantic parser above; Edit
-    /// additionally reads its cwd-scoped file for de-sanitization.
-    fn normalize_input_with_context(
-        &self,
-        args: &serde_json::Value,
-        _context: &ToolUseContext,
-    ) -> serde_json::Value {
-        self.normalize_input(args)
-    }
-
     /// Maps to optional CC `Tool.inputsEquivalent(a, b)`. `None` means the
     /// tool has no semantic comparator and interactive updates are not marked
     /// as user-modified.

@@ -283,6 +283,12 @@ pub fn is_dir_empty(path: &std::path::Path) -> bool {
     }
 }
 
+/// Maps to: CC `utils/file.ts:349-352` `readFileSyncCached`.
+pub fn read_file_sync_cached(file_path: &std::path::Path) -> std::io::Result<String> {
+    let (content, _) = crate::utils::file_read_cache::read_file(file_path)?;
+    Ok(content)
+}
+
 /// Maps to CC `utils/file.ts#findSimilarFile`.
 pub fn find_similar_file(file_path: &std::path::Path) -> Option<String> {
     use crate::utils::fs_operations::native;

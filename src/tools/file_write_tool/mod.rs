@@ -316,30 +316,6 @@ impl ToolCall for FileWriteTool {
         100_000
     }
 
-    /// Maps to: CC `utils/api.ts:646-660` `normalizeToolInput` FileWriteTool
-    /// branch: markdown keeps trailing whitespace (two trailing spaces are a
-    /// hard line break — api.ts:650), everything else is stripped. The
-    /// `/\.(md|mdx)$/i` test is the case-insensitive suffix check below.
-    fn normalize_input(&self, args: &serde_json::Value) -> serde_json::Value {
-        let Ok(input) = FileWriteInput::from_args(args) else {
-            return args.clone();
-        };
-        let lower = input.file_path.to_ascii_lowercase();
-        if lower.ends_with(".md") || lower.ends_with(".mdx") {
-            return args.clone();
-        }
-        let mut parsed = args.clone();
-        if let Some(object) = parsed.as_object_mut() {
-            object.insert(
-                "content".to_string(),
-                serde_json::Value::String(
-                    crate::tools::file_edit_tool::utils::strip_trailing_whitespace(&input.content),
-                ),
-            );
-        }
-        parsed
-    }
-
     /// Maps to: CC `FileWriteTool.ts:146-152` `extractSearchText() => ''`:
     /// transcript render shows either content (create) or a structured diff
     /// (update); the heuristic's 'content' allowlist key would index the raw
