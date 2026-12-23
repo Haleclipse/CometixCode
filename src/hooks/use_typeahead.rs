@@ -1761,6 +1761,7 @@ pub fn use_typeahead(
     {
         clear_suggestions(file_result);
     }
+    let fetches_nothing = request_descriptor.is_none();
     if let Some((request_kind, query, is_at_symbol)) = request_descriptor {
         let request_key = format!(
             "{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{is_at_symbol}",
@@ -1804,11 +1805,21 @@ pub fn use_typeahead(
         // example after inserting a space or switching to a slash command).
         latest_file_request.fetch_add(1, Ordering::AcqRel);
         // CC `updateSuggestions:1089-1106`: `if (suggestionType === 'file')`
-        // with no completion token → `clearSuggestions()`. Directory/Slack/
-        // title producers keep their rows here, as in the source.
+        // with no completion token → `clearSuggestions()`. Slack and title
+        // rows stay, as in the source; a directory list is dropped below.
         if file_token.is_none() && file_result.read().kind == SuggestionKind::File {
             clear_suggestions(file_result);
         }
+    }
+    // @cometix offset: a directory list goes once the text has moved off it and
+    // nothing fetches it again, as in 2.1.246. 2.1.88 leaves it up, and here it
+    // would hide and then come back at the next word.
+    let left_directory_rows = fetches_nothing && {
+        let current = file_result.read();
+        current.kind == SuggestionKind::Directory && current.input_snapshot != input
+    };
+    if left_directory_rows {
+        clear_suggestions(file_result);
     }
     let commands_identity = Arc::as_ptr(&commands) as usize;
     // Retain the Arc alongside the index. Besides mirroring Fuse's ownership of
