@@ -52,12 +52,10 @@ fn get_prompt_for_command(
     args: &str,
     _context: &crate::tool::ToolUseContext,
 ) -> anyhow::Result<Vec<UserContent>> {
-    Ok(
-        crate::commands::create_moved_to_plugin_command::get_prompt_for_command(
-            "pr-comments",
-            "pr-comments",
-            || prompt_while_marketplace_is_private(args),
-        ),
+    crate::commands::create_moved_to_plugin_command::get_prompt_for_command(
+        "pr-comments",
+        "pr-comments",
+        || Ok(prompt_while_marketplace_is_private(args)),
     )
 }
 

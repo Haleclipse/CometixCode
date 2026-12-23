@@ -8,8 +8,8 @@ use crate::types::message::UserContent;
 pub fn get_prompt_for_command(
     plugin_name: &str,
     plugin_command: &str,
-    prompt_while_marketplace_is_private: impl FnOnce() -> String,
-) -> Vec<UserContent> {
+    prompt_while_marketplace_is_private: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<UserContent>> {
     let text = if crate::utils::build_profile::build_audience().is_internal() {
         format!(
             r#"This command has been moved to a plugin. Tell the user:
@@ -24,7 +24,7 @@ pub fn get_prompt_for_command(
 Do not attempt to run the command. Simply inform the user about the plugin installation."#
         )
     } else {
-        prompt_while_marketplace_is_private()
+        prompt_while_marketplace_is_private()?
     };
-    vec![UserContent::Text(text.into())]
+    Ok(vec![UserContent::Text(text.into())])
 }

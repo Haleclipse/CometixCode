@@ -52,6 +52,7 @@ pub mod rename;
 pub mod resume;
 pub mod review;
 pub mod sandbox;
+pub mod security_review;
 pub mod skills;
 pub mod stats;
 pub mod statusline;
@@ -923,11 +924,7 @@ fn commands() -> Vec<Command> {
             .aliases(&["checkpoint"])
             .argument_hint("")
             .executable(execution::call_rewind),
-        Command::prompt(
-            "security-review",
-            "Complete a security review of the pending changes on the current branch",
-        )
-        .prompt_metadata("analyzing code changes for security risks", 0),
+        security_review::command(),
         Command::local_ui(
             "terminal-setup",
             crate::commands::terminal_setup::terminal_setup_command_description_for(
