@@ -1171,6 +1171,40 @@ fn restore_cli_session_launch(
         })
 }
 
+/// Maps to: CC `ink/components/App.tsx:506` `emit('suspend')` and the listener
+/// `REPL.tsx:5468-5473` registers: the text a suspend prints, set once a REPL
+/// has mounted.
+#[derive(Clone, Default)]
+pub(crate) struct SuspendNotice(pub(crate) Arc<std::sync::OnceLock<&'static str>>);
+
+/// Maps to: CC `ink/components/App.tsx:610`: the Ctrl+Z that suspends, which
+/// reaches no component. Never on Windows (`SUPPORTS_SUSPEND`, `:63`), where it
+/// is an ordinary key.
+pub(crate) fn is_suspend_key(key: &KeyEvent) -> bool {
+    cfg!(unix)
+        && key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('z' | 'Z'))
+}
+
+/// Maps to: CC `ink/components/App.tsx:506-534`, after the terminal is
+/// released: the notice, then `process.kill(process.pid, 'SIGSTOP')`. `fg`
+/// returns from the raise.
+#[cfg(unix)]
+fn print_suspend_notice_and_stop(notice: Option<&'static str>) {
+    use std::io::Write as _;
+    if let Some(notice) = notice {
+        let mut stdout = utils::asciicast::RecordingStdout(std::io::stdout());
+        let _ = stdout.write_all(notice.as_bytes());
+        let _ = stdout.flush();
+    }
+    let _ = signal_hook::low_level::raise(signal_hook::consts::signal::SIGSTOP);
+    // iocraft's listener thread records the SIGCONT on its own. Recorded after
+    // the redraw that follows this return, it draws the frame a second time
+    // below the first; the wait lets it record before.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+
 /// Retained-mode mapping of the awaited interactive tail in CC `main.tsx`:
 /// `showSetupScreens → loadConversationForResume/processResumedConversation
 /// → replLauncher.launchRepl` (or `dialogLaunchers.launchResumeChooser`).
@@ -1211,6 +1245,28 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         },
     );
+    // Maps to: CC `ink/components/App.tsx:608-613` and `:483-534`
+    // (`handleSuspend`): Ctrl+Z hands the terminal back and stops the process;
+    // `fg` takes it again and redraws. CC's input handler keeps the key from
+    // every component; here the readers that would act on it skip it
+    // (`is_suspend_key`).
+    let suspend_notice = hooks.use_const(SuspendNotice::default);
+    #[cfg(unix)]
+    {
+        let mut app_handle = hooks.use_app();
+        let notice = suspend_notice.clone();
+        hooks.use_terminal_events_for(TerminalEventInterest::KEY, move |event| {
+            use std::io::IsTerminal as _;
+            // `handleSuspend` does nothing without raw mode (`:484`).
+            if let TerminalEvent::Key(key) = &event
+                && is_suspend_key(key)
+                && std::io::stdin().is_terminal()
+            {
+                let notice = notice.0.get().copied();
+                drop(app_handle.suspend_terminal(move || print_suspend_notice_and_stop(notice)));
+            }
+        });
+    }
     // Maps to: CC `ink/ink.tsx:1684` `<TerminalWriteProvider
     // value={this.writeRaw}>`: the root's writer, which outlives whatever
     // dialog sends a notification.
@@ -1628,7 +1684,9 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 // process-owned status consumed after the render loop.
                 ContextProvider(value: Context::owned(props.exit_code.clone())) {
                     ContextProvider(value: Context::owned(terminal_notification)) {
-                        #(phase)
+                        ContextProvider(value: Context::owned(suspend_notice.clone())) {
+                            #(phase)
+                        }
                     }
                 }
             }

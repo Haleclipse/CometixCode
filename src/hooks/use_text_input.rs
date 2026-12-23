@@ -274,6 +274,11 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                         ..
                     },
                 ) if *kind != KeyEventKind::Release => {
+                    // CC's input handler keeps the suspending Ctrl+Z
+                    // (`ink/components/App.tsx:610-612`).
+                    if crate::main::is_suspend_key(key_event) {
+                        return;
+                    }
                     let left_to_parent = match code {
                         KeyCode::Up | KeyCode::Down => {
                             options.select_navigation_passthrough

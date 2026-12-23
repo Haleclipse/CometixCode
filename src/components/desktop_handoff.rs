@@ -76,7 +76,7 @@ pub fn DesktopHandoff<'a>(
             let TerminalEvent::Key(key) = event else {
                 return;
             };
-            if key.kind == KeyEventKind::Release {
+            if key.kind == KeyEventKind::Release || crate::main::is_suspend_key(&key) {
                 return;
             }
 

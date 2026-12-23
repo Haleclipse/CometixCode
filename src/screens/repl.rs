@@ -5853,6 +5853,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let external_editor_runtime = hooks
         .try_use_context::<crate::utils::prompt_editor::ExternalEditorRuntime>()
         .map(|runtime| *runtime);
+    // Maps to: CC `REPL.tsx:5464-5487`, the `suspend` listener. Its `resume`
+    // half bumps `remountKey` to remount `MCPConnectionManager`; that remount
+    // is not ported (`services/mcp/use_manage_mcp_connections.rs`).
+    if let Some(notice) = hooks.try_use_context::<crate::main::SuspendNotice>() {
+        let _ = notice.0.set(
+            "\nClaude Code has been suspended. Run `fg` to bring Claude Code back.\nNote: ctrl + z now suspends Claude Code, ctrl + _ undoes input.\n",
+        );
+    }
 
     let mut active_local_command_ui = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
     // The last member of each payload below is the `done` sender of the

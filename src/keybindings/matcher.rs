@@ -18,9 +18,10 @@ use super::types::ParsedKeystroke;
 
 /// Maps to: CC `getKeyName` + `getInkModifiers` combined. Returns `None`
 /// for events the binding system cannot address (releases, IME, F-keys
-/// beyond the named set, media keys).
+/// beyond the named set, media keys, and the suspending Ctrl+Z, which CC's
+/// input handler keeps to itself, `ink/components/App.tsx:610-612`).
 pub fn key_event_to_keystroke(event: &KeyEvent) -> Option<ParsedKeystroke> {
-    if event.kind == KeyEventKind::Release {
+    if event.kind == KeyEventKind::Release || crate::main::is_suspend_key(event) {
         return None;
     }
 
