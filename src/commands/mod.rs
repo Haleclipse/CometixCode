@@ -40,6 +40,7 @@ pub mod login;
 pub mod logout;
 pub mod mcp;
 pub mod memory;
+pub mod mobile;
 pub mod model;
 pub mod output_style;
 
@@ -862,8 +863,7 @@ fn commands() -> Vec<Command> {
         mcp::command(),
         Command::local_ui("memory", "Edit Claude memory files")
             .executable(execution::call_memory),
-        Command::local_ui("mobile", "Show QR code to download the Claude mobile app")
-            .aliases(&["ios", "android"]),
+        mobile::command(),
         Command::local_ui("model", "Set the AI model for Claude Code")
             .description_when(model::description)
             .argument_hint("[model]")

@@ -1548,6 +1548,7 @@ enum LocalCommandPanel {
     Agents,
     Skills,
     Stats,
+    Mobile,
     Doctor,
     Diff,
     Sandbox,
@@ -3435,6 +3436,7 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Agents => LocalCommandPanel::Agents,
         LocalCommandUi::Skills => LocalCommandPanel::Skills,
         LocalCommandUi::Stats => LocalCommandPanel::Stats,
+        LocalCommandUi::Mobile => LocalCommandPanel::Mobile,
         LocalCommandUi::Doctor => LocalCommandPanel::Doctor,
         LocalCommandUi::Diff => LocalCommandPanel::Diff,
         LocalCommandUi::Sandbox => LocalCommandPanel::Sandbox,
@@ -12562,6 +12564,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Stats => Some(element! {
                         Stats(on_close: on_local_command_ui_done.clone())
                     }.into_any()),
+                    LocalCommandPanel::Mobile => Some(element! {
+                        crate::commands::mobile::mobile::MobileQRCode(
+                            on_done: on_local_command_ui_done.clone(),
+                        )
+                    }.into_any()),
                     // `onDone` only resolves spawnMultiAgent's Promise; the
                     // tool then calls `setToolJSX(null)` (`:350-360`).
                     LocalCommandPanel::It2Setup { request } => {
@@ -12782,6 +12789,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Stats => Some(element! {
                         Stats(on_close: on_local_command_ui_done.clone())
+                    }.into_any()),
+                    LocalCommandPanel::Mobile => Some(element! {
+                        crate::commands::mobile::mobile::MobileQRCode(
+                            on_done: on_local_command_ui_done.clone(),
+                        )
                     }.into_any()),
                     // Not immediate by metadata, but a command keybinding
                     // during a query runs them through the immediate path
