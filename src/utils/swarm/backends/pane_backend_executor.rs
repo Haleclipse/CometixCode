@@ -196,7 +196,8 @@ impl PaneBackendExecutor {
                 TeammateMessageInput {
                     from: TEAM_LEAD_NAME.to_string(),
                     text: config.prompt.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     color: None,
                     summary: None,
                 },
@@ -237,9 +238,9 @@ impl PaneBackendExecutor {
             TeammateMessageInput {
                 from: message.from,
                 text: message.text,
-                timestamp: message
-                    .timestamp
-                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+                timestamp: message.timestamp.unwrap_or_else(|| {
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                }),
                 color: message.color,
                 summary: message.summary,
             },
@@ -263,7 +264,7 @@ impl PaneBackendExecutor {
             TeammateMessageInput {
                 from: TEAM_LEAD_NAME.to_string(),
                 text: request.to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 color: None,
                 summary: None,
             },

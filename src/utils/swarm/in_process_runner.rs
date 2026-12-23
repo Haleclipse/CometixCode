@@ -536,7 +536,7 @@ fn send_message_to_leader(from: &str, text: String, color: Option<&str>, team_na
         crate::utils::teammate_mailbox::TeammateMessageInput {
             from: from.to_string(),
             text,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: color.map(ToOwned::to_owned),
             summary: None,
         },

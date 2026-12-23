@@ -448,7 +448,7 @@ pub async fn handle_spawn_in_process(
     selected_agent: Option<AgentDefinition>,
     tool_use_id: Option<&str>,
 ) -> Result<SpawnOutput, String> {
-    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
+    if input.name.is_empty() || input.prompt.is_empty() {
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
@@ -898,7 +898,7 @@ pub async fn handle_spawn_pane(
     detection: crate::utils::swarm::backends::types::BackendDetectionResult,
     tool_use_id: Option<&str>,
 ) -> Result<SpawnOutput, String> {
-    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
+    if input.name.is_empty() || input.prompt.is_empty() {
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
@@ -1059,7 +1059,7 @@ pub async fn handle_spawn_pane(
         crate::utils::teammate_mailbox::TeammateMessageInput {
             from: TEAM_LEAD_NAME.to_string(),
             text: input.prompt,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: None,
             summary: None,
         },
@@ -1089,7 +1089,7 @@ pub async fn handle_spawn_separate_window(
     context: &crate::tool::ToolUseContext,
     tool_use_id: Option<&str>,
 ) -> Result<SpawnOutput, String> {
-    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
+    if input.name.is_empty() || input.prompt.is_empty() {
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
@@ -1241,7 +1241,7 @@ pub async fn handle_spawn_separate_window(
         crate::utils::teammate_mailbox::TeammateMessageInput {
             from: TEAM_LEAD_NAME.to_string(),
             text: input.prompt,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: None,
             summary: None,
         },

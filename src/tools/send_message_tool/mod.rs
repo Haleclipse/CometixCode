@@ -99,7 +99,7 @@ pub fn send_message_tool_schema() -> crate::types::tools::Tool {
     }
 }
 
-/// CC `tools/SendMessageTool/SendMessageTool.ts` `MessageRouting` (:82).
+/// CC `tools/SendMessageTool/SendMessageTool.ts` `MessageRouting` (:92).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MessageRoutingOutput {
     pub(crate) sender: Option<String>,
@@ -110,12 +110,14 @@ pub(crate) struct MessageRoutingOutput {
     pub(crate) content: Option<String>,
 }
 
-/// CC `tools/SendMessageTool/SendMessageTool.ts` output union (:95-127).
+/// CC `tools/SendMessageTool/SendMessageTool.ts` output union (:101-131): the
+/// keys a handler does not set are absent, not null.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendMessageOutput {
     pub(crate) success: bool,
     pub(crate) message: String,
-    pub(crate) recipients: Vec<String>,
+    /// A broadcast's, empty when it had no one to reach (`:228-236`).
+    pub(crate) recipients: Option<Vec<String>>,
     pub(crate) request_id: Option<String>,
     pub(crate) target: Option<String>,
     pub(crate) routing: Option<MessageRoutingOutput>,
@@ -184,7 +186,7 @@ async fn send_message_output_for_tool_call(
                         message: format!(
                             "Message queued for delivery to {recipient} at its next tool round."
                         ),
-                        recipients: Vec::new(),
+                        recipients: None,
                         request_id: None,
                         target: None,
                         routing: None,
@@ -250,7 +252,7 @@ async fn resume_stopped_or_evicted_agent(
             SendMessageOutput {
                 success: true,
                 message,
-                recipients: Vec::new(),
+                recipients: None,
                 request_id: None,
                 target: None,
                 routing: None,
@@ -270,7 +272,7 @@ async fn resume_stopped_or_evicted_agent(
             SendMessageOutput {
                 success: false,
                 message,
-                recipients: Vec::new(),
+                recipients: None,
                 request_id: None,
                 target: None,
                 routing: None,
@@ -335,7 +337,7 @@ fn mailbox_delivery_error(target: &str, error: String) -> SendMessageOutput {
     SendMessageOutput {
         success: false,
         message: format!("Failed to deliver message to {target}: {error}"),
-        recipients: Vec::new(),
+        recipients: None,
         request_id: None,
         target: Some(target.to_string()),
         routing: None,
@@ -407,7 +409,20 @@ fn send_message_output_for_context(
             let sender = agent_name_or("teammate");
             let mut own_pane_id = None::<String>;
             let mut own_backend_type = None::<String>;
-            if let (Some(team), Some(agent_id)) = (team_name.as_deref(), agent_id.as_deref()) {
+            if approved {
+                // `:313-315`: a JS template writes what is missing as
+                // `undefined`.
+                crate::utils::debug::log_for_debugging(&format!(
+                    "[SendMessageTool] handleShutdownApproval: teamName={}, agentId={}, agentName={sender}",
+                    team_name.as_deref().unwrap_or("undefined"),
+                    agent_id.as_deref().unwrap_or("undefined"),
+                ));
+            }
+            // Only an approval looks itself up (`:317-328`); a rejection reads
+            // no team file (`:401-432`).
+            if let (true, Some(team), Some(agent_id)) =
+                (approved, team_name.as_deref(), agent_id.as_deref())
+            {
                 // CC :320 `readTeamFileAsync` — a pure disk read; teammate
                 // processes update their member rows there.
                 if let Some(record) = crate::utils::swarm::team_helpers::read_team_file(team) {
@@ -505,8 +520,8 @@ fn send_message_output_for_context(
             SendMessageOutput {
                 success: true,
                 message: reply,
-                recipients: Vec::new(),
-                request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
+                recipients: None,
+                request_id: Some(request_id.to_string()),
                 target: None,
                 routing: None,
             }
@@ -599,9 +614,12 @@ fn send_message_output_for_context(
                 } else {
                     format!("Plan rejected for {recipient} with feedback: \"{feedback}\"")
                 },
-                recipients: Vec::new(),
-                request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
-                target: Some(recipient),
+                recipients: None,
+                request_id: Some(request_id.to_string()),
+                // No `target` (`:469-475`, `:511-517`): with one, the result
+                // would pass for a sent request and draw no line
+                // (`UI.tsx:31-33`).
+                target: None,
                 routing: None,
             }
         }
@@ -631,7 +649,7 @@ fn send_message_output_for_context(
             SendMessageOutput {
                 success: true,
                 message: format!("Shutdown request sent to {recipient}. Request ID: {request_id}"),
-                recipients: Vec::new(),
+                recipients: None,
                 request_id: Some(request_id),
                 target: Some(recipient),
                 routing: None,
@@ -661,7 +679,7 @@ fn send_message_output_for_context(
                     success: true,
                     message: "No teammates to broadcast to (you are the only team member)"
                         .to_string(),
-                    recipients,
+                    recipients: Some(recipients),
                     request_id: None,
                     target: None,
                     routing: None,
@@ -686,7 +704,7 @@ fn send_message_output_for_context(
                     recipients.len(),
                     recipients.join(", ")
                 ),
-                recipients,
+                recipients: Some(recipients),
                 request_id: None,
                 target: None,
                 routing: Some(MessageRoutingOutput {
@@ -716,7 +734,7 @@ fn send_message_output_for_context(
             SendMessageOutput {
                 success: true,
                 message: format!("Message sent to {recipient}'s inbox"),
-                recipients: Vec::new(),
+                recipients: None,
                 request_id: None,
                 target: None,
                 routing: Some(MessageRoutingOutput {
@@ -736,16 +754,8 @@ pub(crate) fn send_message_output_json(output: &SendMessageOutput) -> serde_json
     let mut object = serde_json::Map::new();
     object.insert("success".to_string(), serde_json::json!(output.success));
     object.insert("message".to_string(), serde_json::json!(output.message));
-    if !output.recipients.is_empty()
-        || output
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.target == "*")
-    {
-        object.insert(
-            "recipients".to_string(),
-            serde_json::json!(output.recipients),
-        );
+    if let Some(recipients) = &output.recipients {
+        object.insert("recipients".to_string(), serde_json::json!(recipients));
     }
     if let Some(request_id) = &output.request_id {
         object.insert("request_id".to_string(), serde_json::json!(request_id));

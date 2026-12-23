@@ -111,8 +111,15 @@ pub fn generate_sandbox_request_id() -> String {
     format!("sandbox-{}-{}", now_ms(), &random[..7])
 }
 
-/// Maps to: CC `permissionSync.ts#isTeamLeader`.
-pub fn is_team_leader() -> bool {
+/// Maps to: CC `permissionSync.ts#isTeamLeader` (`:581-591`).
+pub fn is_team_leader(team_name: Option<&str>) -> bool {
+    let team = team_name
+        .filter(|team| !team.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| crate::utils::teammate::get_team_name(None));
+    if team.is_none_or(|team| team.is_empty()) {
+        return false;
+    }
     let agent_id = crate::utils::teammate::get_agent_id();
     agent_id
         .as_deref()
@@ -125,31 +132,31 @@ pub fn is_swarm_worker() -> bool {
     let agent_id = crate::utils::teammate::get_agent_id();
     team_name.is_some_and(|name| !name.is_empty())
         && agent_id.is_some_and(|id| !id.is_empty())
-        && !is_team_leader()
+        && !is_team_leader(None)
 }
 
 /// Maps to: CC `permissionSync.ts#createPermissionRequest`.
 pub fn create_permission_request(
     params: CreatePermissionRequestParams,
 ) -> Result<SwarmPermissionRequest, String> {
-    // `:178` `params.teamName || getTeamName()`.
-    let team_name = params
-        .team_name
-        .filter(|team| !team.is_empty())
-        .or_else(|| crate::utils::teammate::get_team_name(None))
+    // `:178-181` `params.x || getX()`, then `!x` throws for the first three.
+    let given = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let team_name = given(params.team_name)
+        .or_else(|| given(crate::utils::teammate::get_team_name(None)))
         .ok_or_else(|| "Team name is required for permission requests".to_string())?;
-    let worker_id = params
-        .worker_id
+    let worker_id = given(params.worker_id)
+        .or_else(|| given(crate::utils::teammate::get_agent_id()))
         .ok_or_else(|| "Worker ID is required for permission requests".to_string())?;
-    let worker_name = params
-        .worker_name
+    let worker_name = given(params.worker_name)
+        .or_else(|| given(crate::utils::teammate::get_agent_name()))
         .ok_or_else(|| "Worker name is required for permission requests".to_string())?;
 
     Ok(SwarmPermissionRequest {
         id: generate_request_id(),
         worker_id,
         worker_name,
-        worker_color: params.worker_color,
+        worker_color: given(params.worker_color)
+            .or_else(crate::utils::teammate::get_teammate_color),
         team_name,
         tool_name: params.tool_name,
         tool_use_id: params.tool_use_id,
@@ -288,7 +295,7 @@ pub fn poll_for_response(request_id: &str, team_name: Option<&str>) -> Option<Pe
             resolved.resolved_at.unwrap_or(resolved.created_at) as i64,
         )
         .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339(),
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         feedback: resolved.feedback,
         updated_input: resolved.updated_input,
         permission_updates: resolved.permission_updates,
@@ -327,18 +334,28 @@ pub fn get_leader_name(team_name: Option<&str>) -> Option<String> {
         .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| crate::utils::teammate::get_team_name(None))?;
-    let record = crate::utils::swarm::team_helpers::read_team_file(&team)?;
+    let Some(record) = crate::utils::swarm::team_helpers::read_team_file(&team) else {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[PermissionSync] Team file not found for team: {team}"
+        ));
+        return None;
+    };
+    // `:666` `leadMember?.name || 'team-lead'`.
     record
         .members
         .iter()
         .find(|member| member.agent_id == record.lead_agent_id)
         .map(|member| member.name.clone())
+        .filter(|name| !name.is_empty())
         .or_else(|| Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()))
 }
 
 /// Maps to: CC `permissionSync.ts#sendPermissionRequestViaMailbox`.
 pub fn send_permission_request_via_mailbox(request: &SwarmPermissionRequest) -> bool {
     let Some(leader_name) = get_leader_name(Some(&request.team_name)) else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send permission request: leader name not found",
+        );
         return false;
     };
     let message = crate::utils::teammate_mailbox::create_permission_request_message(
@@ -350,18 +367,32 @@ pub fn send_permission_request_via_mailbox(request: &SwarmPermissionRequest) -> 
         request.input.clone(),
         request.permission_suggestions.clone(),
     );
-    crate::utils::teammate_mailbox::write_to_mailbox(
+    match crate::utils::teammate_mailbox::write_to_mailbox(
         &leader_name,
         crate::utils::teammate_mailbox::TeammateMessageInput {
             from: request.worker_name.clone(),
             text: message.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: request.worker_color.clone(),
             summary: None,
         },
         Some(&request.team_name),
-    )
-    .is_ok()
+    ) {
+        Ok(()) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Sent permission request {} to leader {leader_name} via mailbox",
+                request.id
+            ));
+            true
+        }
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Failed to send permission request via mailbox: Error: {error}"
+            ));
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+            false
+        }
+    }
 }
 
 /// Maps to: CC `permissionSync.ts#sendSandboxPermissionRequestViaMailbox`.
@@ -371,20 +402,27 @@ pub fn send_sandbox_permission_request_via_mailbox(
     team_name: Option<&str>,
 ) -> bool {
     let team = team_name
+        .filter(|team| !team.is_empty())
         .map(str::to_string)
         .or_else(|| crate::utils::teammate::get_team_name(None));
     let Some(team) = team.filter(|name| !name.is_empty()) else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send sandbox permission request: team name not found",
+        );
         return false;
     };
     let Some(leader_name) = get_leader_name(Some(&team)) else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send sandbox permission request: leader name not found",
+        );
         return false;
     };
-    let Some(worker_id) = crate::utils::teammate::get_agent_id().filter(|id| !id.is_empty()) else {
-        return false;
-    };
-    let Some(worker_name) =
-        crate::utils::teammate::get_agent_name().filter(|name| !name.is_empty())
-    else {
+    let worker_id = crate::utils::teammate::get_agent_id().filter(|id| !id.is_empty());
+    let worker_name = crate::utils::teammate::get_agent_name().filter(|name| !name.is_empty());
+    let (Some(worker_id), Some(worker_name)) = (worker_id, worker_name) else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send sandbox permission request: worker ID or name not found",
+        );
         return false;
     };
     let worker_color = crate::utils::teammate::get_teammate_color();
@@ -395,18 +433,31 @@ pub fn send_sandbox_permission_request_via_mailbox(
         worker_color.as_deref(),
         host,
     );
-    crate::utils::teammate_mailbox::write_to_mailbox(
+    match crate::utils::teammate_mailbox::write_to_mailbox(
         &leader_name,
         crate::utils::teammate_mailbox::TeammateMessageInput {
             from: worker_name,
             text: message.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: worker_color,
             summary: None,
         },
         Some(&team),
-    )
-    .is_ok()
+    ) {
+        Ok(()) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Sent sandbox permission request {request_id} for host {host} to leader {leader_name} via mailbox"
+            ));
+            true
+        }
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Failed to send sandbox permission request via mailbox: Error: {error}"
+            ));
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+            false
+        }
+    }
 }
 
 /// Maps to: CC `permissionSync.ts#sendSandboxPermissionResponseViaMailbox`.
@@ -422,24 +473,43 @@ pub fn send_sandbox_permission_response_via_mailbox(
         .map(ToOwned::to_owned)
         .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send sandbox permission response: team name not found",
+        );
         return false;
     };
     let message = crate::utils::teammate_mailbox::create_sandbox_permission_response_message(
         request_id, host, allow,
     );
-    crate::utils::teammate_mailbox::write_to_mailbox(
+    // `:904` `getAgentName() || 'team-lead'`.
+    let sender_name = crate::utils::teammate::get_agent_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string());
+    match crate::utils::teammate_mailbox::write_to_mailbox(
         worker_name,
         crate::utils::teammate_mailbox::TeammateMessageInput {
-            from: crate::utils::teammate::get_agent_name()
-                .unwrap_or_else(|| crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
+            from: sender_name,
             text: message.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: None,
             summary: None,
         },
         Some(&team),
-    )
-    .is_ok()
+    ) {
+        Ok(()) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Sent sandbox permission response for {request_id} (host: {host}, allow: {allow}) to worker {worker_name} via mailbox"
+            ));
+            true
+        }
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Failed to send sandbox permission response via mailbox: Error: {error}"
+            ));
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+            false
+        }
+    }
 }
 
 /// Maps to: CC `permissionSync.ts#sendPermissionResponseViaMailbox`.
@@ -454,6 +524,9 @@ pub fn send_permission_response_via_mailbox(
         .map(ToOwned::to_owned)
         .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
+        crate::utils::debug::log_for_debugging(
+            "[PermissionSync] Cannot send permission response: team name not found",
+        );
         return false;
     };
     let message = crate::utils::teammate_mailbox::create_permission_response_message(
@@ -467,18 +540,35 @@ pub fn send_permission_response_via_mailbox(
         resolution.updated_input.clone(),
         resolution.permission_updates.clone(),
     );
-    crate::utils::teammate_mailbox::write_to_mailbox(
+    // `:759` `getAgentName() || 'team-lead'`.
+    let sender_name = crate::utils::teammate::get_agent_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string());
+    match crate::utils::teammate_mailbox::write_to_mailbox(
         worker_name,
         crate::utils::teammate_mailbox::TeammateMessageInput {
-            from: crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string(),
+            from: sender_name,
             text: message.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             color: None,
             summary: None,
         },
         Some(&team),
-    )
-    .is_ok()
+    ) {
+        Ok(()) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Sent permission response for {request_id} to worker {worker_name} via mailbox"
+            ));
+            true
+        }
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[PermissionSync] Failed to send permission response via mailbox: Error: {error}"
+            ));
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+            false
+        }
+    }
 }
 
 #[cfg(test)]

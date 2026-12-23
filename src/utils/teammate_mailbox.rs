@@ -540,14 +540,23 @@ pub fn get_last_peer_dm_summary(messages: &[crate::types::message::Message]) -> 
     for message in messages.iter().rev() {
         match message {
             crate::types::message::Message::User(user) => {
-                let is_plain_user_prompt = user.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        crate::types::message::UserContent::Text(_)
-                            | crate::types::message::UserContent::MetaText(_)
-                    )
-                });
-                if is_plain_user_prompt {
+                // `:1155-1157` stops at a content that is a string. A block
+                // list — a tool result with text beside it, a prompt with a
+                // pasted image, an interruption notice — is passed over. The
+                // typed content does not keep which of the two a lone text
+                // was, so any other one-text list (a skill's prompt, the
+                // metadata of a single pasted image) stops the search too.
+                let is_string_content = match user.content.as_slice() {
+                    [
+                        crate::types::message::UserContent::Text(text)
+                        | crate::types::message::UserContent::MetaText(text),
+                    ] => {
+                        text.text != crate::utils::messages::INTERRUPT_MESSAGE
+                            && text.text != crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE
+                    }
+                    _ => false,
+                };
+                if is_string_content {
                     break;
                 }
             }
@@ -578,7 +587,11 @@ pub fn get_last_peer_dm_summary(messages: &[crate::types::message::Message]) -> 
                         .get("summary")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| message.chars().take(80).collect::<String>());
+                        // `.slice(0, 80)`, in UTF-16 units.
+                        .unwrap_or_else(|| {
+                            let end = crate::utils::cursor::utf16_offset_to_byte(message, 80);
+                            message[..end].to_string()
+                        });
                     return Some(format!("[to {to}] {summary}"));
                 }
             }
