@@ -2405,6 +2405,11 @@ pub(crate) const INLINE_NOTIFICATION_MODES: [&str; 2] = ["prompt", "task-notific
 /// CC query.ts:1566-1578 / query.rs `drain_queued_commands_snapshot`). The
 /// REPL's session backgrounding projects the notifications it takes from the
 /// queue the same way (`REPL.tsx:3373-3375`).
+///
+/// An image that cannot be resized rejects the whole projection, which CC's
+/// `maybe('queued_commands', …)` (`:829`) logs and answers with nothing. With
+/// attachments disabled CC has no `maybe` there (`:752-761`) and the query
+/// fails; the pass has no error to give here, so that is logged as well.
 pub(crate) fn get_queued_command_attachments(
     queued_commands: &[crate::utils::message_queue_manager::QueuedCommand],
 ) -> Vec<AttachmentContinuation> {
@@ -2412,36 +2417,80 @@ pub(crate) fn get_queued_command_attachments(
         .iter()
         .filter(|command| INLINE_NOTIFICATION_MODES.contains(&command.mode.as_str()))
         .map(queued_command_attachment)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|error| {
+            crate::utils::log::log_error(crate::utils::log::LogError::named(
+                "ImageResizeError",
+                error.to_string(),
+            ));
+            Vec::new()
+        })
 }
 
 /// Maps to: CC `utils/attachments.ts:1060-1081` — the per-command
-/// `queued_command` attachment payload. CC appends the image blocks built
-/// from the command's `pastedContents` after its text (:1062-1071); the port
-/// does not build them yet, though `QueuedCommand.pasted_contents` carries
-/// them, so `prompt` is the command's value as queued — its blocks when it
-/// was sent as blocks, otherwise the string — and a pasted image queued
-/// during a turn reaches the model as text only.
+/// `queued_command` attachment payload: the command's value as queued — its
+/// blocks when it was sent as blocks, otherwise the string — or, with valid
+/// pasted images, its text followed by them (`:1062-1071`, and
+/// `buildImageContentBlocks`, `:1103-1128`).
 fn queued_command_attachment(
     command: &crate::utils::message_queue_manager::QueuedCommand,
-) -> AttachmentContinuation {
-    attachment_continuation(AttachmentMessage::new(Attachment::QueuedCommand {
-        prompt: command.prompt_value(),
-        // CC `source_uuid: _.uuid` (:1075).
-        source_uuid: command.uuid.clone(),
-        // CC `imagePasteIds: getImagePasteIds(_.pastedContents)` (:1076) —
-        // not built yet, with the image blocks above.
-        image_paste_ids: None,
-        // CC `commandMode: _.mode` (:1077).
-        command_mode: Some(command.mode.clone()),
-        // CC `origin: _.origin` (:1078): a channel message's, which the
-        // normalization words as untrusted channel content; the others have
-        // none and take the commandMode fallback there.
-        origin: command.origin.clone(),
-        // CC `isMeta: _.isMeta` (:1079): enqueue sites only ever set `true`,
-        // so a `false` projects back to the absent field.
-        is_meta: command.is_meta.then_some(true),
-    }))
+) -> Result<AttachmentContinuation, crate::utils::image_resizer::ImageResizeError> {
+    use crate::components::prompt_input::input_paste::PastedContent;
+    let mut image_blocks = Vec::new();
+    let mut image_paste_ids = Vec::new();
+    for content in command.pasted_contents.values() {
+        if let PastedContent::Image {
+            id,
+            media_type,
+            data: Some(data),
+            ..
+        } = content
+            && !data.is_empty()
+        {
+            let (block, _) = crate::utils::image_resizer::maybe_resize_and_downsample_image_block(
+                crate::utils::process_user_input::pasted_image_block(media_type.as_deref(), data),
+            )?;
+            image_blocks.push(block);
+            image_paste_ids.push(*id as u64);
+        }
+    }
+    let prompt = match command.prompt_value() {
+        prompt if image_blocks.is_empty() => prompt,
+        prompt => {
+            // `typeof _.value === 'string' ? _.value :
+            // extractTextContent(_.value, '\n')`.
+            let text = match &prompt {
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => command.value.clone(),
+            };
+            let mut blocks = vec![serde_json::json!({"type": "text", "text": text})];
+            blocks.extend(image_blocks);
+            serde_json::Value::Array(blocks)
+        }
+    };
+    Ok(attachment_continuation(AttachmentMessage::new(
+        Attachment::QueuedCommand {
+            prompt,
+            // CC `source_uuid: _.uuid` (:1075).
+            source_uuid: command.uuid.clone(),
+            // CC `imagePasteIds: getImagePasteIds(_.pastedContents)` (:1076).
+            image_paste_ids: (!image_paste_ids.is_empty()).then_some(image_paste_ids),
+            // CC `commandMode: _.mode` (:1077).
+            command_mode: Some(command.mode.clone()),
+            // CC `origin: _.origin` (:1078): a channel message's, which the
+            // normalization words as untrusted channel content; the others have
+            // none and take the commandMode fallback there.
+            origin: command.origin.clone(),
+            // CC `isMeta: _.isMeta` (:1079): enqueue sites only ever set `true`,
+            // so a `false` projects back to the absent field.
+            is_meta: command.is_meta.then_some(true),
+        },
+    )))
 }
 
 /// Maps to: CC `utils/attachments.ts:3532-3768` `getTeammateMailboxAttachments`

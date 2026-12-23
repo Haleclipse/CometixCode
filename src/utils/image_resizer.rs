@@ -588,9 +588,12 @@ pub fn create_image_metadata_text(
         parts.push(format!("source: {path}"));
     }
     if was_resized {
-        let scale_factor = f64::from(original_width) / f64::from(display_width);
+        // CC `toFixed(2)`: a tie rounds up, where `{:.2}` rounds it to even.
+        let mut buffer = ryu_js::Buffer::new();
+        let scale_factor =
+            buffer.format_to_fixed(f64::from(original_width) / f64::from(display_width), 2);
         parts.push(format!(
-            "original {original_width}x{original_height}, displayed at {display_width}x{display_height}. Multiply coordinates by {scale_factor:.2} to map to original image."
+            "original {original_width}x{original_height}, displayed at {display_width}x{display_height}. Multiply coordinates by {scale_factor} to map to original image."
         ));
     }
     Some(format!("[Image: {}]", parts.join(", ")))

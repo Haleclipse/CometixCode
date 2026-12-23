@@ -478,33 +478,15 @@ impl HandlePromptSubmit {
                 .uuid
                 .clone()
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let image_content_blocks = if is_first_command {
-                crate::components::prompt_input::input_paste::image_content_blocks(
-                    &command.pasted_contents,
-                )
+            let images = if is_first_command {
+                super::process_user_input::process_pasted_images(&command.pasted_contents).await?
             } else {
-                Vec::new()
-            };
-            let image_paste_ids = if is_first_command {
-                command
-                    .pasted_contents
-                    .values()
-                    .filter_map(|content| match content {
-                        crate::components::prompt_input::input_paste::PastedContent::Image {
-                            id,
-                            data: Some(data),
-                            ..
-                        } if !data.is_empty() => u32::try_from(*id).ok(),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+                Default::default()
             };
             let input = command.value.clone();
             let result = process_user_input(ProcessUserInputParams {
                 input: super::process_user_input::PromptValue::Text(input.clone()),
-                image_metadata_texts: Vec::new(),
+                image_metadata_texts: images.metadata_texts,
                 uuid: Some(turn_id.clone()),
                 mode: ProcessInputMode::Prompt,
                 pre_expansion_input: command.pre_expansion_value.clone(),
@@ -512,8 +494,8 @@ impl HandlePromptSubmit {
                 is_meta: command.is_meta,
                 commands: self.commands.clone(),
                 tool_use_context: tool_use_context.clone(),
-                image_content_blocks,
-                image_paste_ids,
+                image_content_blocks: images.content_blocks,
+                image_paste_ids: images.paste_ids,
                 ide_selection: ide_selection.take(),
                 query_source: crate::constants::query_source::QuerySource::Prompt,
                 skip_attachments: !is_first_command,

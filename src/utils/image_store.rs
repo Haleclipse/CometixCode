@@ -1,7 +1,7 @@
 //! Maps to: CC `utils/imageStore.ts`.
 //!
 //! The in-memory path cache is synchronous; image writes run only from caller
-//! worker threads and honor the repository persistence/no-write seam.
+//! worker threads and honor the repository's no-write seam.
 
 use base64::Engine as _;
 use std::collections::VecDeque;
@@ -51,11 +51,11 @@ pub fn cache_image_path(content: &PastedImageContent) -> PathBuf {
 
 /// Maps to: CC `utils/imageStore.ts:51-79`.
 ///
-/// Callers must invoke this outside a retained render frame. Normal production
-/// writes by default; tests opt in and `COMETIX_WRITE_ENABLED=0` is an explicit
-/// no-write seam through `is_session_write_enabled()`.
+/// Callers must invoke this outside a retained render frame. Production
+/// writes, also when transcripts are not persisted (CC checks nothing here);
+/// tests opt in, and `COMETIX_WRITE_ENABLED=0` is an explicit no-write seam.
 pub fn store_image(content: &PastedImageContent) -> Option<PathBuf> {
-    if !crate::utils::session_storage::is_session_write_enabled() {
+    if !crate::utils::env_utils::is_cometix_write_enabled() {
         return None;
     }
     let data = content.data.as_deref()?;

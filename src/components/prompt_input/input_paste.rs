@@ -68,38 +68,27 @@ pub fn maybe_truncate_message_for_input(text: &str, next_paste_id: usize) -> Tru
     }
 }
 
+/// Maps to: CC's filter of images whose placeholder is no longer in the text,
+/// as the input is edited (`PromptInput.tsx:1584-1599`) and as it is submitted
+/// (`handlePromptSubmit.ts:178-185`).
 pub fn prune_unreferenced_images(
     input: &str,
     pasted: &BTreeMap<usize, PastedContent>,
 ) -> BTreeMap<usize, PastedContent> {
+    // The input runs this every render.
+    if pasted.is_empty() {
+        return BTreeMap::new();
+    }
+    let referenced_ids = crate::utils::prompt_history::parse_references(input)
+        .into_iter()
+        .map(|reference| reference.id)
+        .collect::<std::collections::HashSet<_>>();
     pasted
         .iter()
         .filter(|(id, content)| {
-            !matches!(content, PastedContent::Image { .. })
-                || input.contains(&format!("[Image #{id}]"))
+            !matches!(content, PastedContent::Image { .. }) || referenced_ids.contains(id)
         })
         .map(|(id, content)| (*id, content.clone()))
-        .collect()
-}
-
-pub fn image_content_blocks(
-    pasted: &BTreeMap<usize, PastedContent>,
-) -> Vec<crate::types::message::UserContent> {
-    pasted
-        .values()
-        .filter_map(|content| match content {
-            PastedContent::Image {
-                media_type,
-                data: Some(data),
-                ..
-            } if !data.is_empty() => Some(crate::types::message::UserContent::Image {
-                media_type: media_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string()),
-                data: data.clone(),
-            }),
-            _ => None,
-        })
         .collect()
 }
 

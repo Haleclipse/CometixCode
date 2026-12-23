@@ -2381,6 +2381,19 @@ fn history_entry_from_row(row: RenderableMessage) -> HistoryEntry {
     }
 }
 
+/// What the dispatch of a command that answers later left: the pasted images'
+/// metadata message, if any. CC makes it once the command's `call` returned
+/// (`processUserInput.ts:550`), so it is dated now and follows the answer.
+fn take_deferred_image_metadata(dispatched: &mut Vec<RenderableMessage>) -> Vec<RenderableMessage> {
+    let mut rows = std::mem::take(dispatched);
+    for row in &mut rows {
+        if let RenderableMessageKind::User { message } = &mut row.kind {
+            message.timestamp = chrono::Utc::now();
+        }
+    }
+    rows
+}
+
 /// What a local command's later work answers `execute_user_input` with: CC's
 /// `processUserInput` result (`processSlashCommand.tsx:732-949`). Most
 /// commands answer with rows, the port's processUserInput result. A manual
@@ -8750,8 +8763,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // `executeUserInput` (`processUserInput.ts:516-528`); the
                 // command runs on its own thread and this body awaits it.
                 if first_command.mode == "bash" {
-                    // CC reads the input's attachments first, a `!` command's
-                    // too (`processUserInput.ts:495-513`).
+                    // CC processes the pasted images and reads the input's
+                    // attachments first, a `!` command's too
+                    // (`processUserInput.ts:351-419`, `:495-513`); only the
+                    // images' metadata goes with it. `Err` as for the queued
+                    // submit below.
+                    let Ok(images) = crate::utils::process_user_input::process_pasted_images(
+                        &first_command.pasted_contents,
+                    )
+                    .await
+                    else {
+                        finish(None);
+                        return;
+                    };
                     let attachment_messages =
                         crate::utils::process_user_input::get_input_attachment_messages(
                             first_command.value.clone(),
@@ -8826,12 +8850,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // CC's throw out of `processBashCommand`: no rows, and the
                     // finally still runs.
                     if let Ok(outcome) = shell_outcome {
-                        let processed =
+                        let mut processed =
                             crate::utils::process_user_input::process_bash_command::process_bash_command(
                                 &first_command.value,
                                 outcome,
                                 attachment_messages,
                             );
+                        // `processUserInput.ts:519-528`.
+                        crate::utils::process_user_input::add_image_metadata_message(
+                            &mut processed,
+                            images.metadata_texts,
+                        );
                         // CC `handlePromptSubmit.ts:525-537`, as for any other
                         // command below.
                         make_file_history_snapshots(&app_store_for_submit, &processed.messages)
@@ -8926,26 +8955,38 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // messages (`handlePromptSubmit.ts:503-512`); this branch does
                 // not, as no command reaching it has an origin: only channel
                 // messages carry one, and they skip slash commands.
-                let result = if let Some((mcp_command, args)) = mcp_prompt {
+                let mut result = if let Some((mcp_command, args)) = mcp_prompt {
                     let turn_id = first_command
                         .uuid
                         .clone()
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    // As for the queued submit below.
+                    let Ok(images) = crate::utils::process_user_input::process_pasted_images(
+                        &first_command.pasted_contents,
+                    )
+                    .await
+                    else {
+                        finish(None);
+                        return;
+                    };
                     // A failed fetch answers with the command input and its
                     // error (`processSlashCommand.tsx:989-1003`), which reach
                     // `onQuery` below without a query. A typed command has no
                     // preceding blocks.
-                    let processed = crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
+                    let mut processed = crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
                         Some(turn_id),
                         &mcp_command,
                         &args,
                         &command_context,
-                        crate::components::prompt_input::input_paste::image_content_blocks(
-                            &first_command.pasted_contents,
-                        ),
+                        images.content_blocks,
                         Vec::new(),
                     )
                     .await;
+                    // `processUserInput.ts:550`.
+                    crate::utils::process_user_input::add_image_metadata_message(
+                        &mut processed,
+                        images.metadata_texts,
+                    );
                     // CC `processUserInput.ts:174-262`: the fetched prompt
                     // takes the hook tail every prompt does, its
                     // `UserPromptSubmit` hooks included, under the turn's
@@ -8983,8 +9024,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // (`handlePromptSubmit.ts:598-608`), and the REPL's
                         // unhandled rejection goes only to the diagnostics
                         // log and analytics (`gracefulShutdown.ts:313-332`),
-                        // neither ported. Only an SDK callback hook throws,
-                        // so a REPL session does not get here.
+                        // neither ported. A pasted image that cannot be
+                        // resized throws, and an SDK callback hook, which a
+                        // REPL session has none of.
                         Err(_) => {
                             finish(None);
                             return;
@@ -9052,11 +9094,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .await;
                     // CC's clear leaves `contentReplacementStateRef` as it is
                     // (`clear/conversation.ts` does not touch it).
-                    let rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                    let mut rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
                         user_message,
                         Ok(String::new()),
                     )
                     .messages;
+                    rows.extend(take_deferred_image_metadata(&mut result.messages));
                     // The rows reach `onQuery` without a query. The queries
                     // were all dropped above, so the guard admits the turn,
                     // unless Escape gave it up during the hooks and a later
@@ -9409,7 +9452,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // through their rows.
                     let mut typed_messages = None;
                     match (answered, continuation) {
-                        (Some(LocalCommandResult::Rows(processed)), Some(continuation)) => {
+                        (Some(LocalCommandResult::Rows(mut processed)), Some(continuation)) => {
+                            processed
+                                .messages
+                                .extend(take_deferred_image_metadata(&mut result.messages));
                             // `processUserInput`'s tail for the awaited result
                             // (`processUserInput.ts:174-262`): the
                             // `UserPromptSubmit` hooks run when it asks for a
@@ -9436,7 +9482,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 }
                             }
                         }
-                        (Some(LocalCommandResult::Messages(messages)), _) => {
+                        (Some(LocalCommandResult::Messages(mut messages)), _) => {
+                            messages.extend(
+                                take_deferred_image_metadata(&mut result.messages)
+                                    .into_iter()
+                                    .filter_map(|row| match row.kind {
+                                        RenderableMessageKind::User { message } => {
+                                            Some(Message::User(message))
+                                        }
+                                        _ => None,
+                                    }),
+                            );
                             result.messages =
                                 messages.iter().cloned().flat_map(rows_from_message).collect();
                             typed_messages = Some(messages);
@@ -9716,6 +9772,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 .try_send((Box::pin(acceptance), commands_for_submit.clone()));
             return;
         }
+        // CC `handlePromptSubmit.ts:178-185`: an image goes only if its
+        // placeholder is still in the text. The input prunes them too, once
+        // it renders, which a submit in the same batch of keys is ahead of.
+        let submission = PromptSubmission {
+            pasted_contents:
+                crate::components::prompt_input::input_paste::prune_unreferenced_images(
+                    &submission.text,
+                    &submission.pasted_contents,
+                ),
+            ..submission
+        };
         // CC `handlePromptSubmit.ts:188`: an empty input submits nothing,
         // images or not — PromptInput lets an image-only input through
         // (`PromptInput.tsx:1421-1423`).
@@ -9855,6 +9922,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut bash_command =
                 crate::utils::message_queue_manager::QueuedCommand::new(command.clone(), "bash");
             bash_command.pre_expansion_value = Some(command);
+            if submission
+                .pasted_contents
+                .values()
+                .any(crate::utils::handle_prompt_submit::is_valid_image_paste)
+            {
+                bash_command.pasted_contents = submission.pasted_contents.clone();
+            }
             bash_command.uuid = Some(Uuid::new_v4().to_string());
             execute_user_input_for_submit(ExecuteUserInputParams {
                 commands: vec![bash_command],
@@ -9901,13 +9975,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // CC `handlePromptSubmit.ts:359-366`: the typed input as one
         // queued-command shape for `executeUserInput` — the expanded input,
         // the raw one, and the pasted contents when any image is among them.
+        // The immediate path (`:251-300`) has no `processUserInput` and does
+        // nothing with them.
         let mut command = crate::utils::message_queue_manager::QueuedCommand::new(text, "prompt");
         command.pre_expansion_value = Some(submission.text.clone());
         let has_images = submission
             .pasted_contents
             .values()
             .any(crate::utils::handle_prompt_submit::is_valid_image_paste);
-        if has_images {
+        if has_images && !is_query_active_for_immediate {
             command.pasted_contents = submission.pasted_contents.clone();
         }
         command.uuid = Some(Uuid::new_v4().to_string());

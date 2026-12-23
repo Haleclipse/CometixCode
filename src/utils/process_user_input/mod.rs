@@ -156,15 +156,152 @@ pub fn normalize_input_blocks(
     Ok((processed, image_metadata_texts))
 }
 
+/// The images pasted into an input, as [`process_pasted_images`] makes them:
+/// CC `processUserInput.ts:351-419`'s `imageContentBlocks`, `imagePasteIds`
+/// and their part of `imageMetadataTexts`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PastedImages {
+    pub content_blocks: Vec<crate::types::message::UserContent>,
+    pub paste_ids: Vec<u32>,
+    pub metadata_texts: Vec<String>,
+}
+
+/// Maps to: CC `processUserInput.ts:351-419`: each pasted image is stored
+/// (`storeImages`), so its metadata text can tell the model where the file
+/// is, and resized as the API needs it. CC does this at the top of
+/// `processUserInputBase`; the port's callers hold the pasted contents, so
+/// they do it first and hand the three in, and nothing observable comes
+/// between the two. `Err` is a resize that failed, which rejects
+/// `processUserInput`.
+///
+/// Decoding and storing run on a thread of their own, off the render loop,
+/// in the caller's async context (PORTING A5).
+pub async fn process_pasted_images(
+    pasted_contents: &std::collections::BTreeMap<
+        usize,
+        crate::components::prompt_input::input_paste::PastedContent,
+    >,
+) -> Result<PastedImages, String> {
+    use crate::components::prompt_input::input_paste::PastedContent;
+    if !pasted_contents
+        .values()
+        .any(|content| matches!(content, PastedContent::Image { .. }))
+    {
+        return Ok(PastedImages::default());
+    }
+    let pasted_contents = pasted_contents.clone();
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let (done, processed) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done
+            .send(async_context.sync_scope(|| process_pasted_images_blocking(&pasted_contents)));
+    });
+    processed
+        .await
+        .unwrap_or_else(|_| Err("The pasted image worker ended without a result".to_string()))
+}
+
+fn process_pasted_images_blocking(
+    pasted_contents: &std::collections::BTreeMap<
+        usize,
+        crate::components::prompt_input::input_paste::PastedContent,
+    >,
+) -> Result<PastedImages, String> {
+    use crate::components::prompt_input::input_paste::PastedContent;
+    // `storeImages` (`imageStore.ts:84-99`).
+    let stored_paths = pasted_contents
+        .values()
+        .filter_map(|content| {
+            let PastedContent::Image {
+                id,
+                media_type,
+                data,
+                ..
+            } = content
+            else {
+                return None;
+            };
+            let path = crate::utils::image_store::store_image(
+                &crate::utils::image_store::PastedImageContent {
+                    id: *id as u64,
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                },
+            )?;
+            Some((*id, path.to_string_lossy().into_owned()))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut images = PastedImages::default();
+    for content in pasted_contents.values() {
+        let PastedContent::Image {
+            id,
+            media_type,
+            data,
+            dimensions,
+            source_path,
+            ..
+        } = content
+        else {
+            continue;
+        };
+        // `isValidImagePaste` (`textInputTypes.ts:367-369`).
+        let Some(data) = data.as_deref().filter(|data| !data.is_empty()) else {
+            continue;
+        };
+        let (block, resized_dimensions) =
+            crate::utils::image_resizer::maybe_resize_and_downsample_image_block(
+                pasted_image_block(media_type.as_deref(), data),
+            )
+            .map_err(|error| error.to_string())?;
+        let source_path = source_path
+            .clone()
+            .or_else(|| stored_paths.get(id).cloned())
+            .filter(|path| !path.is_empty());
+        // The resized dimensions, else those the paste came with, else the
+        // path alone.
+        let text = match resized_dimensions.as_ref().or(dimensions.as_ref()) {
+            Some(dimensions) => crate::utils::image_resizer::create_image_metadata_text(
+                dimensions,
+                source_path.as_deref(),
+            ),
+            None => source_path.map(|path| format!("[Image source: {path}]")),
+        };
+        images.metadata_texts.extend(text);
+        images
+            .content_blocks
+            .push(crate::types::message::UserContent::from_image_block(
+                block, false,
+            ));
+        images.paste_ids.extend(u32::try_from(*id));
+    }
+    Ok(images)
+}
+
+/// CC `imageBlock` of a pasted image (`processUserInput.ts:368-376`,
+/// `attachments.ts:1115-1123`): `mediaType || 'image/png'`.
+pub(crate) fn pasted_image_block(media_type: Option<&str>, data: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type
+                .filter(|media_type| !media_type.is_empty())
+                .unwrap_or("image/png"),
+            "data": data,
+        },
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessUserInputParams {
     pub input: PromptValue,
-    /// CC `imageMetadataTexts` (`processUserInput.ts:303-327`): what
-    /// [`normalize_input_blocks`] returned for a block input, which
+    /// CC `imageMetadataTexts` (`processUserInput.ts:303-327`, `:391-417`):
+    /// what [`normalize_input_blocks`] returned for a block input's images,
+    /// or [`process_pasted_images`] for the pasted ones, which
     /// [`add_image_metadata_message`] turns into a meta message after the
     /// input's messages — a slash command's (`:550`) or a plain prompt's
-    /// (`:577-588`); the bash and ultraplan paths (`:492`, `:519-528`) take
-    /// no block input in the port. Empty for a string input.
+    /// (`:577-588`). An MCP prompt command and a `!` command (`:519-528`) do
+    /// not come through here; their callers add it themselves.
     pub image_metadata_texts: Vec<String>,
     pub uuid: Option<String>,
     pub mode: ProcessInputMode,

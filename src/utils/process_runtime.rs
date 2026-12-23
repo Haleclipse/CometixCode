@@ -124,7 +124,8 @@ pub fn run_to_end<T: Send + 'static>(
 /// not anything on the far side reads it today. The boundaries that do so:
 /// the query actor (`query.rs#spawn_query`, `run_query_once_blocking`), the
 /// attachment pass of a submitted input
-/// (`process_user_input#get_input_attachment_messages`), the
+/// (`process_user_input#get_input_attachment_messages`) and its pasted images
+/// (`process_user_input#process_pasted_images`), the
 /// tool workers (`streaming_tool_executor.rs`, `tool_orchestration.rs`), case
 /// 2 of [`block_on_from_sync`] and its borrowed-future twin for async
 /// `canUseTool` callbacks (`hooks/use_can_use_tool.rs`), the
