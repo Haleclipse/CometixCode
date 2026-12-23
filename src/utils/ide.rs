@@ -1,8 +1,7 @@
 //! Maps to: CC `utils/ide.ts`: naming the IDEs, finding the running ones by
 //! the lockfiles their extensions leave, and the connected one's client. Not
-//! ported: installing the extension (`:590-622`, `:847-1048`, `:1392-1494`),
-//! listing the IDEs that are installed or run without it (`:1051-1177`), and
-//! `initializeIdeIntegration` (`:1288-1348`), which starts the search.
+//! ported: installing the extension (`:590-622`, `:847-1048`, `:1392-1494`)
+//! and listing the IDEs that are installed or run without it (`:1051-1177`).
 
 use crate::utils::config::GlobalConfig;
 use crate::utils::ide_path_conversion::{WindowsToWslConverter, check_wsl_distro_match};
@@ -469,6 +468,38 @@ pub async fn find_available_ide() -> Option<DetectedIdeInfo> {
     }
     None
 }
+
+/// Maps to: CC `utils/ide.ts:1288-1348` `initializeIdeIntegration`, returning
+/// what its `onIdeDetected` gets. The search runs to its end whoever still
+/// waits for it.
+///
+/// @cometix offset: the extension is not installed into the editor. CC does
+/// that by itself in an IDE's terminal (`:1299-1334`), then searches again and
+/// shows the onboarding. The JetBrains half only checks that the plugin is
+/// there (`:1335-1345`), which is not ported.
+pub fn initialize_ide_integration() -> impl Future<Output = Option<DetectedIdeInfo>> + Send {
+    const INSTALL_IDE_EXTENSION: bool = false;
+    let search = crate::utils::process_runtime::run_to_end(find_available_ide());
+
+    let should_auto_install = crate::utils::config::load_global_config()
+        .auto_install_ide_extension
+        .unwrap_or(true);
+    let skip_auto_install = crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL").as_deref(),
+    );
+    if INSTALL_IDE_EXTENSION && !skip_auto_install && should_auto_install {
+        let ide_type = get_terminal_ide_type();
+        if is_vscode_ide(ide_type.as_deref()) {
+            maybe_install_ide_extension();
+        }
+    }
+
+    async move { search.await.ok().flatten() }
+}
+
+/// CC `maybeInstallIDEExtension` (`utils/ide.ts:590-622`), left out
+/// ([`initialize_ide_integration`]).
+fn maybe_install_ide_extension() {}
 
 /// Maps to: CC `utils/ide.ts:664-827` `detectIDEs`: the IDEs with a running
 /// extension, by their lockfiles. One is valid when this session's directory

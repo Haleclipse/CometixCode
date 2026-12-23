@@ -203,6 +203,7 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             "--disable-slash-commands" => config.disable_slash_commands = true,
             "--plan-mode-required" => config.plan_mode_required = true,
             "--mcp-debug" => config.mcp_debug = true,
+            "--ide" => config.ide = true,
             "--strict-mcp-config" => config.strict_mcp_config = true,
             "--cowork" | "--cowork=true" => config.cowork = true,
             "--chrome" => config.chrome = Some(true),

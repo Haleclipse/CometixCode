@@ -228,6 +228,7 @@ impl HandlePromptSubmit {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
             system_prompt: Vec::new(),
             user_context: std::collections::BTreeMap::new(),
@@ -280,6 +281,7 @@ impl HandlePromptSubmit {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::with_permission_context(
                 tool_permission_context,
             ),
@@ -608,6 +610,7 @@ impl HandlePromptSubmit {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
             system_prompt: Vec::new(),
             user_context: std::collections::BTreeMap::new(),

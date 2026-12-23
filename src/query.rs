@@ -84,6 +84,10 @@ pub struct QueryParams {
     /// (`processUserInput.ts:115`), which the prompt's attachments include:
     /// the REPL leaves those to the query's start.
     pub ide_selection: Option<crate::hooks::use_ide_selection::IdeSelection>,
+    /// The query is one the REPL's `onQuery` starts, which prepares the IDE
+    /// for the prompt (`REPL.tsx:3562-3575`) after `processUserInput` has read
+    /// the attachments, and so here after they are.
+    pub prepares_ide: bool,
     /// Maps to: CC `QueryParams.toolUseContext` — the canonical seeded context
     /// carried into the query loop: its store handle, options, the host's
     /// shared objects and the content-replacement state.
@@ -704,6 +708,21 @@ where
     ))
 }
 
+/// Maps to: CC `REPL.tsx:3562-3575`, the head of `onQueryImpl` when it
+/// queries: the IDE integration is prepared for the new prompt from the fresh
+/// clients — the diagnostic tracker's query start, and
+/// `void closeOpenDiffs(ideClient)`.
+fn prepare_ide_for_prompt(fresh_clients: &[crate::services::mcp::types::McpServerConnection]) {
+    crate::services::diagnostic_tracking::handle_query_start(fresh_clients);
+    if let (Some(ide_client), Some(handle)) = (
+        crate::utils::ide::get_connected_ide_client(fresh_clients),
+        crate::utils::process_runtime::runtime_handle_for_detached_work(),
+    ) {
+        let ide_client = ide_client.clone();
+        handle.spawn(async move { crate::utils::ide::close_open_diffs(&ide_client).await });
+    }
+}
+
 /// Maps to: CC `query.ts` `async function* queryLoop(...)`.
 async fn query_loop<D>(
     mut params: QueryParams,
@@ -773,6 +792,9 @@ where
             }
             model_messages.push(attachment);
         }
+    }
+    if params.prepares_ide {
+        prepare_ide_for_prompt(&params.tool_use_context.get_app_state().mcp.clients);
     }
     // CC `query.ts:280`: `feature('TOKEN_BUDGET') ? createBudgetTracker() :
     // null`, off in the production build.
@@ -5475,6 +5497,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
             system_prompt: Vec::new(),
             user_context: Default::default(),
@@ -5714,6 +5737,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
         };
         let seen_read_file_state = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -5864,6 +5888,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6066,6 +6091,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6239,6 +6265,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6643,6 +6670,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -6817,6 +6845,7 @@ mod tests {
                 max_output_tokens_override: None,
                 skip_cache_write: false,
                 ide_selection: None,
+                prepares_ide: false,
                 tool_use_context: crate::tool::ToolUseContext::default(),
             };
             let (event_tx, event_rx) = async_channel::unbounded();
@@ -6936,6 +6965,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default()
                 .with_content_replacement_state(Some(holder.clone())),
         };
@@ -7200,6 +7230,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
 
@@ -7300,6 +7331,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7443,6 +7475,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -7568,6 +7601,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7695,6 +7729,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (sink, asks) = ask_channel_can_use_tool();
@@ -7814,6 +7849,7 @@ mod tests {
                 max_output_tokens_override: None,
                 skip_cache_write: false,
                 ide_selection: None,
+                prepares_ide: false,
                 tool_use_context: crate::tool::ToolUseContext {
                     can_use_tool: answering_can_use_tool(|_| {
                         PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
@@ -7945,6 +7981,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         }
     }
@@ -8105,6 +8142,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: seed,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -8265,6 +8303,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8371,6 +8410,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8577,6 +8617,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: host_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -8760,6 +8801,7 @@ mod tests {
                 max_output_tokens_override: None,
                 skip_cache_write: false,
                 ide_selection: None,
+                prepares_ide: false,
                 tool_use_context,
             };
             let deps = AskingWriteDeps {
@@ -8878,6 +8920,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
         };
         let deps = ToolUseDeps {
@@ -9015,6 +9058,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9101,6 +9145,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
@@ -9248,6 +9293,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
@@ -9369,6 +9415,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9481,6 +9528,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9676,6 +9724,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: tool_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -9823,6 +9872,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -9906,6 +9956,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -10070,6 +10121,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10233,6 +10285,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext {
                 can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()])
@@ -10439,6 +10492,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context,
         }
     }
@@ -10932,6 +10986,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
         };
         let handle = spawn_query(
@@ -11076,6 +11131,7 @@ mod permission_request_resolution_tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();

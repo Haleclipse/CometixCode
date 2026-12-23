@@ -2122,6 +2122,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context.clone(),
             system_prompt: system_prompt.clone(),
             user_context: user_context.clone(),

@@ -89,6 +89,8 @@ pub struct CliConfig {
     pub mcp_config: Vec<String>,
     pub mcp_debug: bool,
     pub strict_mcp_config: bool,
+    /// CC `--ide` (`main.tsx:1662-1666`): connect to the IDE at startup.
+    pub ide: bool,
 
     // --- Settings / dirs / agents / plugins ---
     /// Comma-separated `user,project,local` source allowlist.
@@ -220,6 +222,7 @@ Live:
       --mcp-debug            Deprecated; does nothing (use --debug)
       --mcp-config <configs...>  Load MCP JSON files or inline JSON
       --strict-mcp-config    Ignore non-enterprise auto-discovered MCP configs
+      --ide                  Connect to the IDE on startup if exactly one valid IDE is available
       --max-thinking-tokens <n>  Thinking budget (deprecated; prefer --thinking)
       --max-turns / --max-budget-usd / --task-budget  Headless limits
       --fallback-model <model>  API fallback model for overloaded requests

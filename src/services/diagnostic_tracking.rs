@@ -463,11 +463,15 @@ mod tests {
         struct FailedModel;
         impl crate::query::deps::QueryDeps for FailedModel {}
         let old = diag("old", "Warning", 0);
-        TRACKER
-            .lock()
-            .unwrap()
-            .baseline
-            .insert("/tmp/hook-parent.rs".into(), vec![old.clone()]);
+        {
+            // An initialized tracker, whose query start would clear the
+            // baseline.
+            let mut tracker = TRACKER.lock().unwrap();
+            tracker.initialized = true;
+            tracker
+                .baseline
+                .insert("/tmp/hook-parent.rs".into(), vec![old.clone()]);
+        }
         let handle = crate::query::spawn_query_generator(
             crate::query::QueryParams {
                 turn_id: "hook-diagnostics".into(),
@@ -487,6 +491,7 @@ mod tests {
                 max_output_tokens_override: None,
                 skip_cache_write: false,
                 ide_selection: None,
+                prepares_ide: false,
                 tool_use_context: crate::tool::ToolUseContext {
                     agent_id: Some("hook-agent-diagnostics".into()),
                     ..Default::default()

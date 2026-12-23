@@ -805,6 +805,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: crate::tool::ToolUseContext::default(),
         }
     }

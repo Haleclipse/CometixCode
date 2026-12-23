@@ -140,11 +140,14 @@ pub struct ReplProps {
     pub thinking_config: crate::utils::thinking::ThinkingConfig,
     /// The restored payload the REPL seeds its own state from.
     pub initial_resume_restore_stores: Arc<ResumeRestoreStores>,
-    /// Maps to: CC `REPL.tsx:6136-6137` `dynamicMcpConfig` /
-    /// `isStrictMcpConfig`, the props REPL hands to `<MCPConnectionManager>`.
+    /// Maps to: CC `Props.dynamicMcpConfig` (`initialDynamicMcpConfig`) and
+    /// `Props.strictMcpConfig`: what the REPL's own config begins as
+    /// (`REPL.tsx:1073-1075`), the one it hands to `<MCPConnectionManager>`.
     /// `None` leaves the manager inert, which is what every non-interactive
     /// mount wants.
     pub mcp_startup: Option<Arc<crate::main::McpStartupConfig>>,
+    /// Maps to: CC `Props.autoConnectIdeFlag` (`--ide`).
+    pub auto_connect_ide_flag: bool,
 }
 
 impl Default for ReplProps {
@@ -168,6 +171,7 @@ impl Default for ReplProps {
             thinking_config: crate::utils::thinking::ThinkingConfig::Adaptive,
             initial_resume_restore_stores: Arc::new(ResumeRestoreStores::default()),
             mcp_startup: None,
+            auto_connect_ide_flag: false,
         }
     }
 }
@@ -211,6 +215,7 @@ impl ReplProps {
                 thinking_config: self.thinking_config,
                 initial_resume_restore_stores: self.initial_resume_restore_stores,
                 mcp_startup: self.mcp_startup,
+                auto_connect_ide_flag: self.auto_connect_ide_flag,
             )
         }
         .into_any()
@@ -1144,23 +1149,6 @@ async fn clear_repl_conversation(
     .await;
 }
 
-/// Maps to CC `REPL.tsx:3562-3575`, the head of `onQuery` when it queries:
-/// the IDE integration is prepared for the new prompt from the fresh
-/// clients — the diagnostic tracker's query start, and
-/// `void closeOpenDiffs(ideClient)`.
-fn prepare_ide_integration_for_query(
-    fresh_clients: &[crate::services::mcp::types::McpServerConnection],
-) {
-    crate::services::diagnostic_tracking::handle_query_start(fresh_clients);
-    if let (Some(ide_client), Some(handle)) = (
-        crate::utils::ide::get_connected_ide_client(fresh_clients),
-        crate::utils::process_runtime::runtime_handle_for_detached_work(),
-    ) {
-        let ide_client = ide_client.clone();
-        handle.spawn(async move { crate::utils::ide::close_open_diffs(&ide_client).await });
-    }
-}
-
 /// Runs `diagnosticTracker.shutdown()` when dropped: the cleanup CC's REPL
 /// returns from its mount effect (`REPL.tsx:5456-5459`).
 struct DiagnosticTrackerShutdown;
@@ -1275,7 +1263,9 @@ fn apply_repl_query_turn_context(
             .tool_use_context
             .wrap_get_app_state(move |state| state.effort_value = Some(effort.clone()));
     }
-    prepare_ide_integration_for_query(&params.tool_use_context.mcp_clients);
+    // CC `REPL.tsx:3562-3575`: the query does it, once it has the prompt's
+    // attachments.
+    params.prepares_ide = true;
     // A context that never met the builder gets the builder-once fields
     // first (no production path hands one in any more); everything below is
     // per-turn and shared.
@@ -5884,6 +5874,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     max_output_tokens_override: None,
                     skip_cache_write: false,
                     ide_selection: None,
+                    prepares_ide: false,
                     tool_use_context: context,
                 };
                 // `:3700-3725`: both kill switches settle before the query.
@@ -6141,6 +6132,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         max_output_tokens_override: None,
                         skip_cache_write: false,
                         ide_selection: None,
+                        prepares_ide: false,
                         tool_use_context: context,
                     };
                     // `:3700-3725`: both kill switches settle before the query.
@@ -6210,6 +6202,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
     });
+    // Maps to: CC `REPL.tsx:1073-1075` `const [dynamicMcpConfig,
+    // setDynamicMcpConfig] = useState(initialDynamicMcpConfig)`: the MCP
+    // servers of `--mcp-config` and, once found, the IDE. A new value runs the
+    // manager's connection effects again (`:6136`).
+    let dynamic_mcp_config = hooks.use_state(|| props.mcp_startup.clone());
+    // Maps to: CC `REPL.tsx:2334-2341`.
+    crate::hooks::use_ide_integration::use_ide_integration(
+        &mut hooks,
+        props.auto_connect_ide_flag,
+        dynamic_mcp_config,
+    );
     // Maps to: CC REPL.tsx:1110-1113 `const [ideSelection, setIDESelection] =
     // useState<IDESelection | undefined>(undefined)` — REPL-local ownership.
     let mut ide_selection = hooks.use_state(|| Option::<IdeSelection>::None);
@@ -7360,6 +7363,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         max_output_tokens_override: None,
                         skip_cache_write: false,
                         ide_selection: None,
+                        prepares_ide: false,
                         tool_use_context: context,
                     },
                     &terminal_title,
@@ -11977,7 +11981,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // is inside its provider.
         crate::services::mcp::mcp_connection_manager::McpConnectionManager(
             app_store: mcp_manager_store.clone(),
-            mcp_startup: props.mcp_startup.clone(),
+            mcp_startup: dynamic_mcp_config.read().clone(),
         ) {
             View(flex_direction: FlexDirection::Column, width: main_screen_width) {
                 ClearTerminalOnResize(cols: terminal_cols, rows: terminal_rows)
@@ -16950,6 +16954,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
         };
 
@@ -17212,6 +17217,7 @@ mod tests {
                 max_output_tokens_override: None,
                 skip_cache_write: false,
                 ide_selection: None,
+                prepares_ide: false,
                 tool_use_context: ToolUseContext::default(),
             };
             apply_repl_query_turn_context(
@@ -17368,6 +17374,7 @@ mod tests {
             max_output_tokens_override: None,
             skip_cache_write: false,
             ide_selection: None,
+            prepares_ide: false,
             tool_use_context: context,
         };
 

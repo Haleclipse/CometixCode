@@ -585,6 +585,7 @@ where
         max_output_tokens_override: max_output_tokens,
         skip_cache_write,
         ide_selection: None,
+        prepares_ide: false,
         tool_use_context: isolated,
     };
 

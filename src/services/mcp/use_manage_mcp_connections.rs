@@ -1209,6 +1209,8 @@ struct McpDiscoveryEffect {
     dependencies: Option<McpDiscoveryDependencies>,
     launch: Option<Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>>,
     cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// How many times the dependencies have changed.
+    runs: u64,
 }
 impl McpDiscoveryEffect {
     fn update(
@@ -1229,6 +1231,7 @@ impl McpDiscoveryEffect {
             cancelled.store(true, Ordering::SeqCst);
         }
         self.dependencies = dependencies;
+        self.runs += 1;
         if self.dependencies.is_none() {
             self.launch = None;
             return;
@@ -1246,6 +1249,9 @@ impl McpDiscoveryEffect {
 #[derive(Default)]
 struct McpDiscoveryEffects {
     initialize: McpDiscoveryEffect,
+    /// The latest `initialize` run that has written the store
+    /// ([`initialize_discovered_servers_as_pending`]).
+    initialized: std::sync::Arc<std::sync::atomic::AtomicU64>,
     connect: McpDiscoveryEffect,
 }
 impl iocraft::prelude::Hook for McpDiscoveryEffects {
@@ -1286,8 +1292,16 @@ impl Drop for McpDiscoveryEffect {
 }
 
 /// Maps to: CC useManageMCPConnections.ts:773 local initializeServersAsPending.
+///
+/// CC does not cancel it, and one that changed dependencies have replaced
+/// still writes, before the one that replaced it: both wait for the same
+/// loads, and one thread takes them up in order. Here they may finish in
+/// either order, and the older one, whose config has no IDE yet, would remove
+/// it. So `run` writes nothing once a later one has written.
 async fn initialize_discovered_servers_as_pending(
     dependencies: McpDiscoveryDependencies,
+    run: u64,
+    initialized: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     record_mcp_discovery_start(&dependencies.session_id, None);
@@ -1305,6 +1319,9 @@ async fn initialize_discovered_servers_as_pending(
     let _turn = crate::state::store::enter_store_turn_segment();
     let mut configs = loaded.servers;
     configs.extend(dependencies.startup.dynamic.clone());
+    if initialized.fetch_max(run, Ordering::SeqCst) > run {
+        return Ok(());
+    }
     add_errors_to_app_state(&dependencies.store, loaded.errors);
     set_servers_as_pending(&dependencies.store, &configs);
     Ok(())
@@ -1580,6 +1597,8 @@ pub fn use_manage_mcp_connections(
     use futures::FutureExt;
     let effects = hooks.use_hook(McpDiscoveryEffects::default);
     let init_dependencies = dependencies.clone();
+    let run = effects.initialize.runs + 1;
+    let initialized = effects.initialized.clone();
     effects.initialize.update(
         dependencies.clone(),
         move |_| {
@@ -1587,7 +1606,9 @@ pub fn use_manage_mcp_connections(
                 let Some(dependencies) = init_dependencies else {
                     return;
                 };
-                if let Err(error) = initialize_discovered_servers_as_pending(dependencies).await {
+                if let Err(error) =
+                    initialize_discovered_servers_as_pending(dependencies, run, initialized).await
+                {
                     crate::utils::log::log_mcp_error(
                         "useManageMCPConnections",
                         serde_json::Value::String(format!(

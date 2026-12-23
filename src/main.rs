@@ -256,6 +256,7 @@ fn build_interactive_launch_with_system_prompts(
             append_system_prompt,
             main_thread_agent_definition: agents.main_thread_agent_definition,
             thinking_config: thinking.config,
+            auto_connect_ide_flag: cli.ide,
             ..ReplProps::default()
         },
         resolved_initial_model,
