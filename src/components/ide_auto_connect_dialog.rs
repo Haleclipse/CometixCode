@@ -1,195 +1,98 @@
 //! Maps to: CC `components/IdeAutoConnectDialog.tsx`.
-//!
-//! Safety boundary: the official auto-connect dialog writes global config
-//! (`autoConnectIde`, `hasIdeAutoConnectDialogBeenShown`) and the disable
-//! dialog may write `autoConnectIde: false`. Cometix preserves the visible UI,
-//! option order/defaults, gate helpers (in `utils::ide`), and callbacks only;
-//! config writes remain deferred to the IDE runtime/settings slice.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::use_select_input::{
+    SelectInputOptionMeta, UseSelectInputOptions, use_select_input,
+};
+use crate::components::custom_select::use_select_state::{UseSelectStateProps, use_select_state};
+use crate::components::custom_select::{Select, SelectOptionData};
 use crate::components::design_system::dialog::Dialog;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdeAutoConnectChoice {
-    Yes,
-    No,
-}
-
-impl IdeAutoConnectChoice {
-    pub fn auto_connect(self) -> bool {
-        matches!(self, Self::Yes)
-    }
-
-    fn value(self) -> &'static str {
-        match self {
-            Self::Yes => "yes",
-            Self::No => "no",
-        }
-    }
-}
-
-fn choice_from_value(value: &str) -> IdeAutoConnectChoice {
-    if value == "yes" {
-        IdeAutoConnectChoice::Yes
-    } else {
-        IdeAutoConnectChoice::No
-    }
-}
-
-/// Maps to: CC `IdeAutoConnectDialog.tsx` `options`.
-pub fn ide_auto_connect_options() -> Vec<SelectOptionData> {
-    vec![
-        SelectOptionData {
-            label: "Yes".to_string(),
-            value: IdeAutoConnectChoice::Yes.value().to_string(),
-            ..SelectOptionData::default()
-        },
-        SelectOptionData {
-            label: "No".to_string(),
-            value: IdeAutoConnectChoice::No.value().to_string(),
-            ..SelectOptionData::default()
-        },
-    ]
-}
-
-/// Maps to: CC `IdeAutoConnectDialog.tsx` disable-dialog `options`.
-pub fn ide_disable_auto_connect_options() -> Vec<SelectOptionData> {
-    vec![
-        SelectOptionData {
-            label: "No".to_string(),
-            value: IdeAutoConnectChoice::No.value().to_string(),
-            ..SelectOptionData::default()
-        },
-        SelectOptionData {
-            label: "Yes".to_string(),
-            value: IdeAutoConnectChoice::Yes.value().to_string(),
-            ..SelectOptionData::default()
-        },
-    ]
-}
-
 #[derive(Default, Props)]
 pub struct IdeAutoConnectDialogProps<'a> {
-    /// Called with `Some(selected_auto_connect)` when the user selects an
-    /// option. Called with `None` for the official cancel path, which invokes
-    /// `onComplete()` without saving a preference.
-    pub on_complete: HandlerMut<'a, Option<bool>>,
+    pub on_complete: HandlerMut<'a, ()>,
 }
 
-#[derive(Default, Props)]
-pub struct IdeDisableAutoConnectDialogProps<'a> {
-    /// Maps to official `onComplete(disableAutoConnect)`.
-    pub on_complete: HandlerMut<'a, bool>,
-}
-
-fn handle_select_events(
-    hooks: &mut Hooks,
-    options: Vec<SelectOptionData>,
-    focused_index: State<usize>,
-    pending_choice: State<Option<IdeAutoConnectChoice>>,
-) {
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_choice = pending_choice;
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_choice.set(Some(choice_from_value(&option.value)));
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-}
-
-/// Maps to: CC `components/IdeAutoConnectDialog.tsx` `IdeAutoConnectDialog`.
+/// Maps to: CC `IdeAutoConnectDialog` (`:12-48`): the answer is saved, and
+/// that it was asked; Esc completes without either.
 #[component]
 pub fn IdeAutoConnectDialog<'a>(
     props: &mut IdeAutoConnectDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_choice = hooks.use_state(|| Option::<IdeAutoConnectChoice>::None);
-    let mut pending_cancel = hooks.use_state(|| false);
-    let options = ide_auto_connect_options();
-    let option_count = options.len().max(1);
-
-    handle_select_events(&mut hooks, options.clone(), focused_index, pending_choice);
-
-    let choice = { pending_choice.read().clone() };
-    if let Some(choice) = choice {
-        pending_choice.set(None);
-        (props.on_complete)(Some(choice.auto_connect()));
-    }
-    if pending_cancel.get() {
-        pending_cancel.set(false);
-        (props.on_complete)(None);
+    // The value chosen and the cancel, handed from the Select's and the
+    // Dialog's handlers to this body, which holds `onComplete`.
+    let mut chosen = hooks.use_state(|| Option::<String>::None);
+    let mut cancelled = hooks.use_state(|| false);
+    let value = chosen.read().clone();
+    if let Some(value) = value {
+        chosen.set(None);
+        let auto_connect = value == "yes";
+        let _ = crate::utils::config::save_global_config(|current| {
+            current.auto_connect_ide = Some(auto_connect);
+            current.has_ide_auto_connect_dialog_been_shown = Some(true);
+        });
+        (props.on_complete)(());
+    } else if cancelled.get() {
+        cancelled.set(false);
+        (props.on_complete)(());
     }
 
     element! {
         Dialog(
             title: "Do you wish to enable auto-connect to IDE?".to_string(),
             color: Some(theme.ide),
-            on_cancel: move |_| pending_cancel.set(true),
+            on_cancel: move |_| cancelled.set(true),
         ) {
-            Select(
-                options: options,
-                focused_index: focused_index.get().min(option_count - 1),
-                selected_value: Some("yes".to_string()),
-                visible_option_count: option_count,
-                layout: SelectLayout::CompactVertical,
-                hide_indexes: true,
+            YesNoSelect(
+                values: vec!["yes", "no"],
+                on_change: move |value: String| chosen.set(Some(value)),
             )
             Text(
                 content: "You can also configure this in /config or with the --ide flag".to_string(),
                 color: theme.inactive,
-                wrap: TextWrap::NoWrap,
             )
         }
     }
 }
 
-/// Maps to: CC `components/IdeAutoConnectDialog.tsx`
-/// `IdeDisableAutoConnectDialog`.
+/// Maps to: CC `shouldShowAutoConnectDialog` (`:50-57`).
+pub fn should_show_auto_connect_dialog() -> bool {
+    let config = crate::utils::config::load_global_config();
+    !crate::utils::ide::is_supported_terminal()
+        && config.auto_connect_ide != Some(true)
+        && config.has_ide_auto_connect_dialog_been_shown != Some(true)
+}
+
+#[derive(Default, Props)]
+pub struct IdeDisableAutoConnectDialogProps<'a> {
+    /// CC `onComplete(disableAutoConnect)`.
+    pub on_complete: HandlerMut<'a, bool>,
+}
+
+/// Maps to: CC `IdeDisableAutoConnectDialog` (`:63-101`): only a yes is saved.
 #[component]
 pub fn IdeDisableAutoConnectDialog<'a>(
     props: &mut IdeDisableAutoConnectDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_choice = hooks.use_state(|| Option::<IdeAutoConnectChoice>::None);
-    let mut pending_cancel = hooks.use_state(|| false);
-    let options = ide_disable_auto_connect_options();
-    let option_count = options.len().max(1);
-
-    handle_select_events(&mut hooks, options.clone(), focused_index, pending_choice);
-
-    let choice = { pending_choice.read().clone() };
-    if let Some(choice) = choice {
-        pending_choice.set(None);
-        (props.on_complete)(choice.auto_connect());
-    }
-    if pending_cancel.get() {
-        pending_cancel.set(false);
+    let mut chosen = hooks.use_state(|| Option::<String>::None);
+    let mut cancelled = hooks.use_state(|| false);
+    let value = chosen.read().clone();
+    if let Some(value) = value {
+        chosen.set(None);
+        let disable_auto_connect = value == "yes";
+        if disable_auto_connect {
+            let _ = crate::utils::config::save_global_config(|current| {
+                current.auto_connect_ide = Some(false);
+            });
+        }
+        (props.on_complete)(disable_auto_connect);
+    } else if cancelled.get() {
+        cancelled.set(false);
         (props.on_complete)(false);
     }
 
@@ -198,16 +101,79 @@ pub fn IdeDisableAutoConnectDialog<'a>(
             title: "Do you wish to disable auto-connect to IDE?".to_string(),
             subtitle: Some("You can also configure this in /config".to_string()),
             color: Some(theme.ide),
-            on_cancel: move |_| pending_cancel.set(true),
+            on_cancel: move |_| cancelled.set(true),
         ) {
-            Select(
-                options: options,
-                focused_index: focused_index.get().min(option_count - 1),
-                selected_value: Some("no".to_string()),
-                visible_option_count: option_count,
-                layout: SelectLayout::CompactVertical,
-                hide_indexes: true,
+            YesNoSelect(
+                values: vec!["no", "yes"],
+                on_change: move |value: String| chosen.set(Some(value)),
             )
         }
+    }
+}
+
+/// Maps to: CC `shouldShowDisableAutoConnectDialog` (`:103-106`).
+pub fn should_show_disable_auto_connect_dialog() -> bool {
+    !crate::utils::ide::is_supported_terminal()
+        && crate::utils::config::load_global_config().auto_connect_ide == Some(true)
+}
+
+#[derive(Default, Props)]
+struct YesNoSelectProps<'a> {
+    /// In display order; the first is the `defaultValue`.
+    values: Vec<&'static str>,
+    on_change: HandlerMut<'a, String>,
+}
+
+/// L1 (inline Select state carrier, PORTING.md): the dialogs' `<Select>`, with
+/// no `onCancel` of its own.
+#[component]
+fn YesNoSelect<'a>(
+    props: &mut YesNoSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let options = props
+        .values
+        .iter()
+        .map(|value| SelectOptionData {
+            label: if *value == "yes" { "Yes" } else { "No" }.to_string(),
+            value: value.to_string(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: options.iter().map(|option| option.value.clone()).collect(),
+            default_value: options.first().map(|option| option.value.clone()),
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            option_metas: options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: options,
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+        )
     }
 }

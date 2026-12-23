@@ -64,8 +64,9 @@ fn add_ide(mut dynamic_mcp_config: State<Option<Arc<McpStartupConfig>>>, ide: De
     dynamic_mcp_config.set(Some(Arc::new(next)));
 }
 
-/// The MCP server config of a detected IDE (CC `:63-70`).
-fn ide_mcp_server_config(ide: DetectedIdeInfo) -> ScopedMcpServerConfig {
+/// The MCP server config of a detected IDE (CC `:63-70`, and
+/// `commands/ide/ide.tsx:545-552`).
+pub(crate) fn ide_mcp_server_config(ide: DetectedIdeInfo) -> ScopedMcpServerConfig {
     let mut config = ScopedMcpServerConfig::from_config(
         ConfigScope::Dynamic,
         &crate::utils::config::McpServerConfig::default(),

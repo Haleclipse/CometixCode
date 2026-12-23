@@ -1149,6 +1149,18 @@ async fn clear_repl_conversation(
     .await;
 }
 
+/// Maps to: CC `REPL.tsx:1077-1082` `onChangeDynamicMcpConfig`, which the
+/// `/ide` command calls: the servers are replaced, the startup flags stay.
+fn on_change_dynamic_mcp_config(
+    mut dynamic_mcp_config: State<Option<Arc<crate::main::McpStartupConfig>>>,
+    dynamic: crate::commands::ide::ide::DynamicMcpConfig,
+) {
+    let current = dynamic_mcp_config.read().clone();
+    let mut next = current.as_deref().cloned().unwrap_or_default();
+    next.dynamic = dynamic;
+    dynamic_mcp_config.set(Some(Arc::new(next)));
+}
+
 /// Runs `diagnosticTracker.shutdown()` when dropped: the cleanup CC's REPL
 /// returns from its mount effect (`REPL.tsx:5456-5459`).
 struct DiagnosticTrackerShutdown;
@@ -12261,6 +12273,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Ide { args } => Some(element! {
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
+                            dynamic_mcp_config: dynamic_mcp_config
+                                .read()
+                                .as_ref()
+                                .map(|config| config.dynamic.clone())
+                                .unwrap_or_default(),
+                            on_change_dynamic_mcp_config: move |config| {
+                                on_change_dynamic_mcp_config(dynamic_mcp_config, config)
+                            },
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -12523,6 +12543,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Ide { args } => Some(element! {
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
+                            dynamic_mcp_config: dynamic_mcp_config
+                                .read()
+                                .as_ref()
+                                .map(|config| config.dynamic.clone())
+                                .unwrap_or_default(),
+                            on_change_dynamic_mcp_config: move |config| {
+                                on_change_dynamic_mcp_config(dynamic_mcp_config, config)
+                            },
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),

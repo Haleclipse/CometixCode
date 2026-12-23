@@ -469,16 +469,21 @@ pub async fn find_available_ide() -> Option<DetectedIdeInfo> {
     None
 }
 
+/// @cometix offset: off. The branches of CC that install the extension into an
+/// editor, in [`initialize_ide_integration`] and in `/ide`, stay in their
+/// places behind this, each with its own note.
+pub(crate) const INSTALL_IDE_EXTENSION: bool = false;
+
 /// Maps to: CC `utils/ide.ts:1288-1348` `initializeIdeIntegration`, returning
 /// what its `onIdeDetected` gets. The search runs to its end whoever still
 /// waits for it.
 ///
-/// @cometix offset: the extension is not installed into the editor. CC does
-/// that by itself in an IDE's terminal (`:1299-1334`), then searches again and
-/// shows the onboarding. The JetBrains half only checks that the plugin is
-/// there (`:1335-1345`), which is not ported.
+/// @cometix offset: the extension is not installed into the editor
+/// ([`INSTALL_IDE_EXTENSION`]). CC does that by itself in an IDE's terminal
+/// (`:1299-1334`), then searches again and shows the onboarding. The JetBrains
+/// half only checks that the plugin is there (`:1335-1345`), which is not
+/// ported.
 pub fn initialize_ide_integration() -> impl Future<Output = Option<DetectedIdeInfo>> + Send {
-    const INSTALL_IDE_EXTENSION: bool = false;
     let search = crate::utils::process_runtime::run_to_end(find_available_ide());
 
     let should_auto_install = crate::utils::config::load_global_config()
@@ -500,6 +505,13 @@ pub fn initialize_ide_integration() -> impl Future<Output = Option<DetectedIdeIn
 /// CC `maybeInstallIDEExtension` (`utils/ide.ts:590-622`), left out
 /// ([`initialize_ide_integration`]).
 fn maybe_install_ide_extension() {}
+
+/// CC `detectRunningIDEs` (`utils/ide.ts:1154-1158`): the editors running,
+/// whether they have the extension or not. `/ide` asks it for where to install
+/// one, which is left out ([`INSTALL_IDE_EXTENSION`]).
+pub(crate) fn detect_running_ides() -> Vec<IdeType> {
+    Vec::new()
+}
 
 /// Maps to: CC `utils/ide.ts:664-827` `detectIDEs`: the IDEs with a running
 /// extension, by their lockfiles. One is valid when this session's directory
@@ -760,25 +772,6 @@ pub async fn close_open_diffs(ide_client: &crate::services::mcp::types::Connecte
         ide_client,
     )
     .await;
-}
-
-/// Maps to: CC `components/IdeAutoConnectDialog.tsx`
-/// `shouldShowAutoConnectDialog`, with `isSupportedTerminal()` supplied as an
-/// already-known input.
-pub fn should_show_auto_connect_dialog(config: &GlobalConfig, supported_terminal: bool) -> bool {
-    !supported_terminal
-        && config.auto_connect_ide != Some(true)
-        && config.has_ide_auto_connect_dialog_been_shown != Some(true)
-}
-
-/// Maps to: CC `components/IdeAutoConnectDialog.tsx`
-/// `shouldShowDisableAutoConnectDialog`, with `isSupportedTerminal()` supplied
-/// as an already-known input.
-pub fn should_show_disable_auto_connect_dialog(
-    config: &GlobalConfig,
-    supported_terminal: bool,
-) -> bool {
-    !supported_terminal && config.auto_connect_ide == Some(true)
 }
 
 /// Maps to: CC `components/IdeOnboardingDialog.tsx`
