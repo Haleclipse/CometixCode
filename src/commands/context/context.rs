@@ -36,8 +36,11 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
         tools: &request.context.tools,
         agent_definitions: &app_state.agent_definitions,
         terminal_width: request.terminal_width,
+        tool_use_context_options: Some(&request.context.options()),
         system_prompt_overrides: &request.system_prompt_overrides,
-        main_thread_agent_definition: request.main_thread_agent_definition.as_ref(),
+        // CC passes `undefined` here, so a session run as an agent is counted
+        // with the default prompt (`context.tsx:60`).
+        main_thread_agent_definition: None,
         original_messages: Some(&api_view),
         cwd: &cwd,
         // CC keeps theme keys in the data and resolves them under the

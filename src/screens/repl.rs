@@ -1353,7 +1353,7 @@ fn apply_repl_query_turn_context(
             &params.tool_use_context.mcp_clients,
         ),
         main_thread_agent_definition,
-        &params.tool_use_context.mcp_clients,
+        &params.tool_use_context,
     );
     // Maps to: CC `REPL.tsx:3750` `toolUseContext.renderedSystemPrompt =
     // systemPrompt` — the parent's rendered prompt bytes are frozen at turn
@@ -4667,7 +4667,7 @@ fn build_repl_query_prompt_contexts(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
-    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
+    tool_use_context: &crate::tool::ToolUseContext,
 ) -> (
     crate::services::api::claude::SystemPrompt,
     std::collections::BTreeMap<String, String>,
@@ -4677,10 +4677,16 @@ fn build_repl_query_prompt_contexts(
         default_system_prompt,
         main_thread_agent_definition,
         None,
-        None,
+        main_thread_agent_definition
+            .map(|_| tool_use_context.options())
+            .as_ref(),
     );
 
-    let mcp_names: Vec<&str> = mcp_clients.iter().map(|server| server.name()).collect();
+    let mcp_names: Vec<&str> = tool_use_context
+        .mcp_clients
+        .iter()
+        .map(|server| server.name())
+        .collect();
     let scratchpad_dir = crate::utils::permissions::filesystem::is_scratchpad_enabled()
         .then(crate::utils::permissions::filesystem::get_scratchpad_dir);
 
@@ -7372,8 +7378,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 );
                 let user_context = crate::context::get_user_context();
                 let system_context = crate::context::get_system_context();
-                let system_prompt =
-                    overrides.apply_with_agent(default_system_prompt, agent.as_deref(), None, None);
+                let system_prompt = overrides.apply_with_agent(
+                    default_system_prompt,
+                    agent.as_deref(),
+                    None,
+                    agent.as_ref().map(|_| context.options()).as_ref(),
+                );
                 let mut context = context;
                 context.rendered_system_prompt = Some(system_prompt.clone());
 
@@ -9305,10 +9315,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }) => {
                         request.terminal_width = Some(context_terminal_cols_for_submit.max(1));
                         request.system_prompt_overrides = system_prompt_overrides.clone();
-                        request.main_thread_agent_definition = main_thread_agent_definition_for_submit
-                            .read()
-                            .clone()
-                            .map(Arc::unwrap_or_clone);
                         let sender = context_processing_tx_for_submit.clone();
                         let async_context =
                             crate::utils::process_runtime::AsyncContextSnapshot::capture();

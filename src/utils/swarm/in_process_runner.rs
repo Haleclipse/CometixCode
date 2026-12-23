@@ -857,14 +857,13 @@ fn teammate_allowed_tools(custom_agent: Option<&AgentDefinition>) -> Vec<String>
 /// `getSystemPrompt(...) + TEAMMATE_SYSTEM_PROMPT_ADDENDUM` and optional
 /// `# Custom Agent Instructions` from `agentDefinition.getSystemPrompt()`.
 fn teammate_system_prompt(
-    identity: &TeammateIdentity,
     tool_use_context: &ToolUseContext,
-    model: Option<&str>,
     custom_agent: Option<&AgentDefinition>,
 ) -> String {
-    let model = model
-        .map(ToOwned::to_owned)
-        .or_else(|| tool_use_context.main_loop_model.clone())
+    // The spawning context's model, not the teammate's own.
+    let model = tool_use_context
+        .main_loop_model
+        .clone()
         .unwrap_or_else(|| crate::utils::model::model::get_main_loop_model());
     // Maps to CC `inProcessRunner.ts:928-933` `getSystemPrompt(
     // toolUseContext.options.tools, toolUseContext.options.mainLoopModel,
@@ -878,24 +877,18 @@ fn teammate_system_prompt(
     );
     parts.push(TEAMMATE_SYSTEM_PROMPT_ADDENDUM.to_string());
     if let Some(custom_prompt) = custom_agent
-        .and_then(|agent| agent.system_prompt.as_deref())
-        .filter(|prompt| !prompt.trim().is_empty())
+        .and_then(|agent| agent.get_system_prompt(None))
+        .filter(|prompt| !prompt.is_empty())
     {
         parts.push(format!("\n# Custom Agent Instructions\n{custom_prompt}"));
-    }
-    if parts.is_empty() {
-        return format!("In-process teammate: {}", identity.agent_name);
     }
     parts.join("\n")
 }
 
-/// Maps to CC `utils/swarm/inProcessRunner.ts` `resolvedAgentDefinition` plus
-/// per-iteration permission-mode override from the teammate task state.
-fn teammate_iteration_agent_definition(
+/// Maps to: CC `inProcessRunner.ts:972-1000` `resolvedAgentDefinition`.
+fn resolved_teammate_agent_definition(
     identity: &TeammateIdentity,
-    task_id: &str,
     tool_use_context: &ToolUseContext,
-    model: Option<&str>,
     custom_agent: Option<&AgentDefinition>,
 ) -> AgentDefinition {
     let mut definition = AgentDefinition::new(
@@ -903,28 +896,24 @@ fn teammate_iteration_agent_definition(
         format!("In-process teammate: {}", identity.agent_name),
         crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::ProjectSettings,
     );
-    definition.system_prompt = Some(teammate_system_prompt(
-        identity,
-        tool_use_context,
-        model,
-        custom_agent,
-    ));
+    definition.system_prompt = Some(teammate_system_prompt(tool_use_context, custom_agent));
     definition.tools = Some(teammate_allowed_tools(custom_agent));
+    definition.permission_mode = Some(PermissionMode::Default);
     definition.model = custom_agent.and_then(|agent| agent.model.clone());
-    // CC `:1145-1151` — the teammate task's current `permissionMode` from
-    // `toolUseContext.getAppState()`, `'default'` when it is not there.
-    definition.permission_mode = Some(
-        tool_use_context
-            .get_app_state()
-            .tasks
-            .get(task_id)
-            .and_then(|task| {
-                crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
-            })
-            .map(|task| task.permission_mode)
-            .unwrap_or(PermissionMode::Default),
-    );
     definition
+}
+
+/// Maps to: CC `inProcessRunner.ts:1145-1151` `currentPermissionMode`: the
+/// teammate task's current `permissionMode` from
+/// `toolUseContext.getAppState()`, `'default'` when it is not there.
+fn teammate_permission_mode(task_id: &str, tool_use_context: &ToolUseContext) -> PermissionMode {
+    tool_use_context
+        .get_app_state()
+        .tasks
+        .get(task_id)
+        .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task))
+        .map(|task| task.permission_mode)
+        .unwrap_or(PermissionMode::Default)
 }
 
 /// Maps to: CC `utils/swarm/inProcessRunner.ts:1071-1126` — the compaction
@@ -1348,8 +1337,8 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
     // through this store too; behind the fence the task is in neither it nor
     // the root CC reads, since the spawn's registration was a no-op as well.
     // The third, the permission mode (`:1145`), reads the root through
-    // `get_app_state()` ([`teammate_iteration_agent_definition`]) and finds
-    // no task there either.
+    // `get_app_state()` ([`teammate_permission_mode`]) and finds no task there
+    // either.
     let store = tool_use_context.app_store.store_for_set_app_state();
 
     // Maps to CC `inProcessRunner.ts:908-921`: ONE AgentContext object for the
@@ -1371,6 +1360,24 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             },
         ),
     );
+
+    // Maps to: CC `inProcessRunner.ts:923-1000`: the system prompt and the
+    // definition that carries it are built once, ahead of the prompt loop.
+    // A4: the sync prompt reader waits on plugin command promises; this
+    // runner itself lives on the published process executor.
+    let prompt_identity = identity.clone();
+    let prompt_context = tool_use_context.clone();
+    let prompt_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let resolved_agent_definition = tokio::task::spawn_blocking(move || {
+        prompt_async_context.sync_scope(|| {
+            resolved_teammate_agent_definition(
+                &prompt_identity,
+                &prompt_context,
+                agent_definition.as_ref(),
+            )
+        })
+    })
+    .await?;
 
     let mut current_prompt = format_as_teammate_message(
         crate::utils::swarm::constants::TEAM_LEAD_NAME,
@@ -1501,27 +1508,12 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             }
         };
 
-        // Maps to: CC inProcessRunner.ts:928 await getSystemPrompt(...).
-        // A4: the sync prompt reader waits on plugin command promises; this
-        // runner itself lives on the published process executor.
-        let prompt_identity = identity.clone();
-        let prompt_task_id = task_id.clone();
-        let prompt_context = tool_use_context.clone();
-        let prompt_model = model.clone();
-        let prompt_agent = agent_definition.clone();
-        let prompt_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-        let iteration_agent_definition = tokio::task::spawn_blocking(move || {
-            prompt_async_context.sync_scope(|| {
-                teammate_iteration_agent_definition(
-                    &prompt_identity,
-                    &prompt_task_id,
-                    &prompt_context,
-                    prompt_model.as_deref(),
-                    prompt_agent.as_ref(),
-                )
-            })
-        })
-        .await?;
+        // CC `:1145-1156`: only the permission mode is read again; the prompt
+        // is the one built before the loop.
+        let iteration_agent_definition = AgentDefinition {
+            permission_mode: Some(teammate_permission_mode(&task_id, &tool_use_context)),
+            ..resolved_agent_definition.clone()
+        };
         // Maps to CC `inProcessRunner.ts:1160-1203`: the iteration runs inside
         // `runWithTeammateContext(teammateContext, () =>
         // runWithAgentContext(agentContext, ...))` (ALS → Rust task-local
@@ -1778,13 +1770,12 @@ mod tests {
     }
 
     #[test]
-    fn teammate_iteration_agent_definition_matches_official_default_and_custom_shape() {
+    fn teammate_agent_definition_matches_official_default_and_custom_shape() {
         let identity = identity("reviewer");
         let context = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
         let task_id = register_task_in("reviewer", context.app_store.store_for_tasks());
 
-        let default_definition =
-            teammate_iteration_agent_definition(&identity, &task_id, &context, None, None);
+        let default_definition = resolved_teammate_agent_definition(&identity, &context, None);
         assert_eq!(default_definition.agent_type, "reviewer");
         assert_eq!(
             default_definition.tools.as_deref(),
@@ -1816,9 +1807,8 @@ mod tests {
             },
         );
         assert_eq!(
-            teammate_iteration_agent_definition(&identity, &task_id, &context, None, None)
-                .permission_mode,
-            Some(PermissionMode::AcceptEdits)
+            teammate_permission_mode(&task_id, &context),
+            PermissionMode::AcceptEdits
         );
 
         let mut custom = AgentDefinition::new(
@@ -1829,13 +1819,8 @@ mod tests {
         custom.system_prompt = Some("Use the project's review rubric.".to_string());
         custom.tools = Some(vec!["Bash".to_string()]);
         custom.model = Some("haiku".to_string());
-        let custom_definition = teammate_iteration_agent_definition(
-            &identity,
-            &task_id,
-            &context,
-            Some("opus"),
-            Some(&custom),
-        );
+        let custom_definition =
+            resolved_teammate_agent_definition(&identity, &context, Some(&custom));
         let tools = custom_definition.tools.unwrap();
         assert!(tools.contains(&"Bash".to_string()));
         assert!(tools.contains(

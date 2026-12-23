@@ -1,11 +1,5 @@
 //! Persistent agent memory helpers.
 //! Maps to CC `tools/AgentTool/agentMemory.ts`.
-//!
-//! Safety boundary: the official TypeScript helper fire-and-forgets directory
-//! creation from `loadAgentMemoryPrompt(...)`. Cometix keeps this prompt helper
-//! read-only: it computes the same memory directory and reads `MEMORY.md` via
-//! `memdir::build_memory_prompt`, but does not create directories or write
-//! memory files in this slice.
 
 use std::path::{Path, PathBuf};
 
@@ -126,6 +120,8 @@ pub fn load_agent_memory_prompt(agent_type: &str, scope: AgentMemoryScope, cwd: 
     };
 
     let memory_dir = get_agent_memory_dir(agent_type, scope, cwd);
+    // CC `:158-165` lets the mkdir run on; here it is over before the prompt is.
+    crate::memdir::memdir::ensure_memory_dir_exists(&memory_dir);
     let mut extra_guidelines = vec![scope_note.to_string()];
     // CC `agentMemory.ts:167-175`: `x && x.trim().length > 0 ? [x]` — tested
     // trimmed, passed as is (as `memdir.rs` does).

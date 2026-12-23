@@ -1969,7 +1969,7 @@ pub fn get_agent_system_prompt(
         .map(|tool| tool.name.clone())
         .collect();
     let agent_prompt = agent_definition
-        .get_system_prompt(context)
+        .get_system_prompt(Some(&context.options()))
         .unwrap_or_else(|| crate::constants::prompts::DEFAULT_AGENT_PROMPT.to_string());
     crate::constants::prompts::enhance_system_prompt_with_env_details(
         &[agent_prompt],

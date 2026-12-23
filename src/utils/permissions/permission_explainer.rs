@@ -120,7 +120,7 @@ pub fn format_tool_input(input: &Value) -> String {
     if let Some(text) = input.as_str() {
         return text.to_string();
     }
-    serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
+    crate::utils::slow_operations::json_stringify(input, 2)
 }
 
 /// Maps to: CC `extractConversationContext(messages, maxChars)`.
@@ -153,12 +153,15 @@ pub fn extract_conversation_context(messages: &[Message], max_chars: usize) -> S
             continue;
         }
 
+        // Lengths and the slice are JavaScript's, in UTF-16 units.
         let remaining = max_chars - total_chars;
-        let mut truncated = text_blocks.chars().take(remaining).collect::<String>();
-        if text_blocks.chars().count() > remaining {
-            truncated.push_str("...");
-        }
-        total_chars += truncated.chars().count();
+        let units = text_blocks.encode_utf16().collect::<Vec<_>>();
+        let truncated = if units.len() > remaining {
+            format!("{}...", String::from_utf16_lossy(&units[..remaining]))
+        } else {
+            text_blocks
+        };
+        total_chars += truncated.encode_utf16().count();
         context_parts.insert(0, truncated);
     }
 
@@ -174,21 +177,20 @@ pub fn build_permission_explanation_user_prompt(params: &GenerateExplanationPara
         .map(|messages| extract_conversation_context(messages, 1000))
         .unwrap_or_default();
 
-    let mut prompt = format!("Tool: {}\n", params.tool_name);
-    if let Some(description) = params
+    let description = params
         .tool_description
-        .filter(|description| !description.trim().is_empty())
-    {
-        prompt.push_str(&format!("Description: {description}\n"));
-    }
-    prompt.push_str("Input:\n");
-    prompt.push_str(&formatted_input);
-    if !conversation_context.is_empty() {
-        prompt.push_str("\nRecent conversation context:\n");
-        prompt.push_str(&conversation_context);
-    }
-    prompt.push_str("\n\nExplain this command in context.");
-    prompt
+        .filter(|description| !description.is_empty())
+        .map(|description| format!("Description: {description}\n"))
+        .unwrap_or_default();
+    let conversation_context = if conversation_context.is_empty() {
+        String::new()
+    } else {
+        format!("\nRecent conversation context:\n{conversation_context}")
+    };
+    format!(
+        "Tool: {}\n{description}\nInput:\n{formatted_input}\n{conversation_context}\n\nExplain this command in context.",
+        params.tool_name
+    )
 }
 
 /// Maps to: CC `isPermissionExplainerEnabled()`.

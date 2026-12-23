@@ -237,6 +237,47 @@ pub struct AgentOutput {
 /// Behavioral half of CC `AgentTool` — dispatched via `crate::tool::ToolCall`.
 pub(crate) struct AgentTool;
 
+/// Maps to: CC `AgentTool.tsx:1765-1812`: the texts of the content array a
+/// completed agent answers with, its own blocks and then the trailer.
+pub(crate) fn completed_result_texts(output: &AgentOutput) -> Vec<String> {
+    let mut texts = if output.content.is_empty() {
+        vec!["(Subagent completed but returned no output.)".to_string()]
+    } else {
+        output.content.clone()
+    };
+    let worktree_info = output
+        .worktree_path
+        .as_deref()
+        .map(|path| {
+            format!(
+                "\nworktreePath: {path}\nworktreeBranch: {}",
+                output.worktree_branch.as_deref().unwrap_or("undefined")
+            )
+        })
+        .unwrap_or_default();
+
+    // One-shot built-in branch: Explore/Plan are report-only agents and omit
+    // the SendMessage/usage trailer unless a worktree notice must be surfaced.
+    if output
+        .agent_type
+        .as_deref()
+        .is_some_and(constants::is_one_shot_builtin_agent_type)
+        && worktree_info.is_empty()
+    {
+        return texts;
+    }
+
+    if let Some(agent_id) = output.agent_id.as_deref() {
+        texts.push(format!(
+            "agentId: {agent_id} (use SendMessage with to: '{agent_id}' to continue this agent){worktree_info}\n<usage>total_tokens: {}\ntool_uses: {}\nduration_ms: {}</usage>",
+            output.total_tokens.unwrap_or(0),
+            output.total_tool_use_count.unwrap_or(0),
+            output.total_duration_ms.unwrap_or(0),
+        ));
+    }
+    texts
+}
+
 /// What `call` throws: toolExecution's catch answers with the message alone
 /// (`toolExecution.ts:1691`).
 fn agent_tool_error(content: impl Into<String>) -> crate::tool::ToolResult {
@@ -2733,46 +2774,11 @@ impl crate::tool::ToolCall for AgentTool {
                     crate::types::message::ToolResultStatus::Success,
                 )
             }
-            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {
-                let mut content = if output.content.is_empty() {
-                    "(Subagent completed but returned no output.)".to_string()
-                } else {
-                    output.content.join("\n")
-                };
-                let worktree_info = output
-                    .worktree_path
-                    .as_deref()
-                    .map(|path| {
-                        format!(
-                            "\nworktreePath: {path}\nworktreeBranch: {}",
-                            output.worktree_branch.as_deref().unwrap_or("")
-                        )
-                    })
-                    .unwrap_or_default();
-
-                // Maps to CC `AgentTool.tsx#mapToolResultToToolResultBlockParam`
-                // one-shot built-in branch: Explore/Plan are report-only agents
-                // and omit the SendMessage/usage trailer unless a worktree notice
-                // must be surfaced.
-                if output
-                    .agent_type
-                    .as_deref()
-                    .is_some_and(crate::tools::agent_tool::constants::is_one_shot_builtin_agent_type)
-                    && worktree_info.is_empty()
-                {
-                    return (content, crate::types::message::ToolResultStatus::Success);
-                }
-
-                if let Some(agent_id) = output.agent_id.as_deref() {
-                    content.push_str(&format!(
-                        "\nagentId: {agent_id} (use SendMessage with to: '{agent_id}' to continue this agent){worktree_info}\n<usage>total_tokens: {}\ntool_uses: {}\nduration_ms: {}</usage>",
-                        output.total_tokens.unwrap_or(0),
-                        output.total_tool_use_count.unwrap_or(0),
-                        output.total_duration_ms.unwrap_or(0),
-                    ));
-                }
-                (content, crate::types::message::ToolResultStatus::Success)
-            }
+            // The model takes the array itself; this is its text.
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => (
+                completed_result_texts(output).join("\n"),
+                crate::types::message::ToolResultStatus::Success,
+            ),
             crate::tool::ToolOutput::Agent(output) if output.status == "async_launched" => {
                 let agent_id = output.agent_id.as_deref().unwrap_or("");
                 let prefix = format!(

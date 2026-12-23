@@ -456,9 +456,7 @@ pub(super) fn recover_fork_parent_system_prompt(
         &tool_use_context.mcp_clients,
     );
     // Maps to CC `:135-141`.
-    let options = crate::utils::system_prompt::ToolUseContextOptions {
-        main_loop_model: Some(model),
-    };
+    let options = tool_use_context.options();
     Some(crate::utils::system_prompt::build_effective_system_prompt(
         crate::utils::system_prompt::BuildEffectiveSystemPromptArgs {
             main_thread_agent_definition: main_thread_agent_definition.as_ref(),

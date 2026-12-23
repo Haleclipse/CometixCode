@@ -190,6 +190,8 @@ pub struct AnalyzeContextUsageInput<'a> {
     pub tools: &'a [Tool],
     pub agent_definitions: &'a AgentDefinitionsResult,
     pub terminal_width: Option<u16>,
+    /// CC `toolUseContext?: Pick<ToolUseContext, 'options'>`.
+    pub tool_use_context_options: Option<&'a crate::tool::ToolUseContextOptions>,
     pub system_prompt_overrides: &'a CliSystemPromptOverrides,
     pub main_thread_agent_definition: Option<&'a AgentDefinition>,
     pub original_messages: Option<&'a [Message]>,
@@ -575,14 +577,11 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
     // additionalWorkingDirectories/mcpClients here.
     let default_system_prompt =
         crate::constants::prompts::get_system_prompt(input.tools, &runtime_model, &[], &[]);
-    let options = crate::utils::system_prompt::ToolUseContextOptions {
-        main_loop_model: Some(runtime_model.clone()),
-    };
     let effective_system_prompt = input.system_prompt_overrides.apply_with_agent(
         default_system_prompt,
         input.main_thread_agent_definition,
         None,
-        Some(&options),
+        input.tool_use_context_options,
     );
     let system_prompt_sections = effective_system_prompt
         .iter()

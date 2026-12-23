@@ -34,7 +34,8 @@
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
 use crate::types::ids::ToolUseId;
 use crate::types::message::{
-    AssistantContent, AssistantMessage, Message, ToolResult, UserContent, UserMessage,
+    AssistantContent, AssistantMessage, Message, ToolResult, ToolResultContentBlock, UserContent,
+    UserMessage,
 };
 use crate::types::permissions::PermissionMode;
 #[cfg(test)]
@@ -166,9 +167,9 @@ pub fn build_forked_messages(
         .map(|tool_use| {
             UserContent::ToolResult(ToolResult {
                 tool_use_id: ToolUseId(tool_use.id.0),
-                content: FORK_PLACEHOLDER_RESULT.to_string(),
+                content: String::new(),
                 is_error: false,
-                content_blocks: Vec::new(),
+                content_blocks: vec![ToolResultContentBlock::text(FORK_PLACEHOLDER_RESULT)],
                 tool_use_result: None,
             })
         })

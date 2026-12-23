@@ -707,10 +707,18 @@ pub fn compute_simple_env_info(
     let is_git = crate::utils::git::get_is_git(&cwd);
     let uname_sr = get_uname_sr();
     let cwd = cwd.display().to_string();
-    let mut env_items = vec![
-        PromptItem::Text(format!("Primary working directory: {cwd}")),
-        PromptItem::Subitems(vec![format!("Is a git repository: {is_git}")]),
-    ];
+    let is_worktree = crate::utils::worktree::get_current_worktree_session().is_some();
+    let mut env_items = vec![PromptItem::Text(format!(
+        "Primary working directory: {cwd}"
+    ))];
+    if is_worktree {
+        env_items.push(PromptItem::Text(
+            "This is a git worktree — an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root.".to_string(),
+        ));
+    }
+    env_items.push(PromptItem::Subitems(vec![format!(
+        "Is a git repository: {is_git}"
+    )]));
     if !additional_working_directories.is_empty() {
         env_items.push(PromptItem::Text(
             "Additional working directories:".to_string(),

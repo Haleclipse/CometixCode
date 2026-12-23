@@ -24,6 +24,22 @@ pub struct EntrypointTruncation {
 /// Maps to CC `memdir/memdir.ts` `DIR_EXISTS_GUIDANCE`.
 pub const DIR_EXISTS_GUIDANCE: &str = "This directory already exists — write to it directly with the Write tool (do not run mkdir or check for its existence).";
 
+/// Maps to: CC `memdir.ts:129-147` `ensureMemoryDirExists`, which makes good
+/// on [`DIR_EXISTS_GUIDANCE`]. A failure is logged and no more: the model's
+/// Write surfaces the real error.
+pub fn ensure_memory_dir_exists(memory_dir: &Path) {
+    if let Err(error) =
+        crate::utils::fs_operations::get_fs_implementation().mkdir_sync(memory_dir, None)
+    {
+        let code = crate::utils::errors::io_errno_code(&error)
+            .map_or_else(|| error.to_string(), str::to_string);
+        crate::utils::debug::log_for_debugging(&format!(
+            "ensureMemoryDirExists failed for {}: {code}",
+            display_memory_dir(memory_dir)
+        ));
+    }
+}
+
 const MEMORY_FRONTMATTER_EXAMPLE: &[&str] = &[
     "```markdown",
     "---",
@@ -189,10 +205,9 @@ pub fn build_memory_lines(
         "- When to use or update tasks instead of memory: When you need to break your work in current conversation into discrete steps or keep track of your progress use tasks instead of saving to memory. Tasks are great for persisting information about the work that needs to be done in the current conversation, but memory should be reserved for information that will be useful in future conversations.".to_string(),
         String::new(),
     ]);
-    if let Some(extra_guidelines) = extra_guidelines {
-        lines.extend(extra_guidelines.iter().cloned());
-        lines.push(String::new());
-    }
+    // `...(extraGuidelines ?? []), ''`: the blank line is there either way.
+    lines.extend(extra_guidelines.unwrap_or_default().iter().cloned());
+    lines.push(String::new());
     lines.extend(build_searching_past_context_section(memory_dir));
     lines
 }
@@ -423,12 +438,7 @@ pub fn load_memory_prompt() -> Option<String> {
     // test temporarily installs. Tests that explicitly override the memory path
     // still exercise directory creation.
     if !cfg!(test) || crate::memdir::paths::has_auto_mem_path_override() {
-        if let Err(error) = std::fs::create_dir_all(&memory_dir) {
-            eprintln!(
-                "ensureMemoryDirExists failed for {}: {error}",
-                memory_dir.display()
-            );
-        }
+        ensure_memory_dir_exists(&memory_dir);
     }
     // CC memdir.ts:441-446 gates on the trimmed text but threads the raw value.
     let extra_guidelines = crate::utils::process_env::var("CLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES")

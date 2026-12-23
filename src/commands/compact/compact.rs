@@ -148,13 +148,10 @@ fn get_cache_sharing_params(
         &additional_working_directories,
         &context.mcp_clients,
     );
-    let options = crate::utils::system_prompt::ToolUseContextOptions {
-        main_loop_model: Some(main_loop_model),
-    };
     let system_prompt = crate::utils::system_prompt::build_effective_system_prompt(
         crate::utils::system_prompt::BuildEffectiveSystemPromptArgs {
             main_thread_agent_definition: None,
-            tool_use_context_options: Some(&options),
+            tool_use_context_options: None,
             custom_system_prompt: context.custom_system_prompt.as_deref(),
             default_system_prompt,
             append_system_prompt: context.append_system_prompt.as_deref(),

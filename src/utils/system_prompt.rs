@@ -3,6 +3,7 @@
 //! Assembles the effective system prompt array used by query. CLI
 //! `--system-prompt` / `--append-system-prompt` land here (not AppState).
 
+use crate::tool::ToolUseContextOptions;
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, is_built_in_agent};
 use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 
@@ -15,9 +16,9 @@ pub use crate::utils::system_prompt_type::{SystemPrompt, as_system_prompt};
 pub struct BuildEffectiveSystemPromptArgs<'a> {
     /// Maps to CC `mainThreadAgentDefinition`.
     pub main_thread_agent_definition: Option<&'a AgentDefinition>,
-    /// Maps to CC `toolUseContext` (`Pick<ToolUseContext, 'options'>`).
-    /// Built-in agent prompts in Cometix are precomputed on the definition, so
-    /// this is retained for API parity and future dynamic built-in prompts.
+    /// Maps to CC `toolUseContext` (`Pick<ToolUseContext, 'options'>`), which a
+    /// built-in main-thread agent's prompt is built from. `None` where no
+    /// agent is given.
     pub tool_use_context_options: Option<&'a ToolUseContextOptions>,
     /// Maps to CC `customSystemPrompt` (`--system-prompt`).
     pub custom_system_prompt: Option<&'a str>,
@@ -27,16 +28,6 @@ pub struct BuildEffectiveSystemPromptArgs<'a> {
     pub append_system_prompt: Option<&'a str>,
     /// Maps to CC `overrideSystemPrompt` (e.g. loop mode — replaces all).
     pub override_system_prompt: Option<&'a str>,
-}
-
-/// Minimal options pick used by built-in `getSystemPrompt({ toolUseContext })`.
-///
-/// Maps to: CC `Pick<ToolUseContext, 'options'>` surface referenced by
-/// `buildEffectiveSystemPrompt`.
-#[derive(Clone, Debug, Default)]
-pub struct ToolUseContextOptions {
-    /// Maps to CC `ToolUseContext.options.mainLoopModel` (and related fields).
-    pub main_loop_model: Option<String>,
 }
 
 /// Maps to: CC proactive/KAIROS lazy require + `isProactiveActive()`.
@@ -51,16 +42,16 @@ fn proactive_or_kairos_build_feature() -> bool {
     feature_enabled(FeatureFlag::Proactive) || feature_enabled(FeatureFlag::Kairos)
 }
 
+/// Maps to: CC `systemPrompt.ts:76-83`.
 fn resolve_agent_system_prompt(
     agent: &AgentDefinition,
-    _tool_use_context_options: Option<&ToolUseContextOptions>,
+    tool_use_context_options: Option<&ToolUseContextOptions>,
 ) -> Option<String> {
-    // CC built-in: `getSystemPrompt({ toolUseContext: { options } })`
-    // CC custom/plugin: `getSystemPrompt()`
-    // Cometix stores the resolved prompt text on `AgentDefinition.system_prompt`
-    // for both (built-ins are hydrated at load time).
-    let _ = is_built_in_agent(agent);
-    agent.system_prompt.clone()
+    if is_built_in_agent(agent) {
+        agent.get_system_prompt(tool_use_context_options)
+    } else {
+        agent.get_system_prompt(None)
+    }
 }
 
 fn maybe_log_agent_memory_loaded(agent: &AgentDefinition) {

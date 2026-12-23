@@ -4,7 +4,6 @@ pub mod context;
 pub mod context_noninteractive;
 
 use crate::tool::ToolUseContext;
-use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 use crate::utils::system_prompt::CliSystemPromptOverrides;
 
 pub const NAME: &str = "context";
@@ -19,7 +18,6 @@ pub struct ContextCommandRequest {
     pub context: ToolUseContext,
     pub terminal_width: Option<u16>,
     pub system_prompt_overrides: CliSystemPromptOverrides,
-    pub main_thread_agent_definition: Option<AgentDefinition>,
 }
 
 impl Eq for ContextCommandRequest {}
@@ -30,7 +28,6 @@ impl ContextCommandRequest {
             context: context.clone(),
             terminal_width: None,
             system_prompt_overrides: CliSystemPromptOverrides::default(),
-            main_thread_agent_definition: None,
         }
     }
 }

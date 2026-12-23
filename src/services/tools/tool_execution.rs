@@ -8830,6 +8830,8 @@ impl LocalToolExecutor {
                                     raw_override.or_else(|| tool.tool_use_result(&result.data))
                                 })
                                 .flatten();
+                            let content_blocks =
+                                text_content_blocks_from_tool_output(&result.data, &content);
                             LocalToolExecutionMessageResult {
                                 message: Some(
                                     RenderableMessage::user_tool_result(
@@ -8838,6 +8840,7 @@ impl LocalToolExecutor {
                                         content,
                                         status != ToolResultStatus::Success,
                                     )
+                                    .with_tool_result_content_blocks(content_blocks)
                                     .with_tool_use_result(tool_use_result),
                                 ),
                                 new_messages,
@@ -9042,6 +9045,34 @@ pub(crate) fn model_content_blocks_from_tool_output(
                     )]
                 })
                 .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The text blocks of the tools whose `mapToolResultToToolResultBlockParam`
+/// answers with an array where the others give a string: `AgentTool.tsx:1713-1812`,
+/// `SendMessageTool.ts:728-739`, `TeamCreateTool.ts:115-126` and
+/// `TeamDeleteTool.ts:58-69`. `content` is the text the tool mapped its output
+/// to, which all but a completed agent hold in one block. They go on the row,
+/// ahead of `maybePersistLargeToolResult`, which reads an array's text too.
+fn text_content_blocks_from_tool_output(
+    data: &crate::tool::ToolOutput,
+    content: &str,
+) -> Vec<crate::types::message::ToolResultContentBlock> {
+    use crate::types::message::ToolResultContentBlock;
+    match data {
+        crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {
+            crate::tools::agent_tool::completed_result_texts(output)
+                .into_iter()
+                .map(ToolResultContentBlock::text)
+                .collect()
+        }
+        crate::tool::ToolOutput::Agent(_)
+        | crate::tool::ToolOutput::SendMessage(_)
+        | crate::tool::ToolOutput::TeamCreate(_)
+        | crate::tool::ToolOutput::TeamDelete(_) => {
+            vec![ToolResultContentBlock::text(content)]
         }
         _ => Vec::new(),
     }

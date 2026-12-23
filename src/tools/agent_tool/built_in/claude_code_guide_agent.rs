@@ -1,5 +1,7 @@
 //! Maps to CC `tools/AgentTool/built-in/claudeCodeGuideAgent.ts`.
 
+use crate::commands::{CommandKind, CommandSource, command_description};
+use crate::tool::ToolUseContextOptions;
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
 use crate::types::permissions::PermissionMode;
 
@@ -92,18 +94,112 @@ fn get_feedback_guideline() -> String {
     "- When you cannot find an answer or the feature doesn't exist, direct the user to use /feedback to report a feature request or bug".to_string()
 }
 
-/// Maps to CC `CLAUDE_CODE_GUIDE_AGENT.getSystemPrompt(...)`.
-pub fn claude_code_guide_system_prompt() -> String {
-    // Dynamic current-configuration sections from CC (custom skills, custom
-    // agents, MCP clients, plugin skills, settings.json) depend on the full
-    // `ToolUseContext.options` command/agent/config surfaces. Cometix keeps
-    // this on the same agent module seam and currently emits the official base
-    // prompt plus feedback guideline.
-    format!(
+/// Maps to: CC `claudeCodeGuideAgent.ts:121-204`
+/// `CLAUDE_CODE_GUIDE_AGENT.getSystemPrompt({ toolUseContext })`.
+pub fn claude_code_guide_system_prompt(options: &ToolUseContextOptions) -> String {
+    // Build context sections
+    let mut context_sections = Vec::new();
+
+    // 1. Custom skills
+    let custom_commands = options
+        .commands
+        .iter()
+        .filter(|command| command.kind == CommandKind::Prompt)
+        .collect::<Vec<_>>();
+    if !custom_commands.is_empty() {
+        let command_list = custom_commands
+            .iter()
+            .map(|command| format!("- /{}: {}", command.name, command_description(command)))
+            .collect::<Vec<_>>();
+        context_sections.push(format!(
+            "**Available custom skills in this project:**\n{}",
+            command_list.join("\n")
+        ));
+    }
+
+    // 2. Custom agents from .claude/agents/
+    let custom_agents = options
+        .agent_definitions
+        .active_agents
+        .iter()
+        .filter(|agent| agent.source != AgentDefinitionSource::BuiltIn)
+        .map(|agent| format!("- {}: {}", agent.agent_type, agent.when_to_use))
+        .collect::<Vec<_>>();
+    if !custom_agents.is_empty() {
+        context_sections.push(format!(
+            "**Available custom agents configured:**\n{}",
+            custom_agents.join("\n")
+        ));
+    }
+
+    // 3. MCP servers
+    if !options.mcp_clients.is_empty() {
+        let mcp_list = options
+            .mcp_clients
+            .iter()
+            .map(|client| format!("- {}", client.name()))
+            .collect::<Vec<_>>();
+        context_sections.push(format!(
+            "**Configured MCP servers:**\n{}",
+            mcp_list.join("\n")
+        ));
+    }
+
+    // 4. Plugin commands
+    let plugin_commands = custom_commands
+        .iter()
+        .filter(|command| command.source == CommandSource::Plugin)
+        .map(|command| format!("- /{}: {}", command.name, command_description(command)))
+        .collect::<Vec<_>>();
+    if !plugin_commands.is_empty() {
+        context_sections.push(format!(
+            "**Available plugin skills:**\n{}",
+            plugin_commands.join("\n")
+        ));
+    }
+
+    // 5. User settings. The typed carrier writes its keys in its own order and
+    // holds none it does not know, where CC prints the merged object.
+    let mut settings = serde_json::to_value(crate::utils::settings::get_initial_settings())
+        .expect("SettingsJson must serialize to JSON");
+    crate::utils::settings::strip_absent_settings_fields(&mut settings);
+    if settings
+        .as_object()
+        .is_some_and(|settings| !settings.is_empty())
+    {
+        let settings_json = crate::utils::slow_operations::json_stringify(&settings, 2);
+        context_sections.push(format!(
+            "**User's settings.json:**\n```json\n{settings_json}\n```"
+        ));
+    }
+
+    // Add the feedback guideline (conditional based on whether user is using 3P services)
+    let base_prompt_with_feedback = format!(
         "{}\n{}",
         get_claude_code_guide_base_prompt(),
         get_feedback_guideline()
-    )
+    );
+
+    // If we have any context to add, append it to the base system prompt
+    if !context_sections.is_empty() {
+        return format!(
+            r#"{base_prompt_with_feedback}
+
+---
+
+# User's Current Configuration
+
+The user has the following custom setup in their environment:
+
+{}
+
+When answering questions, consider these configured features and proactively suggest them when relevant."#,
+            context_sections.join("\n\n")
+        );
+    }
+
+    // Return the base prompt if no context to add
+    base_prompt_with_feedback
 }
 
 /// Maps to CC `claudeCodeGuideAgent.ts#CLAUDE_CODE_GUIDE_AGENT`.
@@ -122,6 +218,12 @@ pub fn claude_code_guide_agent() -> AgentDefinition {
     ]);
     agent.model = Some("haiku".to_string());
     agent.permission_mode = Some(PermissionMode::DontAsk);
-    agent.system_prompt = Some(claude_code_guide_system_prompt());
+    // The part that reads no tool context; `AgentDefinition::get_system_prompt`
+    // builds the whole when it has one.
+    agent.system_prompt = Some(format!(
+        "{}\n{}",
+        get_claude_code_guide_base_prompt(),
+        get_feedback_guideline()
+    ));
     agent
 }

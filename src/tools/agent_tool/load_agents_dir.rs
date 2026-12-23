@@ -154,10 +154,24 @@ impl AgentDefinition {
     /// Maps to: CC `loadAgentsDir.ts:481-487,726-732` custom-agent
     /// `getSystemPrompt` closures and `utils/plugins/loadPluginAgents.ts:205-211`.
     /// Built-ins already carry their defining
-    /// getSystemPrompt result; the custom loader alone appends memory, inside
+    /// getSystemPrompt result, save the guide, whose prompt reads `options`
+    /// (CC's `toolUseContext`, absent where CC calls without one); the custom
+    /// loader alone appends memory, inside
     /// the same string. `None` denotes an unavailable prompt provider in this
     /// port's existing Option carrier, not an empty successful prompt.
-    pub fn get_system_prompt(&self, _context: &crate::tool::ToolUseContext) -> Option<String> {
+    pub fn get_system_prompt(
+        &self,
+        options: Option<&crate::tool::ToolUseContextOptions>,
+    ) -> Option<String> {
+        if let Some(options) = options.filter(|_| {
+            is_built_in_agent(self)
+                && self.agent_type
+                    == super::built_in::claude_code_guide_agent::CLAUDE_CODE_GUIDE_AGENT_TYPE
+        }) {
+            return Some(
+                super::built_in::claude_code_guide_agent::claude_code_guide_system_prompt(options),
+            );
+        }
         let mut prompt = self.system_prompt.clone()?;
         if self.source != AgentDefinitionSource::BuiltIn {
             if let Some(memory) = self.memory {
@@ -1497,12 +1511,7 @@ mod prompt_contract_tests {
             )
             .unwrap();
             assert_eq!(agent.system_prompt.as_deref(), Some(expected));
-            assert_eq!(
-                agent
-                    .get_system_prompt(&crate::tool::ToolUseContext::default())
-                    .as_deref(),
-                Some(expected)
-            );
+            assert_eq!(agent.get_system_prompt(None).as_deref(), Some(expected));
         }
     }
 }
