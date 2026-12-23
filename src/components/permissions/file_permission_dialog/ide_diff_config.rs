@@ -1,9 +1,8 @@
 //! Maps to: CC `components/permissions/FilePermissionDialog/ideDiffConfig.ts`.
 //!
-//! This is the typed boundary between file permission dialogs and IDE diff
-//! editing. The current iocraft permission dialog does not yet open/edit IDE
-//! tabs, but tool-specific permission requests can now build and apply the same
-//! edit config objects that CC passes to `useDiffInIDE(...)`.
+//! What the Edit and Write permission requests give their dialog for showing
+//! the change in the editor (`hooks/use_diff_in_ide.rs`), and taking it back as
+//! it was left there.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileEdit {
@@ -40,10 +39,12 @@ pub struct IDEDiffChangeInput {
     pub edits: Vec<FileEdit>,
 }
 
-/// Maps to: CC `ideDiffConfig.ts#IDEDiffSupport<TInput>`.
-pub trait IDEDiffSupport<TInput> {
-    fn get_config(&self, input: &TInput) -> IDEDiffConfig;
-    fn apply_changes(&self, input: TInput, modified_edits: Vec<FileEdit>) -> TInput;
+/// Maps to: CC `ideDiffConfig.ts#IDEDiffSupport<TInput>`, over the tool's input
+/// as JSON.
+#[derive(Clone, Copy)]
+pub struct IDEDiffSupport {
+    pub get_config: fn(&serde_json::Value) -> IDEDiffConfig,
+    pub apply_changes: fn(&serde_json::Value, &[FileEdit]) -> serde_json::Value,
 }
 
 /// Maps to: CC `ideDiffConfig.ts#createSingleEditDiffConfig`.

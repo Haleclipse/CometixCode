@@ -132,6 +132,11 @@ pub fn is_supported_jetbrains_terminal() -> bool {
     is_jetbrains_ide(crate::utils::env::get().terminal.as_deref())
 }
 
+/// Maps to: CC `utils/ide.ts:271-273` `isSupportedVSCodeTerminal`.
+pub fn is_supported_vscode_terminal() -> bool {
+    is_vscode_ide(crate::utils::env::get().terminal.as_deref())
+}
+
 /// Maps to: CC `utils/ide.ts:287-292` `getTerminalIdeType`.
 pub fn get_terminal_ide_type() -> Option<String> {
     if !is_supported_terminal() {

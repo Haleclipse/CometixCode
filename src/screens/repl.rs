@@ -6579,6 +6579,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             if abort_controller.reason().as_deref() != Some("user-cancel")
                 || query_guard.is_active()
                 || !prompt_input_snapshot.read().is_empty()
+                || !ide_at_mentions.read().is_empty()
                 || crate::utils::message_queue_manager::get_command_queue_length() != 0
                 || app_store
                     .get()
@@ -11604,6 +11605,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // CC `REPL.tsx:6037` `onReject={handleQueuedCommandOnCancel}`.
                     on_reject: handle_queued_command_on_cancel.clone(),
                     assistant_message_usage: assistant_message_usage,
+                    abort_controller: confirm.abort_controller,
                 )
             }
             .into_any(),

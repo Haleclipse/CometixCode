@@ -70,8 +70,13 @@ impl UseFilePermissionDialogResult {
     /// Maps to: CC `onChange` (`:89-136`): the option's handler
     /// (`PERMISSION_HANDLERS[option.type]`) shapes the answer from the
     /// subscribed context, with the feedback, and the answer goes to
-    /// `on_select`.
-    pub fn on_change(&self, option: &PermissionOption, feedback: Option<String>) {
+    /// `on_select`. `input` is `None` when it is the request's own.
+    pub fn on_change(
+        &self,
+        option: &PermissionOption,
+        input: Option<serde_json::Value>,
+        feedback: Option<String>,
+    ) {
         let params = PermissionHandlerParams {
             path: &self.file_path,
             tool_permission_context: &self.tool_permission_context,
@@ -85,7 +90,7 @@ impl UseFilePermissionDialogResult {
             PermissionOption::AcceptSession { scope } => scope.clone(),
             _ => None,
         };
-        let response = handle_permission_option(
+        let mut response = handle_permission_option(
             option,
             &params,
             PermissionHandlerOptions {
@@ -98,6 +103,8 @@ impl UseFilePermissionDialogResult {
         // CC `handleReject`: `onDone(); onReject(); toolUseConfirm.onReject(…)`.
         if matches!(option, PermissionOption::Reject) {
             (self.on_reject)(());
+        } else if input.is_some() {
+            response.updated_input = input;
         }
         (self.on_select)(response);
     }
@@ -110,7 +117,7 @@ impl UseFilePermissionDialogResult {
             .iter()
             .find(|option| matches!(option.option, PermissionOption::AcceptSession { .. }))
         {
-            self.on_change(&session_option.option, None);
+            self.on_change(&session_option.option, None, None);
         }
     }
 

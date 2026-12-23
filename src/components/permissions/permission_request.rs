@@ -77,6 +77,10 @@ pub struct PermissionRequestProps {
     /// [`crate::types::permissions::ToolUseConfirm::assistant_message_usage`],
     /// which the plan approval reads (`ExitPlanModePermissionRequest.tsx:230`).
     pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
+    /// The row's
+    /// [`crate::types::permissions::ToolUseConfirm::abort_controller`], for
+    /// the dialogs that show their diff in the editor.
+    pub abort_controller: Option<crate::tool::AbortController>,
 }
 
 /// Maps to: CC `getNotificationMessage` (`:168-193`), without the review
@@ -299,6 +303,7 @@ pub fn PermissionRequest(
         return element! {
             FileEditPermissionRequest(
                 request: Some(request.clone()),
+                abort_controller: props.abort_controller.clone(),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
                 on_select: on_select_response,
@@ -310,6 +315,7 @@ pub fn PermissionRequest(
         return element! {
             FileWritePermissionRequest(
                 request: Some(request.clone()),
+                abort_controller: props.abort_controller.clone(),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
                 on_select: on_select_response,

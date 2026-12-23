@@ -594,6 +594,11 @@ pub struct ToolUseConfirm {
     /// `allow` the asking agent's own context would never have produced.
     #[serde(skip)]
     pub asking_app_store: Option<crate::tool::AppStoreRef>,
+    /// The same context's `abortController`, whose abort closes the diff the
+    /// file dialog has open in the editor. CC's dialog listens to the main
+    /// turn's (`useDiffInIDE.ts:254`), whoever asks.
+    #[serde(skip)]
+    pub abort_controller: Option<crate::tool::AbortController>,
     /// Maps to: CC `ToolUseConfirm.assistantMessage.message.usage`
     /// (`PermissionRequest.tsx:138`), the usage of the assistant message that
     /// asked — the part of `assistantMessage` a dialog acts on: the plan
@@ -676,6 +681,7 @@ impl ToolUseConfirm {
         Self {
             request,
             asking_app_store: None,
+            abort_controller: None,
             assistant_message_usage: None,
             permission_prompt_start_time_ms: None,
             classifier_check_in_progress: false,
@@ -697,6 +703,12 @@ impl ToolUseConfirm {
     /// `toolUseContext: <the asker's>` on the pushed `ToolUseConfirm`.
     pub fn with_asking_app_store(mut self, app_store: Option<crate::tool::AppStoreRef>) -> Self {
         self.asking_app_store = app_store;
+        self
+    }
+
+    /// The asker's `toolUseContext.abortController`.
+    pub fn with_abort_controller(mut self, controller: crate::tool::AbortController) -> Self {
+        self.abort_controller = Some(controller);
         self
     }
 

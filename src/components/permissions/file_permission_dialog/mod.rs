@@ -3,9 +3,8 @@
 //! This module ports the official file-permission dialog boundary shared by
 //! filesystem, edit, write, notebook and sed-edit permission requests. The
 //! dialog reads the permission context from AppState and hands up the shaped
-//! `PermissionPromptResponse` (choice, permission updates, feedback), which
-//! the REPL applies. The IDE diff branch (`useDiffInIDE`, `ShowInIDEPrompt`)
-//! is not ported.
+//! `PermissionPromptResponse` (choice, permission updates, feedback, and the
+//! input when it was answered in the editor), which the REPL applies.
 
 pub mod ide_diff_config;
 pub mod permission_options;
@@ -18,13 +17,16 @@ pub use ide_diff_config::{
 };
 
 use self::permission_options::{PermissionOption, PermissionOptionWithLabel};
-use self::use_file_permission_dialog::{UseFilePermissionDialogProps, use_file_permission_dialog};
+use self::use_file_permission_dialog::{
+    UseFilePermissionDialogProps, UseFilePermissionDialogResult, use_file_permission_dialog,
+};
 use super::permission_dialog::PermissionDialog;
 use super::worker_badge::WorkerBadgeProps;
 use crate::components::custom_select::{
     Select, SelectInputOptionData, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions,
     UseSelectStateProps, use_select_input, use_select_state,
 };
+use crate::components::show_in_ide_prompt::ShowInIDEPrompt;
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::{PermissionPromptResponse, PermissionUpdate};
 use crate::utils::string_utils::JsTrim;
@@ -58,6 +60,12 @@ pub struct FilePermissionDialogProps {
     /// reads itself (`usePermissionRequestLogging`, `:91`).
     pub tool_use_id: String,
     pub worker_badge: Option<WorkerBadgeProps>,
+    /// CC `ideDiffSupport` (`:53`), and what it works on: the tool's input
+    /// (`parseInput(toolUseConfirm.input)`) and the asking turn's
+    /// `abortController`. Edit and Write give them.
+    pub ide_diff_support: Option<IDEDiffSupport>,
+    pub input: serde_json::Value,
+    pub abort_controller: Option<crate::tool::AbortController>,
     /// The chosen option's response, shaped as CC's `onChange` hands the
     /// option to its permission handler (`useFilePermissionDialog.ts:89-136`).
     pub on_select: Handler<PermissionPromptResponse>,
@@ -237,9 +245,10 @@ pub fn symlink_target_for_dialog(
         .then(|| resolved.resolved_path.display().to_string())
 }
 
-/// Maps to: CC `FilePermissionDialog.tsx:210-221` — `isSymlinkOutsideCwd` is
+/// Maps to: CC `FilePermissionDialog.tsx:210-221` and `ShowInIDEPrompt.tsx:
+/// 50-56` — `isSymlinkOutsideCwd` is
 /// `relative(getCwd(), symlinkTarget).startsWith('..')`, read at render.
-fn symlink_warning(symlink_target: &str) -> String {
+pub(crate) fn symlink_warning(symlink_target: &str) -> String {
     let outside_cwd = crate::utils::path::node_path_relative(
         &crate::utils::cwd::get_cwd(),
         Path::new(symlink_target),
@@ -276,6 +285,126 @@ pub fn FilePermissionDialog(
             on_reject: props.on_reject.clone(),
         },
     );
+
+    // CC `:136-142`, memoized on the request.
+    let ide_diff_support = props.ide_diff_support;
+    let ide_diff_config = hooks.use_memo(
+        || ide_diff_support.map(|support| (support.get_config)(&props.input)),
+        props.tool_use_id.clone(),
+    );
+    // CC `:145-181`. What is decided in the editor changes the input first.
+    let mcp_clients =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.mcp.clients.clone());
+    let diff_in_ide = crate::hooks::use_diff_in_ide::use_diff_in_ide(
+        &mut hooks,
+        &mcp_clients,
+        ide_diff_config.as_ref(),
+        props.abort_controller.as_ref(),
+    );
+    // CC `onChange` (`:183-186`).
+    let mut on_change = Handler::from({
+        let file_dialog_result = file_dialog_result.clone();
+        let diff_in_ide = diff_in_ide.clone();
+        move |(option, feedback): (PermissionOption, Option<String>)| {
+            diff_in_ide.close_tab_in_ide();
+            file_dialog_result.on_change(&option, None, feedback);
+        }
+    });
+    if let Some(((option, edits), support)) = diff_in_ide.take_decision().zip(ide_diff_support) {
+        let input = (support.apply_changes)(&props.input, &edits);
+        file_dialog_result.on_change(&option, Some(input), None);
+        // One answer per render: a key read in this same frame came too late.
+        on_change = Handler::default();
+    }
+
+    // CC `:188-208`.
+    if diff_in_ide.showing_diff_in_ide && ide_diff_config.is_some() && !props.path.is_empty() {
+        return element! {
+            ShowInIDEPrompt(
+                file_path: props.path.clone(),
+                ide_name: diff_in_ide.ide_name.clone(),
+                symlink_target: symlink_target,
+                file_dialog_result: Some(file_dialog_result),
+                on_change: on_change,
+            )
+        }
+        .into_any();
+    }
+
+    let question = props
+        .question
+        .clone()
+        .unwrap_or_else(|| vec![StyledSegment::new("Do you want to proceed?")]);
+    let warning = symlink_target.as_deref().map(symlink_warning);
+    // CC `:232` places `{content}` straight into the dialog, with whatever
+    // spacing the caller's element has of its own.
+    let content_children = props.content_children.drain(..).collect::<Vec<_>>();
+    let footer = file_permission_footer(&file_dialog_result);
+
+    element! {
+        View(flex_direction: FlexDirection::Column) {
+            PermissionDialog(
+                title: props.title.clone(),
+                subtitle: props.subtitle.clone(),
+                inner_padding_x: Some(0u32),
+                worker_badge: props.worker_badge.clone(),
+            ) {
+                #(warning.map(|warning| element! {
+                    View(padding_left: 1u32, padding_right: 1u32, margin_bottom: 1u32) {
+                        Text(content: warning, color: theme.warning, wrap: TextWrap::Wrap)
+                    }
+                }))
+                #(content_children)
+                View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32) {
+                    Text(segments: Some(question), wrap: TextWrap::Wrap)
+                    FilePermissionSelect(
+                        file_dialog_result: Some(file_dialog_result),
+                        on_change: on_change,
+                    )
+                }
+            }
+            View(padding_left: 1u32, padding_right: 1u32, margin_top: 1u32) {
+                Text(content: footer.to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+            }
+        }
+    }
+    .into_any()
+}
+
+/// The line under the options, of the dialog (CC `:262-269`) and of
+/// `ShowInIDEPrompt.tsx:91-98`.
+pub(crate) fn file_permission_footer(
+    file_dialog_result: &UseFilePermissionDialogResult,
+) -> &'static str {
+    let show_tab_to_amend = (file_dialog_result.focused_option == "yes"
+        && !file_dialog_result.yes_input_mode)
+        || (file_dialog_result.focused_option == "no" && !file_dialog_result.no_input_mode);
+    if show_tab_to_amend {
+        "Esc to cancel · Tab to amend"
+    } else {
+        "Esc to cancel"
+    }
+}
+
+#[derive(Default, Props)]
+pub struct FilePermissionSelectProps {
+    pub file_dialog_result: Option<UseFilePermissionDialogResult>,
+    /// The option chosen, with the feedback typed for it.
+    pub on_change: Handler<(PermissionOption, Option<String>)>,
+}
+
+/// L1 (inline Select state carrier, PORTING.md): the `<Select>` of the dialog
+/// (CC `:235-259`) and the same one of `ShowInIDEPrompt.tsx:65-89`, of which
+/// only one is mounted.
+#[component]
+pub fn FilePermissionSelect(
+    props: &mut FilePermissionSelectProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let file_dialog_result = props
+        .file_dialog_result
+        .clone()
+        .expect("FilePermissionSelect needs the dialog's state");
     let options = file_dialog_result.options.clone();
     let select_options = options.iter().map(to_select_option).collect::<Vec<_>>();
     let option_labels = options
@@ -288,10 +417,10 @@ pub fn FilePermissionDialog(
         })
         .collect::<BTreeMap<_, _>>();
 
-    // CC `:235-259` `<Select options inlineDescriptions onChange onCancel
-    // onFocus onInputModeToggle>`: the shared Select owns the keys (arrows,
-    // digits, Tab, Esc) and registers the `select` overlay. An input option's
-    // text comes back through `on_input_change`, its Enter and Esc through
+    // `<Select options inlineDescriptions onChange onCancel onFocus
+    // onInputModeToggle>`: the shared Select owns the keys (arrows, digits,
+    // Tab, Esc) and registers the `select` overlay. An input option's text
+    // comes back through `on_input_change`, its Enter and Esc through
     // `on_input_submit` and `on_cancel`.
     let state = use_select_state(
         &mut hooks,
@@ -364,11 +493,11 @@ pub fn FilePermissionDialog(
             PermissionOption::AcceptOnce => trimmed_feedback(&file_dialog_result.accept_feedback),
             PermissionOption::AcceptSession { .. } => None,
         };
-        file_dialog_result.on_change(&selected.option, feedback);
+        (props.on_change)((selected.option.clone(), feedback));
     } else if cancelled {
         // CC `:256` `onCancel={() => onChange({ type: 'reject' })}`: no
         // feedback, whatever was typed.
-        file_dialog_result.on_change(&PermissionOption::Reject, None);
+        (props.on_change)((PermissionOption::Reject, None));
     } else if cycle_mode_requested {
         // `useFilePermissionDialog.ts:139-151`, one answer per render: a
         // shift+tab arriving with a Select answer in the same frame yields to
@@ -378,72 +507,34 @@ pub fn FilePermissionDialog(
     }
 
     let navigation = state.navigation.snapshot();
-    let question = props
-        .question
-        .clone()
-        .unwrap_or_else(|| vec![StyledSegment::new("Do you want to proceed?")]);
-    let warning = symlink_target.as_deref().map(symlink_warning);
-    // CC `:232` places `{content}` straight into the dialog, with whatever
-    // spacing the caller's element has of its own.
-    let content_children = props.content_children.drain(..).collect::<Vec<_>>();
-    // CC `:262-269`.
-    let show_tab_to_amend = (file_dialog_result.focused_option == "yes"
-        && !file_dialog_result.yes_input_mode)
-        || (file_dialog_result.focused_option == "no" && !file_dialog_result.no_input_mode);
-    let footer = if show_tab_to_amend {
-        "Esc to cancel · Tab to amend"
-    } else {
-        "Esc to cancel"
-    };
     let feedback_result = file_dialog_result.clone();
 
     element! {
-        View(flex_direction: FlexDirection::Column) {
-            PermissionDialog(
-                title: props.title.clone(),
-                subtitle: props.subtitle.clone(),
-                inner_padding_x: Some(0u32),
-                worker_badge: props.worker_badge.clone(),
-            ) {
-                #(warning.map(|warning| element! {
-                    View(padding_left: 1u32, padding_right: 1u32, margin_bottom: 1u32) {
-                        Text(content: warning, color: theme.warning, wrap: TextWrap::Wrap)
-                    }
-                }))
-                #(content_children)
-                View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32) {
-                    Text(segments: Some(question), wrap: TextWrap::Wrap)
-                    Select(
-                        options: select_options,
-                        option_labels,
-                        inline_descriptions: true,
-                        focused_index: navigation.focused_index().unwrap_or(0),
-                        visible_from_index: navigation.visible_from_index,
-                        visible_option_count: navigation.visible_option_count,
-                        selected_value: state.committed_value(),
-                        on_input_change: Handler::from(move |(key, text): (String, String)| {
-                            // CC `onAcceptFeedbackChange` / `onRejectFeedbackChange`.
-                            match key.as_str() {
-                                "yes" => feedback_result.set_accept_feedback(text),
-                                "no" => feedback_result.set_reject_feedback(text),
-                                _ => {}
-                            }
-                        }),
-                        on_input_submit: Handler::from(move |(key, _text): (String, String)| {
-                            let mut input_submitted = input_submitted;
-                            input_submitted.set(Some(key));
-                        }),
-                        on_cancel: Handler::from(move |()| {
-                            let mut input_cancelled = input_cancelled;
-                            input_cancelled.set(true);
-                        }),
-                    )
+        Select(
+            options: select_options,
+            option_labels,
+            inline_descriptions: true,
+            focused_index: navigation.focused_index().unwrap_or(0),
+            visible_from_index: navigation.visible_from_index,
+            visible_option_count: navigation.visible_option_count,
+            selected_value: state.committed_value(),
+            on_input_change: Handler::from(move |(key, text): (String, String)| {
+                // CC `onAcceptFeedbackChange` / `onRejectFeedbackChange`.
+                match key.as_str() {
+                    "yes" => feedback_result.set_accept_feedback(text),
+                    "no" => feedback_result.set_reject_feedback(text),
+                    _ => {}
                 }
-            }
-            View(padding_left: 1u32, padding_right: 1u32, margin_top: 1u32) {
-                Text(content: footer.to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
-            }
-        }
+            }),
+            on_input_submit: Handler::from(move |(key, _text): (String, String)| {
+                let mut input_submitted = input_submitted;
+                input_submitted.set(Some(key));
+            }),
+            on_cancel: Handler::from(move |()| {
+                let mut input_cancelled = input_cancelled;
+                input_cancelled.set(true);
+            }),
+        )
     }
 }
 

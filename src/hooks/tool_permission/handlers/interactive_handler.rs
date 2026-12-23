@@ -161,6 +161,7 @@ fn push_permission_row(
         // promise, so `recheckPermission` re-evaluates against THAT context.
         ask.app_store,
     )
+    .with_abort_controller(ask.abort_controller)
     .with_assistant_message_usage(ask.assistant_message_usage);
     // Maps to: CC `inProcessRunner.ts:229-232` — the in-process teammate's
     // queue entry carries `workerBadge` so the leader dialog shows who is

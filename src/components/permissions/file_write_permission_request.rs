@@ -2,12 +2,12 @@
 //! `components/permissions/FileWritePermissionRequest/FileWritePermissionRequest.tsx`.
 //!
 //! Ports the write/create-specific permission dialog copy, file-existence
-//! branch, and retained `FileWriteToolDiff` display boundary. IDE edits remain
-//! an explicit `IDEDiffConfig`/apply callback owned by the dialog runtime.
+//! branch, and retained `FileWriteToolDiff` display boundary.
 
 use super::file_permission_dialog::{
-    FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit, create_single_edit_diff_config,
-    file_permission_basename, file_permission_question, file_permission_relative_to_cwd,
+    FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit, IDEDiffSupport,
+    create_single_edit_diff_config, file_permission_basename, file_permission_question,
+    file_permission_relative_to_cwd,
 };
 use super::file_write_tool_diff::FileWriteToolDiff;
 use super::worker_badge::WorkerBadgeProps;
@@ -24,6 +24,8 @@ pub struct FileWritePermissionRequestProps {
     pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
+    /// The asking turn's.
+    pub abort_controller: Option<crate::tool::AbortController>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -155,6 +157,13 @@ pub fn FileWritePermissionRequest(
             path: path,
             tool_use_id: request.tool_use_id.clone(),
             on_reject: props.on_reject.clone(),
+            // CC `:20-47` `ideDiffSupport`.
+            ide_diff_support: Some(IDEDiffSupport {
+                get_config: file_write_ide_diff_config,
+                apply_changes: apply_file_write_ide_changes,
+            }),
+            input: request.input.clone(),
+            abort_controller: props.abort_controller.clone(),
             worker_badge: props.worker_badge.clone(),
             on_select: props.on_select.clone(),
         )

@@ -2,11 +2,10 @@
 //! `components/permissions/FileEditPermissionRequest/FileEditPermissionRequest.tsx`.
 //!
 //! Ports file-edit permission copy/path parsing and mounts the retained
-//! `FileEditToolDiff` boundary. IDE modifications remain typed config/apply
-//! callbacks for the dialog runtime.
+//! `FileEditToolDiff` boundary.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit,
+    FileOperationType, FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit, IDEDiffSupport,
     create_single_edit_diff_config, file_permission_basename, file_permission_question,
     file_permission_relative_to_cwd,
 };
@@ -25,6 +24,8 @@ pub struct FileEditPermissionRequestProps {
     pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
+    /// The asking turn's.
+    pub abort_controller: Option<crate::tool::AbortController>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -140,6 +141,13 @@ pub fn FileEditPermissionRequest(
             tool_use_id: request.tool_use_id.clone(),
             on_reject: props.on_reject.clone(),
             operation_type: FileOperationType::Write,
+            // CC `:18-38` `ideDiffSupport`.
+            ide_diff_support: Some(IDEDiffSupport {
+                get_config: file_edit_ide_diff_config,
+                apply_changes: apply_file_edit_ide_changes,
+            }),
+            input: request.input.clone(),
+            abort_controller: props.abort_controller.clone(),
             worker_badge: props.worker_badge.clone(),
             on_select: props.on_select.clone(),
         )

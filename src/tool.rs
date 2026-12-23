@@ -619,6 +619,8 @@ impl PartialEq for AbortController {
     }
 }
 
+impl Eq for AbortController {}
+
 /// Cross-thread tool-progress forwarder carried by the context.
 /// Rust seam: CC passes `onProgress` per `tool.call(...)` (Tool.ts:383); this
 /// port also carries a context-level sink so orchestration threads reach the
