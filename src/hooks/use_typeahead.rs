@@ -1641,12 +1641,21 @@ pub fn use_typeahead(
         }
     });
 
-    let file_token = if suppress_suggestions || is_bash_mode || input.starts_with('/') {
+    let cursor = crate::utils::cursor::clamp_cursor(input, cursor_offset);
+    // CC `updateSuggestions:833-997`: a `/` line is the command's to complete
+    // until arguments are being typed, `add-dir` and `resume` completing their
+    // own. Past that, `@` and `#` complete as in any prompt.
+    let command_owns_line = input.starts_with('/')
+        && (command_completion_request(input).is_some()
+            || !has_command_with_arguments(
+                cursor == input.len() && input[..cursor].ends_with(' '),
+                input,
+            ));
+    let file_token = if suppress_suggestions || is_bash_mode || command_owns_line {
         None
     } else {
         extract_completion_token(input, cursor_offset, true).map(at_mention_token_from_completion)
     };
-    let cursor = crate::utils::cursor::clamp_cursor(input, cursor_offset);
     let text_before_cursor = &input[..cursor];
     // Maps to CC `updateSuggestions`'s mid-input ghost early return: a live
     // prompt ghost owns the line, so dropdown producers must not run.
@@ -1732,6 +1741,17 @@ pub fn use_typeahead(
     // CC `updateSuggestions:684-688` (`suppressSuggestions`) and `:704-713`
     // (mid-input ghost text) both clear the dropdown regardless of type.
     if suppress_suggestions || mid_input_blocks_dropdown {
+        clear_suggestions(file_result);
+    }
+    // CC's command branch (`:920-997`) replaces whatever rows were up, as the
+    // `add-dir` one does once its path ends in a space (`:849-852`): an earlier
+    // path or title result must not come back when arguments follow.
+    if !is_bash_mode
+        && command_owns_line
+        && command_request.is_none()
+        && direct_agents.is_empty()
+        && slack_request.is_none()
+    {
         clear_suggestions(file_result);
     }
     if let Some((request_kind, query, is_at_symbol)) = request_descriptor {
@@ -1867,7 +1887,7 @@ pub fn use_typeahead(
                 let mut command_rows = false;
                 let suggestions = if !direct_agents.is_empty() {
                     direct_agents
-                } else if !is_bash_mode && input.starts_with('/') {
+                } else if !is_bash_mode && command_owns_line {
                     if matches!(
                         file_result.kind,
                         SuggestionKind::Directory | SuggestionKind::CustomTitle
@@ -1889,6 +1909,10 @@ pub fn use_typeahead(
                 } else if is_bash_mode {
                     // CC `updateSuggestions` Bash branch only produces the
                     // shell-history ghost text; the dropdown stays empty.
+                    Vec::new()
+                } else if file_result.kind == SuggestionKind::CustomTitle {
+                    // CC `:1018-1022`: the title rows go once the input is no
+                    // longer `/resume`.
                     Vec::new()
                 } else if file_result.kind == SuggestionKind::SlackChannel {
                     visible_async_suggestions(
@@ -1939,7 +1963,8 @@ pub fn use_typeahead(
             commands_identity,
             input_for_search,
             suppress_suggestions,
-            is_bash_mode,
+            // One entry: a tuple compares and hashes up to twelve.
+            (is_bash_mode, command_owns_line),
             file_result_snapshot.query.clone(),
             file_result_snapshot.input_snapshot.clone(),
             file_result_snapshot.items.len(),
@@ -1961,7 +1986,7 @@ pub fn use_typeahead(
         && file_result_snapshot.input_snapshot == input
     {
         file_result_snapshot.kind
-    } else if has_suggestions && input.starts_with('/') {
+    } else if has_suggestions && command_owns_line {
         SuggestionKind::Command
     } else if has_suggestions
         && (file_token.is_some() || file_result_snapshot.kind == SuggestionKind::SlackChannel)
