@@ -6,3 +6,4 @@ pub mod auth;
 pub mod auto_mode;
 pub mod mcp;
 pub mod plugins;
+pub mod util;

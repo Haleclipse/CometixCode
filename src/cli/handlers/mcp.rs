@@ -339,6 +339,10 @@ fn DesktopImportMount(
 ) -> impl Into<AnyElement<'static>> {
     let mut app = hooks.use_app();
     let written = props.written.clone();
+    // Ink's raw mode flags (`App.tsx:304-310`), as the interactive root's.
+    hooks
+        .use_context_mut::<SystemContext>()
+        .set_keyboard_enhancement_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
     // `exitOnCtrlC: true` (`mcp.tsx:435`): Ink exits on the first Ctrl+C,
     // before any component sees it.
     hooks.use_terminal_events(move |event| {

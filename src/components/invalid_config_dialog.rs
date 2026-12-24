@@ -133,6 +133,10 @@ fn InvalidConfigDialogMount(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let app = hooks.use_app();
+    // Ink's raw mode flags (`App.tsx:304-310`), as the interactive root's.
+    hooks
+        .use_context_mut::<SystemContext>()
+        .set_keyboard_enhancement_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
     let choose = |reset: bool| {
         let choice = props.reset.clone();
         let mut app = app;

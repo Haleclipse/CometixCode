@@ -177,6 +177,10 @@ pub struct DoctorProps<'a> {
 pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let mut should_close = hooks.use_state(|| false);
+    // CC `Doctor.tsx:108`.
+    crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings(
+        &mut hooks, None, true,
+    );
 
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()

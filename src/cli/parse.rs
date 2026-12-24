@@ -288,7 +288,11 @@ pub fn program_commands() -> Command {
         .command(auth)
         .command(plugin);
     program = program
-        .command(Command::new("setup-token"))
+        // CC `main.tsx:6019-6031`.
+        .command(
+            Command::new("setup-token")
+                .action(|_, rt| crate::cli::handlers::util::setup_token_handler(rt)),
+        )
         // CC `main.tsx:6034-6045`; `--setting-sources` is read eagerly from
         // argv by the startup flags.
         .command(
@@ -325,7 +329,11 @@ pub fn program_commands() -> Command {
         program = program.command(Command::new("remote-control").alias("rc").hidden());
     }
     program
-        .command(Command::new("doctor"))
+        // CC `main.tsx:6138-6151`.
+        .command(
+            Command::new("doctor")
+                .action(|_, rt| crate::cli::handlers::util::doctor_handler(rt)),
+        )
         .command(Command::new("update").alias("upgrade"))
         .command(Command::new("install"))
 }
