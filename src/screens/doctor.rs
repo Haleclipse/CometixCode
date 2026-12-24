@@ -1,12 +1,7 @@
 //! Maps to: CC `screens/Doctor.tsx`.
 //!
-//! Safe main-screen implementation of the Doctor screen. The official screen
-//! performs async diagnostic probes, dist-tag network fetches, settings error
-//! hooks, MCP/keybinding/plugin/sandbox warning hooks, and PID lock cleanup.
-//! Cometix now delegates local diagnostic shaping to `utils/doctor_diagnostic.rs`
-//! (the official `utils/doctorDiagnostic.ts` boundary) while keeping network,
-//! installer mutation, settings writes, process cleanup, and real external
-//! command execution disabled in this screen.
+//! The dist-tag fetch is not ported: its row always reads as CC's failure. The
+//! screen cleans no version locks.
 
 use crate::components::design_system::pane::Pane;
 use crate::components::keybinding_warnings::{KeybindingWarningItem, KeybindingWarnings};
@@ -15,11 +10,9 @@ use crate::components::press_enter_to_continue::PressEnterToContinue;
 use crate::components::sandbox::sandbox_doctor_section::SandboxDoctorSection;
 use crate::components::validation_errors_list::ValidationErrorsList;
 use crate::constants::figures;
-use crate::tools::agent_tool::load_agents_dir::FailedAgentFile;
-use crate::types::plugin::{PluginError, get_plugin_error_message};
-use crate::utils::doctor_context_warnings::{
-    ContextWarnings, DoctorContextWarningsInput, check_context_warnings,
-};
+use crate::state::app_state::use_app_state;
+use crate::types::plugin::get_plugin_error_message;
+use crate::utils::doctor_context_warnings::{DoctorContextWarningsInput, check_context_warnings};
 use crate::utils::doctor_diagnostic::{DiagnosticInfo, RipgrepMode, get_doctor_diagnostic};
 use crate::utils::env_validation::{
     EnvVarValidationResult, EnvVarValidationStatus, validate_bounded_int_env_var,
@@ -27,10 +20,10 @@ use crate::utils::env_validation::{
 use crate::utils::native_installer::pid_lock::{
     LockInfo, cleanup_stale_locks, get_all_lock_info, is_pid_based_locking_enabled,
 };
-use crate::utils::settings::ValidationError;
 use crate::utils::shell::output_limits::{BASH_MAX_OUTPUT_DEFAULT, BASH_MAX_OUTPUT_UPPER_LIMIT};
 use crate::utils::task::output_formatting::{TASK_MAX_OUTPUT_DEFAULT, TASK_MAX_OUTPUT_UPPER_LIMIT};
 use iocraft::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EnvValidationWarning {
@@ -87,8 +80,7 @@ fn env_validation_warnings() -> Vec<EnvValidationWarning> {
 }
 
 fn doctor_auto_update_channel() -> String {
-    crate::utils::settings::load_settings_from_disk()
-        .settings
+    crate::utils::settings::get_initial_settings()
         .auto_updates_channel
         .or_else(|| crate::utils::process_env::var("COMETIX_AUTO_UPDATE_CHANNEL"))
         .filter(|value| !value.trim().is_empty())
@@ -155,21 +147,10 @@ pub struct DoctorProps<'a> {
     /// CC `onDone: LocalJSXCommandOnDone`.
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// Maps to CC `screens/Doctor.tsx` `<KeybindingWarnings />`, with the
-    /// runtime keybinding loader snapshot supplied by the caller. Keeping this
-    /// explicit avoids filesystem reads in the safe Doctor screen.
+    /// runtime keybinding loader snapshot supplied by the caller.
     pub keybinding_customization_enabled: bool,
     pub keybindings_path: String,
     pub keybinding_warnings: Vec<KeybindingWarningItem>,
-    /// Maps to CC `useSettingsErrors()` after filtering MCP metadata out.
-    pub settings_errors: Vec<ValidationError>,
-    /// Maps to CC `Doctor.tsx` `versionLockInfo`.
-    pub version_lock_info: Option<VersionLockInfo>,
-    /// Maps to CC `Doctor.tsx` `agentInfo.failedFiles`.
-    pub agent_parse_errors: Vec<FailedAgentFile>,
-    /// Maps to CC `Doctor.tsx` `pluginsErrors` from AppState.
-    pub plugin_errors: Vec<PluginError>,
-    /// Maps to CC `doctorContextWarnings.ts#checkContextWarnings(...)` result.
-    pub context_warnings: Option<ContextWarnings>,
 }
 
 /// Maps to: CC `screens/Doctor.tsx` `Doctor`.
@@ -219,7 +200,8 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
         });
     }
 
-    let diagnostic = get_doctor_diagnostic();
+    // CC `Doctor.tsx:122-131`, `:171-172`: read once, not per frame.
+    let diagnostic = hooks.use_const(get_doctor_diagnostic);
     // CC `Doctor.tsx:157-168` `useMemo(..., [])`: validated once per mount, so
     // its debug logging does not repeat on every frame.
     let env_warnings = hooks.use_memo(env_validation_warnings, ());
@@ -228,17 +210,45 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
     let keybinding_warnings = props.keybinding_warnings.clone();
     let keybindings_path = props.keybindings_path.clone();
     let keybinding_customization_enabled = props.keybinding_customization_enabled;
-    let settings_errors = props.settings_errors.clone();
-    let version_lock_info = props
-        .version_lock_info
-        .clone()
-        .unwrap_or_else(get_doctor_version_lock_info_readonly);
-    let agent_parse_errors = props.agent_parse_errors.clone();
-    let plugin_errors = props.plugin_errors.clone();
-    let context_warnings = props
-        .context_warnings
-        .clone()
-        .unwrap_or_else(|| check_context_warnings(&DoctorContextWarningsInput::default()));
+    // What the screen reads for itself (`Doctor.tsx:104-137`, `:171-229`).
+    let agent_definitions = use_app_state(&mut hooks, |state| Arc::clone(&state.agent_definitions));
+    let mcp = use_app_state(&mut hooks, |state| Arc::clone(&state.mcp));
+    let tool_permission_context = use_app_state(&mut hooks, |state| {
+        Arc::clone(&state.tool_permission_context)
+    });
+    let plugins = use_app_state(&mut hooks, |state| Arc::clone(&state.plugins));
+    let plugin_errors = plugins.errors.clone();
+    // `useSettingsErrors()` without the MCP errors, which are all that
+    // `getSettingsWithAllErrors` adds.
+    let settings_errors =
+        hooks.use_state(|| crate::utils::settings::get_settings_with_errors().errors);
+    crate::hooks::use_settings_change::use_settings_change(&mut hooks, move |_, _| {
+        let mut settings_errors = settings_errors;
+        settings_errors.set(crate::utils::settings::get_settings_with_errors().errors);
+    });
+    let settings_errors = settings_errors.read().clone();
+    let version_lock_info = hooks.use_const(get_doctor_version_lock_info_readonly);
+    let agent_parse_errors = agent_definitions.failed_files.clone();
+    let context_warnings = hooks.use_memo(
+        || {
+            check_context_warnings(&DoctorContextWarningsInput {
+                memory_files: crate::utils::claudemd::discover_claude_md_files(),
+                agent_definitions: Some((*agent_definitions).clone()),
+                tools: mcp.tools.clone(),
+                tool_permission_context: (*tool_permission_context).clone(),
+                sandbox_auto_allow_enabled:
+                    crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled()
+                        && crate::utils::sandbox::sandbox_adapter::is_auto_allow_bash_if_sandboxed_enabled(
+                            &crate::utils::settings::get_initial_settings(),
+                        ),
+            })
+        },
+        (
+            Arc::as_ptr(&agent_definitions) as usize,
+            Arc::as_ptr(&mcp) as usize,
+            Arc::as_ptr(&tool_permission_context) as usize,
+        ),
+    );
     let unreachable_rules_warning = context_warnings.unreachable_rules_warning.clone();
     let claude_md_warning = context_warnings.claude_md_warning.clone();
     let agent_warning = context_warnings.agent_warning.clone();
@@ -425,9 +435,10 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
                         Text(content: format!("└ {} plugin error(s) detected:", plugin_errors.len()), color: theme.error)
                         #(plugin_errors.into_iter().map(|error| {
                             let source = if error.source().trim().is_empty() { "unknown".to_string() } else { error.source().to_owned() };
+                            let plugin = error.plugin().filter(|plugin| !plugin.is_empty()).map(|plugin| format!(" [{plugin}]")).unwrap_or_default();
                             let message = get_plugin_error_message(&error);
                             element! {
-                                Text(content: format!("  └ {source}: {message}"), color: theme.inactive, wrap: TextWrap::Wrap)
+                                Text(content: format!("  └ {source}{plugin}: {message}"), color: theme.inactive, wrap: TextWrap::Wrap)
                             }
                         }))
                     }

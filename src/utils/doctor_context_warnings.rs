@@ -19,7 +19,7 @@ use crate::utils::status_notice_helpers::{
     AGENT_DESCRIPTIONS_THRESHOLD, get_agent_descriptions_total_tokens,
 };
 use crate::utils::string_utils::plural;
-use std::collections::HashMap;
+use indexmap::IndexMap;
 
 /// Maps to CC `doctorContextWarnings.ts` `MCP_TOOLS_THRESHOLD`.
 pub const MCP_TOOLS_THRESHOLD: u64 = 25_000;
@@ -198,7 +198,8 @@ pub fn check_mcp_tools(tools: &[Tool]) -> Option<ContextWarning> {
     }
 
     let mut total_tokens = 0u64;
-    let mut tools_by_server: HashMap<String, (usize, u64)> = HashMap::new();
+    // A `Map`: servers that tie keep the order their tools came in.
+    let mut tools_by_server: IndexMap<String, (usize, u64)> = IndexMap::new();
     for tool in mcp_tools {
         let tokens = crate::services::token_estimation::rough_token_count_estimation(&format!(
             "{}{}",
