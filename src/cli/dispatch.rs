@@ -95,6 +95,12 @@ fn run_subcommand(config: &CliConfig) -> Option<i32> {
             action, invocation, ..
         } => {
             let rt = crate::main::run_pre_action(config);
+            // CC's plugin handlers open with `if (options.cowork)
+            // setUseCoworkPlugins(true)` (`plugins.ts:105`); only the plugin
+            // commands declare the option.
+            if invocation.flag("--cowork") {
+                crate::bootstrap::state::set_use_cowork_plugins(true);
+            }
             let code = action(&invocation, &rt);
             // Exits with the runtime alive, as `process.exit` does: dropping it
             // waits for work CC abandons.

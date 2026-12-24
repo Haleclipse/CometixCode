@@ -3,14 +3,28 @@
 
 use crate::cli::exit::{cli_error, cli_ok};
 use crate::constants::figures::figures;
+use crate::services::analytics::log_event;
+use crate::services::plugins::plugin_cli_commands;
+use crate::services::plugins::plugin_operations::{
+    VALID_INSTALLABLE_SCOPES, VALID_UPDATE_SCOPES, scope_name,
+};
 use crate::types::plugin::{LoadedPlugin, PluginError, get_plugin_error_message};
+use crate::utils::plugins::cache_utils::clear_all_caches;
+use crate::utils::plugins::marketplace_manager::{
+    add_marketplace_source, refresh_all_marketplaces, refresh_marketplace,
+    remove_marketplace_source, save_marketplace_to_settings,
+};
+use crate::utils::plugins::parse_marketplace_input::parse_marketplace_input;
+use crate::utils::plugins::plugin_identifier::{parse_plugin_identifier, scope_to_setting_source};
+use crate::utils::plugins::schemas::PluginScope;
 use crate::utils::plugins::validate_plugin::{
     ValidationFileType, ValidationResult, validate_manifest, validate_plugin_contents,
 };
 use crate::utils::process_env::{JsTruthy, ecmascript_object_entries};
+use crate::utils::settings::constants::SettingSource;
 use crate::utils::slow_operations::json_stringify;
 use crate::utils::string_utils::plural;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// Maps to: CC `handleMarketplaceError` (`plugins.ts:68-71`).
@@ -433,6 +447,293 @@ async fn available_plugins() -> Vec<Value> {
         }
     }
     available
+}
+
+const COWORK_SCOPE_ERROR: &str = "--cowork can only be used with user scope";
+
+fn scope_among(scope: &str, valid: &[PluginScope]) -> Option<PluginScope> {
+    valid
+        .iter()
+        .copied()
+        .find(|candidate| scope_name(*candidate) == scope)
+}
+
+fn scope_list(scopes: &[PluginScope]) -> String {
+    scopes
+        .iter()
+        .map(|scope| scope_name(*scope))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The `_PROTO_` fields of a command event (`plugins.ts:690-698`).
+fn command_fields(plugin: &str) -> Value {
+    let id = parse_plugin_identifier(plugin);
+    let mut fields = json!({"_PROTO_plugin_name": id.name});
+    if let Some(marketplace) = id.marketplace.as_deref().truthy() {
+        fields["_PROTO_marketplace_name"] = json!(marketplace);
+    }
+    fields
+}
+
+/// `onProgress` of the marketplace commands.
+fn print_progress(message: &str) -> anyhow::Result<()> {
+    println!("{message}");
+    Ok(())
+}
+
+/// Maps to: CC `marketplaceAddHandler` (`plugins.ts:447-524`).
+pub async fn marketplace_add_handler(
+    source: &str,
+    sparse: Vec<String>,
+    scope: Option<String>,
+) -> i32 {
+    let cross = figures().cross;
+    let Some(mut parsed) = parse_marketplace_input(source).await else {
+        return cli_error(Some(&format!(
+            "{cross} Invalid marketplace source format. Try: owner/repo, https://..., or ./path"
+        )));
+    };
+    if let Some(error) = parsed.get("error").and_then(Value::as_str) {
+        return cli_error(Some(&format!("{cross} {error}")));
+    }
+
+    let scope = scope.as_deref().unwrap_or("user");
+    let Some(installable) = scope_among(scope, &VALID_INSTALLABLE_SCOPES) else {
+        return cli_error(Some(&format!(
+            "{cross} Invalid scope '{scope}'. Use: user, project, or local"
+        )));
+    };
+
+    let kind = parsed["source"].as_str().unwrap_or_default().to_string();
+    if !sparse.is_empty() {
+        if kind != "github" && kind != "git" {
+            return cli_error(Some(&format!(
+                "{cross} --sparse is only supported for github and git marketplace sources (got: {kind})"
+            )));
+        }
+        parsed["sparsePaths"] = json!(sparse);
+    }
+
+    println!("Adding marketplace...");
+
+    let added = match add_marketplace_source(&parsed, Some(&print_progress)).await {
+        Ok(added) => added,
+        Err(error) => return handle_marketplace_error(&error, "add marketplace"),
+    };
+    let setting_source = SettingSource::from(
+        scope_to_setting_source(installable).expect("an installable scope is editable"),
+    );
+    // CC drops what `updateSettingsForSource` reports.
+    let _ = save_marketplace_to_settings(
+        &added.name,
+        &json!({"source": added.resolved_source}),
+        setting_source,
+    );
+    clear_all_caches();
+
+    let source_type = if kind == "github" {
+        parsed["repo"].clone()
+    } else {
+        json!(kind)
+    };
+    log_event(
+        "tengu_marketplace_added",
+        json!({"source_type": source_type}),
+    );
+
+    let (tick, name) = (figures().tick, &added.name);
+    cli_ok(Some(&if added.already_materialized {
+        format!("{tick} Marketplace '{name}' already on disk — declared in {scope} settings")
+    } else {
+        format!("{tick} Successfully added marketplace: {name} (declared in {scope} settings)")
+    }))
+}
+
+/// Maps to: CC `marketplaceRemoveHandler` (`plugins.ts:595-613`).
+pub async fn marketplace_remove_handler(name: &str) -> i32 {
+    if let Err(error) = remove_marketplace_source(name).await {
+        return handle_marketplace_error(&error, "remove marketplace");
+    }
+    clear_all_caches();
+    log_event(
+        "tengu_marketplace_removed",
+        json!({"marketplace_name": name}),
+    );
+    cli_ok(Some(&format!(
+        "{} Successfully removed marketplace: {name}",
+        figures().tick
+    )))
+}
+
+/// Maps to: CC `marketplaceUpdateHandler` (`plugins.ts:616-665`).
+pub async fn marketplace_update_handler(name: Option<&str>) -> i32 {
+    const ACTION: &str = "update marketplace(s)";
+    if let Some(name) = name.truthy() {
+        println!("Updating marketplace: {name}...");
+        if let Err(error) = refresh_marketplace(name, Some(&print_progress), false).await {
+            return handle_marketplace_error(&error, ACTION);
+        }
+        clear_all_caches();
+        log_event(
+            "tengu_marketplace_updated",
+            json!({"marketplace_name": name}),
+        );
+        return cli_ok(Some(&format!(
+            "{} Successfully updated marketplace: {name}",
+            figures().tick
+        )));
+    }
+
+    let config =
+        match crate::utils::plugins::marketplace_manager::load_known_marketplaces_config().await {
+            Ok(config) => config,
+            Err(error) => return handle_marketplace_error(&error, ACTION),
+        };
+    let count = config.len();
+    if count == 0 {
+        return cli_ok(Some("No marketplaces configured"));
+    }
+    println!("Updating {count} marketplace(s)...");
+    if let Err(error) = refresh_all_marketplaces().await {
+        return handle_marketplace_error(&error, ACTION);
+    }
+    clear_all_caches();
+    log_event("tengu_marketplace_updated_all", json!({"count": count}));
+    cli_ok(Some(&format!(
+        "{} Successfully updated {count} marketplace(s)",
+        figures().tick
+    )))
+}
+
+/// The scope of `install` and `uninstall` (`plugins.ts:673-685`, `:709-721`),
+/// or the exit code of its refusal.
+fn installable_scope(scope: Option<&str>, cowork: bool) -> Result<PluginScope, i32> {
+    let scope = scope.truthy().unwrap_or("user");
+    if cowork && scope != "user" {
+        return Err(cli_error(Some(COWORK_SCOPE_ERROR)));
+    }
+    scope_among(scope, &VALID_INSTALLABLE_SCOPES).ok_or_else(|| {
+        cli_error(Some(&format!(
+            "Invalid scope: {scope}. Must be one of: {}.",
+            scope_list(&VALID_INSTALLABLE_SCOPES)
+        )))
+    })
+}
+
+/// Maps to: CC `pluginInstallHandler` (`plugins.ts:668-701`).
+pub async fn plugin_install_handler(plugin: &str, scope: Option<String>, cowork: bool) -> i32 {
+    let scope = match installable_scope(scope.as_deref(), cowork) {
+        Ok(scope) => scope,
+        Err(code) => return code,
+    };
+    let mut fields = command_fields(plugin);
+    fields["scope"] = json!(scope_name(scope));
+    log_event("tengu_plugin_install_command", fields);
+    plugin_cli_commands::install_plugin(plugin, scope).await
+}
+
+/// Maps to: CC `pluginUninstallHandler` (`plugins.ts:704-737`).
+pub async fn plugin_uninstall_handler(
+    plugin: &str,
+    scope: Option<String>,
+    cowork: bool,
+    keep_data: bool,
+) -> i32 {
+    let scope = match installable_scope(scope.as_deref(), cowork) {
+        Ok(scope) => scope,
+        Err(code) => return code,
+    };
+    let mut fields = command_fields(plugin);
+    fields["scope"] = json!(scope_name(scope));
+    log_event("tengu_plugin_uninstall_command", fields);
+    plugin_cli_commands::uninstall_plugin(plugin, scope, keep_data).await
+}
+
+/// The optional scope of `enable` and `disable` (`plugins.ts:745-765`,
+/// `:809-829`), or the exit code of its refusal. `--cowork` is user scope.
+fn detectable_scope(scope: Option<&str>, cowork: bool) -> Result<Option<PluginScope>, i32> {
+    let scope = match scope.truthy() {
+        Some(scope) => Some(
+            scope_among(scope, &VALID_INSTALLABLE_SCOPES).ok_or_else(|| {
+                cli_error(Some(&format!(
+                    "Invalid scope \"{scope}\". Valid scopes: {}",
+                    scope_list(&VALID_INSTALLABLE_SCOPES)
+                )))
+            })?,
+        ),
+        None => None,
+    };
+    if cowork && scope.is_some_and(|scope| scope != PluginScope::User) {
+        return Err(cli_error(Some(COWORK_SCOPE_ERROR)));
+    }
+    Ok(scope.or(cowork.then_some(PluginScope::User)))
+}
+
+/// Maps to: CC `pluginEnableHandler` (`plugins.ts:740-779`).
+pub async fn plugin_enable_handler(plugin: &str, scope: Option<String>, cowork: bool) -> i32 {
+    let scope = match detectable_scope(scope.as_deref(), cowork) {
+        Ok(scope) => scope,
+        Err(code) => return code,
+    };
+    let mut fields = command_fields(plugin);
+    fields["scope"] = json!(scope.map_or("auto", scope_name));
+    log_event("tengu_plugin_enable_command", fields);
+    plugin_cli_commands::enable_plugin(plugin, scope).await
+}
+
+/// Maps to: CC `pluginDisableHandler` (`plugins.ts:782-843`).
+pub async fn plugin_disable_handler(
+    plugin: Option<&str>,
+    scope: Option<String>,
+    cowork: bool,
+    all: bool,
+) -> i32 {
+    let plugin = plugin.truthy();
+    if all && plugin.is_some() {
+        return cli_error(Some("Cannot use --all with a specific plugin"));
+    }
+    if all {
+        if scope.as_deref().truthy().is_some() {
+            return cli_error(Some("Cannot use --scope with --all"));
+        }
+        log_event("tengu_plugin_disable_command", json!({}));
+        return plugin_cli_commands::disable_all_plugins().await;
+    }
+    let Some(plugin) = plugin else {
+        return cli_error(Some(
+            "Please specify a plugin name or use --all to disable all plugins",
+        ));
+    };
+    let scope = match detectable_scope(scope.as_deref(), cowork) {
+        Ok(scope) => scope,
+        Err(code) => return code,
+    };
+    let mut fields = command_fields(plugin);
+    fields["scope"] = json!(scope.map_or("auto", scope_name));
+    log_event("tengu_plugin_disable_command", fields);
+    plugin_cli_commands::disable_plugin(plugin, scope).await
+}
+
+/// Maps to: CC `pluginUpdateHandler` (`plugins.ts:846-878`).
+pub async fn plugin_update_handler(plugin: &str, scope: Option<String>, cowork: bool) -> i32 {
+    log_event("tengu_plugin_update_command", command_fields(plugin));
+    let scope = match scope.as_deref().truthy() {
+        Some(scope) => match scope_among(scope, &VALID_UPDATE_SCOPES) {
+            Some(scope) => scope,
+            None => {
+                return cli_error(Some(&format!(
+                    "Invalid scope \"{scope}\". Valid scopes: {}",
+                    scope_list(&VALID_UPDATE_SCOPES)
+                )));
+            }
+        },
+        None => PluginScope::User,
+    };
+    if cowork && scope != PluginScope::User {
+        return cli_error(Some(COWORK_SCOPE_ERROR));
+    }
+    plugin_cli_commands::update_plugin_cli(plugin, scope).await
 }
 
 /// The field a marketplace source of this kind is described by.

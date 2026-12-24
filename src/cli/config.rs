@@ -104,7 +104,6 @@ pub struct CliConfig {
     pub agent: Option<String>,
     pub agents_json: Option<String>,
     pub plugin_dirs: Vec<PathBuf>,
-    pub cowork: bool,
 
     // --- Teammate / swarm ---
     pub agent_id: Option<String>,

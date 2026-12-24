@@ -1038,16 +1038,6 @@ pub fn apply_live_startup_flags(argv: &[String]) -> Result<(), String> {
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>();
     bootstrap::state::set_inline_plugins(inline_plugins);
-    // CC `cli/handlers/plugins.ts:105` and the like:
-    // `if (options.cowork) setUseCoworkPlugins(true)`. CC takes `--cowork`
-    // only on the plugin and marketplace subcommands (`main.tsx:5797-5799`);
-    // this port accepts it on any command.
-    if argv
-        .iter()
-        .any(|arg| arg == "--cowork" || arg == "--cowork=true")
-    {
-        bootstrap::state::set_use_cowork_plugins(true);
-    }
     Ok(())
 }
 

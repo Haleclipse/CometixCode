@@ -42,7 +42,7 @@ pub fn is_installable_scope(scope: PluginScope) -> bool {
     VALID_INSTALLABLE_SCOPES.contains(&scope)
 }
 // Source scope string union projected by the existing enum at Rust boundaries.
-fn scope_name(scope: PluginScope) -> &'static str {
+pub(crate) fn scope_name(scope: PluginScope) -> &'static str {
     match scope {
         PluginScope::User => "user",
         PluginScope::Project => "project",

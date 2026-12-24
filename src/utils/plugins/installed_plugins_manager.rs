@@ -466,7 +466,7 @@ pub fn remove_all_plugins_for_marketplace(
                 }
             }
         }
-        plugins.remove(&id);
+        plugins.shift_remove(&id);
         log_for_debugging(&format!(
             "Removed installed plugin for marketplace removal: {id}"
         ));
@@ -498,7 +498,7 @@ pub fn remove_plugin_installation(
             && entry.get("projectPath").and_then(Value::as_str) == project_path)
     });
     if installations.is_empty() {
-        plugins.remove(plugin_id);
+        plugins.shift_remove(plugin_id);
     }
     save_installed_plugins_v2(Arc::new(Mutex::new(data)))?;
     log_for_debugging(&format!(

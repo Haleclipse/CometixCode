@@ -5,8 +5,17 @@
 //! owning settings or other option semantics.
 
 use super::config::CliConfig;
-use crate::utils::commander::Command;
+use crate::utils::commander::{Command, Invocation};
 use std::path::PathBuf;
+
+/// The required argument commander has already checked for.
+fn first_argument(invocation: &Invocation) -> &str {
+    invocation
+        .args
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default()
+}
 
 /// Maps to: CC `main.tsx:5421-6219`, the commands commander registers for the
 /// program. One with no action is not ported yet. Not registered here: the
@@ -120,42 +129,70 @@ pub fn program_commands() -> Command {
             Command::new("logout")
                 .action(|_, rt| rt.block_on(crate::cli::handlers::auth::auth_logout())),
         );
-    // CC `main.tsx:5802-5880`; `--cowork` is read from argv by the startup
-    // flags.
+    // CC `main.tsx:5797-6015`; `--cowork` is `hideHelp()`.
     let marketplace = Command::new("marketplace")
-        .command(Command::new("add"))
+        .command(
+            Command::new("add")
+                .argument("<source>")
+                .hidden_option("--cowork")
+                .option("--sparse <paths...>")
+                .option("--scope <scope>")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::marketplace_add_handler(
+                        first_argument(invocation),
+                        invocation.values("--sparse"),
+                        invocation.value("--scope"),
+                    ))
+                }),
+        )
         .command(
             Command::new("list")
                 .option("--json")
-                .option("--cowork")
+                .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::marketplace_list_handler(
                         invocation.flag("--json"),
                     ))
                 }),
         )
-        .command(Command::new("remove").alias("rm"))
-        .command(Command::new("update"));
+        .command(
+            Command::new("remove")
+                .alias("rm")
+                .argument("<name>")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::marketplace_remove_handler(
+                        first_argument(invocation),
+                    ))
+                }),
+        )
+        .command(
+            Command::new("update")
+                .argument("[name]")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::marketplace_update_handler(
+                        invocation.args.first().map(String::as_str),
+                    ))
+                }),
+        );
     let plugin = Command::new("plugin")
         .alias("plugins")
         .command(
             Command::new("validate")
                 .argument("<path>")
-                .option("--cowork")
+                .hidden_option("--cowork")
                 .action(|invocation, rt| {
-                    let path = invocation
-                        .args
-                        .first()
-                        .map(String::as_str)
-                        .unwrap_or_default();
-                    rt.block_on(crate::cli::handlers::plugins::plugin_validate_handler(path))
+                    rt.block_on(crate::cli::handlers::plugins::plugin_validate_handler(
+                        first_argument(invocation),
+                    ))
                 }),
         )
         .command(
             Command::new("list")
                 .option("--json")
                 .option("--available")
-                .option("--cowork")
+                .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_list_handler(
                         invocation.flag("--json"),
@@ -164,9 +201,78 @@ pub fn program_commands() -> Command {
                 }),
         )
         .command(marketplace)
-        .command(Command::new("install").alias("i"))
-        .command(Command::new("uninstall").alias("remove").alias("rm"));
-    let plugin = named(plugin, &["enable", "disable", "update"]);
+        .command(
+            Command::new("install")
+                .alias("i")
+                .argument("<plugin>")
+                .option("-s, --scope <scope>")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_install_handler(
+                        first_argument(invocation),
+                        invocation.value("--scope"),
+                        invocation.flag("--cowork"),
+                    ))
+                }),
+        )
+        .command(
+            Command::new("uninstall")
+                .alias("remove")
+                .alias("rm")
+                .argument("<plugin>")
+                .option("-s, --scope <scope>")
+                .option("--keep-data")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_uninstall_handler(
+                        first_argument(invocation),
+                        invocation.value("--scope"),
+                        invocation.flag("--cowork"),
+                        invocation.flag("--keep-data"),
+                    ))
+                }),
+        )
+        .command(
+            Command::new("enable")
+                .argument("<plugin>")
+                .option("-s, --scope <scope>")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_enable_handler(
+                        first_argument(invocation),
+                        invocation.value("--scope"),
+                        invocation.flag("--cowork"),
+                    ))
+                }),
+        )
+        .command(
+            Command::new("disable")
+                .argument("[plugin]")
+                .option("-a, --all")
+                .option("-s, --scope <scope>")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_disable_handler(
+                        invocation.args.first().map(String::as_str),
+                        invocation.value("--scope"),
+                        invocation.flag("--cowork"),
+                        invocation.flag("--all"),
+                    ))
+                }),
+        )
+        .command(
+            Command::new("update")
+                .argument("<plugin>")
+                .option("-s, --scope <scope>")
+                .hidden_option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_update_handler(
+                        first_argument(invocation),
+                        invocation.value("--scope"),
+                        invocation.flag("--cowork"),
+                    ))
+                }),
+        );
 
     let mut program = Command::new("claude")
         .command(mcp)
@@ -421,7 +527,6 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             "--mcp-debug" => config.mcp_debug = true,
             "--ide" => config.ide = true,
             "--strict-mcp-config" => config.strict_mcp_config = true,
-            "--cowork" | "--cowork=true" => config.cowork = true,
             "--chrome" => config.chrome = Some(true),
             "--no-chrome" => config.chrome = Some(false),
             // CC `main.tsx:5201-5204`, `:5368-5373`: both take an optional
