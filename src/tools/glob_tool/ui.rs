@@ -70,12 +70,13 @@ pub fn parse_output(value: &serde_json::Value) -> Option<Output> {
     })
 }
 
-/// Serializes [`Output`] back to CC's exact `toolUseResult` wire shape.
+/// Serializes [`Output`] back to CC's exact `toolUseResult` wire shape, in
+/// the order `GlobTool.call` builds it.
 pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
     serde_json::json!({
+        "filenames": output.filenames,
         "durationMs": output.duration_ms,
         "numFiles": output.num_files,
-        "filenames": output.filenames,
         "truncated": output.truncated,
     })
 }

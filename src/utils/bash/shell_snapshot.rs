@@ -239,6 +239,8 @@ fn run_snapshot_command(
                 crate::utils::subprocess_env::apply_process_env_std(&mut taskkill);
                 let _ = taskkill
                     .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .status();
             }
             let _ = child.kill();

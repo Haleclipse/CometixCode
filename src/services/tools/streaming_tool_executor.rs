@@ -1293,7 +1293,7 @@ fn synthetic_error_update(
 /// The text of a caught panic payload: `panic!` with a literal carries a
 /// `&str`, with formatting a `String`. Rust-only, standing in for CC's
 /// `error.message` on a thrown `Error`.
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()

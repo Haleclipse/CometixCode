@@ -436,6 +436,57 @@ pub fn mcp_add_from_desktop_handler(scope: Option<&str>, rt: &tokio::runtime::Ru
     0
 }
 
+/// Maps to: CC `mcpServeHandler` (`mcp.tsx:75-101`), with the steps of
+/// `setup()` (`setup.ts`) this run reaches written out.
+pub fn mcp_serve_handler(debug: bool, verbose: bool, rt: &tokio::runtime::Runtime) -> i32 {
+    crate::services::analytics::log_event("tengu_mcp_start", serde_json::json!({}));
+    let provided_cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => return cli_error(Some(&error.to_string())),
+    };
+    if let Err(error) = std::fs::metadata(&provided_cwd) {
+        if crate::utils::errors::is_fs_inaccessible(&error) {
+            return cli_error(Some(&format!(
+                "Error: Directory {} does not exist",
+                provided_cwd.display()
+            )));
+        }
+        return cli_error(Some(&error.to_string()));
+    }
+
+    let is_bare = crate::utils::env_utils::is_bare_mode();
+    if !is_bare && crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        crate::utils::swarm::backends::teammate_mode_snapshot::capture_teammate_mode_snapshot();
+    }
+    crate::setup::restore_interrupted_terminal_backup(rt);
+    let _ = crate::utils::hooks::hooks_config_snapshot::load_hooks_config_from_settings_sources();
+    let cwd = provided_cwd.to_string_lossy();
+    crate::utils::hooks::file_changed_watcher::initialize_file_changed_watcher(&cwd);
+    // `setup.ts:315-329`.
+    let sync_plugin_install = crate::bootstrap::state::get_is_non_interactive_session()
+        && crate::utils::env_utils::is_env_truthy(
+            crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL").as_deref(),
+        );
+    if !is_bare {
+        if !sync_plugin_install {
+            if let Err(error) = crate::utils::plugins::load_plugin_hooks::load_plugin_hooks() {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Warning: Failed to load plugin hooks: {error}"
+                ));
+            }
+            crate::utils::plugins::load_plugin_hooks::setup_plugin_hook_hot_reload();
+        }
+        crate::utils::session_file_access_hooks::register_session_file_access_hooks();
+    }
+
+    match rt.block_on(crate::entrypoints::mcp::start_mcp_server(
+        &cwd, debug, verbose,
+    )) {
+        Ok(()) => 0,
+        Err(error) => cli_error(Some(&format!("Error: Failed to start MCP server: {error}"))),
+    }
+}
+
 /// Maps to: CC `mcpResetChoicesHandler` (`mcp.tsx:443-455`).
 pub fn mcp_reset_choices_handler() -> i32 {
     crate::services::analytics::log_event("tengu_mcp_reset_mcpjson_choices", serde_json::json!({}));

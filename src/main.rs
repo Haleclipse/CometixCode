@@ -2170,8 +2170,14 @@ pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::
 
     // `--mcp-debug` is declared but read by nothing in CC (`main.tsx:1409-1413`,
     // deprecated for `--debug`), so it does not turn debug mode on.
+    // CC `isDebugMode` scans argv (`debug.ts:49-50`), so a command's own `-d`
+    // or `--debug` counts too.
     utils::debug::init_from_parts(
-        config.debug,
+        config.debug
+            || config
+                .argv
+                .iter()
+                .any(|arg| arg == "--debug" || arg == "-d"),
         config.debug_to_stderr,
         config.debug_file.clone(),
         config.debug_filter.as_deref(),
@@ -2310,20 +2316,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         bootstrap::state::switch_session(session_id.to_string(), None);
     }
 
-    // Maps to: CC setup.ts:115-158, interactive-only interrupted Terminal.app
-    // recovery before setup continues. This is the existing setup integration
-    // boundary; backup policy remains in utils/appleTerminalBackup's owner.
-    if !bootstrap::state::get_is_non_interactive_session() {
-        use utils::apple_terminal_backup::RestoreResult;
-        match rt.block_on(utils::apple_terminal_backup::check_and_restore_terminal_backup()) {
-            Ok(RestoreResult::Restored) => println!("{}", chalk::Chalk::new().yellow().apply(
-                "Detected an interrupted Terminal.app setup. Your original settings have been restored. You may need to restart Terminal.app for the changes to take effect.")),
-            Ok(RestoreResult::Failed { backup_path }) => eprintln!("{}", chalk::Chalk::new().red().apply(&format!(
-                "Failed to restore Terminal.app settings. Please manually restore your original settings with: defaults import com.apple.Terminal {backup_path}."))),
-            Ok(RestoreResult::NoBackup) => {},
-            Err(error) => utils::log::log_error(utils::log::LogError::new(error.to_string())),
-        }
-    }
+    crate::setup::restore_interrupted_terminal_backup(&rt);
 
     // Maps to: CC `setup.ts:163-172`: the hooks snapshot is captured once the
     // cwd is set — here, unless something already has — and the FileChanged

@@ -748,8 +748,11 @@ fn terminate_process_tree(child: &mut Child) {
         let mut command = std::process::Command::new("taskkill");
         // tree-kill `exec('taskkill ...')` inherits process.env; the carrier is its counterpart.
         crate::utils::subprocess_env::apply_process_env_std(&mut command);
+        // Captured by tree-kill's `exec`; `mcp serve` speaks on stdout.
         let _ = command
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     let _ = child.kill();

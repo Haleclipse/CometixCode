@@ -173,7 +173,10 @@ tracing = "0.1"
 rmcp = { version = "3.5.1", default-features = false, features = [
     "client",
     "elicitation",
+    # `claude mcp serve` (entrypoints/mcp.rs).
+    "server",
     "transport-child-process",
+    "transport-io",
     "transport-streamable-http-client-reqwest",
 ] }
 

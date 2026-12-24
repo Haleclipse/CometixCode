@@ -495,6 +495,14 @@ impl crate::tool::ToolCall for ToolSearchTool {
         }
     }
 
+    /// Maps to: CC recording `data` as the message's `toolUseResult`.
+    fn tool_use_result(&self, data: &crate::tool::ToolOutput) -> Option<serde_json::Value> {
+        match data {
+            crate::tool::ToolOutput::ToolSearch(output) => Some(tool_search_output_json(output)),
+            _ => None,
+        }
+    }
+
     // CC `ToolSearchTool` defines NO `renderToolResultMessage` (and
     // `userFacingName: () => ''`) — the render layer hides success rows by
     // name (`success_tool_result_is_nonvisual`); errors keep the generic

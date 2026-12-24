@@ -23,17 +23,20 @@ fn first_argument(invocation: &Invocation) -> &str {
 /// ant-only ones.
 pub fn program_commands() -> Command {
     use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
-    let named = |mut parent: Command, names: &[&'static str]| {
-        for name in names {
-            parent = parent.command(Command::new(name));
-        }
-        parent
-    };
-
-    let mut mcp = crate::commands::mcp::add_command::register_mcp_add_command(named(
-        Command::new("mcp"),
-        &["serve"],
-    ));
+    // CC `main.tsx:5429-5443`.
+    let serve = Command::new("serve")
+        .option("-d, --debug")
+        .option("--verbose")
+        .action(|invocation, rt| {
+            crate::cli::handlers::mcp::mcp_serve_handler(
+                invocation.flag("--debug"),
+                invocation.flag("--verbose"),
+                rt,
+            )
+        });
+    let mut mcp = crate::commands::mcp::add_command::register_mcp_add_command(
+        Command::new("mcp").command(serve),
+    );
     if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
         mcp = crate::commands::mcp::xaa_idp_command::register_mcp_xaa_idp_command(mcp);
     }
