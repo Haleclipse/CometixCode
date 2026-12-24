@@ -305,6 +305,48 @@ pub fn format_log_metadata(
     parts.join(" · ")
 }
 
+/// Maps to: CC `utils/format.ts:238-289` `formatResetTime`, en-US. CC names
+/// the zone by its IANA id (`utils/intl.ts#getTimeZone`); chrono's `%Z` on a
+/// local time is the offset (`+08:00`).
+pub fn format_reset_time(timestamp: f64, show_timezone: bool, show_time: bool) -> Option<String> {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+
+    if timestamp == 0.0 || !timestamp.is_finite() {
+        return None;
+    }
+    let date = Local.timestamp_opt(timestamp as i64, 0).single()?;
+    let now = Local::now();
+    let on_the_hour = date.minute() == 0;
+    let mut rendered = if timestamp - now.timestamp() as f64 > 24.0 * 60.0 * 60.0 {
+        let pattern = match (date.year() != now.year(), show_time, on_the_hour) {
+            (true, true, true) => "%b %-d, %Y, %-I%P",
+            (true, true, false) => "%b %-d, %Y, %-I:%M%P",
+            (false, true, true) => "%b %-d, %-I%P",
+            (false, true, false) => "%b %-d, %-I:%M%P",
+            (true, false, _) => "%b %-d, %Y",
+            (false, false, _) => "%b %-d",
+        };
+        date.format(pattern).to_string()
+    } else if on_the_hour {
+        date.format("%-I%P").to_string()
+    } else {
+        date.format("%-I:%M%P").to_string()
+    };
+    if show_timezone {
+        rendered.push_str(&format!(" ({})", now.format("%Z")));
+    }
+    Some(rendered)
+}
+
+/// Maps to: CC `utils/format.ts:291-298` `formatResetText`, which prints an
+/// unusable time as `undefined`.
+pub fn format_reset_text(resets_at: &str, show_timezone: bool, show_time: bool) -> String {
+    chrono::DateTime::parse_from_rfc3339(resets_at)
+        .ok()
+        .and_then(|date| format_reset_time(date.timestamp() as f64, show_timezone, show_time))
+        .unwrap_or_else(|| "undefined".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

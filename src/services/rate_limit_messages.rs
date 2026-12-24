@@ -2,9 +2,8 @@
 //!
 //! Maps to: CC `services/rateLimitMessages.ts:1-344`.
 
-use chrono::{Datelike, Local, TimeZone, Timelike};
-
 use crate::services::claude_ai_limits::{ClaudeAiLimits, QuotaStatus, RateLimitType};
+use crate::utils::format::format_reset_time;
 
 pub const RATE_LIMIT_ERROR_PREFIXES: [&str; 5] = [
     "You've hit your",
@@ -80,34 +79,6 @@ pub fn is_rate_limit_error_message(text: &str) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
-fn local_timezone_name() -> String {
-    Local::now().format("%Z").to_string()
-}
-
-fn format_reset_time(timestamp: f64) -> Option<String> {
-    if timestamp == 0.0 || !timestamp.is_finite() {
-        return None;
-    }
-    let date = Local.timestamp_opt(timestamp as i64, 0).single()?;
-    let now = Local::now();
-    let more_than_day = timestamp - now.timestamp() as f64 > 24.0 * 60.0 * 60.0;
-    let mut rendered = if more_than_day {
-        let include_year = date.year() != now.year();
-        match (include_year, date.minute() == 0) {
-            (true, true) => date.format("%b %-d, %Y, %-I%P").to_string(),
-            (true, false) => date.format("%b %-d, %Y, %-I:%M%P").to_string(),
-            (false, true) => date.format("%b %-d, %-I%P").to_string(),
-            (false, false) => date.format("%b %-d, %-I:%M%P").to_string(),
-        }
-    } else if date.minute() == 0 {
-        date.format("%-I%P").to_string()
-    } else {
-        date.format("%-I:%M%P").to_string()
-    };
-    rendered.push_str(&format!(" ({})", local_timezone_name()));
-    Some(rendered)
-}
-
 fn limit_name(
     rate_limit_type: Option<RateLimitType>,
     context: &RateLimitUiContext,
@@ -169,7 +140,9 @@ fn early_warning_text(limits: &ClaudeAiLimits, context: &RateLimitUiContext) -> 
         .utilization
         .filter(|usage| *usage > 0.0)
         .map(|usage| (usage * 100.0).floor() as u64);
-    let reset = limits.resets_at.and_then(format_reset_time);
+    let reset = limits
+        .resets_at
+        .and_then(|time| format_reset_time(time, true, true));
     let upsell = warning_upsell(Some(rate_limit_type), context);
     let base = match (used, reset) {
         (Some(used), Some(reset)) => {
@@ -211,11 +184,13 @@ fn format_limit_reached_text(limit: &str, reset: &str) -> String {
 fn limit_reached_text(limits: &ClaudeAiLimits, context: &RateLimitUiContext) -> String {
     let reset = limits
         .resets_at
-        .and_then(format_reset_time)
+        .and_then(|time| format_reset_time(time, true, true))
         .map(|reset| format!(" · resets {reset}"))
         .unwrap_or_default();
     if limits.overage_status == Some(QuotaStatus::Rejected) {
-        let overage_reset = limits.overage_resets_at.and_then(format_reset_time);
+        let overage_reset = limits
+            .overage_resets_at
+            .and_then(|time| format_reset_time(time, true, true));
         let earliest = match (limits.resets_at, limits.overage_resets_at) {
             (Some(standard), Some(overage)) if standard < overage => limits.resets_at,
             (Some(_), Some(_)) => limits.overage_resets_at,
@@ -223,7 +198,7 @@ fn limit_reached_text(limits: &ClaudeAiLimits, context: &RateLimitUiContext) -> 
             (None, Some(_)) => limits.overage_resets_at,
             (None, None) => None,
         }
-        .and_then(format_reset_time)
+        .and_then(|time| format_reset_time(time, true, true))
         .or(overage_reset)
         .map(|reset| format!(" · resets {reset}"))
         .unwrap_or_default();
@@ -299,7 +274,7 @@ pub fn get_using_overage_text(limits: &ClaudeAiLimits, context: &RateLimitUiCont
     }
     let reset = limits
         .resets_at
-        .and_then(format_reset_time)
+        .and_then(|time| format_reset_time(time, true, true))
         .map(|reset| format!(" · Your {name} resets {reset}"))
         .unwrap_or_default();
     format!("You're now using extra usage{reset}")

@@ -52,3 +52,6 @@ pub mod errors;
 /// Retry logic with exponential backoff, jitter, 529 fallback, and keep-alive.
 /// Maps to: CC services/api/withRetry.ts
 pub mod with_retry;
+
+/// Maps to: CC `services/api/usage.ts`.
+pub mod usage;
