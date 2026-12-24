@@ -577,9 +577,9 @@ mod tests {
                     transport: Transport::Http,
                     command: None,
                     args: Vec::new(),
-                    env: std::collections::BTreeMap::new(),
+                    env: None,
                     url: Some("https://example.test/mcp".to_string()),
-                    headers: std::collections::BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -630,9 +630,9 @@ mod tests {
             transport: Transport::Http,
             command: None,
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: Some(url.to_string()),
-            headers: BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: None,
             ide_running_in_windows: None,
@@ -645,7 +645,7 @@ mod tests {
             "signed-in",
             "http",
             "https://in.example/mcp",
-            &BTreeMap::new(),
+            None,
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

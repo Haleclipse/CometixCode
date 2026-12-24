@@ -151,7 +151,7 @@ fn resolve_plugin_mcp_config_readonly(
     let is_stdio = plugin_mcp_config_is_stdio(&config);
     let existing_env = config.env.take();
     config.env = if is_stdio {
-        let mut env = std::collections::HashMap::new();
+        let mut env = indexmap::IndexMap::new();
         // Maps to CC `resolvePluginMcpEnvironment(...)`: stdio plugin MCP
         // servers always receive CLAUDE_PLUGIN_ROOT and CLAUDE_PLUGIN_DATA.
         // DATA is created via getPluginDataDir even when no config string
@@ -707,14 +707,13 @@ mod tests {
         let expected_command = root.join("inline-mcp").to_string_lossy().to_string();
         assert_eq!(inline.command.as_deref(), Some(expected_command.as_str()));
         assert_eq!(inline.args, vec!["--ok".to_string()]);
+        let env = inline.env.as_ref().expect("stdio env");
         assert_eq!(
-            inline.env.get("CLAUDE_PLUGIN_ROOT").map(String::as_str),
+            env.get("CLAUDE_PLUGIN_ROOT").map(String::as_str),
             Some(root.to_string_lossy().as_ref())
         );
         assert!(
-            inline
-                .env
-                .get("CLAUDE_PLUGIN_DATA")
+            env.get("CLAUDE_PLUGIN_DATA")
                 .is_some_and(|value| value.ends_with("toolbox-inline"))
         );
         assert_eq!(inline.scope, ConfigScope::Dynamic);
@@ -774,8 +773,8 @@ mod tests {
         let configured = scoped.get(&configured_key).expect("configured server");
         assert_eq!(configured.url.as_deref(), Some("https://example.test/mcp"));
         assert_eq!(
-            configured.headers.get("Authorization").map(String::as_str),
-            Some("Bearer plain-token")
+            configured.headers.as_ref().expect("headers")["Authorization"],
+            "Bearer plain-token"
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].source(), "missing");
@@ -867,8 +866,8 @@ mod tests {
         let configured = scoped.get(&configured_key).expect("configured server");
         assert_eq!(configured.url.as_deref(), Some("https://channel.test/mcp"));
         assert_eq!(
-            configured.headers.get("Authorization").map(String::as_str),
-            Some("Bearer secure-channel-token")
+            configured.headers.as_ref().expect("headers")["Authorization"],
+            "Bearer secure-channel-token"
         );
 
         let _ = std::fs::remove_dir_all(config_home);
@@ -902,8 +901,8 @@ mod tests {
         let remote = scoped.get("plugin:toolbox:remote").expect("remote server");
         assert_eq!(remote.url.as_deref(), Some("https://fallback.test/mcp"));
         assert_eq!(
-            remote.headers.get("Authorization").map(String::as_str),
-            Some("Bearer ${COMETIX_PLUGIN_MCP_TOKEN}")
+            remote.headers.as_ref().expect("headers")["Authorization"],
+            "Bearer ${COMETIX_PLUGIN_MCP_TOKEN}"
         );
         assert_eq!(
             errors,
@@ -1188,7 +1187,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["plugin:demo:z"]
         );
-        assert_eq!(result.servers["plugin:demo:z"].env["CHOSEN"], "z");
+        assert_eq!(
+            result.servers["plugin:demo:z"].env.as_ref().expect("env")["CHOSEN"],
+            "z"
+        );
         // Numeric names must follow JS own-key order before the prefix makes
         // them ordinary string names. Insertion alone is not sufficient.
         let inline: Value =

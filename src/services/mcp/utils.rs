@@ -118,8 +118,10 @@ pub fn ensure_transport(transport: Option<&str>) -> anyhow::Result<Transport> {
 }
 
 /// Maps to: CC `services/mcp/utils.ts#parseHeaders`.
-pub fn parse_headers(header_array: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut headers = BTreeMap::new();
+pub fn parse_headers(
+    header_array: &[String],
+) -> anyhow::Result<indexmap::IndexMap<String, String>> {
+    let mut headers = indexmap::IndexMap::new();
     for header in header_array {
         let Some(colon_index) = header.find(':') else {
             return Err(anyhow::anyhow!(
@@ -283,7 +285,7 @@ fn sorted_json_value(value: &Value) -> Value {
     }
 }
 
-fn string_map_value(values: &BTreeMap<String, String>) -> Value {
+fn string_map_value(values: &indexmap::IndexMap<String, String>) -> Value {
     let mut object = Map::new();
     for (key, value) in values {
         object.insert(key.clone(), Value::String(value.clone()));
@@ -306,14 +308,14 @@ fn scoped_mcp_config_hash_payload(config: &ScopedMcpServerConfig) -> Value {
             Value::Array(config.args.iter().cloned().map(Value::String).collect()),
         );
     }
-    if !config.env.is_empty() {
-        object.insert("env".to_string(), string_map_value(&config.env));
+    if let Some(env) = &config.env {
+        object.insert("env".to_string(), string_map_value(env));
     }
     if let Some(url) = &config.url {
         object.insert("url".to_string(), Value::String(url.clone()));
     }
-    if !config.headers.is_empty() {
-        object.insert("headers".to_string(), string_map_value(&config.headers));
+    if let Some(headers) = &config.headers {
+        object.insert("headers".to_string(), string_map_value(headers));
     }
     if let Some(headers_helper) = &config.headers_helper {
         object.insert(
@@ -725,8 +727,9 @@ mod tests {
     fn hash_mcp_config_ignores_scope_and_sorts_nested_objects() {
         let mut first = scoped_config(Transport::Http);
         first.scope = ConfigScope::User;
-        first.headers.insert("z".to_string(), "last".to_string());
-        first.headers.insert("a".to_string(), "first".to_string());
+        let headers = first.headers.get_or_insert_default();
+        headers.insert("z".to_string(), "last".to_string());
+        headers.insert("a".to_string(), "first".to_string());
         first.oauth = Some(serde_json::json!({
             "clientId": "abc",
             "xaa": true,
@@ -735,9 +738,10 @@ mod tests {
 
         let mut second = first.clone();
         second.scope = ConfigScope::Project;
-        second.headers.clear();
-        second.headers.insert("a".to_string(), "first".to_string());
-        second.headers.insert("z".to_string(), "last".to_string());
+        second.headers = Some(indexmap::IndexMap::from([
+            ("a".to_string(), "first".to_string()),
+            ("z".to_string(), "last".to_string()),
+        ]));
         second.oauth = Some(serde_json::json!({
             "nested": { "a": 1, "b": 2 },
             "xaa": true,
@@ -871,10 +875,10 @@ mod tests {
             transport,
             command: (transport == Transport::Stdio).then(|| "agent-mcp".to_string()),
             args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
+            env: None,
             url: matches!(transport, Transport::Sse | Transport::Http | Transport::Ws)
                 .then(|| "https://example.test/mcp".to_string()),
-            headers: std::collections::BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: None,
             ide_running_in_windows: None,

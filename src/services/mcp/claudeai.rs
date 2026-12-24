@@ -6,7 +6,7 @@
 
 use crate::services::mcp::normalization::normalize_name_for_mcp;
 use crate::services::mcp::types::{ConfigScope, ScopedMcpServerConfig, Transport};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const MCP_SERVERS_BETA_HEADER: &str = "mcp-servers-2025-12-04";
 
@@ -128,9 +128,9 @@ mod runtime {
                                 transport: Transport::ClaudeAiProxy,
                                 command: None,
                                 args: Vec::new(),
-                                env: BTreeMap::new(),
+                                env: None,
                                 url: Some(server.url),
-                                headers: BTreeMap::new(),
+                                headers: None,
                                 headers_helper: None,
                                 oauth: None,
                                 ide_running_in_windows: None,

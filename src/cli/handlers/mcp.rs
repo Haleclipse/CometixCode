@@ -84,9 +84,9 @@ pub async fn mcp_get_handler(name: &str) -> i32 {
         Transport::Sse | Transport::Http => {
             println!("  Type: {}", server.transport.as_str());
             println!("  URL: {}", server.url.as_deref().unwrap_or("undefined"));
-            if !server.headers.is_empty() {
+            if let Some(headers) = &server.headers {
                 println!("  Headers:");
-                for (key, value) in &server.headers {
+                for (key, value) in headers {
                     println!("    {key}: {value}");
                 }
             }
@@ -99,9 +99,9 @@ pub async fn mcp_get_handler(name: &str) -> i32 {
                 server.command.as_deref().unwrap_or("undefined")
             );
             println!("  Args: {}", server.args.join(" "));
-            if !server.env.is_empty() {
+            if let Some(env) = &server.env {
                 println!("  Environment:");
-                for (key, value) in &server.env {
+                for (key, value) in env {
                     println!("    {key}={value}");
                 }
             }

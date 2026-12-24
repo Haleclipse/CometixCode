@@ -1,7 +1,7 @@
 //! Maps to: CC `services/mcp/types.ts`.
 
 use crate::utils::zod::{self, Schema};
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 use std::sync::OnceLock;
 
 /// Maps to: CC `ConfigScope`.
@@ -78,7 +78,7 @@ pub fn transport_from_config(config: &crate::utils::config::McpServerConfig) -> 
 }
 
 /// Maps to: CC `ScopedMcpServerConfig`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ScopedMcpServerConfig {
     pub scope: ConfigScope,
     pub transport: Transport,
@@ -86,9 +86,11 @@ pub struct ScopedMcpServerConfig {
     pub name: Option<String>,
     pub command: Option<String>,
     pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    /// CC `env?` / `headers?`: in the config's key order, and `{}` is not the
+    /// same as absent.
+    pub env: Option<IndexMap<String, String>>,
     pub url: Option<String>,
-    pub headers: BTreeMap<String, String>,
+    pub headers: Option<IndexMap<String, String>>,
     pub headers_helper: Option<String>,
     pub oauth: Option<serde_json::Value>,
     pub ide_name: Option<String>,
@@ -100,6 +102,60 @@ pub struct ScopedMcpServerConfig {
     pub plugin_source: Option<String>,
 }
 
+/// `jsonStringify` equality of two `env` or `headers` objects: the same
+/// entries in the same order.
+pub(crate) fn same_entries(
+    a: &Option<IndexMap<String, String>>,
+    b: &Option<IndexMap<String, String>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().eq(b.iter()),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// As the serialized config CC keys its connection memo on
+/// (`getServerCacheKey`), where the order of `env` and `headers` counts.
+impl PartialEq for ScopedMcpServerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // No `..`: a new field must be compared here.
+        let Self {
+            scope,
+            transport,
+            name,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            headers_helper,
+            oauth,
+            ide_name,
+            ide_running_in_windows,
+            auth_token,
+            id,
+            plugin_source,
+        } = self;
+        *scope == other.scope
+            && *transport == other.transport
+            && *name == other.name
+            && *command == other.command
+            && *args == other.args
+            && same_entries(env, &other.env)
+            && *url == other.url
+            && same_entries(headers, &other.headers)
+            && *headers_helper == other.headers_helper
+            && *oauth == other.oauth
+            && *ide_name == other.ide_name
+            && *ide_running_in_windows == other.ide_running_in_windows
+            && *auth_token == other.auth_token
+            && *id == other.id
+            && *plugin_source == other.plugin_source
+    }
+}
+
+impl Eq for ScopedMcpServerConfig {}
+
 impl ScopedMcpServerConfig {
     pub fn from_config(scope: ConfigScope, config: &crate::utils::config::McpServerConfig) -> Self {
         Self {
@@ -108,14 +164,9 @@ impl ScopedMcpServerConfig {
             name: config.name.clone(),
             command: config.command.clone(),
             args: config.args.clone().unwrap_or_default(),
-            env: config.env.clone().unwrap_or_default().into_iter().collect(),
+            env: config.env.clone(),
             url: config.url.clone(),
-            headers: config
-                .headers
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            headers: config.headers.clone(),
             headers_helper: config.headers_helper.clone(),
             oauth: config.oauth.clone(),
             ide_name: config.ide_name.clone(),
@@ -345,9 +396,9 @@ impl ScopedMcpServerConfig {
             transport: Transport::Stdio,
             command: Some(command.to_string()),
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: None,
-            headers: BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: None,
             ide_running_in_windows: None,

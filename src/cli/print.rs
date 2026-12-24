@@ -5012,11 +5012,8 @@ fn build_mcp_server_statuses(
                     });
                     // CC's `headers` and `oauth` are `undefined` when the
                     // config has none, and `JSON.stringify` leaves them out.
-                    // The port's headers map cannot tell an explicit `{}`
-                    // from none, nor keep their order; both wait on the
-                    // ordered headers map.
-                    if !config.headers.is_empty() {
-                        status["headers"] = serde_json::json!(config.headers);
+                    if let Some(headers) = &config.headers {
+                        status["headers"] = serde_json::json!(headers);
                     }
                     if let Some(oauth) = &config.oauth {
                         status["oauth"] = oauth.clone();

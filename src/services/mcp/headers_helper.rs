@@ -4,9 +4,9 @@
 //! header merging. Transport/client setup calls into this service module rather
 //! than embedding `headersHelper` process execution in `client.rs`.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -21,7 +21,7 @@ fn is_mcp_server_from_project_or_local_settings(config: &ScopedMcpServerConfig) 
 pub async fn get_mcp_headers_from_helper(
     server_name: &str,
     config: &ScopedMcpServerConfig,
-) -> Option<BTreeMap<String, String>> {
+) -> Option<IndexMap<String, String>> {
     let helper = config
         .headers_helper
         .as_deref()
@@ -92,7 +92,7 @@ pub async fn get_mcp_headers_from_helper(
         return None;
     };
 
-    let mut headers = BTreeMap::new();
+    let mut headers = IndexMap::new();
     for (key, value) in object {
         let Some(value) = value.as_str() else {
             tracing::warn!(
@@ -118,8 +118,8 @@ pub async fn get_mcp_headers_from_helper(
 pub async fn get_mcp_server_headers(
     server_name: &str,
     config: &ScopedMcpServerConfig,
-) -> BTreeMap<String, String> {
-    let mut headers = config.headers.clone();
+) -> IndexMap<String, String> {
+    let mut headers = config.headers.clone().unwrap_or_default();
     if let Some(dynamic_headers) = get_mcp_headers_from_helper(server_name, config).await {
         headers.extend(dynamic_headers);
     }
@@ -150,12 +150,12 @@ mod tests {
             transport: Transport::Http,
             command: None,
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: Some("https://example.com/mcp".to_string()),
-            headers: BTreeMap::from([
+            headers: Some(IndexMap::from([
                 ("X-Static".to_string(), "static".to_string()),
                 ("X-Override".to_string(), "static".to_string()),
-            ]),
+            ])),
             headers_helper: helper,
             oauth: None,
             ide_running_in_windows: None,

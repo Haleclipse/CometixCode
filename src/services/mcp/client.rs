@@ -19,7 +19,7 @@ use super::elicitation_handler::{
 };
 use super::types::{
     ConnectedMcpServer, McpServerConnection, McpServerConnectionType, ScopedMcpServerConfig,
-    ServerResource, Transport,
+    ServerResource, Transport, same_entries,
 };
 use crate::state::app_state_store::McpState;
 // CC's `String(...)` / template-literal conversion on MCP payload fields
@@ -66,9 +66,9 @@ pub fn are_mcp_configs_equal(a: &ScopedMcpServerConfig, b: &ScopedMcpServerConfi
         && a.ide_running_in_windows == b.ide_running_in_windows
         && a.command == b.command
         && a.args == b.args
-        && a.env == b.env
+        && same_entries(&a.env, &b.env)
         && a.url == b.url
-        && a.headers == b.headers
+        && same_entries(&a.headers, &b.headers)
         && a.headers_helper == b.headers_helper
         && a.oauth == b.oauth
         && a.ide_name == b.ide_name
@@ -2112,7 +2112,7 @@ mod runtime {
     /// `...init?.headers` spreads to nothing, so they are not sent.
     struct SseEventSourceFetch {
         provider: Arc<crate::services::mcp::auth::ClaudeAuthProvider>,
-        combined_headers: BTreeMap<String, String>,
+        combined_headers: indexmap::IndexMap<String, String>,
     }
 
     impl EventSourceFetch for SseEventSourceFetch {
@@ -2343,7 +2343,7 @@ mod runtime {
         };
         // CC client.ts:953-956: `{ ...subprocessEnv(), ...serverRef.env }`.
         crate::utils::subprocess_env::apply_subprocess_env(&mut cmd);
-        cmd.envs(&config.env);
+        cmd.envs(config.env.iter().flatten());
         cmd.stderr(Stdio::piped());
         Ok(cmd)
     }
@@ -5848,9 +5848,9 @@ pub(crate) mod session_http_fixture {
                 transport: super::Transport::Http,
                 command: None,
                 args: Vec::new(),
-                env: std::collections::BTreeMap::new(),
+                env: None,
                 url: Some(self.url.clone()),
-                headers: std::collections::BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -5919,9 +5919,9 @@ pub(crate) mod counting_fixture {
                 transport: Transport::Stdio,
                 command: Some("node".to_string()),
                 args,
-                env: std::collections::BTreeMap::new(),
+                env: None,
                 url: None,
-                headers: std::collections::BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -6769,9 +6769,9 @@ rl.on('line', line => {
                 transport: Transport::Sdk,
                 command: None,
                 args: Vec::new(),
-                env: BTreeMap::new(),
+                env: None,
                 url: None,
-                headers: BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -6830,9 +6830,9 @@ rl.on('line', line => {
                 transport: Transport::Sdk,
                 command: None,
                 args: Vec::new(),
-                env: BTreeMap::new(),
+                env: None,
                 url: None,
-                headers: BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -7421,9 +7421,9 @@ rl.on('line', line => {
                     transport: Transport::Stdio,
                     command: Some("node".to_string()),
                     args: vec![script_path.to_string_lossy().to_string()],
-                    env: BTreeMap::new(),
+                    env: None,
                     url: None,
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -8943,9 +8943,9 @@ rl.on('line', line => {
                     transport: Transport::Stdio,
                     command: Some("node".to_string()),
                     args: vec![script_path.to_string_lossy().to_string()],
-                    env: BTreeMap::new(),
+                    env: None,
                     url: None,
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -9296,9 +9296,9 @@ rl.on('line', line => {
                     transport: Transport::Stdio,
                     command: Some("node".to_string()),
                     args: vec![script_path.to_string_lossy().to_string()],
-                    env: BTreeMap::new(),
+                    env: None,
                     url: None,
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -9462,9 +9462,9 @@ rl.on('line', line => {
                     transport: Transport::Stdio,
                     command: Some("node".to_string()),
                     args: vec![script_path.to_string_lossy().to_string()],
-                    env: BTreeMap::new(),
+                    env: None,
                     url: None,
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -9570,9 +9570,9 @@ rl.on('line', line => {
                 transport: Transport::Stdio,
                 command: Some("node".to_string()),
                 args: vec![script_path.to_string_lossy().to_string()],
-                env: BTreeMap::new(),
+                env: None,
                 url: None,
-                headers: BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -9755,9 +9755,9 @@ rl.on('line', line => {
                     transport: Transport::Http,
                     command: None,
                     args: Vec::new(),
-                    env: BTreeMap::new(),
+                    env: None,
                     url: Some(format!("http://{addr}/mcp")),
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -9974,9 +9974,9 @@ rl.on('line', line => {
                     transport: Transport::Sse,
                     command: None,
                     args: Vec::new(),
-                    env: BTreeMap::new(),
+                    env: None,
                     url: Some(format!("http://{addr}/sse")),
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -10155,9 +10155,9 @@ rl.on('line', line => {
                     transport: Transport::Ws,
                     command: None,
                     args: Vec::new(),
-                    env: BTreeMap::new(),
+                    env: None,
                     url: Some(format!("ws://{addr}/mcp")),
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -10249,9 +10249,9 @@ rl.on('line', line => {
                     transport: Transport::Http,
                     command: None,
                     args: Vec::new(),
-                    env: BTreeMap::new(),
+                    env: None,
                     url: Some(server_url.clone()),
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: Some(serde_json::json!({"clientId":"client"})),
                     ide_running_in_windows: None,
@@ -10431,9 +10431,9 @@ rl.on('line', line => {
                     transport: Transport::Http,
                     command: None,
                     args: Vec::new(),
-                    env: BTreeMap::new(),
+                    env: None,
                     url: Some(format!("http://{addr}/mcp")),
-                    headers: BTreeMap::new(),
+                    headers: None,
                     headers_helper: None,
                     oauth: None,
                     ide_running_in_windows: None,
@@ -10490,9 +10490,12 @@ rl.on('line', line => {
                 transport: Transport::Http,
                 command: None,
                 args: Vec::new(),
-                env: BTreeMap::new(),
+                env: None,
                 url: Some(format!("{}/mcp", server.base_url())),
-                headers: BTreeMap::from([("X-Docs".to_string(), "static".to_string())]),
+                headers: Some(indexmap::IndexMap::from([(
+                    "X-Docs".to_string(),
+                    "static".to_string(),
+                )])),
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -10571,7 +10574,7 @@ rl.on('line', line => {
                     "http"
                 },
                 config.url.as_deref().unwrap(),
-                &config.headers,
+                config.headers.as_ref(),
             )
         }
 
@@ -11254,6 +11257,7 @@ rl.on('line', line => {
         // (the headers are part of the server key).
         let mut own = config(&server);
         own.headers
+            .get_or_insert_default()
             .insert("Authorization".to_string(), "Bearer static".to_string());
         store_tokens(&server, &own);
         let before = server.requests().len();
@@ -11696,9 +11700,9 @@ mod phase_tp_e_tests {
                 transport: Transport::Http,
                 command: None,
                 args: Vec::new(),
-                env: std::collections::BTreeMap::new(),
+                env: None,
                 url: Some(self.url.clone()),
-                headers: std::collections::BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -11879,7 +11883,6 @@ mod phase_rs_b_tests {
     use crate::utils::test_env::{
         EnvVarGuard, FakeOAuthReply, FakeOAuthRequest, FakeOAuthServer, TEST_ENV_LOCK,
     };
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     fn block_on(test: impl std::future::Future<Output = ()>) {
@@ -11948,9 +11951,9 @@ mod phase_rs_b_tests {
             transport: Transport::ClaudeAiProxy,
             command: None,
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: None,
-            headers: BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: None,
             ide_running_in_windows: None,
@@ -12368,9 +12371,9 @@ mod phase_rs_b_tests {
             transport: Transport::Http,
             command: None,
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: Some(format!("{}/mcp", server.base_url())),
-            headers: BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: None,
             ide_running_in_windows: None,
@@ -12453,7 +12456,7 @@ mod phase_rs_b_tests {
             SERVER,
             "http",
             config.url.as_deref().unwrap(),
-            &config.headers,
+            config.headers.as_ref(),
         );
         std::fs::write(
             server

@@ -8,16 +8,20 @@
 use super::oauth_port::{build_redirect_uri, find_available_port};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maps to: CC `services/mcp/auth.ts#getServerKey`.
+/// Maps to: CC `services/mcp/auth.ts#getServerKey`, the headers in the
+/// config's order (`headers || {}`).
 pub fn get_server_key(
     server_name: &str,
     server_type: &str,
     url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: Option<&indexmap::IndexMap<String, String>>,
 ) -> String {
+    let headers = headers.map_or_else(
+        || serde_json::json!({}),
+        |headers| serde_json::json!(headers),
+    );
     let config_json = serde_json::json!({
         "type": server_type,
         "url": url,
@@ -59,7 +63,12 @@ pub fn has_mcp_discovery_but_no_token(
     let Some(server_url) = config.url.as_deref().filter(|url| !url.trim().is_empty()) else {
         return false;
     };
-    let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+    let server_key = get_server_key(
+        server_name,
+        transport_type,
+        server_url,
+        config.headers.as_ref(),
+    );
     let Some(entry) = crate::utils::secure_storage::get_secure_storage()
         .read()
         .and_then(|credentials| credentials.get("mcpOAuth")?.get(&server_key).cloned())
@@ -400,7 +409,7 @@ impl ClaudeAuthProvider {
             &self.server_name,
             transport_type,
             server_url,
-            &self.server_config.headers,
+            self.server_config.headers.as_ref(),
         ))
     }
 
@@ -914,7 +923,12 @@ mod runtime {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         let _section = crate::utils::secure_storage::enter_store_section();
         let mut credentials = read_credentials_json_for_update();
         if !credentials.is_object() {
@@ -952,7 +966,12 @@ mod runtime {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         Ok(mcp_oauth_client_secret_by_key(&server_key))
     }
 
@@ -970,7 +989,12 @@ mod runtime {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         let _section = crate::utils::secure_storage::enter_store_section();
         let storage = crate::utils::secure_storage::get_secure_storage();
         let Some(mut existing) = storage.read() else {
@@ -2478,6 +2502,7 @@ mod runtime {
                 config
                     .headers
                     .iter()
+                    .flatten()
                     .map(|(name, value)| {
                         let value = if name.to_lowercase() == "authorization" {
                             "[REDACTED]".to_string()
@@ -2774,7 +2799,12 @@ mod runtime {
         else {
             return Ok(());
         };
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         let token_data = mcp_oauth.get(&server_key).filter(|value| truthy(value));
         // Deviation (user-authorized): revoking spends the tokens on the
         // server, so with Claude Code's stores read-only it would invalidate
@@ -3304,7 +3334,12 @@ mod runtime {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         let flow_event = |name: &str, mut metadata: serde_json::Map<String, Value>| {
             metadata.insert("transportType".to_string(), transport_type.into());
             if let Some(url) = crate::services::mcp::utils::get_logging_safe_mcp_base_url(config) {
@@ -3777,12 +3812,13 @@ mod tests {
     use super::*;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::collections::BTreeMap;
 
     #[test]
     fn get_server_key_matches_official_hash_input_shape() {
-        let headers = BTreeMap::from([("X-Test".to_string(), "value".to_string())]);
+        let headers = indexmap::IndexMap::from([("X-Test".to_string(), "value".to_string())]);
         assert_eq!(
-            get_server_key("docs", "http", "https://example.com/mcp", &headers),
+            get_server_key("docs", "http", "https://example.com/mcp", Some(&headers)),
             "docs|9a364a44ea6c0ebc"
         );
     }
@@ -3797,9 +3833,9 @@ mod tests {
                 transport: crate::services::mcp::types::Transport::Http,
                 command: None,
                 args: Vec::new(),
-                env: BTreeMap::new(),
+                env: None,
                 url: Some("https://example.test/mcp".to_string()),
-                headers: BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -3808,7 +3844,7 @@ mod tests {
                 id: None,
                 plugin_source: None,
             };
-            let key = get_server_key("docs", "http", "https://example.test/mcp", &BTreeMap::new());
+            let key = get_server_key("docs", "http", "https://example.test/mcp", None);
             let credentials_path = dir.join(get_storage_file_name());
             let write_oauth_entry = |entry: serde_json::Value| {
                 let mut entries = serde_json::Map::new();
@@ -4087,9 +4123,9 @@ mod tests {
             transport: crate::services::mcp::types::Transport::Http,
             command: None,
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: None,
             url: Some("https://example.com/mcp".to_string()),
-            headers: BTreeMap::new(),
+            headers: None,
             headers_helper: None,
             oauth: Some(serde_json::json!({"clientId":"configured-client"})),
             ide_running_in_windows: None,
@@ -4146,7 +4182,7 @@ mod tests {
             clear_mcp_client_config("docs", &test_http_config()).unwrap();
             assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
 
-            let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+            let key = get_server_key("docs", "http", "https://example.com/mcp", None);
             let with_entry = serde_json::json!({
                 "mcpOAuthClientConfig": {key: {"clientSecret": "s"}},
                 "other": "preserved",
@@ -4177,7 +4213,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = crate::utils::test_env::FakeOAuthServer::start();
-        let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+        let key = get_server_key("docs", "http", "https://example.com/mcp", None);
         write_flow_store(
             &server,
             serde_json::json!({"mcpOAuthClientConfig": {
@@ -4219,7 +4255,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = crate::utils::test_env::FakeOAuthServer::start();
-        let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+        let key = get_server_key("docs", "http", "https://example.com/mcp", None);
         write_flow_store(
             &server,
             serde_json::json!({
@@ -4376,8 +4412,7 @@ mod tests {
     fn blocked_mcp_token_delete_preserves_step_up_entry_bytes() {
         crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
-            let server_key =
-                get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+            let server_key = get_server_key("docs", "http", "https://example.com/mcp", None);
             let credentials_path = home.join(get_storage_file_name());
             let original = serde_json::json!({
                 "mcpOAuth": {
@@ -4459,7 +4494,7 @@ mod tests {
         edit: impl FnOnce(&mut serde_json::Value, &str),
     ) -> String {
         let base = server.base_url();
-        let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+        let key = get_server_key("docs", "http", "https://example.com/mcp", None);
         let mut store = serde_json::json!({
             "mcpOAuth": {
                 key.clone(): {
@@ -4906,7 +4941,7 @@ mod tests {
         crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
             let base = "http://127.0.0.1:9";
-            let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+            let key = get_server_key("docs", "http", "https://example.com/mcp", None);
             let store = home.join(get_storage_file_name());
             std::fs::write(
                 &store,
@@ -5014,7 +5049,7 @@ mod tests {
             "docs",
             "http",
             config.url.as_deref().unwrap(),
-            &config.headers,
+            config.headers.as_ref(),
         )
     }
 
@@ -6197,7 +6232,12 @@ mod tests {
             let mut config = test_http_config();
             config.url = Some(format!("{base}/mcp"));
             config.oauth = Some(serde_json::json!({"clientId": "as client", "xaa": true}));
-            let key = get_server_key("docs", "http", &format!("{base}/mcp"), &config.headers);
+            let key = get_server_key(
+                "docs",
+                "http",
+                &format!("{base}/mcp"),
+                config.headers.as_ref(),
+            );
             let setup = Self {
                 server,
                 config,
@@ -6635,8 +6675,7 @@ mod tests {
     /// logged with the key wanted, the keys there are and the config's
     /// headers, `Authorization` redacted in any case — and fails before the
     /// flow's attempt, so with no failure event. The headers come in the
-    /// config map's sorted order; CC's are in the config's own (the
-    /// `BTreeMap` deviation registered in the census).
+    /// config's own order.
     #[test]
     fn a_missing_as_secret_logs_the_lookup_with_the_authorization_header_redacted() {
         let _lock = TEST_ENV_LOCK
@@ -6645,15 +6684,16 @@ mod tests {
         let debug = capture_mcp_debug();
         let setup = XaaSetup::start(true);
         let mut config = setup.config.clone();
-        config.headers = BTreeMap::from([
-            ("AUTHORIZATION".to_string(), "Bearer t".to_string()),
+        // Not alphabetical, so a sorted map would log them the other way round.
+        config.headers = Some(indexmap::IndexMap::from([
             ("X-Team".to_string(), "a".to_string()),
-        ]);
+            ("AUTHORIZATION".to_string(), "Bearer t".to_string()),
+        ]));
         let wanted = get_server_key(
             "docs",
             "http",
             config.url.as_deref().unwrap(),
-            &config.headers,
+            config.headers.as_ref(),
         );
 
         let error = block_on(perform_mcp_oauth_flow(
@@ -6668,7 +6708,7 @@ mod tests {
             "XAA: AS client secret not found for 'docs'. Re-add with --client-secret."
         );
         let line = format!(
-            r#"XAA: secret lookup miss. wanted={wanted} have=[{}] configHeaders={{"AUTHORIZATION":"[REDACTED]","X-Team":"a"}}"#,
+            r#"XAA: secret lookup miss. wanted={wanted} have=[{}] configHeaders={{"X-Team":"a","AUTHORIZATION":"[REDACTED]"}}"#,
             setup.key
         );
         assert!(
@@ -6893,7 +6933,12 @@ mod tests {
             .unwrap();
             crate::utils::settings::settings_cache::reset_settings_cache();
             let config = test_http_xaa_config();
-            let key = get_server_key("docs", "http", "https://example.com/mcp", &config.headers);
+            let key = get_server_key(
+                "docs",
+                "http",
+                "https://example.com/mcp",
+                config.headers.as_ref(),
+            );
             std::fs::write(
                 home.join(get_storage_file_name()),
                 serde_json::json!({

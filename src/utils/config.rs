@@ -249,12 +249,12 @@ pub struct McpServerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub env: Option<HashMap<String, String>>,
+    pub env: Option<IndexMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Maps to: CC remote MCP `headers` static auth/header bag.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub headers: Option<HashMap<String, String>>,
+    pub headers: Option<IndexMap<String, String>>,
     /// Maps to: CC remote MCP `headersHelper` executable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers_helper: Option<String>,

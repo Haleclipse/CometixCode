@@ -1371,9 +1371,9 @@ mod tests {
                 transport,
                 command: command.map(str::to_string),
                 args: args.iter().map(|arg| arg.to_string()).collect(),
-                env: BTreeMap::new(),
+                env: None,
                 url: url.map(str::to_string),
-                headers: BTreeMap::new(),
+                headers: None,
                 headers_helper: None,
                 oauth: None,
                 ide_running_in_windows: None,
@@ -1590,7 +1590,7 @@ mod tests {
         assert_eq!(parsed.servers["claude"].transport, Transport::ClaudeAiProxy);
         assert_eq!(parsed.servers["claude"].id.as_deref(), Some("connector-id"));
         assert_eq!(parsed.servers["remote"].transport, Transport::Http);
-        assert!(parsed.servers["remote"].headers.is_empty());
+        assert!(parsed.servers["remote"].headers.is_none());
         assert!(parsed.servers["remote"].headers_helper.is_none());
         assert!(parsed.servers["remote"].oauth.is_none());
     }
@@ -2032,7 +2032,10 @@ mod tests {
                         let name = v.as_str().unwrap();
                         let (key, mut config) =
                             test_scoped_config(name, Transport::Stdio, Some("echo"), &[], None);
-                        config.env.insert("CHOSEN".into(), name.into());
+                        config
+                            .env
+                            .get_or_insert_default()
+                            .insert("CHOSEN".into(), name.into());
                         (key, config)
                     })
                     .collect()
@@ -2051,7 +2054,7 @@ mod tests {
                     result
                         .servers
                         .values()
-                        .map(|v| &v.env["CHOSEN"])
+                        .map(|v| &v.env.as_ref().unwrap()["CHOSEN"])
                         .collect::<Vec<_>>()
                 ),
                 case["chosen"],
@@ -2095,7 +2098,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["z"]
         );
-        assert_eq!(result.servers["z"].env["CHOSEN"], "z");
+        assert_eq!(result.servers["z"].env.as_ref().unwrap()["CHOSEN"], "z");
     }
 
     #[test]
