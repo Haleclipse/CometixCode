@@ -369,48 +369,10 @@ pub(crate) fn generate_unique_teammate_name(base_name: &str, team_name: Option<&
     }
 }
 
-/// Maps to: CC `teamHelpers.ts:235-251` `addHiddenPaneId` —
-/// `readTeamFile` (`:236`) → modify → `writeTeamFile` (`:245`).
-pub(crate) fn add_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
-    with_team_file(|team_file| {
-        let Some(mut record) = team_file.read(team_name) else {
-            return false;
-        };
-        let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
-        if !hidden.iter().any(|value| value == pane_id) {
-            hidden.push(pane_id.to_string());
-            if !written(team_file.write_file(team_name, &record)) {
-                return false;
-            }
-            crate::utils::debug::log_for_debugging(&format!(
-                "[TeammateTool] Added {pane_id} to hidden panes for team {team_name}"
-            ));
-        }
-        true
-    })
-}
-
-/// Maps to: CC `teamHelpers.ts:259-276` `removeHiddenPaneId` —
-/// `readTeamFile` (`:260`) → modify → `writeTeamFile` (`:270`).
-pub(crate) fn remove_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
-    with_team_file(|team_file| {
-        let Some(mut record) = team_file.read(team_name) else {
-            return false;
-        };
-        // `:265-267`: the first entry for that pane.
-        let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
-        if let Some(index) = hidden.iter().position(|value| value == pane_id) {
-            hidden.remove(index);
-            if !written(team_file.write_file(team_name, &record)) {
-                return false;
-            }
-            crate::utils::debug::log_for_debugging(&format!(
-                "[TeammateTool] Removed {pane_id} from hidden panes for team {team_name}"
-            ));
-        }
-        true
-    })
-}
+// @cometix offset: CC's `addHiddenPaneId` / `removeHiddenPaneId`
+// (`teamHelpers.ts:235-276`) are not ported: the shipped build never calls
+// them, and later releases drop them. `hiddenPaneIds` is still read and
+// cleared, as the team file is shared with CC.
 
 /// CC's `writeTeamFile` throws when the write fails, so nothing after it runs
 /// — neither the change's log line nor its `true`. Here the failure is
@@ -995,9 +957,9 @@ mod tests {
             is_active: None,
             mode: None,
         });
+        record.hidden_pane_ids = Some(vec!["%2".to_string()]);
         super::write_team_record(record);
 
-        assert!(super::add_hidden_pane_id("alpha", "%2"));
         assert!(super::set_member_mode("alpha", "reviewer", "acceptEdits"));
         assert!(super::set_member_active("alpha", "reviewer", false));
         let record = super::read_team_file("alpha").unwrap();
