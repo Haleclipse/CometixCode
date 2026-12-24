@@ -2219,7 +2219,7 @@ mod runtime {
     /// or `Infinity`, failing the whole batch's connections; a negative or
     /// unsafe value takes the default here (deviation, `ENV_REDESIGN` D9).
     /// `Infinity` (a 309-digit value) is unbounded, as in CC.
-    pub(super) fn get_mcp_server_connection_batch_size() -> usize {
+    pub(crate) fn get_mcp_server_connection_batch_size() -> usize {
         let parsed = crate::utils::string_utils::js_parse_int(
             &crate::utils::process_env::var("MCP_SERVER_CONNECTION_BATCH_SIZE").unwrap_or_default(),
             Some(10),
@@ -5542,6 +5542,7 @@ mod runtime {
     }
 }
 
+pub(crate) use runtime::get_mcp_server_connection_batch_size;
 pub(crate) use runtime::reconnect_closed_mcp_server;
 pub use runtime::{
     McpClient, call_ide_rpc, call_mcp_tool, call_mcp_tool_with_elicitation, cleanup_connection,

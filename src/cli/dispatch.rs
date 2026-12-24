@@ -94,6 +94,16 @@ fn run_subcommand(config: &CliConfig) -> Option<i32> {
         Resolution::Run {
             action, invocation, ..
         } => {
+            // CC `init()` (`entrypoints/init.ts:215-233`): a global config that
+            // does not parse ends the command before it can write one back.
+            // Deviation: CC shows a dialog on a terminal; it is not ported.
+            if let Err(error) = crate::utils::config::enable_configs() {
+                eprintln!(
+                    "Configuration error in {}: {error}",
+                    crate::utils::env::get_global_claude_file().display()
+                );
+                return Some(1);
+            }
             let rt = crate::main::run_pre_action(config);
             let code = action(&invocation, &rt);
             // Exits with the runtime alive, as `process.exit` does: dropping it

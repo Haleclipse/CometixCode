@@ -418,6 +418,38 @@ impl PluginError {
             | Self::GenericError { source, .. } => source,
         }
     }
+
+    /// L1: CC's `'plugin' in e && e.plugin`, the members that carry a plugin
+    /// name.
+    pub fn plugin(&self) -> Option<&str> {
+        match self {
+            Self::PathNotFound { plugin, .. }
+            | Self::GitAuthFailed { plugin, .. }
+            | Self::GitTimeout { plugin, .. }
+            | Self::NetworkError { plugin, .. }
+            | Self::ManifestParseError { plugin, .. }
+            | Self::ManifestValidationError { plugin, .. }
+            | Self::MarketplaceBlockedByPolicy { plugin, .. }
+            | Self::GenericError { plugin, .. } => plugin.as_deref(),
+            Self::McpConfigInvalid { plugin, .. }
+            | Self::McpServerSuppressedDuplicate { plugin, .. }
+            | Self::LspConfigInvalid { plugin, .. }
+            | Self::HookLoadFailed { plugin, .. }
+            | Self::ComponentLoadFailed { plugin, .. }
+            | Self::McpbDownloadFailed { plugin, .. }
+            | Self::McpbExtractFailed { plugin, .. }
+            | Self::McpbInvalidManifest { plugin, .. }
+            | Self::LspServerStartFailed { plugin, .. }
+            | Self::LspServerCrashed { plugin, .. }
+            | Self::LspRequestTimeout { plugin, .. }
+            | Self::LspRequestFailed { plugin, .. }
+            | Self::DependencyUnsatisfied { plugin, .. }
+            | Self::PluginCacheMiss { plugin, .. } => Some(plugin),
+            Self::PluginNotFound { .. }
+            | Self::MarketplaceNotFound { .. }
+            | Self::MarketplaceLoadFailed { .. } => None,
+        }
+    }
 }
 
 /// Maps to: CC `types/plugin.ts#getPluginErrorMessage:295-363`.

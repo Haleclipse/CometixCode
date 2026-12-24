@@ -25,17 +25,31 @@ pub fn program_commands() -> Command {
     if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
         mcp = crate::commands::mcp::xaa_idp_command::register_mcp_xaa_idp_command(mcp);
     }
-    let mcp = named(
-        mcp,
-        &[
-            "remove",
-            "list",
-            "get",
-            "add-json",
-            "add-from-claude-desktop",
-            "reset-project-choices",
-        ],
-    );
+    // CC `main.tsx:5452-5528`.
+    let mcp = mcp
+        .command(Command::new("remove"))
+        .command(
+            Command::new("list")
+                .action(|_, rt| rt.block_on(crate::cli::handlers::mcp::mcp_list_handler())),
+        )
+        .command(
+            Command::new("get")
+                .argument("<name>")
+                .action(|invocation, rt| {
+                    let name = invocation
+                        .args
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    rt.block_on(crate::cli::handlers::mcp::mcp_get_handler(name))
+                }),
+        )
+        .command(Command::new("add-json"))
+        .command(Command::new("add-from-claude-desktop"))
+        .command(
+            Command::new("reset-project-choices")
+                .action(|_, _| crate::cli::handlers::mcp::mcp_reset_choices_handler()),
+        );
     // CC `main.tsx:5741-5789`.
     let auth = Command::new("auth")
         .command(
@@ -70,16 +84,52 @@ pub fn program_commands() -> Command {
             Command::new("logout")
                 .action(|_, rt| rt.block_on(crate::cli::handlers::auth::auth_logout())),
         );
-    let marketplace = named(Command::new("marketplace"), &["add", "list"])
+    // CC `main.tsx:5802-5880`; `--cowork` is read from argv by the startup
+    // flags.
+    let marketplace = Command::new("marketplace")
+        .command(Command::new("add"))
+        .command(
+            Command::new("list")
+                .option("--json")
+                .option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::marketplace_list_handler(
+                        invocation.flag("--json"),
+                    ))
+                }),
+        )
         .command(Command::new("remove").alias("rm"))
         .command(Command::new("update"));
-    let plugin = named(
-        Command::new("plugin").alias("plugins"),
-        &["validate", "list"],
-    )
-    .command(marketplace)
-    .command(Command::new("install").alias("i"))
-    .command(Command::new("uninstall").alias("remove").alias("rm"));
+    let plugin = Command::new("plugin")
+        .alias("plugins")
+        .command(
+            Command::new("validate")
+                .argument("<path>")
+                .option("--cowork")
+                .action(|invocation, rt| {
+                    let path = invocation
+                        .args
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    rt.block_on(crate::cli::handlers::plugins::plugin_validate_handler(path))
+                }),
+        )
+        .command(
+            Command::new("list")
+                .option("--json")
+                .option("--available")
+                .option("--cowork")
+                .action(|invocation, rt| {
+                    rt.block_on(crate::cli::handlers::plugins::plugin_list_handler(
+                        invocation.flag("--json"),
+                        invocation.flag("--available"),
+                    ))
+                }),
+        )
+        .command(marketplace)
+        .command(Command::new("install").alias("i"))
+        .command(Command::new("uninstall").alias("remove").alias("rm"));
     let plugin = named(plugin, &["enable", "disable", "update"]);
 
     let mut program = Command::new("claude")
