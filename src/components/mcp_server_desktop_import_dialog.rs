@@ -197,3 +197,85 @@ pub fn MCPServerDesktopImportDialog<'a>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// The configs are read after the first frame: the name they show in use
+    /// is unchecked then (`use-multi-select-state.ts:172-180`), and takes the
+    /// first free suffix when checked (`:49-56`).
+    #[test]
+    fn a_name_in_use_starts_unchecked_and_is_added_under_a_suffix() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-desktop-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _project = TempProjectDir::with_files(&[]);
+        let previous = crate::utils::config::replace_test_global_config(None);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let file = crate::utils::env::get_global_claude_file();
+        assert!(file.starts_with(&root), "{}", file.display());
+        std::fs::write(
+            &file,
+            r#"{"mcpServers":{"taken":{"command":"old"},"taken_1":{"command":"old"}}}"#,
+        )
+        .unwrap();
+
+        let servers: IndexMap<String, Value> = ["alpha", "taken", "beta"]
+            .into_iter()
+            .map(|name| (name.to_string(), serde_json::json!({"command": name})))
+            .collect();
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let done = Arc::clone(&written);
+        let app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                MCPServerDesktopImportDialog(
+                    servers: servers,
+                    scope: ConfigScope::User,
+                    on_done: move |text| done.lock().unwrap().push(text),
+                )
+            }
+        }
+        .into_any();
+        let played = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(play_keys_async(
+                app,
+                (100, 30),
+                vec![
+                    KeyBatch::after("(already exists)", vec![key(KeyCode::Down)]),
+                    KeyBatch::new(vec![key(KeyCode::Char(' '))]),
+                    KeyBatch::new(vec![key(KeyCode::Enter)]),
+                ],
+            ));
+
+        let loaded = played.settled[0].to_string();
+        assert!(loaded.contains("[ ] taken (already exists)"), "{loaded}");
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(
+            written[0].contains("3 MCP servers to user config"),
+            "{written:?}"
+        );
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let command = |name: &str| disk["mcpServers"][name]["command"].clone();
+        assert_eq!(
+            ["taken", "taken_2", "alpha", "beta"].map(command),
+            ["old", "taken", "alpha", "beta"].map(Value::from)
+        );
+
+        crate::utils::config::replace_test_global_config(previous);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

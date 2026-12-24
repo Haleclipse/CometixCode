@@ -802,3 +802,18 @@ pub async fn marketplace_list_handler(json: bool) -> i32 {
 
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CC `options.scope || 'user'` and `if (options.scope)` (`plugins.ts:673`,
+    /// `:746`): an empty `--scope=` counts as none given.
+    #[test]
+    fn an_empty_scope_is_no_scope() {
+        assert_eq!(installable_scope(Some(""), false), Ok(PluginScope::User));
+        assert_eq!(detectable_scope(Some(""), false), Ok(None));
+        assert_eq!(detectable_scope(None, true), Ok(Some(PluginScope::User)));
+        assert_eq!(installable_scope(Some("project"), true), Err(1));
+    }
+}

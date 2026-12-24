@@ -4496,4 +4496,31 @@ mod phase_tp_c_tests {
         assert_eq!(std::fs::read(&home.file).unwrap(), bytes);
         assert_eq!(load_global_config().verbose, None);
     }
+
+    /// CC `config.ts:1444-1448`, `:1466-1468`: a config that does not parse is
+    /// the dialog's error, carrying the defaults a reset writes, and the file
+    /// stays as it was. A read without `throwOnInvalid` keeps one copy per
+    /// content (`:1521-1551`).
+    #[test]
+    fn a_config_that_does_not_parse_is_left_alone_and_copied_once() {
+        let _env = lock();
+        let broken = r#"{"theme":"light","keep":1,"#;
+        let home = Home::new("broken-refused", broken);
+
+        let error = enable_configs().unwrap_err();
+        let error = error
+            .downcast_ref::<crate::utils::errors::ConfigParseError>()
+            .expect("a parse error");
+        assert_eq!(error.file_path, home.file.display().to_string());
+        let defaults = error.default_config.as_object().expect("defaults");
+        assert_eq!(defaults["theme"], "dark");
+        assert!(defaults.values().all(|value| !value.is_null()));
+        assert_eq!(home.corrupted_backups(), 0);
+
+        let _ = load_global_config();
+        clear_global_config_cache_for_testing();
+        let _ = load_global_config();
+        assert_eq!(home.corrupted_backups(), 1);
+        assert_eq!(std::fs::read_to_string(&home.file).unwrap(), broken);
+    }
 }

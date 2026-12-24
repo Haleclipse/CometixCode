@@ -246,3 +246,58 @@ pub fn show_invalid_config_dialog(error: ConfigParseError) -> ! {
     };
     crate::utils::graceful_shutdown::force_exit(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// CC ends the process on the first choice. Here the keys of one read can
+    /// reach the callbacks out of order, and an exit among them must hold.
+    #[test]
+    fn a_cancel_read_with_a_confirm_does_not_reset() {
+        let reset = ResetChoice::default();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(crate::utils::theme::DARK)) {
+                #(vec![crate::keybindings::keybinding_provider_setup::test_keybinding_root(
+                    element! {
+                        InvalidConfigDialogMount(
+                            file_path: "file".to_string(),
+                            error_description: "error".to_string(),
+                            reset: reset.clone(),
+                        )
+                    }
+                    .into_any(),
+                )])
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(80, 24),
+            ));
+        futures::executor::block_on(async {
+            for (marker, key_to_send) in [
+                ("Choose an option", key(KeyCode::Down)),
+                ("❯ 2.", key(KeyCode::Esc)),
+            ] {
+                eprintln!("waiting for {marker:?}");
+                while !frames
+                    .next()
+                    .await
+                    .expect("the dialog stays up")
+                    .to_string()
+                    .contains(marker)
+                {}
+                keys.send(key_to_send).await.unwrap();
+            }
+            keys.send(key(KeyCode::Enter)).await.unwrap();
+            while frames.next().await.is_some() {}
+        });
+        assert_eq!(*reset.lock().unwrap(), Some(false));
+    }
+}
