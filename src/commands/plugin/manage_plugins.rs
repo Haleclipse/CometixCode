@@ -945,18 +945,29 @@ pub fn ManagePlugins(
                 let parsed =
                     crate::utils::plugins::plugin_identifier::parse_plugin_identifier(&target);
                 let market = target_marketplace.or(parsed.marketplace);
-                let found = current
+                let matches = current
                     .plugins
                     .iter()
-                    .find(|p| {
+                    .filter(|p| {
                         p.plugin.name == parsed.name
                             && market
                                 .as_ref()
                                 .filter(|m| !m.is_empty())
                                 .is_none_or(|m| m == &p.marketplace)
                     })
-                    .cloned();
-                if let Some(mut found) = found {
+                    .collect::<Vec<_>>();
+                // `@cometix offset:` CC takes the first match, so `uninstall foo`
+                // can remove another marketplace's `foo`; refuse, as the CLI does.
+                let mut ids = matches.iter().map(|p| plugin_id(p)).collect::<Vec<_>>();
+                ids.sort();
+                ids.dedup();
+                if action.as_deref() == Some("uninstall") && ids.len() > 1 {
+                    change(&state, |s| s.auto_navigated = true);
+                    result(Some(format!(
+                        "Plugin \"{target}\" matches more than one marketplace: {}. Use plugin@marketplace format.",
+                        ids.join(", ")
+                    )));
+                } else if let Some(mut found) = matches.first().map(|p| (*p).clone()) {
                     found.scope = serde_json::to_value(
                         get_plugin_installation_from_v2(&plugin_id(&found)).scope,
                     )
@@ -1273,7 +1284,8 @@ pub fn ManagePlugins(
                                     {
                                         Ok(answer) => {
                                             let mut success = answer.success;
-                                            if !success {
+                                            // `@cometix offset:` a refused record file leaves the settings keys too.
+                                            if !success && crate::utils::plugins::installed_plugins_manager::load_installed_plugins_for_write().is_ok() {
                                                 for source in [crate::utils::settings::constants::SettingSource::User,crate::utils::settings::constants::SettingSource::Project,crate::utils::settings::constants::SettingSource::Local]{if let Some(mut entries)=crate::utils::settings::get_settings_for_source(source).and_then(|s|s.enabled_plugins).and_then(|v|v.as_object().cloned()){if entries.contains_key(&item.id){entries.insert(item.id.clone(),Value::Null);let _=crate::utils::settings::update_settings_for_source(source,&Map::from_iter([("enabledPlugins".into(),Value::Object(entries))]));success=true;}}}
                                                 crate::utils::plugins::cache_utils::clear_all_caches();
                                             }

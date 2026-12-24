@@ -773,24 +773,58 @@ fn read_mcp_config_file(
 /// Maps to: CC `getProjectMcpConfigsFromCwd` (`config.ts:843-882`), the
 /// servers of the current directory's `.mcp.json` alone, env expanded, as
 /// `addMcpConfig` and `removeMcpConfig` write them back.
-fn project_mcp_servers_from_cwd() -> indexmap::IndexMap<String, McpServerConfig> {
-    if !crate::utils::settings::is_setting_source_enabled(SettingSource::Project) {
-        return indexmap::IndexMap::new();
-    }
+///
+/// `@cometix offset:` CC answers with no servers when the file cannot be read
+/// or validated, or when project settings are off, and `addMcpConfig` then
+/// writes over it. Here a file with nothing to lose (missing, blank or `{}`)
+/// is an empty table; any other file that is not read in full is an error and
+/// nothing is written.
+fn project_mcp_servers_from_cwd() -> anyhow::Result<indexmap::IndexMap<String, McpServerConfig>> {
     let file_path = crate::utils::cwd::get_cwd().join(".mcp.json");
+    let refuse = |reason: &str| {
+        anyhow::anyhow!(
+            "Refusing to modify {}: {reason}. The file was left unchanged.",
+            file_path.display()
+        )
+    };
+    let blank = || {
+        use crate::utils::string_utils::JsTrim as _;
+        crate::utils::fs_operations::get_fs_implementation()
+            .read_file_sync(
+                &file_path,
+                crate::utils::fs_operations::BufferEncoding::Utf8,
+            )
+            .is_ok_and(|text| text.to_string_lossy().js_trim().is_empty())
+    };
     match read_mcp_config_file(&file_path, ConfigScope::Project) {
-        Ok(parsed) => {
-            parse_mcp_server_configs(&parsed, true, ConfigScope::Project, Some(&file_path)).0
+        Err(error) if error.is_missing_file() => Ok(indexmap::IndexMap::new()),
+        Err(_) if blank() => Ok(indexmap::IndexMap::new()),
+        // `{}`, or a `mcpServers` with nothing in it.
+        Ok(parsed)
+            if parsed.as_object().is_some_and(|object| {
+                object.iter().all(|(key, value)| {
+                    key == "mcpServers" && value.as_object().is_some_and(serde_json::Map::is_empty)
+                })
+            }) =>
+        {
+            Ok(indexmap::IndexMap::new())
         }
-        Err(error) => {
-            if !error.is_missing_file() {
-                crate::utils::debug::log_for_debugging(&format!(
-                    "MCP config errors for {}: {}",
-                    file_path.display(),
-                    error.message
-                ));
+        _ if !crate::utils::settings::is_setting_source_enabled(SettingSource::Project) => Err(
+            refuse("the project setting source is disabled, so its servers are not read"),
+        ),
+        Err(error) => Err(refuse(&error.message)),
+        Ok(parsed) => {
+            let (servers, errors) =
+                parse_mcp_server_configs(&parsed, true, ConfigScope::Project, Some(&file_path));
+            match errors
+                .iter()
+                .find(|error| error.mcp_error_metadata.severity == McpConfigErrorSeverity::Fatal)
+            {
+                Some(error) => Err(refuse(&format_dynamic_mcp_config_errors(
+                    std::slice::from_ref(error),
+                ))),
+                None => Ok(servers),
             }
-            indexmap::IndexMap::new()
         }
     }
 }
@@ -916,7 +950,7 @@ pub fn add_mcp_config(name: &str, config: &Value, scope: ConfigScope) -> anyhow:
 
     match scope {
         ConfigScope::Project => {
-            let mut servers = project_mcp_servers_from_cwd();
+            let mut servers = project_mcp_servers_from_cwd()?;
             if servers.contains_key(name) {
                 anyhow::bail!("MCP server {name} already exists in .mcp.json");
             }
@@ -954,7 +988,7 @@ pub fn add_mcp_config(name: &str, config: &Value, scope: ConfigScope) -> anyhow:
 pub fn remove_mcp_config(name: &str, scope: ConfigScope) -> anyhow::Result<()> {
     match scope {
         ConfigScope::Project => {
-            let mut servers = project_mcp_servers_from_cwd();
+            let mut servers = project_mcp_servers_from_cwd()?;
             if servers.shift_remove(name).is_none() {
                 anyhow::bail!("No MCP server found with name: {name} in .mcp.json");
             }

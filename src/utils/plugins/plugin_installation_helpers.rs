@@ -161,6 +161,8 @@ pub async fn cache_and_register_plugin(
     if cached.path != versioned {
         tokio::fs::create_dir_all(versioned.parent().unwrap()).await?;
         super::plugin_loader::remove_path_force(&versioned).await?;
+        // CC's case of a plugin named like its marketplace; unreachable while
+        // cache_plugin stages under a dotted name.
         if versioned.starts_with(&cached.path) {
             let temp = cached.path.parent().unwrap().join(format!(
                 ".claude-plugin-temp-{}-{}",
@@ -412,6 +414,8 @@ pub struct InstallPluginParams {
 /// Maps to: CC pluginInstallationHelpers.ts:506-595#installPluginFromMarketplace.
 pub async fn install_plugin_from_marketplace(params: InstallPluginParams) -> InstallPluginResult {
     let result: anyhow::Result<InstallPluginResult> = async {
+        // `@cometix offset:` refuse before settings or caches change.
+        super::installed_plugins_manager::load_installed_plugins_for_write()?;
         let location = super::marketplace_manager::get_plugin_by_id(&params.plugin_id)
             .await.and_then(|info| info.marketplace_install_location);
         let result = install_resolved_plugin(&params.plugin_id, &params.entry,

@@ -1051,7 +1051,13 @@ pub async fn cache_plugin(
                 ..Default::default()
             })
     };
-    let final_path = cache.join(sanitize_cache_name(&manifest.name, false));
+    // `@cometix offset:` CC stages into `cache/<name>` (`:1081-1089`), removing
+    // it first; that is also the versioned cache of a marketplace of the same
+    // name. The versioned cache never has a `.` in a marketplace directory.
+    let final_path = cache.join(format!(
+        ".staged-{}",
+        sanitize_cache_name(&manifest.name, false)
+    ));
     remove_path_force(&final_path).await?;
     tokio::fs::rename(temp, &final_path).await?;
     Ok(CachedPlugin {

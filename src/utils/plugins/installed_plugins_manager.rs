@@ -249,32 +249,50 @@ pub fn get_in_memory_installed_plugins() -> InstalledPluginsReference {
     data
 }
 
+/// The fresh read of CC `loadInstalledPluginsFromDisk`: a missing file is an
+/// empty table, an unreadable or invalid one is an error.
+fn read_installed_plugins_from_disk() -> Result<Value, LogError> {
+    let _turn = InstalledPluginsTurn::enter();
+    if let Some((version, data)) = read_installed_plugins_file_raw()? {
+        let schema = if version == 2.0 {
+            super::schemas::installed_plugins_file_schema_v2()
+        } else {
+            super::schemas::installed_plugins_file_schema_v1()
+        };
+        let validated = crate::utils::zod::safe_parse(schema, &data).map_err(|error| {
+            let mut result = LogError::new(error.message());
+            result.name = "ZodError".into();
+            result.stack = result
+                .stack
+                .map(|stack| stack.replacen("Error:", "ZodError:", 1));
+            result
+        })?;
+        if version == 2.0 {
+            return Ok(validated);
+        }
+        return Ok(migrate_v1_to_v2(validated));
+    }
+    Ok(serde_json::json!({"version": 2, "plugins": {}}))
+}
+
+/// The table a writer changes and saves back, or the orphan cleanup deletes by.
+///
+/// `@cometix offset:` CC's writers use `loadInstalledPluginsFromDisk`, which
+/// answers an unreadable or invalid file with an empty table, so the next save
+/// drops every other record. Here they fail and leave the file as it is.
+pub(crate) fn load_installed_plugins_for_write() -> anyhow::Result<Value> {
+    read_installed_plugins_from_disk().map_err(|error| {
+        anyhow::anyhow!(
+            "Refusing to write {}: it could not be loaded ({}). Fix or restore the file, then retry.",
+            get_installed_plugins_file_path().display(),
+            error.message
+        )
+    })
+}
+
 /// Maps to: CC installedPluginsManager.ts:502-524#loadInstalledPluginsFromDisk.
 pub fn load_installed_plugins_from_disk() -> Value {
-    let _turn = InstalledPluginsTurn::enter();
-    let loaded = (|| -> Result<Value, LogError> {
-        if let Some((version, data)) = read_installed_plugins_file_raw()? {
-            let schema = if version == 2.0 {
-                super::schemas::installed_plugins_file_schema_v2()
-            } else {
-                super::schemas::installed_plugins_file_schema_v1()
-            };
-            let validated = crate::utils::zod::safe_parse(schema, &data).map_err(|error| {
-                let mut result = LogError::new(error.message());
-                result.name = "ZodError".into();
-                result.stack = result
-                    .stack
-                    .map(|stack| stack.replacen("Error:", "ZodError:", 1));
-                result
-            })?;
-            if version == 2.0 {
-                return Ok(validated);
-            }
-            return Ok(migrate_v1_to_v2(validated));
-        }
-        Ok(serde_json::json!({"version": 2, "plugins": {}}))
-    })();
-    match loaded {
+    match read_installed_plugins_from_disk() {
         Ok(data) => data,
         Err(error) => {
             log_for_debugging_with_level(
@@ -369,7 +387,7 @@ pub fn add_installed_plugin(
     project_path: Option<&str>,
 ) -> anyhow::Result<()> {
     let _turn = InstalledPluginsTurn::enter();
-    let mut data = load_installed_plugins_from_disk();
+    let mut data = load_installed_plugins_for_write()?;
     let scope = match scope {
         PluginScope::Managed => "managed",
         PluginScope::User => "user",
@@ -440,7 +458,7 @@ pub fn remove_all_plugins_for_marketplace(
     if marketplace_name.is_empty() {
         return Ok(result);
     }
-    let mut data = load_installed_plugins_from_disk();
+    let mut data = load_installed_plugins_for_write()?;
     let suffix = format!("@{marketplace_name}");
     let plugins = data["plugins"]
         .as_object_mut()
@@ -485,7 +503,7 @@ pub fn remove_plugin_installation(
     project_path: Option<&str>,
 ) -> anyhow::Result<()> {
     let _turn = InstalledPluginsTurn::enter();
-    let mut data = load_installed_plugins_from_disk();
+    let mut data = load_installed_plugins_for_write()?;
     let scope = serde_json::to_value(scope)?;
     let plugins = data["plugins"]
         .as_object_mut()
@@ -518,7 +536,7 @@ pub fn update_installation_path_on_disk(
     git_commit_sha: Option<&str>,
 ) -> anyhow::Result<()> {
     let _turn = InstalledPluginsTurn::enter();
-    let mut data = load_installed_plugins_from_disk();
+    let mut data = load_installed_plugins_for_write()?;
     let Some(installations) = data["plugins"]
         .get_mut(plugin_id)
         .and_then(Value::as_array_mut)

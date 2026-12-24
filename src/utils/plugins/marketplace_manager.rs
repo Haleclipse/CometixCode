@@ -1519,7 +1519,10 @@ pub fn load_and_cache_marketplace(
         match source["source"].as_str().unwrap_or("") {
             "url"=>{temporary_cache_path=marketplace_path!(&cache_dir,format!("{temp_name}.json"));cleanup_needed=true;cache_marketplace_from_url(source["url"].as_str().unwrap_or(""),&temporary_cache_path,source["headers"].as_object(),on_progress).await?;marketplace_path=temporary_cache_path.clone();}
             "github"=>{
-                let repo=source["repo"].as_str().unwrap_or("");let ssh_url=format!("git@github.com:{repo}.git");let https_url=format!("https://github.com/{repo}.git");temporary_cache_path=marketplace_path!(&cache_dir,&temp_name);cleanup_needed=true;
+                let repo=source["repo"].as_str().unwrap_or("");let ssh_url=format!("git@github.com:{repo}.git");let https_url=format!("https://github.com/{repo}.git");temporary_cache_path=marketplace_path!(&cache_dir,&temp_name);
+                // `@cometix offset:` CC downloads into `owner-repo` even when that is already a cache (`:1471`), so it is changed, or removed on failure, before the manifest is checked. Download beside it instead.
+                if tokio::fs::symlink_metadata(&temporary_cache_path).await.is_ok(){temporary_cache_path=marketplace_path!(&cache_dir,format!("temp_{}_{}",chrono::Utc::now().timestamp_millis(),uuid::Uuid::new_v4().simple()));}
+                cleanup_needed=true;
                 let sparse=source["sparsePaths"].as_array().map(|a|a.iter().map(|v|v.as_str().unwrap_or("").to_owned()).collect::<Vec<_>>());let git_ref=source["ref"].as_str();let ssh=is_github_ssh_likely_configured().await;
                 let (first,second)=if ssh{(&ssh_url,&https_url)}else{(&https_url,&ssh_url)};
                 safe_call_progress(on_progress,&if ssh {format!("Cloning via SSH: {ssh_url}")}else{format!("SSH not configured, cloning via HTTPS: {https_url}")});
@@ -1541,12 +1544,18 @@ pub fn load_and_cache_marketplace(
             "npm"=>anyhow::bail!("NPM marketplace sources not yet implemented"),
             "file"=>{marketplace_path=marketplace_resolve!(source["path"].as_str().unwrap_or(""));temporary_cache_path=marketplace_path!(marketplace_path!(marketplace_path.clone(),".."),"..");}
             "directory"=>{temporary_cache_path=marketplace_resolve!(source["path"].as_str().unwrap_or(""));marketplace_path=marketplace_path!(&temporary_cache_path,".claude-plugin","marketplace.json");}
-            "settings"=>{temporary_cache_path=marketplace_path!(&cache_dir,source["name"].as_str().unwrap_or(""));marketplace_path=marketplace_path!(&temporary_cache_path,".claude-plugin","marketplace.json");fs.mkdir(&marketplace_path!(&marketplace_path,".."), None).await?;let owner=source.get("owner").filter(|v|!v.is_null()).cloned().unwrap_or(serde_json::json!({"name":"settings"}));tokio::fs::write(&marketplace_path,crate::utils::slow_operations::json_stringify(&serde_json::json!({"name":source["name"],"owner":owner,"plugins":source["plugins"]}),2)).await?;}
+            "settings"=>{
+                // `@cometix offset:` refuse a reserved name before the manifest below overwrites that cache.
+                if let Some(error)=super::schemas::validate_official_name_source(source["name"].as_str().unwrap_or(""),source){anyhow::bail!(error);}
+                temporary_cache_path=marketplace_path!(&cache_dir,source["name"].as_str().unwrap_or(""));marketplace_path=marketplace_path!(&temporary_cache_path,".claude-plugin","marketplace.json");fs.mkdir(&marketplace_path!(&marketplace_path,".."), None).await?;let owner=source.get("owner").filter(|v|!v.is_null()).cloned().unwrap_or(serde_json::json!({"name":"settings"}));tokio::fs::write(&marketplace_path,crate::utils::slow_operations::json_stringify(&serde_json::json!({"name":source["name"],"owner":owner,"plugins":source["plugins"]}),2)).await?;}
             _=>anyhow::bail!("Unsupported marketplace source type"),
         }
         crate::utils::debug::log_for_debugging(&format!("Reading marketplace from {}",marketplace_path.display()));
         let marketplace=parse_file_with_schema(&marketplace_path,super::schemas::plugin_marketplace_schema()).await.map_err(|e|if crate::utils::errors::is_enoent(&e){anyhow::anyhow!("Marketplace file not found at {}",marketplace_path.display())}else{anyhow::anyhow!("Failed to parse marketplace file at {}: {e}",marketplace_path.display())})?;
-        let name=marketplace["name"].as_str().unwrap();let final_path=marketplace_path!(&cache_dir,name);let resolved_final=marketplace_resolve!(&final_path);let resolved_dir=marketplace_resolve!(&cache_dir);
+        let name=marketplace["name"].as_str().unwrap();
+        // `@cometix offset:` CC checks reserved names in `addMarketplaceSource` (`:1850-1857`), after the rename below has replaced the cache of that name (`:1736-1738`), and its other callers never check.
+        if let Some(error)=super::schemas::validate_official_name_source(name,source){anyhow::bail!(error);}
+        let final_path=marketplace_path!(&cache_dir,name);let resolved_final=marketplace_resolve!(&final_path);let resolved_dir=marketplace_resolve!(&cache_dir);
         if resolved_final==resolved_dir||!resolved_final.starts_with(&resolved_dir){anyhow::bail!("Marketplace name '{name}' resolves to a path outside the cache directory");}
         if temporary_cache_path!=final_path&&!is_local_marketplace_source(source){
             let finalize:anyhow::Result<()>=async{safe_call_progress(on_progress,"Cleaning up old marketplace cache…");fs.rm(&final_path, crate::utils::fs_operations::RmOptions { recursive: true, force: true }).await?;fs.rename(&temporary_cache_path,&final_path).await?;Ok(())}.await;
@@ -1648,10 +1657,9 @@ pub async fn add_marketplace_source(
         }
     }
     let loaded = load_and_cache_marketplace(&source, on_progress).await?;
+    // CC validates the reserved name here; load_and_cache_marketplace has
+    // already done it, before touching any cache.
     let name = loaded.marketplace["name"].as_str().unwrap().to_owned();
-    if let Some(error) = super::schemas::validate_official_name_source(&name, &source) {
-        anyhow::bail!(error);
-    }
     let mut config = load_known_marketplaces_config().await?;
     if let Some(old) = config.get(&name) {
         let location = old["installLocation"].as_str().unwrap_or("");
@@ -1704,6 +1712,9 @@ pub async fn remove_marketplace_source(name: &str) -> anyhow::Result<()> {
             seed.display()
         );
     }
+    // `@cometix offset:` CC removes the marketplace and then finds no records in
+    // an unusable installed_plugins.json; refuse before anything is changed.
+    super::installed_plugins_manager::load_installed_plugins_for_write()?;
     config.shift_remove(name);
     save_known_marketplaces_config(config).await?;
     let fs = crate::utils::fs_operations::get_fs_implementation();

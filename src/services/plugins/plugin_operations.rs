@@ -131,6 +131,11 @@ fn resolve_delisted_plugin_id(plugin: &str) -> Option<(String, String)> {
     {
         return Some((plugin.into(), name));
     }
+    // `@cometix offset:` CC also falls back to any `name@*` record for a
+    // qualified id (`:241-244`), which picks another marketplace's plugin.
+    if plugin.contains('@') {
+        return None;
+    }
     entries
         .iter()
         .find(|(key, value)| {
@@ -138,6 +143,41 @@ fn resolve_delisted_plugin_id(plugin: &str) -> Option<(String, String)> {
                 && value.as_array().is_some_and(|a| !a.is_empty())
         })
         .map(|(key, _)| (key.clone(), name))
+}
+fn is_installation_at(installation: &Value, scope: PluginScope, project: Option<&str>) -> bool {
+    installation["scope"].as_str() == Some(scope_name(scope))
+        && installation["projectPath"].as_str() == project
+}
+/// The `name@marketplace` ids that a bare `name` stands for in this scope, from
+/// the scope's settings keys and installed records.
+fn ids_named_in_scope(
+    name: &str,
+    entries: &Map<String, Value>,
+    scope: PluginScope,
+    project: Option<&str>,
+) -> Vec<String> {
+    let prefix = format!("{name}@");
+    let data = load_installed_plugins_v2();
+    let data = data.lock().unwrap();
+    let installed = data["plugins"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, installs)| {
+            installs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|i| is_installation_at(i, scope, project))
+        })
+        .map(|(id, _)| id);
+    let mut ids = Vec::<String>::new();
+    for id in entries.keys().chain(installed) {
+        if id.starts_with(&prefix) && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
 }
 /// Maps to: CC pluginOperations.ts:258-299#getPluginInstallationFromV2 return object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +226,13 @@ pub async fn install_plugin_op(
     scope: PluginScope,
 ) -> anyhow::Result<PluginOperationResult> {
     assert_installable_scope(scope_name(scope))?;
+    // `@cometix offset:` refuse before settings or caches change.
+    if let Err(error) = load_installed_plugins_for_write() {
+        return Ok(PluginOperationResult {
+            message: error.to_string(),
+            ..Default::default()
+        });
+    }
     let parsed = parse_plugin_identifier(plugin);
     let mut found = None;
     if parsed.marketplace.as_ref().is_some_and(|s| !s.is_empty()) {
@@ -279,6 +326,14 @@ pub async fn uninstall_plugin_op(
     delete_data_dir: bool,
 ) -> anyhow::Result<PluginOperationResult> {
     assert_installable_scope(scope_name(scope))?;
+    // `@cometix offset:` CC reads an unusable installed_plugins.json as empty
+    // and calls the plugin not installed; report the file and change nothing.
+    if let Err(error) = load_installed_plugins_for_write() {
+        return Ok(PluginOperationResult {
+            message: error.to_string(),
+            ..Default::default()
+        });
+    }
     let loaded = load_all_plugins().await?;
     let all = loaded
         .enabled
@@ -291,8 +346,30 @@ pub async fn uninstall_plugin_op(
         .and_then(|s| s.enabled_plugins)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let project = get_project_path_for_scope(scope);
+    // `@cometix offset:` CC takes the first settings key with the same plugin
+    // name (`:450-456`), so `uninstall foo@b` can remove `foo@a`. A qualified
+    // id matches only itself; a bare name of several marketplaces is refused.
+    let qualified = plugin.contains('@');
+    let named = if qualified {
+        Vec::new()
+    } else {
+        ids_named_in_scope(plugin, &entries, scope, project.as_deref())
+    };
+    if named.len() > 1 {
+        return Ok(PluginOperationResult {
+            message: format!(
+                "Plugin \"{plugin}\" matches more than one marketplace in {} scope: {}. Use plugin@marketplace format.",
+                scope_name(scope),
+                named.join(", ")
+            ),
+            ..Default::default()
+        });
+    }
     let (id, name) = if let Some(found) = find_plugin_by_identifier(plugin, &all) {
-        (
+        let id = if qualified {
+            plugin.to_owned()
+        } else {
             entries
                 .keys()
                 .find(|key| {
@@ -301,17 +378,18 @@ pub async fn uninstall_plugin_op(
                         || key.starts_with(&format!("{}@", found.name))
                 })
                 .cloned()
-                .unwrap_or_else(|| {
-                    if plugin.contains('@') {
-                        plugin.into()
-                    } else {
-                        found.name.clone()
-                    }
-                }),
-            found.name.clone(),
-        )
+                // Recorded in this scope with no settings key.
+                .or_else(|| named.first().cloned())
+                .unwrap_or_else(|| found.name.clone())
+        };
+        (id, found.name.clone())
     } else {
-        match resolve_delisted_plugin_id(plugin) {
+        // This scope's own id wins over a same-named record of another scope.
+        match named
+            .first()
+            .and_then(|id| resolve_delisted_plugin_id(id))
+            .or_else(|| resolve_delisted_plugin_id(plugin))
+        {
             Some(found) => found,
             None => {
                 return Ok(PluginOperationResult {
@@ -321,16 +399,14 @@ pub async fn uninstall_plugin_op(
             }
         }
     };
-    let project = get_project_path_for_scope(scope);
     let data = load_installed_plugins_v2();
     let installs = data.lock().unwrap()["plugins"][&id]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let installation = installs.iter().find(|i| {
-        i["scope"].as_str() == Some(scope_name(scope))
-            && i["projectPath"].as_str() == project.as_deref()
-    });
+    let installation = installs
+        .iter()
+        .find(|i| is_installation_at(i, scope, project.as_deref()));
     let Some(installation) = installation else {
         let actual = get_plugin_installation_from_v2(&id).scope;
         let message = if actual != scope && !installs.is_empty() {
@@ -624,7 +700,12 @@ pub async fn update_plugin_op(
     let Some(info) = get_plugin_by_id(plugin).await else {
         return Ok(fail(format!("Plugin \"{}\" not found", parsed.name)));
     };
-    let data = load_installed_plugins_from_disk();
+    // `@cometix offset:` CC reads an unusable installed_plugins.json as empty
+    // and calls the plugin not installed; report the file instead.
+    let data = match load_installed_plugins_for_write() {
+        Ok(data) => data,
+        Err(error) => return Ok(fail(error.to_string())),
+    };
     let Some(installs) = data["plugins"][&id].as_array().filter(|v| !v.is_empty()) else {
         return Ok(fail(format!("Plugin \"{}\" is not installed", parsed.name)));
     };

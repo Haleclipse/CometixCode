@@ -35,14 +35,20 @@ impl Default for MCPServerDesktopImportDialogProps<'_> {
     }
 }
 
-/// The body of `onSubmit` (`:42-61`): how many were added.
+/// The body of `onSubmit` (`:42-61`): how many were added, and the name and
+/// reason of each that was not.
+///
+/// `@cometix offset:` CC's loop ends at the first rejected `addMcpConfig` and
+/// never reaches `done`, with the earlier servers already written. The rest are
+/// still imported here and each failure is reported.
 fn import_servers(
     selected: &[String],
     servers: &IndexMap<String, Value>,
     existing: &[String],
     scope: ConfigScope,
-) -> anyhow::Result<usize> {
+) -> (usize, Vec<(String, String)>) {
     let mut imported = 0;
+    let mut failed = Vec::new();
     for name in selected {
         let Some(config) = servers.get(name) else {
             continue;
@@ -54,10 +60,16 @@ fn import_servers(
             counter += 1;
             final_name = format!("{name}_{counter}");
         }
-        add_mcp_config(&final_name, config, scope)?;
-        imported += 1;
+        match add_mcp_config(&final_name, config, scope) {
+            Ok(()) => imported += 1,
+            Err(error) => {
+                let reason = error.to_string();
+                crate::utils::log::log_error(crate::utils::log::LogError::new(reason.clone()));
+                failed.push((name.clone(), reason));
+            }
+        }
     }
-    Ok(imported)
+    (imported, failed)
 }
 
 /// Maps to: CC `MCPServerDesktopImportDialog` (`:24-134`).
@@ -82,17 +94,30 @@ pub fn MCPServerDesktopImportDialog<'a>(
 
     let scope = props.scope;
     // `done` (`:69-83`); the graceful shutdown after it is the caller's.
-    let done_message = |count: usize| {
-        if count == 0 {
-            return "\nNo servers were imported.".to_string();
+    let done_message = |count: usize, failed: &[(String, String)]| {
+        let mut message = if count == 0 {
+            "\nNo servers were imported.".to_string()
+        } else {
+            let text = format!(
+                "Successfully imported {count} MCP {} to {} config.",
+                plural(count, "server", None),
+                scope.as_str()
+            );
+            let success = color(Some(theme.success), ColorType::Foreground);
+            format!("\n{}\n", success(&text))
+        };
+        // Failures follow the count; CC has no such lines (see `import_servers`).
+        if !failed.is_empty() {
+            if !message.ends_with('\n') {
+                message.push('\n');
+            }
+            let error = color(Some(theme.error), ColorType::Foreground);
+            for (name, reason) in failed {
+                message.push_str(&error(&format!("Failed to import {name}: {reason}")));
+                message.push('\n');
+            }
         }
-        let text = format!(
-            "Successfully imported {count} MCP {} to {} config.",
-            plural(count, "server", None),
-            scope.as_str()
-        );
-        let success = color(Some(theme.success), ColorType::Foreground);
-        format!("\n{}\n", success(&text))
+        message
     };
 
     // CC ends the process on the first `done`; keys of the same read still
@@ -102,20 +127,13 @@ pub fn MCPServerDesktopImportDialog<'a>(
     if !finished.get() {
         if cancelled.get() {
             finished.set(true);
-            (props.on_done)(done_message(0));
+            (props.on_done)(done_message(0, &[]));
         } else if let Some(selection) = selection {
             submitted.set(None);
             let existing = existing_servers.read().clone();
-            match import_servers(&selection, &props.servers, &existing, scope) {
-                Ok(imported) => {
-                    finished.set(true);
-                    (props.on_done)(done_message(imported));
-                }
-                // CC leaves the rejection unhandled and the dialog up.
-                Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(
-                    error.to_string(),
-                )),
-            }
+            let (imported, failed) = import_servers(&selection, &props.servers, &existing, scope);
+            finished.set(true);
+            (props.on_done)(done_message(imported, &failed));
         }
     }
 

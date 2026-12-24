@@ -60,9 +60,20 @@ async fn remove_orphaned_at_marker(version_path: &Path) {
         }
     }
 }
-/// Maps to: CC cacheUtils.ts:142-157#getInstalledVersionPaths.
-fn get_installed_version_paths() -> Vec<PathBuf> {
-    let data = super::installed_plugins_manager::load_installed_plugins_from_disk();
+/// Maps to: CC cacheUtils.ts:142-157#getInstalledVersionPaths. `None` when the
+/// registry cannot be loaded, and the cleanup stops.
+///
+/// `@cometix offset:` CC never reaches its `return null`: its loader answers a
+/// broken file with an empty table, so every cached version is marked orphaned
+/// and deleted a week later. Here the load can fail.
+fn get_installed_version_paths() -> Option<Vec<PathBuf>> {
+    let data = match super::installed_plugins_manager::load_installed_plugins_for_write() {
+        Ok(data) => data,
+        Err(error) => {
+            log_for_debugging(&format!("Failed to load installed plugins: {error}"));
+            return None;
+        }
+    };
     let mut paths = Vec::new();
     for entries in data["plugins"]
         .as_object()
@@ -79,7 +90,7 @@ fn get_installed_version_paths() -> Vec<PathBuf> {
             }
         }
     }
-    paths
+    Some(paths)
 }
 /// Maps to: CC cacheUtils.ts:159-190#processOrphanedPluginVersion.
 async fn process_orphaned_plugin_version(version_path: &Path, now: i64) {
@@ -158,7 +169,9 @@ pub async fn cleanup_orphaned_plugin_versions_in_background() {
     if super::zip_cache::is_plugin_zip_cache_enabled() {
         return;
     }
-    let installed = get_installed_version_paths();
+    let Some(installed) = get_installed_version_paths() else {
+        return;
+    };
     futures::future::join_all(installed.iter().map(|path| remove_orphaned_at_marker(path))).await;
     let cache = super::plugin_loader::get_plugin_cache_path();
     let now = chrono::Utc::now().timestamp_millis();
