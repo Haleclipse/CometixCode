@@ -36,7 +36,40 @@ pub fn program_commands() -> Command {
             "reset-project-choices",
         ],
     );
-    let auth = named(Command::new("auth"), &["login", "status", "logout"]);
+    // CC `main.tsx:5741-5789`.
+    let auth = Command::new("auth")
+        .command(
+            Command::new("login")
+                .option("--email <email>")
+                .option("--sso")
+                .option("--console")
+                .option("--claudeai")
+                .action(|invocation, rt| {
+                    use crate::cli::handlers::auth::{AuthLoginOptions, auth_login};
+                    rt.block_on(auth_login(AuthLoginOptions {
+                        email: invocation.value("--email"),
+                        sso: invocation.flag("--sso"),
+                        console: invocation.flag("--console"),
+                        claudeai: invocation.flag("--claudeai"),
+                    }))
+                }),
+        )
+        .command(
+            Command::new("status")
+                .option("--json")
+                .option("--text")
+                .action(|invocation, _| {
+                    use crate::cli::handlers::auth::{AuthStatusOptions, auth_status};
+                    auth_status(AuthStatusOptions {
+                        json: invocation.flag("--json"),
+                        text: invocation.flag("--text"),
+                    })
+                }),
+        )
+        .command(
+            Command::new("logout")
+                .action(|_, rt| rt.block_on(crate::cli::handlers::auth::auth_logout())),
+        );
     let marketplace = named(Command::new("marketplace"), &["add", "list"])
         .command(Command::new("remove").alias("rm"))
         .command(Command::new("update"));
@@ -53,15 +86,39 @@ pub fn program_commands() -> Command {
         .command(mcp)
         .command(auth)
         .command(plugin);
-    program = named(program, &["setup-token", "agents"]);
+    program = program
+        .command(Command::new("setup-token"))
+        // CC `main.tsx:6034-6045`; `--setting-sources` is read eagerly from
+        // argv by the startup flags.
+        .command(
+            Command::new("agents")
+                .option("--setting-sources <sources>")
+                .action(|_, _| crate::cli::handlers::agents::agents_handler()),
+        );
     // CC also asks `getAutoModeEnabledStateIfCached() !== 'disabled'`
     // (`:6050`), which cannot answer 'disabled' here: configs are not readable
     // yet when the commands are registered.
     if feature_enabled(FeatureFlag::TranscriptClassifier) {
-        program = program.command(named(
-            Command::new("auto-mode"),
-            &["defaults", "config", "critique"],
-        ));
+        // CC `main.tsx:6051-6091`.
+        program = program.command(
+            Command::new("auto-mode")
+                .command(
+                    Command::new("defaults").action(|_, _| {
+                        crate::cli::handlers::auto_mode::auto_mode_defaults_handler()
+                    }),
+                )
+                .command(
+                    Command::new("config")
+                        .action(|_, _| crate::cli::handlers::auto_mode::auto_mode_config_handler()),
+                )
+                .command(Command::new("critique").option("--model <model>").action(
+                    |invocation, rt| {
+                        rt.block_on(crate::cli::handlers::auto_mode::auto_mode_critique_handler(
+                            invocation.value("--model"),
+                        ))
+                    },
+                )),
+        );
     }
     if feature_enabled(FeatureFlag::BridgeMode) {
         program = program.command(Command::new("remote-control").alias("rc").hidden());

@@ -247,6 +247,7 @@ pub fn run(config: &CliConfig) -> i32 {
     if let Err(error) = crate::main::apply_live_startup_flags(&config.argv) {
         return fail(&error);
     }
+    crate::main::apply_cli_agents(&config.argv);
     crate::utils::secure_storage::keychain_prefetch::ensure_keychain_prefetch_completed();
     crate::utils::managed_env::apply_safe_config_environment_variables();
     // Maps to CC `entrypoints/init.ts:79` and `:136-150`, as in `main::run`.

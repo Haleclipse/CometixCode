@@ -1011,6 +1011,17 @@ where
     Ok(())
 }
 
+/// Maps to: CC `main.tsx:2963-2976`. Only the default action reads `--agents`,
+/// so no subcommand sees those agents.
+pub(crate) fn apply_cli_agents(argv: &[String]) {
+    if let Some(agents_json) =
+        utils::cli_args::eager_parse_cli_flag("--agents", argv.iter().cloned())
+    {
+        let parsed_agents = serde_json::from_str::<serde_json::Value>(&agents_json).ok();
+        bootstrap::state::set_cli_agents_json(parsed_agents);
+    }
+}
+
 /// Rust startup adapter that applies argv-backed startup state shared by the
 /// interactive and headless entry paths. Named settings behavior remains in
 /// `eager_load_settings`; this adapter owns only cross-entrypoint sequencing.
@@ -1021,12 +1032,6 @@ pub fn apply_live_startup_flags(argv: &[String]) -> Result<(), String> {
         .map(std::path::PathBuf::from)
         .collect::<Vec<_>>();
     bootstrap::state::set_additional_directories_for_claude_md(add_dirs);
-    if let Some(agents_json) =
-        utils::cli_args::eager_parse_cli_flag("--agents", argv.iter().cloned())
-    {
-        let parsed_agents = serde_json::from_str::<serde_json::Value>(&agents_json).ok();
-        bootstrap::state::set_cli_agents_json(parsed_agents);
-    }
     let inline_plugins =
         utils::cli_args::eager_parse_cli_flag_repeated("--plugin-dir", argv.iter().cloned())
             .into_iter()
@@ -2197,6 +2202,7 @@ pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::
 pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     let rt = run_pre_action(&config);
+    apply_cli_agents(&argv);
     // CC `tools.ts:150-155` requires PowerShellTool lazily, at the first
     // `getTools()` (`main.tsx:2755`): after `init()` applied the safe settings
     // env and before the full apply. Its module-level

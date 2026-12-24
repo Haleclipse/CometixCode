@@ -5,9 +5,8 @@
 //!
 //! CC's handlers end the process themselves (`process.exit`); these return
 //! the exit code, as [`crate::cli::print::run`] does, for the dispatch to
-//! exit with (`cli/dispatch.rs`, `entrypoints/cli.rs`), which runs the
-//! cleanup registry where `process.exit` does not. The subcommand's argv is
-//! not parsed yet (`cli/parse.rs`), so nothing calls them yet.
+//! exit with (`cli/dispatch.rs`), which runs the cleanup registry where
+//! `process.exit` does not. The commands are declared in `cli/parse.rs`.
 
 use crate::services::oauth::client::StoreOAuthAccountInfo;
 use crate::services::oauth::get_oauth_profile::OAuthProfileResponse;
