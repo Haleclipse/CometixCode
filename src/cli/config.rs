@@ -121,6 +121,10 @@ pub struct CliConfig {
 
     // --- Worktree / tmux / remote / bg / daemon / subcommands ---
     pub subcommand: Option<String>,
+    /// What follows the command's name, for the command to parse.
+    pub subcommand_args: Vec<String>,
+    /// What follows the name when `--` came before it: operands only.
+    pub subcommand_operands: Vec<String>,
     pub worktree: bool,
     pub tmux: bool,
     pub remote: bool,
@@ -253,7 +257,7 @@ Live:
 
 Unimplemented (parsed, then exit 1):
       --session-id / --fork-session
-      Subcommands: mcp, auth, plugin, doctor, update, …
+      Subcommands: mcp, auth, plugin, doctor, update, … (mcp xaa runs)
       --init / --maintenance
       --worktree / --tmux / --remote
 "

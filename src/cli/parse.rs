@@ -5,26 +5,72 @@
 //! owning settings or other option semantics.
 
 use super::config::CliConfig;
+use crate::utils::commander::Command;
 use std::path::PathBuf;
 
-const SUBCOMMANDS: &[&str] = &[
-    "mcp",
-    "auth",
-    "plugin",
-    "plugins",
-    "doctor",
-    "update",
-    "upgrade",
-    "agents",
-    "auto-mode",
-    "install",
-    "setup-token",
-    "remote-control",
-    "rc",
-    "remote",
-    "sync",
-    "bridge",
-];
+/// Maps to: CC `main.tsx:5421-6219`, the commands commander registers for the
+/// program. One with no action is not ported yet. Not registered here: the
+/// commands behind `DIRECT_CONNECT`, `SSH_REMOTE` and `KAIROS`, and the
+/// ant-only ones.
+pub fn program_commands() -> Command {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let named = |mut parent: Command, names: &[&'static str]| {
+        for name in names {
+            parent = parent.command(Command::new(name));
+        }
+        parent
+    };
+
+    let mut mcp = named(Command::new("mcp"), &["serve", "add"]);
+    if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
+        mcp = crate::commands::mcp::xaa_idp_command::register_mcp_xaa_idp_command(mcp);
+    }
+    let mcp = named(
+        mcp,
+        &[
+            "remove",
+            "list",
+            "get",
+            "add-json",
+            "add-from-claude-desktop",
+            "reset-project-choices",
+        ],
+    );
+    let auth = named(Command::new("auth"), &["login", "status", "logout"]);
+    let marketplace = named(Command::new("marketplace"), &["add", "list"])
+        .command(Command::new("remove").alias("rm"))
+        .command(Command::new("update"));
+    let plugin = named(
+        Command::new("plugin").alias("plugins"),
+        &["validate", "list"],
+    )
+    .command(marketplace)
+    .command(Command::new("install").alias("i"))
+    .command(Command::new("uninstall").alias("remove").alias("rm"));
+    let plugin = named(plugin, &["enable", "disable", "update"]);
+
+    let mut program = Command::new("claude")
+        .command(mcp)
+        .command(auth)
+        .command(plugin);
+    program = named(program, &["setup-token", "agents"]);
+    // CC also asks `getAutoModeEnabledStateIfCached() !== 'disabled'`
+    // (`:6050`), which cannot answer 'disabled' here: configs are not readable
+    // yet when the commands are registered.
+    if feature_enabled(FeatureFlag::TranscriptClassifier) {
+        program = program.command(named(
+            Command::new("auto-mode"),
+            &["defaults", "config", "critique"],
+        ));
+    }
+    if feature_enabled(FeatureFlag::BridgeMode) {
+        program = program.command(Command::new("remote-control").alias("rc").hidden());
+    }
+    program
+        .command(Command::new("doctor"))
+        .command(Command::new("update").alias("upgrade"))
+        .command(Command::new("install"))
+}
 
 /// Maps to CC `entrypoints/cli.tsx:171-252`: the words a build feature's fast
 /// path takes, and only as the first argument. Without the feature CC never
@@ -112,6 +158,7 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             .iter()
             .any(|arg| arg.starts_with("cc://") || arg.starts_with("cc+unix://"));
 
+    let program = program_commands();
     let mut index = 0;
     let mut positional: Vec<String> = Vec::new();
 
@@ -141,14 +188,37 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             && crate::utils::feature_flags::feature_enabled(
                 crate::utils::feature_flags::FeatureFlag::BridgeMode,
             );
-        if let Some(sub) = SUBCOMMANDS.iter().find(|s| **s == arg)
-            && (bridge_fast_path || !print_skips_subcommands)
-        {
-            config.subcommand = Some((*sub).to_string());
-            if matches!(*sub, "remote-control" | "rc" | "remote" | "sync" | "bridge") {
-                config.remote = true;
+        if bridge_fast_path {
+            config.subcommand = Some(arg);
+            config.remote = true;
+            // The fast path's own arguments are left unparsed for now.
+            break;
+        }
+
+        // commander's `parseOptions` (`lib/command.js:1733-1748`): the first
+        // operand names a command when no unknown option came before it. `--`
+        // makes the rest operands, and the first of them still dispatches
+        // (`:1456-1457`).
+        let dispatches = |name: &str, positional: &[String], config: &CliConfig| {
+            !print_skips_subcommands
+                && positional.is_empty()
+                && config.unknown_flags.is_empty()
+                && program.find(name).is_some()
+        };
+        if arg == "--" {
+            let rest = &args[index + 1..];
+            match rest.split_first() {
+                Some((name, operands)) if dispatches(name, &positional, &config) => {
+                    config.subcommand = Some(name.clone());
+                    config.subcommand_operands = operands.to_vec();
+                }
+                _ => positional.extend_from_slice(rest),
             }
-            // The subcommand's own arguments are left unparsed for now.
+            break;
+        }
+        if dispatches(&arg, &positional, &config) {
+            config.subcommand = Some(arg);
+            config.subcommand_args = args[index + 1..].to_vec();
             break;
         }
 
@@ -211,9 +281,17 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             "--cowork" | "--cowork=true" => config.cowork = true,
             "--chrome" => config.chrome = Some(true),
             "--no-chrome" => config.chrome = Some(false),
-            "--worktree" => config.worktree = true,
+            // CC `main.tsx:5201-5204`, `:5368-5373`: both take an optional
+            // value, so the next word is theirs and names no command.
+            "--worktree" => {
+                take_optional_value(&args, &mut index);
+                config.worktree = true;
+            }
             "--tmux" => config.tmux = true,
-            "--remote" => config.remote = true,
+            "--remote" => {
+                take_optional_value(&args, &mut index);
+                config.remote = true;
+            }
             // CC `cli.tsx:185-192`: BG_SESSIONS's fast path takes these
             // anywhere in argv; without it they are unknown options.
             "--bg" | "--background"
@@ -659,10 +737,9 @@ mod tests {
         assert_eq!(parsed(&["-p", "doctor", "extra"]), prompt("doctor"));
         assert_eq!(parsed(&["--print", "mcp"]), prompt("mcp"));
         assert_eq!(parsed(&["-p", "rc"]), prompt("rc"));
-        assert_eq!(
-            parsed(&["-p", "cc://host", "doctor"]).0.as_deref(),
-            Some("doctor")
-        );
+        // The commands are registered then, and only the first operand names one.
+        assert_eq!(parsed(&["-p", "cc://host", "doctor"]), prompt("cc://host"));
+        assert_eq!(parsed(&["hello", "doctor"]), prompt("hello"));
         assert_eq!(parsed(&["rc", "-p"]).0.as_deref(), Some("rc"));
         assert_eq!(
             parsed(&["--verbose", "doctor"]).0.as_deref(),

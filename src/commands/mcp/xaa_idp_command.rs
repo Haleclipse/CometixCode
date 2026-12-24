@@ -1,6 +1,7 @@
 //! `claude mcp xaa` — the XAA (SEP-990) IdP connection.
 //! Maps to: CC `commands/mcp/xaaIdpCommand.ts`.
 
+use crate::utils::commander::{Command, Invocation};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::constants::SettingSource;
 use serde_json::Value;
@@ -9,178 +10,40 @@ use serde_json::Value;
 /// `registerMcpXaaIdpCommand`, registered under `mcp` only when
 /// `isXaaEnabled()` (`main.tsx:5448-5449`).
 ///
-/// A thin CLI surface (`Typed Commander argv projection`): it reads each
-/// command's options as commander 12.1 does ([`parse_xaa_options`]; there is
-/// no commander runtime here), writes the non-secret `settings.xaaIdp`
-/// config, and hands secret, cache and login work to
-/// `services/mcp/xaa_idp_login.rs`. Not reproduced: commander's help text
-/// (for `-h`/`--help`, `help`, or `xaa` with no command — the command is not
-/// run, and a line says the help is not available) and its
-/// `(Did you mean …?)` suggestions.
-pub fn maybe_run_mcp_xaa_cli(argv: &[String], rt: &tokio::runtime::Runtime) -> Option<i32> {
-    let mcp_index = argv.iter().position(|arg| arg == "mcp")?;
-    if argv.get(mcp_index + 1).map(String::as_str) != Some("xaa") {
-        return None;
+/// It writes the non-secret `settings.xaaIdp` config and hands secret, cache
+/// and login work to `services/mcp/xaa_idp_login.rs`.
+pub fn register_mcp_xaa_idp_command(mcp: Command) -> Command {
+    mcp.command(
+        Command::new("xaa")
+            .command(
+                Command::new("setup")
+                    .required_option("--issuer <url>")
+                    .required_option("--client-id <id>")
+                    .option("--client-secret")
+                    .option("--callback-port <port>")
+                    .action(|invocation, _| exit_code(run_xaa_setup(invocation))),
+            )
+            .command(
+                Command::new("login")
+                    .option("--force")
+                    .option("--id-token <jwt>")
+                    .action(|invocation, rt| exit_code(run_xaa_login(invocation, rt))),
+            )
+            .command(Command::new("show").action(|_, _| exit_code(run_xaa_show())))
+            .command(Command::new("clear").action(|_, _| exit_code(run_xaa_clear()))),
+    )
+}
+
+/// The handlers return what CC passes `cliError` as the error.
+fn exit_code(result: anyhow::Result<()>) -> i32 {
+    match result {
+        Ok(()) => crate::cli::exit::cli_ok(None),
+        Err(error) => crate::cli::exit::cli_error(Some(&error.to_string())),
     }
-    if !crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
-        eprintln!("error: unknown command 'xaa'");
-        return Some(1);
-    }
-    let args = &argv[mcp_index + 2..];
-    Some(match run_mcp_xaa_cli(args, rt) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("{error}");
-            1
-        }
-    })
 }
 
 fn cli_error(message: impl Into<String>) -> anyhow::Error {
     anyhow::anyhow!(message.into())
-}
-
-/// An option a `claude mcp xaa` command declares: its flags as declared
-/// (`--issuer <url>`), and whether it takes a value.
-struct XaaOption {
-    flags: &'static str,
-    takes_value: bool,
-}
-
-impl XaaOption {
-    const fn value(flags: &'static str) -> Self {
-        Self {
-            flags,
-            takes_value: true,
-        }
-    }
-
-    const fn flag(flags: &'static str) -> Self {
-        Self {
-            flags,
-            takes_value: false,
-        }
-    }
-
-    /// The long flag (`--issuer`).
-    fn long(&self) -> &'static str {
-        self.flags.split(' ').next().unwrap_or(self.flags)
-    }
-}
-
-/// A command's options as commander read them: the last value of each value
-/// option, the boolean ones given, and the first unknown option with the
-/// arguments after it.
-#[derive(Default)]
-struct ParsedXaaOptions {
-    values: std::collections::BTreeMap<&'static str, String>,
-    flags: std::collections::BTreeSet<&'static str>,
-    unknown: Vec<String>,
-}
-
-impl ParsedXaaOptions {
-    fn value(&self, long: &str) -> Option<String> {
-        self.values.get(long).cloned()
-    }
-
-    fn flag(&self, long: &str) -> bool {
-        self.flags.contains(long)
-    }
-
-    /// commander 12.1 after its parse (`lib/command.js:1483-1494`): a help
-    /// option among the unknown ones is the help (`:2447-2455`), then a
-    /// required option not given is `error: required option '…' not
-    /// specified` in declaration order (`:1573-1585`, `:1932-1935`), then
-    /// the first unknown option is `error: unknown option '…'`
-    /// (`:1988-2011`).
-    ///
-    /// Deviation: commander prints the help text and exits 0; its layout is
-    /// not ported, so the command is refused with a line saying so.
-    fn check(&self, required: &[&XaaOption]) -> anyhow::Result<()> {
-        if self
-            .unknown
-            .iter()
-            .any(|arg| arg == "-h" || arg == "--help")
-        {
-            return Err(cli_error(XAA_HELP_UNAVAILABLE));
-        }
-        for option in required {
-            if !self.values.contains_key(option.long()) {
-                return Err(cli_error(format!(
-                    "error: required option '{}' not specified",
-                    option.flags
-                )));
-            }
-        }
-        if let Some(first) = self.unknown.first() {
-            return Err(cli_error(format!("error: unknown option '{first}'")));
-        }
-        Ok(())
-    }
-}
-
-/// What the commands print where commander would print its help.
-const XAA_HELP_UNAVAILABLE: &str = "error: help for 'claude mcp xaa' is not available";
-
-/// commander 12.1's `parseOptions` (`lib/command.js:1644-1769`) over a
-/// command's arguments, in one pass from the left: a declared option is
-/// recognized wherever it appears; one that takes a value takes the next
-/// argument whatever it is (`--client-id --issuer` makes the client ID
-/// `--issuer`), and with none left is `error: option '…' argument missing`
-/// at once (`:1676-1679`, `:1920-1923`); `--flag=value` is read for a value
-/// option only (`:1716-1722`); `--` ends the options (`:1660-1663`); the
-/// first argument that looks like an option and is not one, and everything
-/// after it, is unknown (`:1728-1731`). Plain arguments are ignored
-/// (commander 12 allows excess arguments).
-fn parse_xaa_options(args: &[String], options: &[XaaOption]) -> anyhow::Result<ParsedXaaOptions> {
-    let mut parsed = ParsedXaaOptions::default();
-    let mut unknown = false;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        index += 1;
-        if arg == "--" {
-            if unknown {
-                parsed.unknown.push(arg.clone());
-                parsed.unknown.extend(args[index..].iter().cloned());
-            }
-            break;
-        }
-        let maybe_option = arg.len() > 1 && arg.starts_with('-');
-        if maybe_option && let Some(option) = options.iter().find(|option| option.long() == arg) {
-            if option.takes_value {
-                let Some(value) = args.get(index) else {
-                    return Err(cli_error(format!(
-                        "error: option '{}' argument missing",
-                        option.flags
-                    )));
-                };
-                parsed.values.insert(option.long(), value.clone());
-                index += 1;
-            } else {
-                parsed.flags.insert(option.long());
-            }
-            continue;
-        }
-        // `/^--[^=]+=/`: a long flag with its value.
-        if let Some((name, value)) = arg
-            .split_once('=')
-            .filter(|(name, _)| name.len() > 2 && name.starts_with("--"))
-            && let Some(option) = options
-                .iter()
-                .find(|option| option.takes_value && option.long() == name)
-        {
-            parsed.values.insert(option.long(), value.to_string());
-            continue;
-        }
-        if maybe_option {
-            unknown = true;
-        }
-        if unknown {
-            parsed.unknown.push(arg.clone());
-        }
-    }
-    Ok(parsed)
 }
 
 /// Maps to: CC `xaaIdpCommand.ts:51-73`: `new URL(options.issuer)` must parse
@@ -249,19 +112,7 @@ fn parse_callback_port(raw: Option<String>) -> anyhow::Result<Option<u16>> {
 }
 
 /// Maps to: CC `commands/mcp/xaaIdpCommand.ts:29-148` `xaa setup`.
-/// `xaa setup`'s options (`xaaIdpCommand.ts:34-43`), the first two required.
-const SETUP_ISSUER: XaaOption = XaaOption::value("--issuer <url>");
-const SETUP_CLIENT_ID: XaaOption = XaaOption::value("--client-id <id>");
-const SETUP_OPTIONS: [XaaOption; 4] = [
-    SETUP_ISSUER,
-    SETUP_CLIENT_ID,
-    XaaOption::flag("--client-secret"),
-    XaaOption::value("--callback-port <port>"),
-];
-
-fn run_xaa_setup(args: &[String]) -> anyhow::Result<()> {
-    let options = parse_xaa_options(args, &SETUP_OPTIONS)?;
-    options.check(&[&SETUP_ISSUER, &SETUP_CLIENT_ID])?;
+fn run_xaa_setup(options: &Invocation) -> anyhow::Result<()> {
     let issuer = options.value("--issuer").unwrap_or_default();
     let client_id = options.value("--client-id").unwrap_or_default();
     validate_setup_issuer(&issuer)?;
@@ -323,15 +174,7 @@ fn run_xaa_setup(args: &[String]) -> anyhow::Result<()> {
 ///
 /// Deviation (L2): a credential refusal is the command's failure as it is,
 /// not wrapped into `IdP login failed: …`.
-fn run_xaa_login(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
-    let options = parse_xaa_options(
-        args,
-        &[
-            XaaOption::flag("--force"),
-            XaaOption::value("--id-token <jwt>"),
-        ],
-    )?;
-    options.check(&[])?;
+fn run_xaa_login(options: &Invocation, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     let id_token = options.value("--id-token");
     let idp = crate::services::mcp::xaa_idp_login::get_xaa_idp_settings().ok_or_else(|| {
         cli_error("Error: no XAA IdP connection. Run 'claude mcp xaa setup' first.")
@@ -386,8 +229,7 @@ fn run_xaa_login(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Resul
 }
 
 /// Maps to: CC `commands/mcp/xaaIdpCommand.ts:219-241` `xaa show`.
-fn run_xaa_show(args: &[String]) -> anyhow::Result<()> {
-    parse_xaa_options(args, &[])?.check(&[])?;
+fn run_xaa_show() -> anyhow::Result<()> {
     let Some(idp) = crate::services::mcp::xaa_idp_login::get_xaa_idp_settings() else {
         println!("No XAA IdP connection configured.");
         return Ok(());
@@ -421,8 +263,7 @@ fn run_xaa_show(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Maps to: CC `commands/mcp/xaaIdpCommand.ts:243-265` `xaa clear`.
-fn run_xaa_clear(args: &[String]) -> anyhow::Result<()> {
-    parse_xaa_options(args, &[])?.check(&[])?;
+fn run_xaa_clear() -> anyhow::Result<()> {
     let idp = crate::services::mcp::xaa_idp_login::get_xaa_idp_settings();
     update_user_xaa_idp(None)
         .map_err(|error| cli_error(format!("Error writing settings: {error}")))?;
@@ -434,27 +275,10 @@ fn run_xaa_clear(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_mcp_xaa_cli(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
-    match args.first().map(String::as_str) {
-        Some("setup") => run_xaa_setup(&args[1..]),
-        Some("login") => run_xaa_login(&args[1..], rt),
-        Some("show") => run_xaa_show(&args[1..]),
-        Some("clear") => run_xaa_clear(&args[1..]),
-        // Deviation: commander prints the command's help here — for
-        // `help`, `-h`/`--help` (stdout, exit 0) and no command at all
-        // (stderr, exit 1; `lib/command.js:1473-1481`); its layout is not
-        // ported.
-        Some("help" | "-h" | "--help") | None => Err(cli_error(XAA_HELP_UNAVAILABLE)),
-        Some(option) if option.len() > 1 && option.starts_with('-') => {
-            Err(cli_error(format!("error: unknown option '{option}'")))
-        }
-        Some(other) => Err(cli_error(format!("error: unknown command '{other}'"))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::commander::Resolution;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -544,11 +368,12 @@ mod tests {
             )
             .unwrap();
 
-            run_xaa_setup(&[
-                "--issuer".to_string(),
-                "https://IDP.example.com/tenant/".to_string(),
-                "--client-id".to_string(),
-                "cc-id".to_string(),
+            run(&[
+                "setup",
+                "--issuer",
+                "https://IDP.example.com/tenant/",
+                "--client-id",
+                "cc-id",
             ])
             .unwrap();
 
@@ -575,8 +400,47 @@ mod tests {
         });
     }
 
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(ToString::to_string).collect()
+    /// `claude mcp xaa <args>` through the command tree.
+    fn resolve(args: &[&str]) -> Resolution {
+        let program =
+            Command::new("claude").command(register_mcp_xaa_idp_command(Command::new("mcp")));
+        let unknown: Vec<String> = std::iter::once("xaa")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect();
+        program.dispatch("mcp", &[], &unknown).unwrap()
+    }
+
+    /// What the command's handler answers, or the refusal before it.
+    fn run(args: &[&str]) -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        match resolve(args) {
+            Resolution::Run {
+                path, invocation, ..
+            } => match path.as_str() {
+                "mcp xaa setup" => run_xaa_setup(&invocation),
+                "mcp xaa login" => run_xaa_login(&invocation, &rt),
+                "mcp xaa show" => run_xaa_show(),
+                "mcp xaa clear" => run_xaa_clear(),
+                other => Err(cli_error(format!("no handler for {other}"))),
+            },
+            Resolution::Error(message) => Err(cli_error(message)),
+            Resolution::Help(path) => Err(cli_error(format!("help: {path}"))),
+            Resolution::Unimplemented(path) => Err(cli_error(format!("unimplemented: {path}"))),
+        }
+    }
+
+    fn setup_options(args: &[&str]) -> Invocation {
+        let mut line = vec!["setup"];
+        line.extend_from_slice(args);
+        match resolve(&line) {
+            Resolution::Run { invocation, .. } => invocation,
+            Resolution::Error(message) => panic!("{message}"),
+            _ => panic!("setup did not run"),
+        }
     }
 
     /// commander 12.1 (`lib/command.js:1644-1769`, `:1483-1494`), values
@@ -587,7 +451,11 @@ mod tests {
     /// option; the last value given wins, `--flag=value` too.
     #[test]
     fn xaa_options_are_read_as_commander_reads_them() {
-        let setup_error = |args: &[&str]| run_xaa_setup(&strings(args)).unwrap_err().to_string();
+        let setup_error = |args: &[&str]| {
+            let mut line = vec!["setup"];
+            line.extend_from_slice(args);
+            run(&line).unwrap_err().to_string()
+        };
         assert_eq!(
             setup_error(&[]),
             "error: required option '--issuer <url>' not specified"
@@ -604,20 +472,20 @@ mod tests {
             setup_error(&["--bogus"]),
             "error: required option '--issuer <url>' not specified"
         );
-        let setup = |args: &[&str]| parse_xaa_options(&strings(args), &SETUP_OPTIONS).unwrap();
+        let issuer = |args: &[&str]| {
+            let mut line = vec!["--client-id", "c"];
+            line.extend_from_slice(args);
+            setup_options(&line).value("--issuer")
+        };
         assert_eq!(
-            setup(&["--issuer", "https://a", "--issuer=https://b"])
-                .value("--issuer")
-                .as_deref(),
+            issuer(&["--issuer", "https://a", "--issuer=https://b"]).as_deref(),
             Some("https://b")
         );
         assert_eq!(
-            setup(&["--issuer=https://a", "--issuer", "https://c"])
-                .value("--issuer")
-                .as_deref(),
+            issuer(&["--issuer=https://a", "--issuer", "https://c"]).as_deref(),
             Some("https://c")
         );
-        assert_eq!(setup(&["--issuer="]).value("--issuer").as_deref(), Some(""));
+        assert_eq!(issuer(&["--issuer="]).as_deref(), Some(""));
     }
 
     /// commander 12.1's one pass from the left (`lib/command.js:1660-1679`):
@@ -625,15 +493,13 @@ mod tests {
     /// there is the value and not read as itself; `--` ends the options.
     #[test]
     fn a_value_option_takes_the_next_argument_whatever_it_is() {
-        let setup = |args: &[&str]| parse_xaa_options(&strings(args), &SETUP_OPTIONS).unwrap();
-
         assert_eq!(
-            run_xaa_setup(&strings(&["--client-id", "--issuer"]))
+            run(&["setup", "--client-id", "--issuer"])
                 .unwrap_err()
                 .to_string(),
             "error: required option '--issuer <url>' not specified"
         );
-        let parsed = setup(&[
+        let parsed = setup_options(&[
             "--issuer",
             "https://a",
             "--client-id",
@@ -645,13 +511,13 @@ mod tests {
             Some("--callback-port")
         );
         assert_eq!(parsed.value("--callback-port"), None);
-        let parsed = setup(&["--issuer", "https://a", "--client-id", "--client-secret"]);
+        let parsed = setup_options(&["--issuer", "https://a", "--client-id", "--client-secret"]);
         assert_eq!(
             parsed.value("--client-id").as_deref(),
             Some("--client-secret")
         );
         assert!(!parsed.flag("--client-secret"));
-        let parsed = setup(&[
+        let parsed = setup_options(&[
             "--issuer",
             "https://a",
             "--client-id",
@@ -661,8 +527,7 @@ mod tests {
             "1",
         ]);
         assert_eq!(parsed.value("--callback-port"), None);
-        assert!(parsed.unknown.is_empty());
-        let parsed = setup(&[
+        let parsed = setup_options(&[
             "--issuer",
             "https://good",
             "--client-id",
@@ -686,47 +551,34 @@ mod tests {
             let settings = home.join("settings.json");
             let original = r#"{"xaaIdp":{"issuer":"https://idp.example","clientId":"cc"}}"#;
             std::fs::write(&settings, original).unwrap();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let error = |result: anyhow::Result<()>| result.unwrap_err().to_string();
+            let error = |args: &[&str]| run(args).unwrap_err().to_string();
 
             assert_eq!(
-                error(run_xaa_clear(&strings(&["--dry-run"]))),
+                error(&["clear", "--dry-run"]),
                 "error: unknown option '--dry-run'"
             );
             assert_eq!(
-                error(run_xaa_setup(&strings(&[
+                error(&[
+                    "setup",
                     "--issuer",
                     "https://idp.example",
                     "--client-id",
                     "cc",
                     "--client-secret=x",
-                ]))),
-                "error: unknown option '--client-secret=x'"
+                ]),
+                "error: unknown option '--client-secret=x'\n(Did you mean --client-secret?)"
             );
             assert_eq!(
-                error(run_xaa_login(&strings(&["--force=1"]), &rt)),
-                "error: unknown option '--force=1'"
+                error(&["login", "--force=1"]),
+                "error: unknown option '--force=1'\n(Did you mean --force?)"
             );
             assert_eq!(
-                error(run_xaa_setup(&strings(&[
-                    "--issuer",
-                    "https://idp.example",
-                    "--help",
-                ]))),
-                XAA_HELP_UNAVAILABLE
+                error(&["setup", "--issuer", "https://idp.example", "--help"]),
+                "help: mcp xaa setup"
             );
-            assert_eq!(error(run_xaa_show(&strings(&["-h"]))), XAA_HELP_UNAVAILABLE);
-            assert_eq!(
-                error(run_mcp_xaa_cli(&strings(&["help"]), &rt)),
-                XAA_HELP_UNAVAILABLE
-            );
-            assert_eq!(
-                error(run_mcp_xaa_cli(&strings(&["--foo"]), &rt)),
-                "error: unknown option '--foo'"
-            );
+            assert_eq!(error(&["show", "-h"]), "help: mcp xaa show");
+            assert_eq!(error(&["help"]), "help: mcp xaa");
+            assert_eq!(error(&["--foo"]), "error: unknown option '--foo'");
             assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
         });
     }
@@ -761,14 +613,15 @@ mod tests {
             };
             let setup = || {
                 crate::utils::settings::settings_cache::reset_settings_cache();
-                run_xaa_setup(&strings(&[
+                run(&[
+                    "setup",
                     "--issuer",
                     "https://old.example",
                     "--client-id",
                     "old",
                     "--callback-port",
                     "3118",
-                ]))
+                ])
                 .unwrap();
             };
 
@@ -789,7 +642,7 @@ mod tests {
                 })
             );
 
-            run_xaa_clear(&[]).unwrap();
+            run_xaa_clear().unwrap();
             assert_eq!(keys(&read()), ["a", "m", "z"]);
 
             // `model` must be a string: the file is merged into raw.
@@ -825,14 +678,8 @@ mod tests {
         )
         .unwrap();
         crate::utils::settings::settings_cache::reset_settings_cache();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
 
-        let error = run_xaa_login(&strings(&["--id-token", ""]), &rt)
-            .unwrap_err()
-            .to_string();
+        let error = run(&["login", "--id-token", ""]).unwrap_err().to_string();
 
         assert!(
             error.starts_with(&format!(
@@ -860,12 +707,8 @@ mod tests {
             )
             .unwrap();
             crate::utils::settings::settings_cache::reset_settings_cache();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
 
-            let error = run_xaa_login(&[], &rt).unwrap_err();
+            let error = run(&["login"]).unwrap_err();
 
             assert!(
                 error

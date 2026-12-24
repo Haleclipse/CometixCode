@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod dispatch;
+pub mod exit;
 pub mod handlers;
 pub mod parse;
 pub mod print;

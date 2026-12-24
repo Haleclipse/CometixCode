@@ -2128,8 +2128,13 @@ pub(crate) fn register_main_sigint_handler() {
     });
 }
 
-pub fn run(config: crate::cli::CliConfig) -> ! {
-    let argv = config.argv.clone();
+/// Maps to: CC `main.tsx:1246-1316`, the `preAction` hook, with the process
+/// steps of `main()` and `init()` this port runs there. Every command runs it
+/// before its action; the runtime it returns stands in for Node's event loop.
+/// Not ported from the hook: the process title, migrations, remote managed
+/// settings, policy limits and settings upload; from `init()`, `enableConfigs`
+/// (a broken config file is not reported) and `recordFirstStartTime`.
+pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::Runtime {
     utils::tls_provider::install_crypto_provider();
 
     // `--mcp-debug` is declared but read by nothing in CC (`main.tsx:1409-1413`,
@@ -2148,7 +2153,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // the remaining startup work so they run in parallel, then join before
     // settings/auth initialization below. This must never run from TUI update.
     utils::secure_storage::keychain_prefetch::start_keychain_prefetch();
-    if let Err(error) = apply_live_startup_flags(&argv) {
+    if let Err(error) = apply_live_startup_flags(&config.argv) {
         eprintln!("{error}");
         utils::cleanup_registry::exit_process(1);
     }
@@ -2172,17 +2177,31 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // which every spawn applies.
     utils::windows_paths::set_shell_if_windows();
     utils::swarm::team_helpers::register_session_teams_cleanup();
-    // CC `tools.ts:150-155` requires PowerShellTool lazily, at the first
-    // `getTools()` (`main.tsx:2755`): after `init()` applied the safe settings
-    // env and before the full apply. Its module-level
-    // `isBackgroundTasksDisabled` is evaluated at that point.
-    std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
     // Maps to CC main.tsx:1273-1274 preAction; setup.ts:371 uses the same
     // idempotent sink entry. Run before subcommands and MCP startup producers.
     if let Err(error) = utils::sinks::init_sinks() {
         eprintln!("{error}");
         utils::cleanup_registry::exit_process(1);
     }
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    // This is the port's stand-in for Node's single process event loop: the
+    // one runtime that lives as long as the process. CC's `void promise(...)`
+    // detached work (background agents) rides that loop and outlives whichever
+    // turn started it; here it must ride THIS runtime, because
+    // `query.rs#spawn_query` builds and drops a private per-turn runtime.
+    utils::process_runtime::set_process_runtime_handle(rt.handle().clone());
+    start_oauth_account_info_populate(rt.handle());
+    rt
+}
+
+pub fn run(config: crate::cli::CliConfig) -> ! {
+    let argv = config.argv.clone();
+    let rt = run_pre_action(&config);
+    // CC `tools.ts:150-155` requires PowerShellTool lazily, at the first
+    // `getTools()` (`main.tsx:2755`): after `init()` applied the safe settings
+    // env and before the full apply. Its module-level
+    // `isBackgroundTasksDisabled` is evaluated at that point.
+    std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
     // Maps to CC main.tsx's fire-and-forget orphaned-plugin exclusion warm.
     // Bare mode skips plugin initialization entirely. DEVIATION(SCOPE): plugin
     // orphan GC belongs to the later Plugin batch; non-bare startup warms the
@@ -2222,18 +2241,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         && crate::tools::brief_tool::is_brief_entitled()
     {
         bootstrap::state::set_user_msg_opt_in(true);
-    }
-
-    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
-    // This is the port's stand-in for Node's single process event loop: the
-    // one runtime that lives as long as the process. CC's `void promise(...)`
-    // detached work (background agents) rides that loop and outlives whichever
-    // turn started it; here it must ride THIS runtime, because
-    // `query.rs#spawn_query` builds and drops a private per-turn runtime.
-    utils::process_runtime::set_process_runtime_handle(rt.handle().clone());
-    start_oauth_account_info_populate(rt.handle());
-    if let Some(exit_code) = commands::mcp::xaa_idp_command::maybe_run_mcp_xaa_cli(&argv, &rt) {
-        utils::cleanup_registry::exit_process(exit_code);
     }
 
     // Maps to: CC `main.tsx:2743-2747`, ahead of `setup()`. For stream-json

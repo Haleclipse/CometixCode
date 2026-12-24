@@ -1,7 +1,9 @@
 //! Dispatch parsed [`CliConfig`] — Live continues; Unimplemented exits 1.
 
 use super::config::CliConfig;
+use super::parse::program_commands;
 use crate::constants::product::VERSION;
+use crate::utils::commander::Resolution;
 
 /// Apply Live side effects that must run before interactive launch (bare env).
 pub fn apply_live_env_side_effects(config: &CliConfig) {
@@ -81,6 +83,37 @@ fn mode_option_error(config: &CliConfig, is_non_interactive: bool) -> Option<Str
     None
 }
 
+/// The command commander dispatched to: its own errors first, then the
+/// `preAction` hook, then the action, which ends the process. `None` without a
+/// command and for a word the command tree does not have.
+fn run_subcommand(config: &CliConfig) -> Option<i32> {
+    let name = config.subcommand.as_deref()?;
+    let resolution =
+        program_commands().dispatch(name, &config.subcommand_operands, &config.subcommand_args)?;
+    Some(match resolution {
+        Resolution::Run {
+            action, invocation, ..
+        } => {
+            let rt = crate::main::run_pre_action(config);
+            let code = action(&invocation, &rt);
+            // Exits with the runtime alive, as `process.exit` does: dropping it
+            // waits for work CC abandons.
+            crate::utils::cleanup_registry::exit_process(code)
+        }
+        Resolution::Error(message) => {
+            eprintln!("{message}");
+            1
+        }
+        // Deviation: commander prints the command's help; its layout is not
+        // ported.
+        Resolution::Help(path) => {
+            eprintln!("error: help for 'claude {path}' is not available");
+            1
+        }
+        Resolution::Unimplemented(path) => exit_unimplemented(&[path]),
+    })
+}
+
 /// Maps to: CC `entrypoints/cli.tsx` + `main.tsx` early dispatch after parse.
 ///
 /// Returns `Some(exit_code)` when the process should exit without interactive
@@ -103,6 +136,12 @@ pub fn dispatch(config: &CliConfig) -> Option<i32> {
     if config.show_help {
         CliConfig::print_help();
         return Some(0);
+    }
+
+    // A command runs its own action and not the default one, whichever mode the
+    // session is in.
+    if let Some(code) = run_subcommand(config) {
+        return Some(code);
     }
 
     // CC `main.tsx:1107-1111`, set before the parser by
