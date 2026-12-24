@@ -249,6 +249,11 @@ pub fn run(config: &CliConfig) -> i32 {
     }
     crate::main::apply_cli_agents(&config.argv);
     crate::utils::secure_storage::keychain_prefetch::ensure_keychain_prefetch_completed();
+    // CC `init()`, ahead of the safe env: a broken global config ends the run.
+    if let Some(line) = crate::main::config_error_line() {
+        eprintln!("{line}");
+        return 1;
+    }
     crate::utils::managed_env::apply_safe_config_environment_variables();
     // Maps to CC `entrypoints/init.ts:79` and `:136-150`, as in `main::run`.
     crate::utils::ca_certs_config::apply_extra_ca_certs_from_config();

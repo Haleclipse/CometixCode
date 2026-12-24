@@ -2133,12 +2133,25 @@ pub(crate) fn register_main_sigint_handler() {
     });
 }
 
+/// Maps to: CC `init()` (`entrypoints/init.ts:215-233`): `enableConfigs`, and
+/// the line a global config that does not parse is refused with, before
+/// anything can write one back.
+pub(crate) fn config_error_line() -> Option<String> {
+    let error = utils::config::enable_configs().err()?;
+    Some(format!(
+        "Configuration error in {}: {error}",
+        utils::env::get_global_claude_file().display()
+    ))
+}
+
 /// Maps to: CC `main.tsx:1246-1316`, the `preAction` hook, with the process
 /// steps of `main()` and `init()` this port runs there. Every command runs it
 /// before its action; the runtime it returns stands in for Node's event loop.
 /// Not ported from the hook: the process title, migrations, remote managed
-/// settings, policy limits and settings upload; from `init()`, `enableConfigs`
-/// (a broken config file is not reported) and `recordFirstStartTime`.
+/// settings, policy limits and settings upload; from `init()`,
+/// `recordFirstStartTime`. `enableConfigs` is the caller's
+/// ([`config_error_line`]) for commands and print; an interactive launch does
+/// not check the config yet.
 pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::Runtime {
     utils::tls_provider::install_crypto_provider();
 

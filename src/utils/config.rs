@@ -2139,11 +2139,18 @@ pub fn load_global_config() -> GlobalConfig {
     config
 }
 
+/// Maps to: CC `enableConfigs` (`config.ts:1334-1356`): the global config
+/// must parse; a value that is no object reads as the defaults. As CC, the
+/// result is not kept: the first read caches it and starts the freshness
+/// watcher.
+///
+/// Deviation: a file that cannot be read, or is not UTF-8, fails here too,
+/// where CC reads on with the defaults, which a later save could write over
+/// it.
 pub fn enable_configs() -> anyhow::Result<()> {
     let path = crate::utils::env::get_global_claude_file();
     if path.exists() {
-        let config = read_global_config_value(&path).and_then(load_global_config_from_value)?;
-        write_through_global_config_cache(&path, config);
+        read_global_config_value(&path)?;
     }
     CONFIG_READING_ALLOWED.store(true, Ordering::Relaxed);
     Ok(())
