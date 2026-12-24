@@ -918,11 +918,7 @@ mod runtime {
         client_secret: &str,
     ) -> anyhow::Result<()> {
         let transport_type = oauth_transport_type(config)?;
-        let server_url = config
-            .url
-            .as_deref()
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
+        let server_url = config.url.as_deref().unwrap_or_default();
         let server_key = get_server_key(
             server_name,
             transport_type,
@@ -961,11 +957,7 @@ mod runtime {
         config: &ScopedMcpServerConfig,
     ) -> anyhow::Result<Option<String>> {
         let transport_type = oauth_transport_type(config)?;
-        let server_url = config
-            .url
-            .as_deref()
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
+        let server_url = config.url.as_deref().unwrap_or_default();
         let server_key = get_server_key(
             server_name,
             transport_type,
@@ -984,11 +976,7 @@ mod runtime {
         config: &ScopedMcpServerConfig,
     ) -> anyhow::Result<()> {
         let transport_type = oauth_transport_type(config)?;
-        let server_url = config
-            .url
-            .as_deref()
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
+        let server_url = config.url.as_deref().unwrap_or_default();
         let server_key = get_server_key(
             server_name,
             transport_type,
@@ -2951,7 +2939,7 @@ mod runtime {
         // them would have its discovery state replaced by the one revoked.
         let _section = crate::utils::secure_storage::enter_store_section();
         // Always clear local tokens, regardless of server-side revocation result.
-        clear_server_tokens_from_local_storage(server_name, &server_key)?;
+        clear_server_tokens_from_local_storage(server_name, config)?;
 
         // When re-authenticating, preserve step-up auth state (scope + discovery)
         // so the next performMCPOAuthFlow can use cached scope instead of
@@ -3240,10 +3228,18 @@ mod runtime {
     /// Maps to: CC `services/mcp/auth.ts:620-634`
     /// `clearServerTokensFromLocalStorage`: the server's entry deleted, the
     /// store updated (its result unread, as CC's).
-    fn clear_server_tokens_from_local_storage(
+    pub fn clear_server_tokens_from_local_storage(
         server_name: &str,
-        server_key: &str,
+        config: &ScopedMcpServerConfig,
     ) -> anyhow::Result<()> {
+        let transport_type = oauth_transport_type(config)?;
+        let server_url = config.url.as_deref().unwrap_or_default();
+        let server_key = get_server_key(
+            server_name,
+            transport_type,
+            server_url,
+            config.headers.as_ref(),
+        );
         let _section = crate::utils::secure_storage::enter_store_section();
         let Some(mut existing_data) = crate::utils::secure_storage::get_secure_storage().read()
         else {
@@ -3262,10 +3258,11 @@ mod runtime {
             return Ok(());
         };
         if mcp_oauth
-            .get(server_key)
+            .get(&server_key)
             .is_some_and(crate::utils::zod::js_to_boolean)
         {
-            mcp_oauth.remove(server_key);
+            // `delete`: the other keys keep their places.
+            mcp_oauth.shift_remove(&server_key);
             crate::utils::secure_storage::get_secure_storage().update(&existing_data)?;
             crate::utils::log::log_mcp_debug(server_name, "Cleared stored tokens");
         }
@@ -3395,7 +3392,7 @@ mod runtime {
                 .and_then(|entry| entry.get("discoveryState")?.get("resourceMetadataUrl")),
         );
         // Clear any existing stored credentials to ensure fresh client registration.
-        clear_server_tokens_from_local_storage(server_name, &server_key)?;
+        clear_server_tokens_from_local_storage(server_name, config)?;
         let mut resource_metadata_url = None;
         if let Some(cached) = cached_resource_metadata_url.filter(|url| !url.is_empty()) {
             // `new URL(cachedResourceMetadataUrl)`; the carrier takes the
@@ -3803,9 +3800,52 @@ mod runtime {
 }
 
 pub use runtime::{
-    clear_mcp_client_config, get_mcp_client_config, perform_mcp_oauth_flow, revoke_server_tokens,
-    save_mcp_client_secret,
+    clear_mcp_client_config, clear_server_tokens_from_local_storage, get_mcp_client_config,
+    perform_mcp_oauth_flow, revoke_server_tokens, save_mcp_client_secret,
 };
+
+/// Maps to: CC `services/mcp/auth.ts:2362-2397` `readClientSecret`: from
+/// `MCP_CLIENT_SECRET`, else typed at the terminal without echo.
+pub fn read_client_secret() -> anyhow::Result<String> {
+    use crate::utils::process_env::JsTruthy;
+    use std::io::{IsTerminal, Read, Write};
+
+    if let Some(secret) = crate::utils::process_env::var("MCP_CLIENT_SECRET").truthy() {
+        return Ok(secret);
+    }
+    let mut stdin = std::io::stdin().lock();
+    if !stdin.is_terminal() {
+        anyhow::bail!(
+            "No TTY available to prompt for client secret. Set MCP_CLIENT_SECRET env var instead."
+        );
+    }
+
+    eprint!("Enter OAuth client secret: ");
+    std::io::stderr().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let mut secret = String::new();
+    let mut buffer = [0u8; 4096];
+    // One read is one of Node's `data` chunks: a paste arrives whole.
+    let typed = loop {
+        let read = match stdin.read(&mut buffer) {
+            Ok(0) => break Err(anyhow::anyhow!("Cancelled")),
+            Ok(read) => read,
+            Err(error) => break Err(error.into()),
+        };
+        match String::from_utf8_lossy(&buffer[..read]).as_ref() {
+            "\n" | "\r" => break Ok(()),
+            "\u{3}" => break Err(anyhow::anyhow!("Cancelled")),
+            "\u{7f}" | "\u{8}" => {
+                secret.pop();
+            }
+            chunk => secret.push_str(chunk),
+        }
+    };
+    crossterm::terminal::disable_raw_mode()?;
+    typed?;
+    eprintln!();
+    Ok(secret)
+}
 
 #[cfg(test)]
 mod tests {

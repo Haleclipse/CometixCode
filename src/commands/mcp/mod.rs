@@ -1,5 +1,6 @@
 //! Maps to: CC `commands/mcp/index.ts`.
 
+pub mod add_command;
 pub mod mcp;
 pub mod xaa_idp_command;
 

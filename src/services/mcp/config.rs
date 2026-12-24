@@ -524,6 +524,27 @@ pub fn parse_mcp_config_value_readonly(
     scope: ConfigScope,
     file_path: Option<&Path>,
 ) -> McpConfigsByScope {
+    let (configs, errors) = parse_mcp_server_configs(config_object, expand_vars, scope, file_path);
+    McpConfigsByScope {
+        servers: configs
+            .into_iter()
+            .map(|(name, config)| (name, ScopedMcpServerConfig::from_config(scope, &config)))
+            .collect(),
+        errors,
+    }
+}
+
+/// `parseMcpConfig`'s servers before a scope is added to them, as
+/// `.mcp.json` writes them back.
+fn parse_mcp_server_configs(
+    config_object: &Value,
+    expand_vars: bool,
+    scope: ConfigScope,
+    file_path: Option<&Path>,
+) -> (
+    indexmap::IndexMap<String, McpServerConfig>,
+    Vec<McpConfigValidationError>,
+) {
     let mut errors = Vec::new();
     let validated = match crate::utils::zod::safe_parse(
         super::types::mcp_json_config_schema(),
@@ -551,10 +572,7 @@ pub fn parse_mcp_config_value_readonly(
                     None,
                 )
             }));
-            return McpConfigsByScope {
-                servers: indexmap::IndexMap::new(),
-                errors,
-            };
+            return (indexmap::IndexMap::new(), errors);
         }
     };
     let mut raw_servers = indexmap::IndexMap::<String, McpServerConfig>::new();
@@ -600,10 +618,10 @@ pub fn parse_mcp_config_value_readonly(
                 Some("Change command to \"cmd\" with args [\"/c\", \"npx\", ...]. See: https://code.claude.com/docs/en/mcp#configure-mcp-servers".to_string()),
             ));
         }
-        servers.insert(name, ScopedMcpServerConfig::from_config(scope, &config));
+        servers.insert(name, config);
     }
 
-    McpConfigsByScope { servers, errors }
+    (servers, errors)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -685,68 +703,317 @@ pub fn parse_mcp_config_from_file_path_readonly(
     expand_vars: bool,
     scope: ConfigScope,
 ) -> McpConfigsByScope {
+    match read_mcp_config_file(file_path, scope) {
+        Ok(parsed) => parse_mcp_config_value_readonly(&parsed, expand_vars, scope, Some(file_path)),
+        Err(error) => McpConfigsByScope {
+            servers: indexmap::IndexMap::new(),
+            errors: vec![error],
+        },
+    }
+}
+
+/// `parseMcpConfigFromFilePath` up to the parsed JSON (`config.ts:1384-1440`).
+fn read_mcp_config_file(
+    file_path: &Path,
+    scope: ConfigScope,
+) -> Result<Value, McpConfigValidationError> {
     let content = match crate::utils::fs_operations::get_fs_implementation()
         .read_file_sync(file_path, crate::utils::fs_operations::BufferEncoding::Utf8)
         .map(|text| text.to_string_lossy())
     {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return McpConfigsByScope {
-                servers: indexmap::IndexMap::new(),
-                errors: vec![mcp_config_error(
-                    scope,
-                    Some(file_path),
-                    "",
-                    format!("MCP config file not found: {}", file_path.display()),
-                    McpConfigErrorSeverity::Fatal,
-                    None,
-                    Some("Check that the file path is correct".to_string()),
-                )],
-            };
+            return Err(mcp_config_error(
+                scope,
+                Some(file_path),
+                "",
+                format!("MCP config file not found: {}", file_path.display()),
+                McpConfigErrorSeverity::Fatal,
+                None,
+                Some("Check that the file path is correct".to_string()),
+            ));
         }
         Err(error) => {
             crate::utils::debug::log_for_debugging(&format!(
                 "MCP config read error for {}: {error}",
                 file_path.display()
             ));
-            return McpConfigsByScope {
-                servers: indexmap::IndexMap::new(),
-                errors: vec![mcp_config_error(
-                    scope,
-                    Some(file_path),
-                    "",
-                    format!("Failed to read file: {error}"),
-                    McpConfigErrorSeverity::Fatal,
-                    None,
-                    Some("Check file permissions and ensure the file exists".to_string()),
-                )],
-            };
-        }
-    };
-
-    let parsed = match serde_json::from_str::<Value>(&content) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            crate::utils::debug::log_for_debugging(&format!(
-                "MCP config for {} is not valid JSON",
-                file_path.display()
+            return Err(mcp_config_error(
+                scope,
+                Some(file_path),
+                "",
+                format!("Failed to read file: {error}"),
+                McpConfigErrorSeverity::Fatal,
+                None,
+                Some("Check file permissions and ensure the file exists".to_string()),
             ));
-            return McpConfigsByScope {
-                servers: indexmap::IndexMap::new(),
-                errors: vec![mcp_config_error(
-                    scope,
-                    Some(file_path),
-                    "",
-                    "MCP config is not a valid JSON",
-                    McpConfigErrorSeverity::Fatal,
-                    None,
-                    Some("Fix the JSON syntax errors in the file".to_string()),
-                )],
-            };
         }
     };
 
-    parse_mcp_config_value_readonly(&parsed, expand_vars, scope, Some(file_path))
+    // CC `safeParseJSON` (a BOM stripped) and `if (!parsedJson)` (`:1438-1441`).
+    let parsed = crate::utils::json::safe_parse_json(Some(&content), false);
+    if js_to_boolean(&parsed) {
+        return Ok((*parsed).clone());
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "MCP config for {} is not valid JSON",
+        file_path.display()
+    ));
+    Err(mcp_config_error(
+        scope,
+        Some(file_path),
+        "",
+        "MCP config is not a valid JSON",
+        McpConfigErrorSeverity::Fatal,
+        None,
+        Some("Fix the JSON syntax errors in the file".to_string()),
+    ))
+}
+
+/// Maps to: CC `getProjectMcpConfigsFromCwd` (`config.ts:843-882`), the
+/// servers of the current directory's `.mcp.json` alone, env expanded, as
+/// `addMcpConfig` and `removeMcpConfig` write them back.
+fn project_mcp_servers_from_cwd() -> indexmap::IndexMap<String, McpServerConfig> {
+    if !crate::utils::settings::is_setting_source_enabled(SettingSource::Project) {
+        return indexmap::IndexMap::new();
+    }
+    let file_path = crate::utils::cwd::get_cwd().join(".mcp.json");
+    match read_mcp_config_file(&file_path, ConfigScope::Project) {
+        Ok(parsed) => {
+            parse_mcp_server_configs(&parsed, true, ConfigScope::Project, Some(&file_path)).0
+        }
+        Err(error) => {
+            if !error.is_missing_file() {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "MCP config errors for {}: {}",
+                    file_path.display(),
+                    error.message
+                ));
+            }
+            indexmap::IndexMap::new()
+        }
+    }
+}
+
+/// Maps to: CC `writeMcpjsonFile` (`config.ts:88-131`): a temporary file
+/// beside `.mcp.json`, synced, with the old file's mode, renamed over it (a
+/// symlink is replaced, not followed).
+fn write_mcpjson_file(servers: indexmap::IndexMap<String, McpServerConfig>) -> anyhow::Result<()> {
+    let path = crate::utils::cwd::get_cwd().join(".mcp.json");
+    let mut entries = serde_json::Map::new();
+    for (name, config) in servers {
+        entries.insert(name, serde_json::to_value(config)?);
+    }
+    let content = crate::utils::slow_operations::json_stringify(
+        &serde_json::json!({ "mcpServers": entries }),
+        2,
+    );
+
+    let existing = match std::fs::metadata(&path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    // SECURITY DEVIATION, as `utils/file.rs` has it: CC's pid/timestamp name
+    // is replaced by an unguessable one opened with `create_new`.
+    let temporary = PathBuf::from(format!(
+        "{}.tmp.{}.{}",
+        path.display(),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    // No direct-write fallback: a failure leaves `.mcp.json` as it was.
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            options.mode(
+                existing
+                    .as_ref()
+                    .map_or(0o644, |permissions| permissions.mode() & 0o777),
+            );
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_data()?;
+        drop(file);
+        if let Some(permissions) = existing.clone() {
+            std::fs::set_permissions(&temporary, permissions)?;
+        }
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    Ok(written?)
+}
+
+/// Maps to: CC `addMcpConfig` (`config.ts:625-761`).
+pub fn add_mcp_config(name: &str, config: &Value, scope: ConfigScope) -> anyhow::Result<()> {
+    if name
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+    {
+        anyhow::bail!(
+            "Invalid name {name}. Names can only contain letters, numbers, hyphens, and underscores."
+        );
+    }
+    // Block reserved server names
+    if crate::utils::claude_in_chrome::common::is_claude_in_chrome_mcp_server(name)
+        || (crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::ChicagoMcp,
+        ) && crate::utils::computer_use::common::is_computer_use_mcp_server(name))
+    {
+        anyhow::bail!("Cannot add MCP server \"{name}\": this name is reserved.");
+    }
+    // An enterprise MCP config has exclusive control.
+    if does_enterprise_mcp_config_exist_readonly() {
+        anyhow::bail!(
+            "Cannot add MCP server: enterprise MCP configuration is active and has exclusive control over MCP servers"
+        );
+    }
+
+    // Validate config first (needed for command-based policy checks)
+    let validated = crate::utils::zod::safe_parse(super::types::mcp_server_config_schema(), config)
+        .map_err(|error| {
+            let issues = error
+                .issues
+                .iter()
+                .map(|issue| {
+                    let path = issue
+                        .path
+                        .iter()
+                        .map(|part| match part {
+                            crate::utils::zod::PathSegment::Key(key) => key.clone(),
+                            crate::utils::zod::PathSegment::Index(index) => index.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    format!("{path}: {}", issue.message)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::anyhow!("Invalid configuration: {issues}")
+        })?;
+    let typed: McpServerConfig = serde_json::from_value(validated.clone())?;
+
+    let checked = ScopedMcpServerConfig::from_config(scope, &typed);
+    if is_mcp_server_denied_with_settings(
+        name,
+        Some(&checked),
+        &crate::utils::settings::get_initial_settings(),
+    ) {
+        anyhow::bail!(
+            "Cannot add MCP server \"{name}\": server is explicitly blocked by enterprise policy"
+        );
+    }
+    if !is_mcp_server_allowed_by_policy_readonly(name, Some(&checked)) {
+        anyhow::bail!("Cannot add MCP server \"{name}\": not allowed by enterprise policy");
+    }
+
+    match scope {
+        ConfigScope::Project => {
+            let mut servers = project_mcp_servers_from_cwd();
+            if servers.contains_key(name) {
+                anyhow::bail!("MCP server {name} already exists in .mcp.json");
+            }
+            servers.insert(name.to_string(), typed);
+            write_mcpjson_file(servers)
+                .map_err(|error| anyhow::anyhow!("Failed to write to .mcp.json: Error: {error}"))
+        }
+        ConfigScope::User => {
+            if has_server(
+                crate::utils::config::load_global_config()
+                    .mcp_servers
+                    .as_ref(),
+                name,
+            ) {
+                anyhow::bail!("MCP server {name} already exists in user config");
+            }
+            crate::utils::config::save_global_config(|current| {
+                set_server(&mut current.mcp_servers, name, validated.clone());
+            })
+        }
+        ConfigScope::Local => {
+            let project_config = crate::utils::config::get_current_project_config();
+            if has_server(project_config.mcp_servers.as_ref(), name) {
+                anyhow::bail!("MCP server {name} already exists in local config");
+            }
+            crate::utils::config::save_current_project_config(|current| {
+                set_server(&mut current.mcp_servers, name, validated.clone());
+            })
+        }
+        other => anyhow::bail!("Cannot add MCP server to scope: {}", other.as_str()),
+    }
+}
+
+/// Maps to: CC `removeMcpConfig` (`config.ts:769-834`).
+pub fn remove_mcp_config(name: &str, scope: ConfigScope) -> anyhow::Result<()> {
+    match scope {
+        ConfigScope::Project => {
+            let mut servers = project_mcp_servers_from_cwd();
+            if servers.shift_remove(name).is_none() {
+                anyhow::bail!("No MCP server found with name: {name} in .mcp.json");
+            }
+            write_mcpjson_file(servers)
+                .map_err(|error| anyhow::anyhow!("Failed to remove from .mcp.json: Error: {error}"))
+        }
+        ConfigScope::User => {
+            if !has_server(
+                crate::utils::config::load_global_config()
+                    .mcp_servers
+                    .as_ref(),
+                name,
+            ) {
+                anyhow::bail!("No user-scoped MCP server found with name: {name}");
+            }
+            crate::utils::config::save_global_config(|current| {
+                delete_server(&mut current.mcp_servers, name);
+            })
+        }
+        ConfigScope::Local => {
+            let project_config = crate::utils::config::get_current_project_config();
+            if !has_server(project_config.mcp_servers.as_ref(), name) {
+                anyhow::bail!("No project-local MCP server found with name: {name}");
+            }
+            crate::utils::config::save_current_project_config(|current| {
+                delete_server(&mut current.mcp_servers, name);
+            })
+        }
+        other => anyhow::bail!("Cannot remove MCP server from scope: {}", other.as_str()),
+    }
+}
+
+/// `config.mcpServers?.[name]`.
+pub(crate) fn has_server(mcp_servers: Option<&Value>, name: &str) -> bool {
+    mcp_servers
+        .and_then(|servers| servers.get(name))
+        .is_some_and(js_to_boolean)
+}
+
+/// `{ ...current.mcpServers, [name]: config }`.
+fn set_server(mcp_servers: &mut Option<Value>, name: &str, config: Value) {
+    let mut servers = mcp_servers
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    servers.insert(name.to_string(), config);
+    *mcp_servers = Some(Value::Object(servers));
+}
+
+/// `const { [name]: _, ...rest } = current.mcpServers ?? {}`.
+fn delete_server(mcp_servers: &mut Option<Value>, name: &str) {
+    let mut servers = mcp_servers
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    servers.shift_remove(name);
+    *mcp_servers = Some(Value::Object(servers));
 }
 
 fn current_project_mcp_dirs() -> Vec<PathBuf> {

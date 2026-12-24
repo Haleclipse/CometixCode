@@ -17,6 +17,8 @@ pub type Action = fn(&Invocation, &tokio::runtime::Runtime) -> i32;
 pub struct CommandOption {
     flags: &'static str,
     mandatory: bool,
+    /// Left out of help, and so of suggestions.
+    hidden: bool,
 }
 
 impl CommandOption {
@@ -148,6 +150,17 @@ impl Command {
         self.options.push(CommandOption {
             flags,
             mandatory: false,
+            hidden: false,
+        });
+        self
+    }
+
+    /// An option declared with `hideHelp()`.
+    pub fn hidden_option(mut self, flags: &'static str) -> Self {
+        self.options.push(CommandOption {
+            flags,
+            mandatory: false,
+            hidden: true,
         });
         self
     }
@@ -156,6 +169,7 @@ impl Command {
         self.options.push(CommandOption {
             flags,
             mandatory: true,
+            hidden: false,
         });
         self
     }
@@ -404,6 +418,7 @@ impl Command {
             let mut flags: Vec<&str> = self
                 .options
                 .iter()
+                .filter(|option| !option.hidden)
                 .filter_map(CommandOption::long)
                 .collect();
             flags.push("--help");

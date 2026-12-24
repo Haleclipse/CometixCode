@@ -26,6 +26,23 @@ pub fn is_env_truthy(env_var: Option<&str>) -> bool {
     })
 }
 
+/// Maps to: CC `utils/envUtils.ts:72-90` `parseEnvVars`: `KEY=value` words,
+/// split at the first `=`.
+pub fn parse_env_vars(raw: &[String]) -> anyhow::Result<indexmap::IndexMap<String, String>> {
+    let mut parsed = indexmap::IndexMap::new();
+    for word in raw {
+        match word.split_once('=') {
+            Some((key, value)) if !key.is_empty() => {
+                parsed.insert(key.to_string(), value.to_string());
+            }
+            _ => anyhow::bail!(
+                "Invalid environment variable format: {word}, environment variables should be added as: -e KEY1=value1 -e KEY2=value2"
+            ),
+        }
+    }
+    Ok(parsed)
+}
+
 /// Maps to: CC `utils/envUtils.ts:39-47` `isEnvDefinedFalsy`.
 pub fn is_env_defined_falsy(env_var: Option<&str>) -> bool {
     env_var

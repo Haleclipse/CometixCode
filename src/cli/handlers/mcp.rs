@@ -3,11 +3,19 @@
 
 use crate::cli::exit::{cli_error, cli_ok};
 use crate::services::mcp::client::{connect_to_server, get_mcp_server_connection_batch_size};
-use crate::services::mcp::config::{get_all_mcp_configs, get_mcp_config_by_name_readonly};
-use crate::services::mcp::types::{McpServerConnectionType, ScopedMcpServerConfig, Transport};
-use crate::services::mcp::utils::get_scope_label;
+use crate::services::mcp::config::{
+    add_mcp_config, get_all_mcp_configs, get_mcp_config_by_name_readonly, get_mcp_configs_by_scope,
+    has_server, remove_mcp_config,
+};
+use crate::services::mcp::types::{
+    ConfigScope, McpServerConnectionType, ScopedMcpServerConfig, Transport,
+};
+use crate::services::mcp::utils::{
+    describe_mcp_config_file_path, ensure_config_scope, get_scope_label,
+};
 use crate::utils::process_env::JsTruthy;
 use futures::StreamExt as _;
+use serde_json::Value;
 
 /// Maps to: CC `checkMcpServerHealth` (`mcp.tsx:56-72`). Connecting here
 /// reports a failure instead of throwing one.
@@ -115,6 +123,166 @@ pub async fn mcp_get_handler(name: &str) -> i32 {
     // Use gracefulShutdown to properly clean up MCP server connections
     crate::utils::graceful_shutdown::graceful_shutdown(0, "other");
     0
+}
+
+/// Maps to: CC `mcpRemoveHandler` (`mcp.tsx:105-186`).
+pub fn mcp_remove_handler(name: &str, scope: Option<String>) -> i32 {
+    match remove(name, scope) {
+        Ok(code) => code,
+        Err(error) => cli_error(Some(&error.to_string())),
+    }
+}
+
+fn remove(name: &str, scope: Option<String>) -> anyhow::Result<i32> {
+    // Look up config before removing so we can clean up secure storage
+    let server_before_removal = get_mcp_config_by_name_readonly(name);
+    let cleanup_secure_storage = || -> anyhow::Result<()> {
+        if let Some(server) = &server_before_removal
+            && matches!(server.transport, Transport::Sse | Transport::Http)
+        {
+            crate::services::mcp::auth::clear_server_tokens_from_local_storage(name, server)?;
+            crate::services::mcp::auth::clear_mcp_client_config(name, server)?;
+        }
+        Ok(())
+    };
+    let remove_from = |scope: ConfigScope| -> anyhow::Result<()> {
+        crate::services::analytics::log_event(
+            "tengu_mcp_delete",
+            serde_json::json!({ "name": name, "scope": scope.as_str() }),
+        );
+        remove_mcp_config(name, scope)?;
+        cleanup_secure_storage()
+    };
+    let file_modified = |scope: ConfigScope| {
+        cli_ok(Some(&format!(
+            "File modified: {}",
+            describe_mcp_config_file_path(scope)
+        )))
+    };
+
+    if let Some(scope) = scope.truthy() {
+        let scope = ensure_config_scope(Some(&scope))?;
+        remove_from(scope)?;
+        println!("Removed MCP server {name} from {} config", scope.as_str());
+        return Ok(file_modified(scope));
+    }
+
+    // If no scope specified, check where the server exists
+    let project_config = crate::utils::config::get_current_project_config();
+    let global_config = crate::utils::config::load_global_config();
+    let in_mcp_json = get_mcp_configs_by_scope(ConfigScope::Project)
+        .servers
+        .contains_key(name);
+    let mut scopes = Vec::new();
+    if has_server(project_config.mcp_servers.as_ref(), name) {
+        scopes.push(ConfigScope::Local);
+    }
+    if in_mcp_json {
+        scopes.push(ConfigScope::Project);
+    }
+    if has_server(global_config.mcp_servers.as_ref(), name) {
+        scopes.push(ConfigScope::User);
+    }
+
+    match scopes.as_slice() {
+        [] => Ok(cli_error(Some(&format!(
+            "No MCP server found with name: \"{name}\""
+        )))),
+        &[scope] => {
+            remove_from(scope)?;
+            println!(
+                "Removed MCP server \"{name}\" from {} config",
+                scope.as_str()
+            );
+            Ok(file_modified(scope))
+        }
+        several => {
+            eprintln!("MCP server \"{name}\" exists in multiple scopes:");
+            for &scope in several {
+                eprintln!(
+                    "  - {} ({})",
+                    get_scope_label(scope),
+                    describe_mcp_config_file_path(scope)
+                );
+            }
+            eprintln!("\nTo remove from a specific scope, use:");
+            for scope in several {
+                eprintln!("  claude mcp remove \"{name}\" -s {}", scope.as_str());
+            }
+            Ok(cli_error(None))
+        }
+    }
+}
+
+/// Maps to: CC `mcpAddJsonHandler` (`mcp.tsx:334-393`).
+pub fn mcp_add_json_handler(
+    name: &str,
+    json: &str,
+    scope: Option<String>,
+    client_secret: bool,
+) -> i32 {
+    match add_json(name, json, scope, client_secret) {
+        Ok(code) => code,
+        Err(error) => cli_error(Some(&error.to_string())),
+    }
+}
+
+fn add_json(
+    name: &str,
+    json: &str,
+    scope: Option<String>,
+    client_secret: bool,
+) -> anyhow::Result<i32> {
+    let scope = ensure_config_scope(scope.as_deref())?;
+    let parsed = crate::utils::json::safe_parse_json(Some(json), true);
+    let kind = parsed.get("type").and_then(Value::as_str);
+    let url = parsed.get("url").and_then(Value::as_str);
+    let is_remote = matches!(kind, Some("sse" | "http")) && url.is_some();
+
+    // Read secret before writing config so cancellation doesn't leave partial state
+    let needs_secret = client_secret
+        && is_remote
+        && parsed
+            .get("oauth")
+            .is_some_and(|oauth| oauth.get("clientId").is_some());
+    let secret = if needs_secret {
+        Some(crate::services::mcp::auth::read_client_secret()?)
+    } else {
+        None
+    };
+
+    add_mcp_config(name, &parsed, scope)?;
+
+    let transport_type = kind.filter(|kind| !kind.is_empty()).unwrap_or("stdio");
+
+    if let (Some(secret), Some(kind), Some(url)) = (secret.truthy(), kind, url)
+        && is_remote
+    {
+        let server = crate::utils::config::McpServerConfig {
+            server_type: Some(kind.to_string()),
+            url: Some(url.to_string()),
+            ..Default::default()
+        };
+        crate::services::mcp::auth::save_mcp_client_secret(
+            name,
+            &ScopedMcpServerConfig::from_config(scope, &server),
+            &secret,
+        )?;
+    }
+
+    crate::services::analytics::log_event(
+        "tengu_mcp_add",
+        serde_json::json!({
+            "scope": scope.as_str(),
+            "source": "json",
+            "type": transport_type,
+        }),
+    );
+
+    Ok(cli_ok(Some(&format!(
+        "Added {transport_type} MCP server {name} to {} config",
+        scope.as_str()
+    ))))
 }
 
 /// The `OAuth:` line of `mcp get` (`mcp.tsx:270-281`, `:295-306`).

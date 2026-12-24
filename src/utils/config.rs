@@ -265,12 +265,13 @@ pub struct McpServerConfig {
     /// Maps to: CC internal IDE MCP `ideName`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ide_name: Option<String>,
-    /// Maps to: CC `services/mcp/types.ts:69-87` IDE configuration flag.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ide_running_in_windows: Option<bool>,
     /// Maps to: CC internal IDE MCP `authToken`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Maps to: CC `services/mcp/types.ts:69-87` IDE configuration flag.
+    /// After `authToken`, as CC's ws-ide schema writes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ide_running_in_windows: Option<bool>,
     /// Maps to: CC claude.ai proxy MCP connector `id`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,

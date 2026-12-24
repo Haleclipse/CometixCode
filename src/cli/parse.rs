@@ -21,13 +21,28 @@ pub fn program_commands() -> Command {
         parent
     };
 
-    let mut mcp = named(Command::new("mcp"), &["serve", "add"]);
+    let mut mcp = crate::commands::mcp::add_command::register_mcp_add_command(named(
+        Command::new("mcp"),
+        &["serve"],
+    ));
     if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
         mcp = crate::commands::mcp::xaa_idp_command::register_mcp_xaa_idp_command(mcp);
     }
     // CC `main.tsx:5452-5528`.
     let mcp = mcp
-        .command(Command::new("remove"))
+        .command(
+            Command::new("remove")
+                .argument("<name>")
+                .option("-s, --scope <scope>")
+                .action(|invocation, _| {
+                    let name = invocation
+                        .args
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    crate::cli::handlers::mcp::mcp_remove_handler(name, invocation.value("--scope"))
+                }),
+        )
         .command(
             Command::new("list")
                 .action(|_, rt| rt.block_on(crate::cli::handlers::mcp::mcp_list_handler())),
@@ -44,7 +59,28 @@ pub fn program_commands() -> Command {
                     rt.block_on(crate::cli::handlers::mcp::mcp_get_handler(name))
                 }),
         )
-        .command(Command::new("add-json"))
+        .command(
+            Command::new("add-json")
+                .argument("<name>")
+                .argument("<json>")
+                .option("-s, --scope <scope>")
+                .option("--client-secret")
+                .action(|invocation, _| {
+                    let argument = |index: usize| {
+                        invocation
+                            .args
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                    };
+                    crate::cli::handlers::mcp::mcp_add_json_handler(
+                        argument(0),
+                        argument(1),
+                        invocation.value("--scope"),
+                        invocation.flag("--client-secret"),
+                    )
+                }),
+        )
         .command(Command::new("add-from-claude-desktop"))
         .command(
             Command::new("reset-project-choices")
