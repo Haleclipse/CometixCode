@@ -1,56 +1,21 @@
 //! Maps to: CC `components/InvalidConfigDialog.tsx`.
 //!
-//! Safety boundary: official `showInvalidConfigDialog` renders an Ink app,
-//! writes `defaultConfig` to disk for reset, and calls `process.exit(...)`.
-//! Cometix ports the dialog, options, safe theme constant, and exported wrapper
-//! boundary, but does not write files or terminate the process in this slice.
+//! What an interactive session shows instead of starting when the global config
+//! does not parse. Reset writes the default config over the file; what was
+//! there survives only as the copy the config read below leaves in `backups/`.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::design_system::dialog::Dialog;
+use crate::keybindings::keybinding_provider_setup::KeybindingSetup;
+use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::utils::errors::ConfigParseError;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-
-/// Maps to: CC `components/InvalidConfigDialog.tsx` `SAFE_ERROR_THEME_NAME`.
-pub const SAFE_ERROR_THEME_NAME: &str = "dark";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvalidConfigChoice {
-    Exit,
-    Reset,
-}
-
-impl InvalidConfigChoice {
-    fn value(self) -> &'static str {
-        match self {
-            Self::Exit => "exit",
-            Self::Reset => "reset",
-        }
-    }
-}
-
-/// Maps to: CC `components/InvalidConfigDialog.tsx` `Select` options.
-pub fn invalid_config_options() -> Vec<SelectOptionData> {
-    vec![
-        SelectOptionData {
-            label: "Exit and fix manually".to_string(),
-            value: InvalidConfigChoice::Exit.value().to_string(),
-            ..SelectOptionData::default()
-        },
-        SelectOptionData {
-            label: "Reset with default configuration".to_string(),
-            value: InvalidConfigChoice::Reset.value().to_string(),
-            ..SelectOptionData::default()
-        },
-    ]
-}
-
-fn choice_from_value(value: &str) -> InvalidConfigChoice {
-    match value {
-        "reset" => InvalidConfigChoice::Reset,
-        _ => InvalidConfigChoice::Exit,
-    }
-}
+use std::io::IsTerminal as _;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Default, Props)]
 pub struct InvalidConfigDialogProps<'a> {
@@ -60,67 +25,79 @@ pub struct InvalidConfigDialogProps<'a> {
     pub on_reset: HandlerMut<'a, ()>,
 }
 
-/// Maps to: CC `components/InvalidConfigDialog.tsx` `InvalidConfigDialog`.
+/// Maps to: CC `InvalidConfigDialog.tsx:29-66`.
 #[component]
 pub fn InvalidConfigDialog<'a>(
     props: &mut InvalidConfigDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_choice = hooks.use_state(|| Option::<InvalidConfigChoice>::None);
-    let options = invalid_config_options();
-    let option_count = options.len().max(1);
+    let error_color = hooks.use_context::<Theme>().error;
+    let options = [
+        ("Exit and fix manually", "exit"),
+        ("Reset with default configuration", "reset"),
+    ]
+    .map(|(label, value)| SelectOptionData {
+        label: label.to_string(),
+        value: value.to_string(),
+        ..Default::default()
+    })
+    .to_vec();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let mut dialog_cancelled = hooks.use_state(|| false);
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_choice = pending_choice;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_choice.set(Some(choice_from_value(&option.value)));
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let choice = { pending_choice.read().clone() };
-    if let Some(choice) = choice {
-        pending_choice.set(None);
-        match choice {
-            InvalidConfigChoice::Exit => (props.on_exit)(()),
-            InvalidConfigChoice::Reset => (props.on_reset)(()),
+    // CC `handleSelect` (`:36-42`), and `onExit` as both `onCancel`s.
+    if let Some(value) = events.take_accepted() {
+        if value == "exit" {
+            (props.on_exit)(());
+        } else {
+            (props.on_reset)(());
         }
     }
+    if events.take_cancelled() || dialog_cancelled.get() {
+        dialog_cancelled.set(false);
+        (props.on_exit)(());
+    }
+
+    let navigation = state.navigation.snapshot();
+    let mut path_segment = StyledSegment::new(props.file_path.clone());
+    path_segment.styles.bold = Some(true);
 
     element! {
         Dialog(
             title: "Configuration Error".to_string(),
-            color: Some(theme.error),
-            on_cancel: move |_| {
-                pending_choice.set(Some(InvalidConfigChoice::Exit));
-            },
+            color: Some(error_color),
+            on_cancel: move |_| dialog_cancelled.set(true),
         ) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                 Text(
-                    content: format!("The configuration file at {} contains invalid JSON.", props.file_path),
+                    segments: Some(vec![
+                        StyledSegment::new("The configuration file at "),
+                        path_segment,
+                        StyledSegment::new(" contains invalid JSON."),
+                    ]),
                     wrap: TextWrap::Wrap,
                 )
                 Text(content: props.error_description.clone(), wrap: TextWrap::Wrap)
@@ -129,20 +106,139 @@ pub fn InvalidConfigDialog<'a>(
                 Text(content: "Choose an option:".to_string(), weight: Weight::Bold)
                 Select(
                     options: options,
-                    focused_index: focused_index.get().min(option_count - 1),
-                    visible_option_count: option_count,
-                    layout: SelectLayout::CompactVertical,
-                    hide_indexes: true,
+                    focused_index: navigation.focused_index().unwrap_or(0),
+                    visible_option_count: navigation.visible_option_count,
+                    visible_from_index: navigation.visible_from_index,
                 )
             }
         }
     }
 }
 
-/// Maps to: CC `components/InvalidConfigDialog.tsx` `showInvalidConfigDialog`.
-///
-/// Official behavior mounts the dialog, writes default config on reset, unmounts,
-/// and exits the process. The Cometix safe wrapper records the same entrypoint
-/// and returns without rendering, writing, or exiting until a dedicated startup
-/// error runtime slice wires this into the app shell.
-pub async fn show_invalid_config_dialog(_error: ConfigParseError) {}
+/// Whether the reset was chosen; `None` while neither option has been.
+type ResetChoice = Arc<Mutex<Option<bool>>>;
+
+#[derive(Default, Props)]
+struct InvalidConfigDialogMountProps {
+    file_path: String,
+    error_description: String,
+    reset: ResetChoice,
+}
+
+/// CC's `onExit` and `onReset` (`:94-108`). Each unmounts, which here takes the
+/// app handle a component holds.
+#[component]
+fn InvalidConfigDialogMount(
+    props: &InvalidConfigDialogMountProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let app = hooks.use_app();
+    let choose = |reset: bool| {
+        let choice = props.reset.clone();
+        let mut app = app;
+        move |()| {
+            let mut chosen = choice.lock().unwrap_or_else(PoisonError::into_inner);
+            // CC ends the process on the first of the two. Keys of one read can
+            // reach these out of order here, so a reset never overrides an exit.
+            *chosen = Some(reset && chosen.unwrap_or(true));
+            app.exit();
+        }
+    };
+
+    element! {
+        InvalidConfigDialog(
+            file_path: props.file_path.clone(),
+            error_description: props.error_description.clone(),
+            on_exit: choose(false),
+            on_reset: choose(true),
+        )
+    }
+}
+
+/// Maps to: CC `InvalidConfigDialog.tsx:68-115` `showInvalidConfigDialog`, which
+/// ends the process itself. The theme is fixed: the config that names one is
+/// what did not parse.
+pub fn show_invalid_config_dialog(error: ConfigParseError) -> ! {
+    // CC captures what is typed before Ink reads the terminal
+    // (`cli.tsx:297-298`; `utils/earlyInput.ts` is not ported), so no dialog
+    // sees it. Here a typed-ahead `2` would reset the config.
+    #[cfg(unix)]
+    if std::io::stdin().is_terminal() {
+        // SAFETY: only discards the input the descriptor has not read.
+        unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    }
+    // `getBaseRenderOptions(false)` (`:81`).
+    crate::utils::render_options::get_stdin_override();
+    // CC's `render` wraps the tree in `ThemeProvider` (`ink.ts:14-22`), whose
+    // first render reads `getGlobalConfig().theme` (`ThemeProvider.tsx:46-48`):
+    // the read that reports the broken file and keeps a copy of it.
+    let _ = crate::utils::config::load_global_config();
+    if !std::io::stdin().is_terminal() {
+        // With no terminal to read a key from, CC's Ink shows its raw mode
+        // error here and the process ends with 0. Its stack trace is not
+        // ported.
+        eprintln!(
+            "Configuration error in {}: {}",
+            error.file_path, error.message
+        );
+        crate::utils::graceful_shutdown::force_exit(0);
+    }
+
+    let reset = ResetChoice::default();
+    let children = {
+        let file_path = error.file_path.clone();
+        let error_description = error.message.clone();
+        let reset = reset.clone();
+        ProviderChildren::new(move || {
+            element! {
+                KeybindingSetup {
+                    InvalidConfigDialogMount(
+                        file_path: file_path.clone(),
+                        error_description: error_description.clone(),
+                        reset: reset.clone(),
+                    )
+                }
+            }
+            .into_any()
+        })
+    };
+    let mut app = element! {
+        ContextProvider(value: Context::owned(crate::utils::theme::DARK)) {
+            AppStateProvider(children: children)
+        }
+    };
+
+    let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    let rendered = runtime.block_on(async {
+        app.render_loop()
+            .ignore_ctrl_c()
+            .stdout(crate::utils::asciicast::RecordingStdout(std::io::stdout()))
+            .await
+    });
+    if let Err(error) = rendered {
+        eprintln!("{error}");
+        crate::utils::graceful_shutdown::force_exit(1);
+    }
+
+    let choice = *reset.lock().unwrap_or_else(PoisonError::into_inner);
+    let code = match choice {
+        Some(true) => {
+            let written = crate::utils::slow_operations::write_file_sync_deprecated(
+                std::path::Path::new(&error.file_path),
+                &format!("{:#}", error.default_config),
+                false,
+            );
+            match written {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+        Some(false) => 1,
+        // The double Ctrl+C unmounts and chooses nothing.
+        None => 0,
+    };
+    crate::utils::graceful_shutdown::force_exit(code)
+}

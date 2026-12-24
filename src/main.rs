@@ -2137,11 +2137,36 @@ pub(crate) fn register_main_sigint_handler() {
 /// the line a global config that does not parse is refused with, before
 /// anything can write one back.
 pub(crate) fn config_error_line() -> Option<String> {
-    let error = utils::config::enable_configs().err()?;
-    Some(format!(
+    Some(configuration_error_line(
+        &utils::config::enable_configs().err()?,
+    ))
+}
+
+fn configuration_error_line(error: &anyhow::Error) -> String {
+    format!(
         "Configuration error in {}: {error}",
         utils::env::get_global_claude_file().display()
-    ))
+    )
+}
+
+/// CC `init()` as the `preAction` hook runs it: a config that does not parse
+/// ends the run, with the line when the session is non-interactive
+/// (`init.ts:220-226`) and behind the dialog otherwise (`:228-231`). A file
+/// that cannot be read has no dialog: CC reads on past it, and a reset would
+/// write over what was never read.
+fn enable_configs_or_exit() {
+    let Err(error) = utils::config::enable_configs() else {
+        return;
+    };
+    let error = match error.downcast::<utils::errors::ConfigParseError>() {
+        Ok(error) if !bootstrap::state::get_is_non_interactive_session() => {
+            crate::components::invalid_config_dialog::show_invalid_config_dialog(error)
+        }
+        Ok(error) => error.into(),
+        Err(error) => error,
+    };
+    eprintln!("{}", configuration_error_line(&error));
+    utils::cleanup_registry::exit_process(1)
 }
 
 /// Maps to: CC `main.tsx:1246-1316`, the `preAction` hook, with the process
@@ -2149,9 +2174,7 @@ pub(crate) fn config_error_line() -> Option<String> {
 /// before its action; the runtime it returns stands in for Node's event loop.
 /// Not ported from the hook: the process title, migrations, remote managed
 /// settings, policy limits and settings upload; from `init()`,
-/// `recordFirstStartTime`. `enableConfigs` is the caller's
-/// ([`config_error_line`]) for commands and print; an interactive launch does
-/// not check the config yet.
+/// `recordFirstStartTime`.
 pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::Runtime {
     utils::tls_provider::install_crypto_provider();
 
@@ -2178,6 +2201,7 @@ pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::
     // Maps to CC `main.tsx:1248-1258` preAction barrier. Any wait happens
     // before the render root exists; subsequent auth reads are memory hits.
     utils::secure_storage::keychain_prefetch::ensure_keychain_prefetch_completed();
+    enable_configs_or_exit();
     utils::managed_env::apply_safe_config_environment_variables();
     // Maps to CC `entrypoints/init.ts:79`, before any TLS connection, then
     // `:136-150`: load the mTLS configuration and the proxy agents.

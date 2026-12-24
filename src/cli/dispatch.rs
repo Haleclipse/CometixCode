@@ -94,12 +94,6 @@ fn run_subcommand(config: &CliConfig) -> Option<i32> {
         Resolution::Run {
             action, invocation, ..
         } => {
-            // Deviation: on a terminal CC shows a dialog instead; it is not
-            // wired yet.
-            if let Some(line) = crate::main::config_error_line() {
-                eprintln!("{line}");
-                return Some(1);
-            }
             let rt = crate::main::run_pre_action(config);
             let code = action(&invocation, &rt);
             // Exits with the runtime alive, as `process.exit` does: dropping it

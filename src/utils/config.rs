@@ -1637,14 +1637,43 @@ pub fn report_config_cache_stats() -> (u64, u64) {
 fn read_global_config_value(path: &Path) -> anyhow::Result<serde_json::Value> {
     let content = fs::read_to_string(path)?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-    Ok(crate::utils::json::parse_json_value(content)?)
+    match crate::utils::json::parse_json_value(content) {
+        Ok(value) => Ok(value),
+        // CC `config.ts:1444-1448`.
+        Err(error) => {
+            let mut default_config = create_official_default_global_config_value()?;
+            remove_null_object_fields_recursively(&mut default_config);
+            Err(crate::utils::errors::ConfigParseError::new(
+                error.to_string(),
+                path.display().to_string(),
+                default_config,
+            )
+            .into())
+        }
+    }
 }
 
 fn load_global_config_from_value(value: serde_json::Value) -> anyhow::Result<GlobalConfig> {
     merge_disk_config_with_official_defaults(value)
 }
 
-fn backup_corrupted_config(path: &Path, content: &str) {
+/// Maps to: CC `getConfig` on a file that does not parse, without
+/// `throwOnInvalid` (`config.ts:1503-1581`): says so, keeps a copy unless one
+/// with the same content is there, and names a backup that can be restored.
+fn backup_corrupted_config(path: &Path, content: &str, message: &str) {
+    // Ink takes `process.stderr.write` while mounted and logs what it gets
+    // (`ink.tsx:247-250`, `:1866-1890`): a terminal session shows no line.
+    let report = |line: String| {
+        if crate::bootstrap::state::get_is_non_interactive_session() {
+            eprintln!("{line}");
+        } else {
+            tracing::warn!("[stderr] {line}");
+        }
+    };
+    let file = path.display();
+    report(format!(
+        "\nClaude configuration file at {file} is corrupted: {message}"
+    ));
     let backup_dir = get_config_backup_dir();
     if fs::create_dir_all(&backup_dir).is_err() {
         return;
@@ -1653,8 +1682,34 @@ fn backup_corrupted_config(path: &Path, content: &str) {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(".claude.json");
-    let backup_path = backup_dir.join(format!("{file_name}.corrupted.{}", current_time_millis()));
-    let _ = fs::write(backup_path, content);
+    let prefix = format!("{file_name}.corrupted.");
+    let already_backed_up = fs::read_dir(&backup_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .any(|entry| fs::read_to_string(entry.path()).is_ok_and(|backup| backup == content));
+    if already_backed_up {
+        report("The corrupted file has already been backed up.".to_string());
+    } else {
+        let backup_path = backup_dir.join(format!("{prefix}{}", current_time_millis()));
+        // A copy, so the backup keeps the file's mode. CC ignores its failure
+        // and still names the path.
+        let _ = fs::copy(path, &backup_path);
+        report(format!(
+            "The corrupted file has been backed up to: {}",
+            backup_path.display()
+        ));
+    }
+    report(match find_most_recent_backup(path) {
+        Some(backup) => {
+            let backup = backup.display();
+            format!(
+                "A backup file exists at: {backup}\nYou can manually restore it by running: cp \"{backup}\" \"{file}\"\n"
+            )
+        }
+        None => String::new(),
+    });
 }
 
 fn read_global_config_value_or_default(path: &Path) -> serde_json::Value {
@@ -1665,7 +1720,7 @@ fn read_global_config_value_or_default(path: &Path) -> serde_json::Value {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::warn!("Failed to parse {}: {}", path.display(), error);
-                    backup_corrupted_config(path, &content);
+                    backup_corrupted_config(path, &content, &error.to_string());
                     serde_json::json!({})
                 }
             }
@@ -2122,7 +2177,7 @@ pub fn load_global_config() -> GlobalConfig {
             if path.exists() {
                 tracing::warn!("Failed to parse {}: {}", path.display(), error);
                 if let Ok(content) = fs::read_to_string(&path) {
-                    backup_corrupted_config(&path, &content);
+                    backup_corrupted_config(&path, &content, &error.to_string());
                 }
             }
             create_official_default_global_config()
@@ -2499,27 +2554,28 @@ pub fn get_remote_control_at_startup() -> bool {
         .unwrap_or(false)
 }
 
-pub fn find_most_recent_backup() -> Option<PathBuf> {
-    let backup_dir = get_config_backup_dir();
-    let global_config_file_name = crate::utils::env::get_global_claude_file()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(".claude.json")
-        .to_string();
-    let backup_prefix = format!("{global_config_file_name}.backup.");
-
-    let mut backups = fs::read_dir(backup_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            file_name
-                .starts_with(&backup_prefix)
-                .then_some((file_name, entry.path()))
-        })
-        .collect::<Vec<_>>();
-    backups.sort_by(|left, right| right.0.cmp(&left.0));
-    backups.into_iter().next().map(|(_, path)| path)
+/// Maps to: CC `findMostRecentBackup` (`config.ts:1372-1419`): in the backup
+/// directory, then beside the file, where the oldest form has no timestamp.
+pub fn find_most_recent_backup(file: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}.backup.", file.file_name()?.to_string_lossy());
+    let most_recent = |dir: &Path| {
+        fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .max_by_key(|entry| entry.file_name())
+            .map(|entry| entry.path())
+    };
+    if let Some(backup) = most_recent(&get_config_backup_dir()) {
+        return Some(backup);
+    }
+    let file_dir = file.parent()?;
+    fs::read_dir(file_dir).ok()?;
+    most_recent(file_dir).or_else(|| {
+        let mut legacy = file.as_os_str().to_owned();
+        legacy.push(".backup");
+        Some(PathBuf::from(legacy)).filter(|legacy| legacy.exists())
+    })
 }
 
 // ════════════════════════════════════════════════════════════
