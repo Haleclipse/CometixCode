@@ -90,7 +90,16 @@ pub fn program_commands() -> Command {
                     )
                 }),
         )
-        .command(Command::new("add-from-claude-desktop"))
+        .command(
+            Command::new("add-from-claude-desktop")
+                .option("-s, --scope <scope>")
+                .action(|invocation, rt| {
+                    crate::cli::handlers::mcp::mcp_add_from_desktop_handler(
+                        invocation.value("--scope").as_deref(),
+                        rt,
+                    )
+                }),
+        )
         .command(
             Command::new("reset-project-choices")
                 .action(|_, _| crate::cli::handlers::mcp::mcp_reset_choices_handler()),

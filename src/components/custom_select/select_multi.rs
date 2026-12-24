@@ -97,8 +97,39 @@ pub fn SelectMulti<'a>(
         props.focus_value.as_deref(),
         props.initial_focus_last,
     );
-    let focused_index = hooks.use_state(|| initial_focus);
-    let selected_values = hooks.use_state(|| props.default_value.clone());
+    let mut focused_index = hooks.use_state(|| initial_focus);
+    let mut selected_values = hooks.use_state(|| props.default_value.clone());
+    // CC `use-multi-select-state.ts:172-180`: a changed option list takes the
+    // default selection again, and keeps the focus on its option
+    // (`use-select-navigation.ts:526-544`). What an input option holds is not
+    // compared: here it changes with every key typed into it.
+    let option_keys: Vec<(String, String, bool)> = props
+        .options
+        .iter()
+        .map(|option| (option.value.clone(), option.label.clone(), option.disabled))
+        .collect();
+    let mut last_option_keys = hooks.use_state(|| option_keys.clone());
+    let options_changed = *last_option_keys.read() != option_keys;
+    if options_changed {
+        // `focusValue ?? state.focusedValue ?? initialFocusValue`.
+        let focused_value = props.focus_value.clone().or_else(|| {
+            last_option_keys
+                .read()
+                .get(focused_index.get())
+                .map(|(value, ..)| value.clone())
+        });
+        let focus = focused_value
+            .and_then(|value| {
+                props
+                    .options
+                    .iter()
+                    .position(|option| option.value == value)
+            })
+            .unwrap_or(initial_focus);
+        focused_index.set(focus);
+        selected_values.set(props.default_value.clone());
+        last_option_keys.set(option_keys);
+    }
     let input_values = hooks.use_state(|| initial_input_values(&props.options));
     let is_submit_focused = hooks.use_state(|| false);
     let mut images_selected = hooks.use_state(|| false);

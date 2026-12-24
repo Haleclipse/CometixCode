@@ -2,6 +2,8 @@
 //! Maps to: CC `cli/handlers/mcp.tsx`.
 
 use crate::cli::exit::{cli_error, cli_ok};
+use crate::components::mcp_server_desktop_import_dialog::MCPServerDesktopImportDialog;
+use crate::keybindings::keybinding_provider_setup::KeybindingSetup;
 use crate::services::mcp::client::{connect_to_server, get_mcp_server_connection_batch_size};
 use crate::services::mcp::config::{
     add_mcp_config, get_all_mcp_configs, get_mcp_config_by_name_readonly, get_mcp_configs_by_scope,
@@ -13,9 +15,14 @@ use crate::services::mcp::types::{
 use crate::services::mcp::utils::{
     describe_mcp_config_file_path, ensure_config_scope, get_scope_label,
 };
+use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::utils::process_env::JsTruthy;
 use futures::StreamExt as _;
+use indexmap::IndexMap;
+use iocraft::prelude::*;
 use serde_json::Value;
+use std::io::{IsTerminal as _, Write as _};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Maps to: CC `checkMcpServerHealth` (`mcp.tsx:56-72`). Connecting here
 /// reports a failure instead of throwing one.
@@ -314,6 +321,115 @@ fn print_oauth(name: &str, server: &ScopedMcpServerConfig) {
         parts.push(format!("callback_port {port}"));
     }
     println!("  OAuth: {}", parts.join(", "));
+}
+
+#[derive(Default, Props)]
+struct DesktopImportMountProps {
+    servers: IndexMap<String, Value>,
+    scope: Option<ConfigScope>,
+    written: Arc<Mutex<String>>,
+}
+
+/// CC's `onDone={() => unmount()}` (`mcp.tsx:429-431`), which here takes the
+/// app handle a component holds.
+#[component]
+fn DesktopImportMount(
+    props: &DesktopImportMountProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let mut app = hooks.use_app();
+    let written = props.written.clone();
+    // `exitOnCtrlC: true` (`mcp.tsx:435`): Ink exits on the first Ctrl+C,
+    // before any component sees it.
+    hooks.use_terminal_events(move |event| {
+        if let TerminalEvent::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers,
+            kind,
+            ..
+        }) = event
+            && kind != KeyEventKind::Release
+            && modifiers.contains(KeyModifiers::CONTROL)
+        {
+            app.exit();
+        }
+    });
+    element! {
+        MCPServerDesktopImportDialog(
+            servers: props.servers.clone(),
+            scope: props.scope.unwrap_or(ConfigScope::Local),
+            on_done: move |text: String| {
+                *written.lock().unwrap_or_else(PoisonError::into_inner) = text;
+                app.exit();
+            },
+        )
+    }
+}
+
+/// Maps to: CC `mcpAddFromDesktopHandler` (`mcp.tsx:396-440`).
+pub fn mcp_add_from_desktop_handler(scope: Option<&str>, rt: &tokio::runtime::Runtime) -> i32 {
+    let scope = match ensure_config_scope(scope) {
+        Ok(scope) => scope,
+        Err(error) => return cli_error(Some(&error.to_string())),
+    };
+    crate::services::analytics::log_event(
+        "tengu_mcp_add",
+        serde_json::json!({
+            "scope": scope.as_str(),
+            "platform": crate::utils::platform::get_platform().as_str(),
+            "source": "desktop",
+        }),
+    );
+    let servers = match crate::utils::claude_desktop::read_claude_desktop_mcp_servers() {
+        Ok(servers) => servers,
+        Err(error) => return cli_error(Some(&error.to_string())),
+    };
+    if servers.is_empty() {
+        return cli_ok(Some(
+            "No MCP servers found in Claude Desktop configuration or configuration file does not exist.",
+        ));
+    }
+    // CC renders on `process.stdin`: with no terminal there, Ink shows its raw
+    // mode error and the process ends with 0.
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Raw mode is not supported on the current process.stdin");
+        return 0;
+    }
+
+    let written = Arc::new(Mutex::new(String::new()));
+    let children = {
+        let written = written.clone();
+        ProviderChildren::new(move || {
+            element! {
+                KeybindingSetup {
+                    DesktopImportMount(
+                        servers: servers.clone(),
+                        scope: Some(scope),
+                        written: written.clone(),
+                    )
+                }
+            }
+            .into_any()
+        })
+    };
+    let mut app = element! {
+        ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+            AppStateProvider(children: children)
+        }
+    };
+    // `exitOnCtrlC: true` (`:435`).
+    let rendered = rt.block_on(async {
+        app.render_loop()
+            .stdout(crate::utils::asciicast::RecordingStdout(std::io::stdout()))
+            .await
+    });
+    if let Err(error) = rendered {
+        return cli_error(Some(&error.to_string()));
+    }
+    let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+    print!("{written}");
+    let _ = std::io::stdout().flush();
+    0
 }
 
 /// Maps to: CC `mcpResetChoicesHandler` (`mcp.tsx:443-455`).
