@@ -1,9 +1,10 @@
 //! Dispatch parsed [`CliConfig`] — Live continues; Unimplemented exits 1.
 
 use super::config::CliConfig;
-use super::parse::program_commands;
+use super::parse::{print_skips_subcommands, program_commands, root_command};
 use crate::constants::product::VERSION;
-use crate::utils::commander::Resolution;
+use crate::utils::commander::{Command, Resolution};
+use std::io::IsTerminal as _;
 
 /// Apply Live side effects that must run before interactive launch (bare env).
 pub fn apply_live_env_side_effects(config: &CliConfig) {
@@ -88,8 +89,9 @@ fn mode_option_error(config: &CliConfig, is_non_interactive: bool) -> Option<Str
 /// command and for a word the command tree does not have.
 fn run_subcommand(config: &CliConfig) -> Option<i32> {
     let name = config.subcommand.as_deref()?;
+    let program = program_commands();
     let resolution =
-        program_commands().dispatch(name, &config.subcommand_operands, &config.subcommand_args)?;
+        program.dispatch(name, &config.subcommand_operands, &config.subcommand_args)?;
     Some(match resolution {
         Resolution::Run {
             action, invocation, ..
@@ -110,14 +112,34 @@ fn run_subcommand(config: &CliConfig) -> Option<i32> {
             eprintln!("{message}");
             1
         }
-        // Deviation: commander prints the command's help; its layout is not
-        // ported.
-        Resolution::Help(path) => {
-            eprintln!("error: help for 'claude {path}' is not available");
-            1
-        }
+        Resolution::Help { path, error } => print_help(&program, &path, error),
         Resolution::Unimplemented(path) => exit_unimplemented(&[path]),
     })
+}
+
+/// Commander's `help`: the command's help on stdout, or on stderr with exit
+/// code 1 when nothing asked for it. Wrapped to that stream's columns, 80 when
+/// it is not a terminal.
+fn print_help(program: &Command, path: &str, error: bool) -> i32 {
+    let terminal = if error {
+        std::io::stderr().is_terminal()
+    } else {
+        std::io::stdout().is_terminal()
+    };
+    let width = terminal
+        .then(crossterm::terminal::size)
+        .and_then(Result::ok)
+        .map(|(columns, _)| usize::from(columns))
+        .filter(|columns| *columns > 0)
+        .unwrap_or(80);
+    let help = program.help_of(path, width).unwrap_or_default();
+    if error {
+        eprint!("{help}");
+        1
+    } else {
+        print!("{help}");
+        0
+    }
 }
 
 /// Maps to: CC `entrypoints/cli.tsx` + `main.tsx` early dispatch after parse.
@@ -140,8 +162,12 @@ pub fn dispatch(config: &CliConfig) -> Option<i32> {
     }
 
     if config.show_help {
-        CliConfig::print_help();
-        return Some(0);
+        let program = if print_skips_subcommands(&config.argv) {
+            root_command()
+        } else {
+            program_commands()
+        };
+        return Some(print_help(&program, "", false));
     }
 
     // A command runs its own action and not the default one, whichever mode the

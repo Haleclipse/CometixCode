@@ -1,11 +1,11 @@
 //! The part of commander CC's subcommands go through: `parseOptions`, the
 //! dispatch down the command tree and the errors raised before an action.
 //! Maps to: npm `commander@12.1.0`, `lib/command.js` and
-//! `lib/suggestSimilar.js`.
+//! `lib/suggestSimilar.js`; the help text is `commander_help.rs`.
 //!
 //! Positional options are on throughout: CC turns them on for the program and
-//! every command inherits them. Not ported: help text, option defaults,
-//! `choices`, argument parsers, env and implied values.
+//! every command inherits them. Defaults and `choices` are only listed by help.
+//! Not ported: argument parsers, env and implied values.
 
 use std::collections::BTreeMap;
 
@@ -15,15 +15,39 @@ pub type Action = fn(&Invocation, &tokio::runtime::Runtime) -> i32;
 /// Maps to: commander `Option`, as declared (`-s, --scope <scope>`).
 #[derive(Clone, Copy, Debug)]
 pub struct CommandOption {
-    flags: &'static str,
+    pub(crate) flags: &'static str,
+    pub(crate) description: &'static str,
+    /// `.choices(...)`, as help lists them.
+    pub(crate) choices: &'static [&'static str],
+    /// `.default(...)`, as help prints it: its JSON text.
+    pub(crate) default: Option<&'static str>,
     mandatory: bool,
     /// Left out of help, and so of suggestions.
-    hidden: bool,
+    pub(crate) hidden: bool,
+}
+
+/// Maps to: commander `Argument`: `<name>` or `[target]`, and its
+/// description, empty without one.
+#[derive(Clone, Copy, Debug)]
+pub struct Argument {
+    pub(crate) term: &'static str,
+    pub(crate) description: &'static str,
 }
 
 impl CommandOption {
+    fn new(flags: &'static str, description: &'static str) -> Self {
+        Self {
+            flags,
+            description,
+            choices: &[],
+            default: None,
+            mandatory: false,
+            hidden: false,
+        }
+    }
+
     /// `splitOptionFlags`: the short and the long flag.
-    fn split(&self) -> (Option<&'static str>, Option<&'static str>) {
+    pub(crate) fn split(&self) -> (Option<&'static str>, Option<&'static str>) {
         let mut parts = self
             .flags
             .split([' ', '|', ','])
@@ -114,8 +138,9 @@ pub enum Resolution {
     },
     /// A commander error: its line goes to stderr and the exit code is 1.
     Error(String),
-    /// Commander would print this command's help.
-    Help(String),
+    /// Commander prints this command's help: to stderr with exit code 1 when
+    /// nothing asked for it, to stdout with 0 when something did.
+    Help { path: String, error: bool },
     /// A command CC has and this port does not run yet.
     Unimplemented(String),
 }
@@ -123,13 +148,15 @@ pub enum Resolution {
 /// Maps to: commander `Command`.
 #[derive(Clone, Default)]
 pub struct Command {
-    name: &'static str,
-    aliases: Vec<&'static str>,
-    options: Vec<CommandOption>,
-    /// As declared: `<name>`, `[target]`.
-    arguments: Vec<&'static str>,
-    commands: Vec<Command>,
-    hidden: bool,
+    pub(crate) name: &'static str,
+    pub(crate) aliases: Vec<&'static str>,
+    pub(crate) options: Vec<CommandOption>,
+    pub(crate) arguments: Vec<Argument>,
+    pub(crate) commands: Vec<Command>,
+    pub(crate) description: &'static str,
+    /// `.usage(...)`, in place of the generated line.
+    pub(crate) usage: Option<&'static str>,
+    pub(crate) hidden: bool,
     action: Option<Action>,
 }
 
@@ -146,37 +173,77 @@ impl Command {
         self
     }
 
-    pub fn option(mut self, flags: &'static str) -> Self {
-        self.options.push(CommandOption {
-            flags,
-            mandatory: false,
-            hidden: false,
-        });
+    pub fn description(mut self, description: &'static str) -> Self {
+        self.description = description;
+        self
+    }
+
+    pub fn usage(mut self, usage: &'static str) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    pub fn option(mut self, flags: &'static str, description: &'static str) -> Self {
+        self.options.push(CommandOption::new(flags, description));
         self
     }
 
     /// An option declared with `hideHelp()`.
     pub fn hidden_option(mut self, flags: &'static str) -> Self {
         self.options.push(CommandOption {
-            flags,
-            mandatory: false,
             hidden: true,
+            ..CommandOption::new(flags, "")
         });
         self
     }
 
-    pub fn required_option(mut self, flags: &'static str) -> Self {
+    pub fn required_option(mut self, flags: &'static str, description: &'static str) -> Self {
         self.options.push(CommandOption {
-            flags,
             mandatory: true,
-            hidden: false,
+            ..CommandOption::new(flags, description)
         });
         self
     }
 
-    pub fn argument(mut self, argument: &'static str) -> Self {
-        self.arguments.push(argument);
+    /// `.choices(...)` of the option just declared.
+    pub fn choices(mut self, choices: &'static [&'static str]) -> Self {
+        if let Some(option) = self.options.last_mut() {
+            option.choices = choices;
+        }
         self
+    }
+
+    /// `.default(...)` of the option just declared, as JSON text.
+    pub fn default_value(mut self, default: &'static str) -> Self {
+        if let Some(option) = self.options.last_mut() {
+            option.default = Some(default);
+        }
+        self
+    }
+
+    pub fn argument(mut self, term: &'static str, description: &'static str) -> Self {
+        self.arguments.push(Argument { term, description });
+        self
+    }
+
+    /// Whether commander adds its `help [command]` (`_getHelpCommand`).
+    pub(crate) fn has_help_command(&self) -> bool {
+        !self.commands.is_empty() && self.action.is_none() && self.find("help").is_none()
+    }
+
+    /// The help of the command at `path`, its names from this program down;
+    /// the program's own for an empty path.
+    pub fn help_of(&self, path: &str, width: usize) -> Option<String> {
+        let mut command = self;
+        let mut ancestors = String::new();
+        for name in path.split(' ').filter(|name| !name.is_empty()) {
+            ancestors.push_str(command.name);
+            ancestors.push(' ');
+            command = command.find(name)?;
+        }
+        Some(crate::utils::commander_help::format_help(
+            command, &ancestors, width,
+        ))
     }
 
     pub fn command(mut self, command: Command) -> Self {
@@ -243,24 +310,29 @@ impl Command {
                 unknown,
             );
         }
-        let has_help_command =
-            !self.commands.is_empty() && self.action.is_none() && self.find("help").is_none();
+        let has_help_command = self.has_help_command();
         if has_help_command && operands.first().is_some_and(|name| name == "help") {
-            let path = match operands.get(1).and_then(|name| self.find(name)) {
-                Some(command) => format!("{path} {}", command.name),
-                None => path,
+            // `_dispatchHelpCommand`: a name it does not have is an error.
+            return match operands.get(1) {
+                None => Resolution::Help { path, error: false },
+                Some(name) => match self.find(name) {
+                    Some(command) => Resolution::Help {
+                        path: format!("{path} {}", command.name),
+                        error: false,
+                    },
+                    None => Resolution::Help { path, error: true },
+                },
             };
-            return Resolution::Help(path);
         }
         if !self.commands.is_empty()
             && operands.is_empty()
             && unknown.is_empty()
             && self.action.is_none()
         {
-            return Resolution::Help(path);
+            return Resolution::Help { path, error: true };
         }
         if unknown.iter().any(|arg| arg == "-h" || arg == "--help") {
-            return Resolution::Help(path);
+            return Resolution::Help { path, error: false };
         }
         if let Some(option) = self
             .options
@@ -281,10 +353,13 @@ impl Command {
                 .arguments
                 .iter()
                 .enumerate()
-                .find(|(index, argument)| argument.starts_with('<') && *index >= args.len())
+                .find(|(index, argument)| argument.term.starts_with('<') && *index >= args.len())
                 .map(|(_, argument)| argument)
             {
-                let name = missing.trim_matches(['<', '>']).trim_end_matches("...");
+                let name = missing
+                    .term
+                    .trim_matches(['<', '>'])
+                    .trim_end_matches("...");
                 return Resolution::Error(format!("error: missing required argument '{name}'"));
             }
             return Resolution::Run {
@@ -301,7 +376,7 @@ impl Command {
         }
         match unknown.first() {
             Some(flag) => Resolution::Error(self.unknown_option(flag)),
-            None => Resolution::Help(path),
+            None => Resolution::Help { path, error: true },
         }
     }
 

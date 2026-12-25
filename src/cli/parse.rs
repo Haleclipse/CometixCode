@@ -17,6 +17,105 @@ fn first_argument(invocation: &Invocation) -> &str {
         .unwrap_or_default()
 }
 
+/// Maps to: CC `main.tsx:1318-1671` and `:5192-5213`, `:5270-5327`, the
+/// program's own declarations, which only its help reads: its argv is parsed
+/// by [`parse_cli_config`]. Hidden options are not listed here. The usage line
+/// names this binary.
+pub(super) fn root_command() -> Command {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let permission_modes: &[&str] = if feature_enabled(FeatureFlag::TranscriptClassifier) {
+        &[
+            "acceptEdits",
+            "bypassPermissions",
+            "default",
+            "dontAsk",
+            "plan",
+            "auto",
+        ]
+    } else {
+        &[
+            "acceptEdits",
+            "bypassPermissions",
+            "default",
+            "dontAsk",
+            "plan",
+        ]
+    };
+    let mut program = Command::new("cometix")
+        .description("Claude Code - starts an interactive session by default, use -p/--print for non-interactive output")
+        .argument("[prompt]", "Your prompt")
+        // The default action, so there is no `help` command beside the others.
+        .action(|_, _| 0)
+        .option("-d, --debug [filter]", "Enable debug mode with optional category filtering (e.g., \"api,hooks\" or \"!1p,!file\")")
+        .option("--debug-file <path>", "Write debug logs to a specific file path (implicitly enables debug mode)")
+        .option("--verbose", "Override verbose mode setting from config")
+        .option("-p, --print", "Print response and exit (useful for pipes). Note: The workspace trust dialog is skipped when Claude is run with the -p mode. Only use this flag in directories you trust.")
+        .option("--bare", "Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets CLAUDE_CODE_SIMPLE=1. Anthropic auth is strictly ANTHROPIC_API_KEY or apiKeyHelper via --settings (OAuth and keychain are never read). 3P providers (Bedrock/Vertex/Foundry) use their own credentials. Skills still resolve via /skill-name. Explicitly provide context via: --system-prompt[-file], --append-system-prompt[-file], --add-dir (CLAUDE.md dirs), --mcp-config, --settings, --agents, --plugin-dir.")
+        .option("--output-format <format>", "Output format (only works with --print): \"text\" (default), \"json\" (single result), or \"stream-json\" (realtime streaming)")
+        .choices(&["text", "json", "stream-json"])
+        .option("--json-schema <schema>", "JSON Schema for structured output validation. Example: {\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}")
+        .option("--include-hook-events", "Include all hook lifecycle events in the output stream (only works with --output-format=stream-json)")
+        .option("--include-partial-messages", "Include partial message chunks as they arrive (only works with --print and --output-format=stream-json)")
+        .option("--input-format <format>", "Input format (only works with --print): \"text\" (default), or \"stream-json\" (realtime streaming input)")
+        .choices(&["text", "stream-json"])
+        .option("--mcp-debug", "[DEPRECATED. Use --debug instead] Enable MCP debug mode (shows MCP server errors)")
+        .option("--dangerously-skip-permissions", "Bypass all permission checks. Recommended only for sandboxes with no internet access.")
+        .option("--allow-dangerously-skip-permissions", "Enable bypassing all permission checks as an option, without it being enabled by default. Recommended only for sandboxes with no internet access.")
+        .option("--max-budget-usd <amount>", "Maximum dollar amount to spend on API calls (only works with --print)")
+        .option("--replay-user-messages", "Re-emit user messages from stdin back on stdout for acknowledgment (only works with --input-format=stream-json and --output-format=stream-json)")
+        .option("--allowedTools, --allowed-tools <tools...>", "Comma or space-separated list of tool names to allow (e.g. \"Bash(git:*) Edit\")")
+        .option("--tools <tools...>", "Specify the list of available tools from the built-in set. Use \"\" to disable all tools, \"default\" to use all tools, or specify tool names (e.g. \"Bash,Edit,Read\").")
+        .option("--disallowedTools, --disallowed-tools <tools...>", "Comma or space-separated list of tool names to deny (e.g. \"Bash(git:*) Edit\")")
+        .option("--mcp-config <configs...>", "Load MCP servers from JSON files or strings (space-separated)")
+        .option("--system-prompt <prompt>", "System prompt to use for the session")
+        .option("--append-system-prompt <prompt>", "Append a system prompt to the default system prompt")
+        .option("--permission-mode <mode>", "Permission mode to use for the session")
+        .choices(permission_modes)
+        .option("-c, --continue", "Continue the most recent conversation in the current directory")
+        .option("-r, --resume [value]", "Resume a conversation by session ID, or open interactive picker with optional search term")
+        .option("--fork-session", "When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)")
+        .option("--from-pr [value]", "Resume a session linked to a PR by PR number/URL, or open interactive picker with optional search term")
+        .option("--no-session-persistence", "Disable session persistence - sessions will not be saved to disk and cannot be resumed (only works with --print)")
+        .option("--model <model>", "Model for the current session. Provide an alias for the latest model (e.g. 'sonnet' or 'opus') or a model's full name (e.g. 'claude-sonnet-4-6').")
+        .option("--effort <level>", "Effort level for the current session (low, medium, high, max)")
+        .option("--agent <agent>", "Agent for the current session. Overrides the 'agent' setting.")
+        .option("--betas <betas...>", "Beta headers to include in API requests (API key users only)")
+        .option("--fallback-model <model>", "Enable automatic fallback to specified model when default model is overloaded (only works with --print)")
+        .option("--settings <file-or-json>", "Path to a settings JSON file or a JSON string to load additional settings from")
+        .option("--add-dir <directories...>", "Additional directories to allow tool access to")
+        .option("--ide", "Automatically connect to IDE on startup if exactly one valid IDE is available")
+        .option("--strict-mcp-config", "Only use MCP servers from --mcp-config, ignoring all other MCP configurations")
+        .option("--session-id <uuid>", "Use a specific session ID for the conversation (must be a valid UUID)")
+        .option("-n, --name <name>", "Set a display name for this session (shown in /resume and terminal title)")
+        .option("--agents <json>", "JSON object defining custom agents (e.g. '{\"reviewer\": {\"description\": \"Reviews code\", \"prompt\": \"You are a code reviewer\"}}')")
+        .option("--setting-sources <sources>", "Comma-separated list of setting sources to load (user, project, local).")
+        .option("--plugin-dir <path>", "Load plugins from a directory for this session only (repeatable: --plugin-dir A --plugin-dir B)")
+        .default_value("[]")
+        .option("--disable-slash-commands", "Disable all skills")
+        .option("--chrome", "Enable Claude in Chrome integration")
+        .option("--no-chrome", "Disable Claude in Chrome integration")
+        .option("--file <specs...>", "File resources to download at startup. Format: file_id:relative_path (e.g., --file file_abc:doc.txt file_def:img.png)")
+        .option("-v, --version", "Output the version number")
+        .option("-w, --worktree [name]", "Create a new git worktree for this session (optionally specify a name)")
+        .option("--tmux", "Create a tmux session for the worktree (requires --worktree). Uses iTerm2 native panes when available; use --tmux=classic for traditional tmux.");
+    if feature_enabled(FeatureFlag::Proactive) || feature_enabled(FeatureFlag::Kairos) {
+        program = program.option("--proactive", "Start in proactive autonomous mode");
+    }
+    if feature_enabled(FeatureFlag::UdsInbox) {
+        program = program.option(
+            "--messaging-socket-path <path>",
+            "Unix domain socket path for the UDS messaging server (defaults to a tmp path)",
+        );
+    }
+    if feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief) {
+        program = program.option(
+            "--brief",
+            "Enable SendUserMessage tool for agent-to-user communication",
+        );
+    }
+    program
+}
+
 /// Maps to: CC `main.tsx:5421-6219`, the commands commander registers for the
 /// program. One with no action is not ported yet. Not registered here: the
 /// commands behind `DIRECT_CONNECT`, `SSH_REMOTE` and `KAIROS`, and the
@@ -25,8 +124,9 @@ pub fn program_commands() -> Command {
     use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
     // CC `main.tsx:5429-5443`.
     let serve = Command::new("serve")
-        .option("-d, --debug")
-        .option("--verbose")
+        .description("Start the Claude Code MCP server")
+        .option("-d, --debug", "Enable debug mode")
+        .option("--verbose", "Override verbose mode setting from config")
         .action(|invocation, rt| {
             crate::cli::handlers::mcp::mcp_serve_handler(
                 invocation.flag("--debug"),
@@ -35,7 +135,9 @@ pub fn program_commands() -> Command {
             )
         });
     let mut mcp = crate::commands::mcp::add_command::register_mcp_add_command(
-        Command::new("mcp").command(serve),
+        Command::new("mcp")
+            .description("Configure and manage MCP servers")
+            .command(serve),
     );
     if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
         mcp = crate::commands::mcp::xaa_idp_command::register_mcp_xaa_idp_command(mcp);
@@ -44,8 +146,12 @@ pub fn program_commands() -> Command {
     let mcp = mcp
         .command(
             Command::new("remove")
-                .argument("<name>")
-                .option("-s, --scope <scope>")
+                .description("Remove an MCP server")
+                .argument("<name>", "")
+                .option(
+                    "-s, --scope <scope>",
+                    "Configuration scope (local, user, or project) - if not specified, removes from whichever scope it exists in",
+                )
                 .action(|invocation, _| {
                     let name = invocation
                         .args
@@ -57,11 +163,13 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("list")
+                .description("List configured MCP servers. Note: The workspace trust dialog is skipped and stdio servers from .mcp.json are spawned for health checks. Only use this command in directories you trust.")
                 .action(|_, rt| rt.block_on(crate::cli::handlers::mcp::mcp_list_handler())),
         )
         .command(
             Command::new("get")
-                .argument("<name>")
+                .description("Get details about an MCP server. Note: The workspace trust dialog is skipped and stdio servers from .mcp.json are spawned for health checks. Only use this command in directories you trust.")
+                .argument("<name>", "")
                 .action(|invocation, rt| {
                     let name = invocation
                         .args
@@ -73,10 +181,18 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("add-json")
-                .argument("<name>")
-                .argument("<json>")
-                .option("-s, --scope <scope>")
-                .option("--client-secret")
+                .description("Add an MCP server (stdio or SSE) with a JSON string")
+                .argument("<name>", "")
+                .argument("<json>", "")
+                .option(
+                    "-s, --scope <scope>",
+                    "Configuration scope (local, user, or project)",
+                )
+                .default_value("\"local\"")
+                .option(
+                    "--client-secret",
+                    "Prompt for OAuth client secret (or set MCP_CLIENT_SECRET env var)",
+                )
                 .action(|invocation, _| {
                     let argument = |index: usize| {
                         invocation
@@ -95,7 +211,12 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("add-from-claude-desktop")
-                .option("-s, --scope <scope>")
+                .description("Import MCP servers from Claude Desktop (Mac and WSL only)")
+                .option(
+                    "-s, --scope <scope>",
+                    "Configuration scope (local, user, or project)",
+                )
+                .default_value("\"local\"")
                 .action(|invocation, rt| {
                     crate::cli::handlers::mcp::mcp_add_from_desktop_handler(
                         invocation.value("--scope").as_deref(),
@@ -105,16 +226,25 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("reset-project-choices")
+                .description("Reset all approved and rejected project-scoped (.mcp.json) servers within this project")
                 .action(|_, _| crate::cli::handlers::mcp::mcp_reset_choices_handler()),
         );
     // CC `main.tsx:5741-5789`.
     let auth = Command::new("auth")
+        .description("Manage authentication")
         .command(
             Command::new("login")
-                .option("--email <email>")
-                .option("--sso")
-                .option("--console")
-                .option("--claudeai")
+                .description("Sign in to your Anthropic account")
+                .option(
+                    "--email <email>",
+                    "Pre-populate email address on the login page",
+                )
+                .option("--sso", "Force SSO login flow")
+                .option(
+                    "--console",
+                    "Use Anthropic Console (API usage billing) instead of Claude subscription",
+                )
+                .option("--claudeai", "Use Claude subscription (default)")
                 .action(|invocation, rt| {
                     use crate::cli::handlers::auth::{AuthLoginOptions, auth_login};
                     rt.block_on(auth_login(AuthLoginOptions {
@@ -127,8 +257,9 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("status")
-                .option("--json")
-                .option("--text")
+                .description("Show authentication status")
+                .option("--json", "Output as JSON (default)")
+                .option("--text", "Output as human-readable text")
                 .action(|invocation, _| {
                     use crate::cli::handlers::auth::{AuthStatusOptions, auth_status};
                     auth_status(AuthStatusOptions {
@@ -139,16 +270,25 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("logout")
+                .description("Log out from your Anthropic account")
                 .action(|_, rt| rt.block_on(crate::cli::handlers::auth::auth_logout())),
         );
     // CC `main.tsx:5797-6015`; `--cowork` is `hideHelp()`.
     let marketplace = Command::new("marketplace")
+        .description("Manage Claude Code marketplaces")
         .command(
             Command::new("add")
-                .argument("<source>")
+                .description("Add a marketplace from a URL, path, or GitHub repo")
+                .argument("<source>", "")
                 .hidden_option("--cowork")
-                .option("--sparse <paths...>")
-                .option("--scope <scope>")
+                .option(
+                    "--sparse <paths...>",
+                    "Limit checkout to specific directories via git sparse-checkout (for monorepos). Example: --sparse .claude-plugin plugins",
+                )
+                .option(
+                    "--scope <scope>",
+                    "Where to declare the marketplace: user (default), project, or local",
+                )
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::marketplace_add_handler(
                         first_argument(invocation),
@@ -159,7 +299,8 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("list")
-                .option("--json")
+                .description("List all configured marketplaces")
+                .option("--json", "Output as JSON")
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::marketplace_list_handler(
@@ -170,7 +311,8 @@ pub fn program_commands() -> Command {
         .command(
             Command::new("remove")
                 .alias("rm")
-                .argument("<name>")
+                .description("Remove a configured marketplace")
+                .argument("<name>", "")
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::marketplace_remove_handler(
@@ -180,7 +322,8 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("update")
-                .argument("[name]")
+                .description("Update marketplace(s) from their source - updates all if no name specified")
+                .argument("[name]", "")
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::marketplace_update_handler(
@@ -190,9 +333,11 @@ pub fn program_commands() -> Command {
         );
     let plugin = Command::new("plugin")
         .alias("plugins")
+        .description("Manage Claude Code plugins")
         .command(
             Command::new("validate")
-                .argument("<path>")
+                .description("Validate a plugin or marketplace manifest")
+                .argument("<path>", "")
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_validate_handler(
@@ -202,8 +347,12 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("list")
-                .option("--json")
-                .option("--available")
+                .description("List installed plugins")
+                .option("--json", "Output as JSON")
+                .option(
+                    "--available",
+                    "Include available plugins from marketplaces (requires --json)",
+                )
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_list_handler(
@@ -216,8 +365,10 @@ pub fn program_commands() -> Command {
         .command(
             Command::new("install")
                 .alias("i")
-                .argument("<plugin>")
-                .option("-s, --scope <scope>")
+                .description("Install a plugin from available marketplaces (use plugin@marketplace for specific marketplace)")
+                .argument("<plugin>", "")
+                .option("-s, --scope <scope>", "Installation scope: user, project, or local")
+                .default_value("\"user\"")
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_install_handler(
@@ -231,9 +382,14 @@ pub fn program_commands() -> Command {
             Command::new("uninstall")
                 .alias("remove")
                 .alias("rm")
-                .argument("<plugin>")
-                .option("-s, --scope <scope>")
-                .option("--keep-data")
+                .description("Uninstall an installed plugin")
+                .argument("<plugin>", "")
+                .option("-s, --scope <scope>", "Uninstall from scope: user, project, or local")
+                .default_value("\"user\"")
+                .option(
+                    "--keep-data",
+                    "Preserve the plugin's persistent data directory (~/.claude/plugins/data/{id}/)",
+                )
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_uninstall_handler(
@@ -246,8 +402,12 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("enable")
-                .argument("<plugin>")
-                .option("-s, --scope <scope>")
+                .description("Enable a disabled plugin")
+                .argument("<plugin>", "")
+                .option(
+                    "-s, --scope <scope>",
+                    "Installation scope: user, project, local (default: auto-detect)",
+                )
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_enable_handler(
@@ -259,9 +419,13 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("disable")
-                .argument("[plugin]")
-                .option("-a, --all")
-                .option("-s, --scope <scope>")
+                .description("Disable an enabled plugin")
+                .argument("[plugin]", "")
+                .option("-a, --all", "Disable all enabled plugins")
+                .option(
+                    "-s, --scope <scope>",
+                    "Installation scope: user, project, local (default: auto-detect)",
+                )
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_disable_handler(
@@ -274,8 +438,12 @@ pub fn program_commands() -> Command {
         )
         .command(
             Command::new("update")
-                .argument("<plugin>")
-                .option("-s, --scope <scope>")
+                .description("Update a plugin to the latest version (restart required to apply)")
+                .argument("<plugin>", "")
+                .option(
+                    "-s, --scope <scope>",
+                    "Installation scope: user, project, local, managed (default: user)",
+                )
                 .hidden_option("--cowork")
                 .action(|invocation, rt| {
                     rt.block_on(crate::cli::handlers::plugins::plugin_update_handler(
@@ -286,21 +454,23 @@ pub fn program_commands() -> Command {
                 }),
         );
 
-    let mut program = Command::new("claude")
-        .command(mcp)
-        .command(auth)
-        .command(plugin);
+    let mut program = root_command().command(mcp).command(auth).command(plugin);
     program = program
         // CC `main.tsx:6019-6031`.
         .command(
             Command::new("setup-token")
+                .description("Set up a long-lived authentication token (requires Claude subscription)")
                 .action(|_, rt| crate::cli::handlers::util::setup_token_handler(rt)),
         )
         // CC `main.tsx:6034-6045`; `--setting-sources` is read eagerly from
         // argv by the startup flags.
         .command(
             Command::new("agents")
-                .option("--setting-sources <sources>")
+                .description("List configured agents")
+                .option(
+                    "--setting-sources <sources>",
+                    "Comma-separated list of setting sources to load (user, project, local).",
+                )
                 .action(|_, _| crate::cli::handlers::agents::agents_handler()),
         );
     // CC also asks `getAutoModeEnabledStateIfCached() !== 'disabled'`
@@ -310,43 +480,62 @@ pub fn program_commands() -> Command {
         // CC `main.tsx:6051-6091`.
         program = program.command(
             Command::new("auto-mode")
+                .description("Inspect auto mode classifier configuration")
                 .command(
-                    Command::new("defaults").action(|_, _| {
-                        crate::cli::handlers::auto_mode::auto_mode_defaults_handler()
-                    }),
+                    Command::new("defaults")
+                        .description("Print the default auto mode environment, allow, and deny rules as JSON")
+                        .action(|_, _| {
+                            crate::cli::handlers::auto_mode::auto_mode_defaults_handler()
+                        }),
                 )
                 .command(
                     Command::new("config")
+                        .description("Print the effective auto mode config as JSON: your settings where set, defaults otherwise")
                         .action(|_, _| crate::cli::handlers::auto_mode::auto_mode_config_handler()),
                 )
-                .command(Command::new("critique").option("--model <model>").action(
-                    |invocation, rt| {
-                        rt.block_on(crate::cli::handlers::auto_mode::auto_mode_critique_handler(
-                            invocation.value("--model"),
-                        ))
-                    },
-                )),
+                .command(
+                    Command::new("critique")
+                        .description("Get AI feedback on your custom auto mode rules")
+                        .option("--model <model>", "Override which model is used")
+                        .action(|invocation, rt| {
+                            rt.block_on(
+                                crate::cli::handlers::auto_mode::auto_mode_critique_handler(
+                                    invocation.value("--model"),
+                                ),
+                            )
+                        }),
+                ),
         );
     }
     if feature_enabled(FeatureFlag::BridgeMode) {
-        program = program.command(Command::new("remote-control").alias("rc").hidden());
+        program = program.command(
+            Command::new("remote-control")
+                .alias("rc")
+                .description(
+                    "Connect your local environment for remote-control sessions via claude.ai/code",
+                )
+                .hidden(),
+        );
     }
     program
         // CC `main.tsx:6138-6151`.
         .command(
             Command::new("doctor")
+                .description("Check the health of your Claude Code auto-updater. Note: The workspace trust dialog is skipped and stdio servers from .mcp.json are spawned for health checks. Only use this command in directories you trust.")
                 .action(|_, rt| crate::cli::handlers::util::doctor_handler(rt)),
         )
         .command(
             Command::new("update")
                 .alias("upgrade")
+                .description("Check for updates and install if available")
                 .action(|_, _| crate::cli::update::update()),
         )
         // CC `main.tsx:6206-6223`.
         .command(
             Command::new("install")
-                .argument("[target]")
-                .option("--force")
+                .description("Install Claude Code native build. Use [target] to specify version (stable, latest, or specific version)")
+                .argument("[target]", "")
+                .option("--force", "Force installation even if already installed")
                 .action(|_, _| crate::cli::handlers::util::install_handler()),
         )
 }
@@ -414,6 +603,16 @@ fn strip_eq(flag: &str, arg: &str) -> Option<String> {
     arg.strip_prefix(&prefix).map(str::to_string)
 }
 
+/// CC `main.tsx:5400-5419`: with `-p` or `--print` anywhere in argv and no
+/// `cc://` / `cc+unix://` URL, the subcommands are never registered, so
+/// commander takes their words as the prompt and help lists none.
+pub(super) fn print_skips_subcommands(argv: &[String]) -> bool {
+    argv.iter().any(|arg| arg == "-p" || arg == "--print")
+        && !argv
+            .iter()
+            .any(|arg| arg.starts_with("cc://") || arg.starts_with("cc+unix://"))
+}
+
 /// Parse full argv (including binary name at index 0) into [`CliConfig`].
 ///
 /// Maps to CC `main.tsx` Commander option declarations and parse result.
@@ -429,13 +628,7 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
         argv.to_vec()
     };
 
-    // CC `main.tsx:5400-5419`: with `-p` or `--print` anywhere in argv and no
-    // `cc://` / `cc+unix://` URL, the subcommands are never registered, so
-    // commander takes their words as the prompt.
-    let print_skips_subcommands = argv.iter().any(|arg| arg == "-p" || arg == "--print")
-        && !argv
-            .iter()
-            .any(|arg| arg.starts_with("cc://") || arg.starts_with("cc+unix://"));
+    let print_skips_subcommands = print_skips_subcommands(argv);
 
     let program = program_commands();
     let mut index = 0;

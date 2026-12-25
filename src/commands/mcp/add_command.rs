@@ -12,23 +12,57 @@ use serde_json::{Map, Value};
 /// default `local` is [`crate::services::mcp::utils::ensure_config_scope`]'s.
 pub fn register_mcp_add_command(mcp: Command) -> Command {
     let add_command = Command::new("add")
-        .argument("<name>")
-        .argument("<commandOrUrl>")
-        .argument("[args...]")
-        .option("-s, --scope <scope>")
-        .option("-t, --transport <transport>")
-        .option("-e, --env <env...>")
-        .option("-H, --header <header...>")
-        .option("--client-id <clientId>")
-        .option("--client-secret")
-        .option("--callback-port <port>")
+        .description(concat!(
+            "Add an MCP server to Claude Code.\n\n",
+            "Examples:\n",
+            "  # Add HTTP server:\n",
+            "  claude mcp add --transport http sentry https://mcp.sentry.dev/mcp\n\n",
+            "  # Add HTTP server with headers:\n",
+            "  claude mcp add --transport http corridor https://app.corridor.dev/api/mcp --header \"Authorization: Bearer ...\"\n\n",
+            "  # Add stdio server with environment variables:\n",
+            "  claude mcp add -e API_KEY=xxx my-server -- npx my-mcp-server\n\n",
+            "  # Add stdio server with subprocess flags:\n",
+            "  claude mcp add my-server -- my-command --some-flag arg1",
+        ))
+        .argument("<name>", "")
+        .argument("<commandOrUrl>", "")
+        .argument("[args...]", "")
+        .option(
+            "-s, --scope <scope>",
+            "Configuration scope (local, user, or project)",
+        )
+        .default_value("\"local\"")
+        .option(
+            "-t, --transport <transport>",
+            "Transport type (stdio, sse, http). Defaults to stdio if not specified.",
+        )
+        .option(
+            "-e, --env <env...>",
+            "Set environment variables (e.g. -e KEY=value)",
+        )
+        .option(
+            "-H, --header <header...>",
+            "Set WebSocket headers (e.g. -H \"X-Api-Key: abc123\" -H \"X-Custom: value\")",
+        )
+        .option("--client-id <clientId>", "OAuth client ID for HTTP/SSE servers")
+        .option(
+            "--client-secret",
+            "Prompt for OAuth client secret (or set MCP_CLIENT_SECRET env var)",
+        )
+        .option(
+            "--callback-port <port>",
+            "Fixed port for OAuth callback (for servers requiring pre-registered redirect URIs)",
+        )
         .action(|invocation, _| match add(invocation) {
             Ok(code) => code,
             Err(error) => cli_error(Some(&error.to_string())),
         });
     // `--xaa` is taken either way and hidden while XAA is off.
     let add_command = if crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
-        add_command.option("--xaa")
+        add_command.option(
+            "--xaa",
+            "Enable XAA (SEP-990) for this server. Requires 'claude mcp xaa setup' first. Also requires --client-id and --client-secret (for the MCP server's AS).",
+        )
     } else {
         add_command.hidden_option("--xaa")
     };

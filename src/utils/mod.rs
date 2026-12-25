@@ -43,6 +43,7 @@ pub mod cli_highlight;
 pub mod collapse_read_search;
 pub mod command_lifecycle;
 pub mod commander;
+pub mod commander_help;
 pub mod commit_attribution;
 pub mod computer_use;
 pub mod concurrent_sessions;

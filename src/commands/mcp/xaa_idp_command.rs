@@ -15,22 +15,52 @@ use serde_json::Value;
 pub fn register_mcp_xaa_idp_command(mcp: Command) -> Command {
     mcp.command(
         Command::new("xaa")
+            .description("Manage the XAA (SEP-990) IdP connection")
             .command(
                 Command::new("setup")
-                    .required_option("--issuer <url>")
-                    .required_option("--client-id <id>")
-                    .option("--client-secret")
-                    .option("--callback-port <port>")
+                    .description(
+                        "Configure the IdP connection (one-time setup for all XAA-enabled servers)",
+                    )
+                    .required_option("--issuer <url>", "IdP issuer URL (OIDC discovery)")
+                    .required_option("--client-id <id>", "Claude Code's client_id at the IdP")
+                    .option(
+                        "--client-secret",
+                        "Read IdP client secret from MCP_XAA_IDP_CLIENT_SECRET env var",
+                    )
+                    .option(
+                        "--callback-port <port>",
+                        "Fixed loopback callback port (only if IdP does not honor RFC 8252 port-any matching)",
+                    )
                     .action(|invocation, _| exit_code(run_xaa_setup(invocation))),
             )
             .command(
                 Command::new("login")
-                    .option("--force")
-                    .option("--id-token <jwt>")
+                    .description(concat!(
+                        "Cache an IdP id_token so XAA-enabled MCP servers authenticate ",
+                        "silently. Default: run the OIDC browser login. With --id-token: ",
+                        "write a pre-obtained JWT directly (used by conformance/e2e tests ",
+                        "where the mock IdP does not serve /authorize).",
+                    ))
+                    .option(
+                        "--force",
+                        "Ignore any cached id_token and re-login (useful after IdP-side revocation)",
+                    )
+                    .option(
+                        "--id-token <jwt>",
+                        "Write this pre-obtained id_token directly to cache, skipping the OIDC browser login",
+                    )
                     .action(|invocation, rt| exit_code(run_xaa_login(invocation, rt))),
             )
-            .command(Command::new("show").action(|_, _| exit_code(run_xaa_show())))
-            .command(Command::new("clear").action(|_, _| exit_code(run_xaa_clear()))),
+            .command(
+                Command::new("show")
+                    .description("Show the current IdP connection config")
+                    .action(|_, _| exit_code(run_xaa_show())),
+            )
+            .command(
+                Command::new("clear")
+                    .description("Clear the IdP connection config and cached id_token")
+                    .action(|_, _| exit_code(run_xaa_clear())),
+            ),
     )
 }
 
@@ -428,7 +458,7 @@ mod tests {
                 other => Err(cli_error(format!("no handler for {other}"))),
             },
             Resolution::Error(message) => Err(cli_error(message)),
-            Resolution::Help(path) => Err(cli_error(format!("help: {path}"))),
+            Resolution::Help { path, .. } => Err(cli_error(format!("help: {path}"))),
             Resolution::Unimplemented(path) => Err(cli_error(format!("unimplemented: {path}"))),
         }
     }
@@ -543,8 +573,8 @@ mod tests {
     /// commander 12.1 refuses before the action (`lib/command.js:1483-1494`):
     /// an unknown option — a boolean option with `=value` among them
     /// (`:1716-1722` reads `=` for value options only) — is `unknown
-    /// option`, and a help option is the help (not ported: the command is
-    /// refused). Nothing is written.
+    /// option`, and a help option is the help, not the action. Nothing is
+    /// written.
     #[test]
     fn unknown_and_help_options_refuse_the_command() {
         with_temp_config_home(|home| {
