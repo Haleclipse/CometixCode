@@ -954,7 +954,13 @@ mod tests {
         let _home = EnvVarGuard::set(HOME_VAR, &root);
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         order_fixture(&root, false);
-        std::fs::create_dir(root.join("plugins/installed_plugins.json")).unwrap();
+        // Readable, so the install starts; read-only, so the save fails.
+        let registry_path = root.join("plugins/installed_plugins.json");
+        let empty_registry = r#"{"version":2,"plugins":{}}"#;
+        std::fs::write(&registry_path, empty_registry).unwrap();
+        let mut permissions = std::fs::metadata(&registry_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&registry_path, permissions).unwrap();
         assert!(
             install_fixture("root@claude-plugins-official")
                 .await
@@ -981,7 +987,37 @@ mod tests {
             settings["enabledPlugins"]["root@claude-plugins-official"],
             true
         );
-        assert!(root.join("plugins/installed_plugins.json").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&registry_path).unwrap(),
+            empty_registry
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // `@cometix offset:` CC installs over a registry it cannot load, and the
+    // save drops every other record.
+    #[tokio::test]
+    async fn unloadable_registry_refuses_install_before_any_change() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-plugin-refuse-{}", uuid::Uuid::new_v4()));
+        let _config = set_config_dir(&root);
+        let _home = EnvVarGuard::set(HOME_VAR, &root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        order_fixture(&root, false);
+        std::fs::create_dir(root.join("plugins/installed_plugins.json")).unwrap();
+        let settings_before = std::fs::read(root.join("settings.json")).unwrap();
+
+        let Err(error) = install_fixture("root@claude-plugins-official").await else {
+            panic!("an unloadable registry must refuse the install");
+        };
+
+        assert!(error.to_string().contains("Refusing to write"), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("settings.json")).unwrap(),
+            settings_before
+        );
+        assert!(!root.join("plugins/cache/claude-plugins-official").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

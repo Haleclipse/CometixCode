@@ -358,3 +358,129 @@ pub fn cleanup_old_message_files_in_background() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, PinnedProjectDir, TEST_ENV_LOCK};
+    use std::path::PathBuf;
+
+    /// Sixty days back, past the default period of thirty.
+    fn age(path: &Path) {
+        let then = SystemTime::now() - Duration::from_secs(60 * 86_400);
+        let millis = then.duration_since(UNIX_EPOCH).unwrap().as_millis() as f64;
+        crate::utils::lockfile::set_mtime(path, millis).unwrap();
+    }
+
+    fn write_old(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+        age(path);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("cometix-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        root
+    }
+
+    #[test]
+    fn file_name_stamps_read_as_the_dates_they_spell() {
+        let millis = |name| {
+            convert_file_name_to_date(name)
+                .map(|time| time.duration_since(UNIX_EPOCH).unwrap().as_millis())
+        };
+        assert_eq!(
+            millis("2020-01-02T03-04-05-006Z.jsonl"),
+            Some(1_577_934_245_006)
+        );
+        assert_eq!(millis("2020-01-02.jsonl"), Some(1_577_923_200_000));
+        assert_eq!(millis("notes.txt"), None);
+    }
+
+    // The directories are CC's too: a pass that could not read every setting
+    // deletes nothing.
+    #[test]
+    fn nothing_is_deleted_unless_every_setting_was_read() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = scratch("cleanup-skip");
+        let config = root.join("config");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let _home = EnvVarGuard::set(HOME_VAR, root.join("home"));
+        let _project = PinnedProjectDir::at(&root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        // A managed preferences file on this host skips every pass.
+        if an_unread_policy_may_set_the_period() {
+            return;
+        }
+        let plan = config.join("plans/old.md");
+        write_old(&plan);
+        let run = |settings: &str| {
+            std::fs::write(config.join("settings.json"), settings).unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            cleanup_old_message_files_in_background();
+        };
+
+        run(r#"{"cleanupPeriodDays":30,"permissions":{"allow":"oops"}}"#);
+        assert!(plan.exists(), "a settings error beside an explicit period");
+
+        let remote = config.join("remote-settings.json");
+        std::fs::write(&remote, r#"{"cleanupPeriodDays":365}"#).unwrap();
+        run("{}");
+        assert!(plan.exists(), "a policy that may set the period");
+        std::fs::remove_file(&remote).unwrap();
+
+        {
+            let _closed = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
+            run("{}");
+            assert!(plan.exists(), "the write gate is closed");
+        }
+
+        // The same file goes once nothing stands in the way.
+        run("{}");
+        assert!(!plan.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // What a link points at may be anyone's.
+    #[test]
+    fn age_decides_what_goes_and_links_are_not_followed() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = scratch("cleanup-age");
+        let config = root.join("config");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let _project = PinnedProjectDir::at(&root);
+        let outside = root.join("outside");
+        write_old(&outside.join("target.jsonl"));
+        write_old(&outside.join("dir/file"));
+        age(&outside.join("dir"));
+        let project = config.join("projects/p");
+        write_old(&project.join("old.jsonl"));
+        write_old(&project.join("keep.txt"));
+        std::fs::write(project.join("new.jsonl"), "x").unwrap();
+        write_old(&project.join("session/tool-results/tool1/out.txt"));
+        write_old(&config.join("file-history/old/f"));
+        age(&config.join("file-history/old"));
+        std::fs::create_dir_all(config.join("file-history/new")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, config.join("projects/linked")).unwrap();
+            symlink(outside.join("target.jsonl"), project.join("link.jsonl")).unwrap();
+            symlink(outside.join("dir"), config.join("file-history/linked")).unwrap();
+        }
+
+        cleanup_old_session_files();
+        cleanup_old_file_history_backups();
+
+        assert!(!project.join("old.jsonl").exists());
+        assert!(!project.join("session").exists());
+        assert!(project.join("keep.txt").exists());
+        assert!(project.join("new.jsonl").exists());
+        assert!(!config.join("file-history/old").exists());
+        assert!(config.join("file-history/new").exists());
+        assert!(outside.join("target.jsonl").exists());
+        assert!(outside.join("dir/file").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

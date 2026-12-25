@@ -1393,6 +1393,71 @@ mod tests {
         assert!(status.success(), "git {} failed", args.join(" "));
     }
 
+    // A swept worktree is deleted with its branch, so each guard is pinned:
+    // the slug's shape, a tracked change, an unpushed commit, and age.
+    #[test]
+    fn stale_worktree_sweep_keeps_what_it_cannot_prove_disposable() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        if !git_available() {
+            return;
+        }
+        let root = temp_root("worktree-sweep");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&root, &["init", "-q", "--bare", "remote.git"]);
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Cometix Test"]);
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
+        run_git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        run_git(&repo, &["add", "tracked.txt"]);
+        run_git(&repo, &["commit", "-qm", "first"]);
+        run_git(&repo, &["remote", "add", "origin", "../remote.git"]);
+        run_git(&repo, &["push", "-q", "origin", "main"]);
+
+        // (slug, survives the sweep)
+        let cases = [
+            ("agent-a0000001", false),
+            ("agent-a0000002", true),  // tracked change
+            ("agent-a0000003", true),  // unpushed commit
+            ("agent-a0000004", true),  // recent
+            ("agent-a0000005", false), // untracked files only
+            ("my-feature", true),      // a worktree the user named
+        ];
+        let worktrees = repo.join(".claude/worktrees");
+        for (slug, _) in cases {
+            let branch = format!("worktree-{slug}");
+            let path = format!(".claude/worktrees/{slug}");
+            run_git(&repo, &["worktree", "add", "-q", "-b", &branch, &path]);
+        }
+        std::fs::write(worktrees.join("agent-a0000002/tracked.txt"), "two\n").unwrap();
+        run_git(
+            &worktrees.join("agent-a0000003"),
+            &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+        );
+        std::fs::write(worktrees.join("agent-a0000005/build.out"), "x").unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        let old = (std::time::SystemTime::now() - day * 60)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64;
+        for (slug, _) in cases {
+            if slug != "agent-a0000004" {
+                crate::utils::lockfile::set_mtime(&worktrees.join(slug), old).unwrap();
+            }
+        }
+
+        let _project = PinnedProjectDir::at(repo.canonicalize().unwrap());
+        let removed = cleanup_stale_agent_worktrees(std::time::SystemTime::now() - day * 30);
+
+        assert_eq!(removed, 2);
+        for (slug, survives) in cases {
+            assert_eq!(worktrees.join(slug).exists(), survives, "{slug}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Maps to: CC `worktree.ts:795-798` (keepWorktree) and :861-864
     /// (cleanupWorktree) — both clear the persisted project-config slot that
     /// createWorktreeForSession populated (:772-775).
