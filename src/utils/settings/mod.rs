@@ -122,45 +122,6 @@ pub(crate) fn get_settings_file_path_for_source(source: SettingSource) -> Option
     }
 }
 
-/// Maps to: CC `utils/settings/settings.ts#rawSettingsContainsKey`: whether a
-/// user's settings file names `key`, valid or not. Managed settings are not
-/// the user's.
-pub fn raw_settings_contains_key(key: &str) -> bool {
-    constants::get_enabled_setting_sources()
-        .into_iter()
-        .filter(|source| *source != SettingSource::Policy)
-        .filter_map(get_settings_file_path_for_source)
-        .any(|file_path| {
-            let fs = crate::utils::fs_operations::get_fs_implementation();
-            let resolved =
-                crate::utils::fs_operations::safe_resolve_path(&*fs, &file_path).resolved_path;
-            // CC's `readFileSync`: UTF-16LE and bad UTF-8 read too.
-            crate::utils::file_read::read_file_sync(&resolved).is_ok_and(|content| {
-                !content.trim().is_empty()
-                    && crate::utils::json::safe_parse_json(Some(&content), false)
-                        .as_object()
-                        .is_some_and(|data| data.contains_key(key))
-            })
-        })
-}
-
-/// Whether an enabled settings file passed the schema and did not reach the
-/// typed settings, so what the user asked for is not all in effect. CC has no
-/// such state.
-pub fn a_settings_file_did_not_load() -> bool {
-    let drop_ins = crate::utils::fs_operations::get_fs_implementation()
-        .readdir_sync(&get_managed_settings_drop_in_dir())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"));
-    constants::get_enabled_setting_sources()
-        .into_iter()
-        .filter_map(get_settings_file_path_for_source)
-        .chain(drop_ins)
-        .any(|path| file_io::parse_settings_file_uncached(&path).projection_failed)
-}
-
 /// Maps to: CC `utils/settings/settings.ts#updateSettingsForSource` for editable sources.
 /// Existing unknown fields are preserved; supplied keys are deep-merged by
 /// `apply_settings_update` exactly like the source's `mergeWith` customizer

@@ -18,7 +18,6 @@ pub(super) fn parse_settings_file_uncached(path: &Path) -> settings_cache::Parse
             settings: Some(super::SettingsJson::default()),
             value: Some(serde_json::json!({})),
             errors: Vec::new(),
-            projection_failed: false,
         };
     }
     // safeParseJSON(content, false) yields null on malformed JSON; validation
@@ -35,14 +34,10 @@ pub(super) fn parse_settings_file_uncached(path: &Path) -> settings_cache::Parse
                 settings: Some(settings),
                 value: Some(value),
                 errors,
-                projection_failed: false,
             },
             Err(error) => {
                 tracing::warn!("Failed to parse {}: {}", path.display(), error);
-                settings_cache::ParsedSettings {
-                    projection_failed: true,
-                    ..Default::default()
-                }
+                settings_cache::ParsedSettings::default()
             }
         },
         Err(error) => {
@@ -51,7 +46,6 @@ pub(super) fn parse_settings_file_uncached(path: &Path) -> settings_cache::Parse
                 settings: None,
                 value: None,
                 errors,
-                projection_failed: false,
             }
         }
     }

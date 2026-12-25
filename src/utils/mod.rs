@@ -20,7 +20,6 @@ pub mod auto_mode_denials;
 pub mod auto_updater;
 pub mod aws_auth_status_manager;
 pub mod background;
-pub mod background_housekeeping;
 pub mod bash;
 pub mod betas;
 pub mod billing;

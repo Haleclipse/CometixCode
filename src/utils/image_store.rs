@@ -112,39 +112,6 @@ pub fn clear_stored_image_paths() {
     }
 }
 
-/// Maps to: CC `utils/imageStore.ts#cleanupOldImageCaches`: every other
-/// session's cache goes, whatever its age. Its caller honors the write gate.
-pub fn cleanup_old_image_caches() {
-    let fs = crate::utils::fs_operations::get_fs_implementation();
-    let base_dir = crate::utils::env_utils::get_claude_config_home_dir().join(IMAGE_STORE_DIR);
-    let current_session_id = crate::bootstrap::state::get_session_id();
-    let Ok(session_dirs) = fs.readdir_sync(&base_dir) else {
-        return;
-    };
-    for session_dir in session_dirs {
-        if session_dir.name.to_string_lossy() == current_session_id.as_str() {
-            continue;
-        }
-        let session_path = base_dir.join(&session_dir.name);
-        let removed = fs.rm_sync(
-            &session_path,
-            crate::utils::fs_operations::RmOptions {
-                recursive: true,
-                force: true,
-            },
-        );
-        if removed.is_ok() {
-            crate::utils::debug::log_for_debugging(&format!(
-                "Cleaned up old image cache: {}",
-                session_path.display()
-            ));
-        }
-    }
-    if fs.readdir_sync(&base_dir).is_ok_and(|rest| rest.is_empty()) {
-        let _ = fs.rmdir_sync(&base_dir);
-    }
-}
-
 pub fn image_path_to_file_url(path: &Path) -> String {
     path_to_file_url(path)
 }

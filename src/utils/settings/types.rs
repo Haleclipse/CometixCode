@@ -18,7 +18,7 @@ where
 
 /// Any non-negative whole JSON number the schema passed, `30.0` and `1e4`
 /// among them; past `u32` it saturates. A `u32` read directly would refuse
-/// those and drop the whole file, and the cleanup would then use 30 days.
+/// those and drop the whole file.
 fn whole_days<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,

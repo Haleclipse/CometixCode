@@ -27,9 +27,6 @@ pub struct ParsedSettings {
     /// Complete Zod output, including unknown keys and absence of optional keys.
     pub(crate) value: Option<serde_json::Value>,
     pub errors: Vec<ValidationError>,
-    /// The file passed the schema and did not fit the typed settings, so none
-    /// of it is in effect. CC has no such state.
-    pub(crate) projection_failed: bool,
 }
 
 #[derive(Default)]
