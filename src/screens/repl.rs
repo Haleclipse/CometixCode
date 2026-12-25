@@ -11143,6 +11143,35 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let _ = initial_message_tx.try_send((pending, commands.clone(), has_session_title));
     }
     let spinner_app_snapshot = app_store.get();
+    // Maps to: CC `REPL.tsx:1578-1590` `titleIsAnimating`: loading, not waiting
+    // for approval (confirm queue, worker, sandbox), and no local command UI
+    // showing (`isShowingLocalJSXCommand`, `:1587-1588`; a tool's UI does not
+    // count).
+    let title_is_animating = is_loading
+        && current_permission.is_none()
+        && spinner_app_snapshot.pending_worker_request.is_none()
+        && spinner_app_snapshot.pending_sandbox_request.is_none()
+        && active_local_command_ui_snapshot
+            .as_ref()
+            .is_none_or(|active| !active.is_local_command_ui);
+    // Maps to: CC `REPL.tsx:1596-1602`: keep macOS awake while working. CC's
+    // effect returns `stopPreventSleep` as its cleanup; here the hold is
+    // released when the condition turns false, and at exit by the cleanup the
+    // service registers.
+    let prevent_sleep_held = hooks.use_ref(|| false);
+    hooks.use_effect(
+        move || {
+            let mut held = prevent_sleep_held;
+            if title_is_animating && !held.get() {
+                held.set(true);
+                crate::services::prevent_sleep::start_prevent_sleep();
+            } else if !title_is_animating && held.get() {
+                held.set(false);
+                crate::services::prevent_sleep::stop_prevent_sleep();
+            }
+        },
+        title_is_animating,
+    );
     // CC `REPL.tsx:988` `useAppState(s => s.tasks)` with `hasRunningTeammates`
     // derived from it (`:2132-2135`). That derivation is this REPL's only
     // reader of the tasks, so it subscribes to the answer itself: a teammate
@@ -12224,21 +12253,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // CC mounts AnimatedTerminalTitle before, not inside,
             // MCPConnectionManager (REPL.tsx:6084 vs :6134), in both the
             // transcript and main returns; this single tree parents both
-            // screens, so one mount is the same coverage. isAnimating mirrors
-            // :1578-1589: loading, not waiting for approval (confirm queue,
-            // worker, sandbox), and no local-JSX command showing. noPrefix
-            // maps to showStatusInTerminalTab — the tab-status feature is an
-            // unported seam, so it stays false.
+            // screens, so one mount is the same coverage. noPrefix maps to
+            // showStatusInTerminalTab — the tab-status feature is an unported
+            // seam, so it stays false.
             AnimatedTerminalTitle(
-                is_animating: is_loading
-                    && current_permission.is_none()
-                    && spinner_app_snapshot.pending_worker_request.is_none()
-                    && spinner_app_snapshot.pending_sandbox_request.is_none()
-                    // `isShowingLocalJSXCommand` (`:1587-1588`): a tool's UI
-                    // does not stop the title.
-                    && active_local_command_ui_snapshot
-                        .as_ref()
-                        .is_none_or(|active| !active.is_local_command_ui),
+                is_animating: title_is_animating,
                 title: terminal_tab_title.clone(),
                 disabled: terminal_title_disabled,
                 no_prefix: false,

@@ -19,6 +19,7 @@ pub mod mock_rate_limits;
 pub mod notifier;
 pub mod oauth;
 pub mod policy_limits;
+pub mod prevent_sleep;
 pub mod prompt_suggestion;
 pub mod rate_limit_messages;
 pub mod rate_limit_mocking;
