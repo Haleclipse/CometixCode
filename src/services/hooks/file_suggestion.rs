@@ -35,7 +35,7 @@ pub async fn execute_file_suggestion_command(
 
     // CC `hooks.ts:4713-4722`: `{ type: 'command', command }` under the
     // event and the name `FileSuggestion`.
-    let hook = crate::schemas::hooks::HookCommand {
+    let hook = crate::schemas::hooks::BashCommandHook {
         command: command.to_string(),
         ..Default::default()
     };

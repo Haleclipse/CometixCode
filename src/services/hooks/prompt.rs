@@ -109,7 +109,7 @@ pub async fn execute_user_prompt_submit_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::hooks::{HookCommand, HookConfigEntry, HooksConfig};
+    use crate::services::hooks::{BashCommandHook, HookCommand, HookConfigEntry, HooksConfig};
 
     fn config_with(command: &str) -> RegisteredHooks {
         let mut config = HooksConfig::new();
@@ -117,16 +117,16 @@ mod tests {
             "UserPromptSubmit".to_string(),
             vec![HookConfigEntry {
                 matcher: None,
-                hooks: vec![HookCommand {
+                hooks: vec![HookCommand::Command(BashCommandHook {
                     command: command.to_string(),
                     shell: None,
                     timeout: Some(5.0),
                     condition: None,
-                    status: None,
+                    status_message: None,
                     once: None,
                     is_async: None,
                     async_rewake: None,
-                }],
+                })],
                 plugin_root: None,
                 plugin_name: None,
                 plugin_id: None,

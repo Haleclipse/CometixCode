@@ -43,88 +43,11 @@ impl HookSource {
     }
 }
 
-/// Maps to the four persisted variants of CC `HookCommand` consumed by the
-/// read-only hooks browser. Hook execution keeps using the command-only
-/// [`HookCommand`] shape; parsing the browser shape separately prevents
-/// prompt/agent/http entries from being mistaken for shell commands.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HookConfigKind {
-    #[default]
-    Command,
-    Prompt,
-    Agent,
-    Http,
-}
-
-impl HookConfigKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Command => "command",
-            Self::Prompt => "prompt",
-            Self::Agent => "agent",
-            Self::Http => "http",
-        }
-    }
-}
-
-/// Read-only projection of the official settings hook union.
-/// Maps to: CC `utils/settings/types.ts` `HookCommand`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct HookDisplayConfig {
-    #[serde(rename = "type")]
-    pub kind: HookConfigKind,
-    pub command: Option<String>,
-    pub prompt: Option<String>,
-    pub url: Option<String>,
-    pub shell: Option<String>,
-    #[serde(rename = "if")]
-    pub condition: Option<String>,
-    pub status_message: Option<String>,
-    /// `z.number().positive()`: `0.5` and JSON's `30.0` are valid.
-    pub timeout: Option<f64>,
-}
-
-// `timeout` is read from JSON, which has no NaN, so equality is reflexive.
-impl Eq for HookDisplayConfig {}
-
-impl HookDisplayConfig {
-    pub fn from_command(command: HookCommand) -> Self {
-        Self {
-            kind: HookConfigKind::Command,
-            command: Some(command.command),
-            shell: command.shell,
-            condition: command.condition,
-            status_message: command.status,
-            timeout: command.timeout,
-            prompt: None,
-            url: None,
-        }
-    }
-
-    pub fn content_label(&self) -> &'static str {
-        match self.kind {
-            HookConfigKind::Command => "Command",
-            HookConfigKind::Prompt | HookConfigKind::Agent => "Prompt",
-            HookConfigKind::Http => "URL",
-        }
-    }
-
-    pub fn content_value(&self) -> &str {
-        match self.kind {
-            HookConfigKind::Command => self.command.as_deref().unwrap_or(""),
-            HookConfigKind::Prompt | HookConfigKind::Agent => self.prompt.as_deref().unwrap_or(""),
-            HookConfigKind::Http => self.url.as_deref().unwrap_or(""),
-        }
-    }
-}
-
 /// Maps to: CC `IndividualHookConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndividualHookConfig {
     pub event: HookEvent,
-    pub config: HookDisplayConfig,
+    pub config: HookCommand,
     pub matcher: Option<String>,
     pub source: HookSource,
     pub plugin_name: Option<String>,
@@ -134,7 +57,7 @@ pub struct IndividualHookConfig {
 #[serde(rename_all = "camelCase", default)]
 struct DisplayHookMatcher {
     matcher: Option<String>,
-    hooks: Vec<HookDisplayConfig>,
+    hooks: Vec<HookCommand>,
 }
 
 type DisplayHooksConfig = HashMap<String, Vec<DisplayHookMatcher>>;
@@ -197,23 +120,28 @@ fn resolved_source_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Maps to: CC `isHookEqual(...)` for persisted command hooks.
-///
-/// Rust currently persists command hooks only; prompt/agent/http hook execution
-/// parity is tracked separately with `execPromptHook.ts`, `execAgentHook.ts`,
-/// and `execHttpHook.ts`.
+/// Maps to: CC `isHookEqual` (`hooksSettings.ts:33-66`): the same type,
+/// content and `if`, and for a command the same effective shell.
 pub fn is_hook_equal(a: &HookCommand, b: &HookCommand) -> bool {
-    a.command == b.command
-        && a.shell.as_deref().unwrap_or(DEFAULT_HOOK_SHELL)
-            == b.shell.as_deref().unwrap_or(DEFAULT_HOOK_SHELL)
-        && a.condition.as_deref().unwrap_or("") == b.condition.as_deref().unwrap_or("")
+    let shell = |hook: &HookCommand| match hook {
+        HookCommand::Command(command) => command
+            .shell
+            .clone()
+            .unwrap_or_else(|| DEFAULT_HOOK_SHELL.to_string()),
+        _ => String::new(),
+    };
+    a.hook_type() == b.hook_type()
+        && a.content() == b.content()
+        && shell(a) == shell(b)
+        && a.condition().unwrap_or("") == b.condition().unwrap_or("")
 }
 
-/// Maps to: CC `getHookDisplayText(...)` for command/prompt/agent/http hooks.
-pub fn get_hook_display_text(hook: &HookDisplayConfig) -> &str {
-    hook.status_message
-        .as_deref()
-        .unwrap_or_else(|| hook.content_value())
+/// Maps to: CC `getHookDisplayText` (`hooksSettings.ts:68-90`): a truthy
+/// `statusMessage`, else the command, prompt or URL.
+pub fn get_hook_display_text(hook: &HookCommand) -> &str {
+    hook.status_message()
+        .filter(|status| !status.is_empty())
+        .unwrap_or_else(|| hook.content())
 }
 
 /// Maps to: CC `getAllHooks(appState)`.
@@ -256,11 +184,7 @@ pub fn get_all_hooks(session_id: &str) -> Vec<IndividualHookConfig> {
                 .into_iter()
                 .map(|matcher| DisplayHookMatcher {
                     matcher: matcher.matcher,
-                    hooks: matcher
-                        .hooks
-                        .into_iter()
-                        .map(HookDisplayConfig::from_command)
-                        .collect(),
+                    hooks: matcher.hooks,
                 })
                 .collect();
             (event, matchers)

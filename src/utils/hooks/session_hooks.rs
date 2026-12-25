@@ -448,16 +448,16 @@ mod tests {
     use super::*;
 
     fn hook(command: &str) -> HookCommand {
-        HookCommand {
+        HookCommand::Command(crate::services::hooks::BashCommandHook {
             command: command.to_string(),
             shell: None,
             timeout: Some(5.0),
             condition: None,
-            status: None,
+            status_message: None,
             once: None,
             is_async: None,
             async_rewake: None,
-        }
+        })
     }
 
     fn callback(result: bool) -> FunctionHookCallback {
@@ -484,7 +484,7 @@ mod tests {
 
         let command_hooks = get_session_hooks("s1", Some(HookEvent::Stop));
         assert_eq!(command_hooks["Stop"][0].hooks.len(), 1);
-        assert_eq!(command_hooks["Stop"][0].hooks[0].command, "echo stop");
+        assert_eq!(command_hooks["Stop"][0].hooks[0].content(), "echo stop");
 
         let function_hooks = get_session_function_hooks("s1", Some(HookEvent::Stop));
         let matcher = &function_hooks[&HookEvent::Stop][0];
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(stop.len(), 2);
         assert!(matches!(
             stop[0].hooks.as_slice(),
-            [RegisteredHook::Command(command)] if command.command == "echo stop"
+            [RegisteredHook::Command(command)] if command.content() == "echo stop"
         ));
         assert_eq!(stop[1].matcher.as_deref(), Some(""));
         assert!(matches!(

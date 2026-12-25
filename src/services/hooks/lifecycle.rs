@@ -499,7 +499,9 @@ pub async fn execute_session_end_hooks(
                 .await;
                 (process_hook_json_output(&json, "callback"), None)
             }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
+            crate::schemas::hooks::RegisteredHook::Command(
+                crate::schemas::hooks::HookCommand::Command(command),
+            ) => {
                 // Every CC caller passes `timeoutMs: getSessionEndHookTimeoutMs()`,
                 // and the run's `signal` over it (`createCombinedAbortSignal`,
                 // `hooks.ts:3279-3283`): whichever ends first cancels the hook.
@@ -529,6 +531,10 @@ pub async fn execute_session_end_hooks(
                 };
                 attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
                 (result, failure)
+            }
+            crate::schemas::hooks::RegisteredHook::Command(unwired) => {
+                super::exec::log_unwired_hook(unwired, HookEvent::SessionEnd);
+                (HookResult::default(), None)
             }
         }
     }))
@@ -725,7 +731,9 @@ async fn execute_event(
                         Executor::OutsideRepl => process_hook_json_output(&json, "callback"),
                     }
                 }
-                crate::schemas::hooks::RegisteredHook::Command(command) => {
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Command(command),
+                ) => {
                     let timeout = command.timeout_ms(TOOL_HOOK_EXECUTION_TIMEOUT_MS);
                     let start = Instant::now();
                     // CC combines `signal` with the per-hook timeout and passes it
@@ -785,6 +793,10 @@ async fn execute_event(
                             result
                         }
                     }
+                }
+                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
+                    super::exec::log_unwired_hook(unwired, event);
+                    HookResult::default()
                 }
             };
 
@@ -1057,15 +1069,13 @@ pub(super) fn hook_name(event: HookEvent, match_query: Option<&str>) -> String {
 }
 
 /// Maps to: CC `getHookDisplayText` (`utils/hooks/hooksSettings.ts:68-90`):
-/// a truthy `statusMessage`, else the command; `'callback'` for a callback,
-/// `'function'` for a function hook.
+/// a truthy `statusMessage`, else the command, prompt or URL; `'callback'` for
+/// a callback, `'function'` for a function hook.
 pub(super) fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
     match hook {
-        crate::schemas::hooks::RegisteredHook::Command(command) => command
-            .status
-            .clone()
-            .filter(|status| !status.is_empty())
-            .unwrap_or_else(|| command.command.clone()),
+        crate::schemas::hooks::RegisteredHook::Command(command) => {
+            crate::utils::hooks::hooks_settings::get_hook_display_text(command).to_string()
+        }
         crate::schemas::hooks::RegisteredHook::Callback(_) => "callback".to_string(),
         // `hooksSettings.ts:72-74`, `:87-88`.
         crate::schemas::hooks::RegisteredHook::Function(function) => function
@@ -1322,7 +1332,9 @@ pub(super) fn hook_progress_text(
     hook: &crate::schemas::hooks::RegisteredHook,
 ) -> (String, Option<String>) {
     let status_message = match hook {
-        crate::schemas::hooks::RegisteredHook::Command(command) => command.status.clone(),
+        crate::schemas::hooks::RegisteredHook::Command(command) => {
+            command.status_message().map(str::to_string)
+        }
         // `'statusMessage' in hook && hook.statusMessage != null` (`:2106-2109`):
         // a callback hook has none.
         crate::schemas::hooks::RegisteredHook::Callback(_) => None,
@@ -1361,6 +1373,7 @@ mod tests {
             "Notification": [{
                 "matcher": "elicitation_response",
                 "hooks": [{
+                    "type": "command",
                     "command": "cat",
                     "timeout": 5
                 }]
@@ -1484,8 +1497,8 @@ mod tests {
         // A stopping hook does not stop the batch either (the old loop broke
         // on `prevent_continuation` and on blocking).
         let stopped = session_start_batch(serde_json::json!([
-            {"command": "printf '%s' '{\"continue\":false,\"stopReason\":\"halt\"}'", "timeout": 5},
-            {"command": "printf after", "timeout": 5}
+            {"type": "command", "command": "printf '%s' '{\"continue\":false,\"stopReason\":\"halt\"}'", "timeout": 5},
+            {"type": "command", "command": "printf after", "timeout": 5}
         ]))
         .await;
         // The hooks yield as they finish (`:2743-2744`), so only the order of
@@ -1508,12 +1521,14 @@ mod tests {
         position(&stopped, r#"success "after" SessionStart:startup"#);
 
         let results = session_start_batch(serde_json::json!([
-            {"command": "exit 2", "timeout": 5},
+            {"type": "command", "command": "exit 2", "timeout": 5},
             {
+                "type": "command",
                 "command": "printf '%s' '{\"systemMessage\":\"\",\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"\"}}'",
                 "timeout": 5
             },
             {
+                "type": "command",
                 "command": "printf '%s' '{\"systemMessage\":\" \",\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\" \"}}'",
                 "timeout": 5
             }
@@ -1549,7 +1564,7 @@ mod tests {
         let config: HooksConfig = serde_json::from_value(serde_json::json!({
             "SessionStart": [{
                 "matcher": "resume",
-                "hooks": [{"command": "cat", "timeout": 5}]
+                "hooks": [{"type": "command", "command": "cat", "timeout": 5}]
             }]
         }))
         .unwrap();
@@ -1594,7 +1609,7 @@ mod tests {
         let config: HooksConfig = serde_json::from_value(serde_json::json!({
             "SessionEnd": [{
                 "matcher": "*",
-                "hooks": [{"command": "cat", "timeout": 5}]
+                "hooks": [{"type": "command", "command": "cat", "timeout": 5}]
             }]
         }))
         .unwrap();
@@ -1619,7 +1634,7 @@ mod tests {
         let config: HooksConfig = serde_json::from_value(serde_json::json!({
             "SessionEnd": [{
                 "matcher": "*",
-                "hooks": [{"command": "sleep 5", "timeout": 60}]
+                "hooks": [{"type": "command", "command": "sleep 5", "timeout": 60}]
             }]
         }))
         .unwrap();
@@ -1729,6 +1744,7 @@ mod tests {
             "StopFailure": [{
                 "matcher": "*",
                 "hooks": [{
+                    "type": "command",
                     "command": "cat",
                     "timeout": 5
                 }]
@@ -2321,12 +2337,14 @@ mod tests {
             "Stop".to_string(),
             vec![crate::services::hooks::HookConfigEntry {
                 matcher: None,
-                hooks: vec![crate::services::hooks::HookCommand {
-                    command: r#"sleep 1; echo '{"systemMessage":"done"}'"#.to_string(),
-                    timeout: Some(5.0),
-                    is_async: Some(true),
-                    ..Default::default()
-                }],
+                hooks: vec![crate::services::hooks::HookCommand::Command(
+                    crate::services::hooks::BashCommandHook {
+                        command: r#"sleep 1; echo '{"systemMessage":"done"}'"#.to_string(),
+                        timeout: Some(5.0),
+                        is_async: Some(true),
+                        ..Default::default()
+                    },
+                )],
                 plugin_root: None,
                 plugin_name: None,
                 plugin_id: None,
@@ -2392,6 +2410,7 @@ mod tests {
     async fn a_command_hooks_full_stdout_is_its_js_parsed_output_like_official() {
         let _trust = SessionTrustGuard::accepted();
         let results = session_start_batch(serde_json::json!([{
+            "type": "command",
             "command": r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"x","updatedMCPToolOutput":1e400}}'"#,
             "timeout": 5
         }]))
@@ -2555,7 +2574,7 @@ mod tests {
         let config: HooksConfig = serde_json::from_value(serde_json::json!({
             "Stop": [{
                 "matcher": "*",
-                "hooks": [{"command": "sleep 30; printf late", "timeout": 60}]
+                "hooks": [{"type": "command", "command": "sleep 30; printf late", "timeout": 60}]
             }]
         }))
         .unwrap();

@@ -242,7 +242,9 @@ pub async fn execute_hooks_outside_repl_with_config(
                             ..Default::default()
                         }
                     }
-                    crate::schemas::hooks::RegisteredHook::Command(command) => {
+                    crate::schemas::hooks::RegisteredHook::Command(
+                        crate::schemas::hooks::HookCommand::Command(command),
+                    ) => {
                         let command_timeout_ms = command.timeout_ms(timeout_ms);
                         let mut env = base_env.clone();
                         // Maps to CC `execCommandHook` `CLAUDE_ENV_FILE` injection. PowerShell
@@ -281,6 +283,13 @@ pub async fn execute_hooks_outside_repl_with_config(
                         )
                         .await;
                         outside_result_from_exec(&command.command, &exec_result)
+                    }
+                    crate::schemas::hooks::RegisteredHook::Command(unwired) => {
+                        super::exec::log_unwired_hook(unwired, event);
+                        HookOutsideReplResult {
+                            command: unwired.content().to_string(),
+                            ..Default::default()
+                        }
                     }
                 }
             }
@@ -537,6 +546,7 @@ mod tests {
         let config = config(serde_json::json!({
             "CwdChanged": [{
                 "hooks": [{
+                    "type": "command",
                     "command": "cat >/dev/null; printf '{\"systemMessage\":\"env updated\",\"hookSpecificOutput\":{\"hookEventName\":\"CwdChanged\",\"watchPaths\":[\".envrc\",\"/tmp/global.env\"]}}'",
                     "timeout": 5
                 }]
@@ -574,8 +584,8 @@ mod tests {
         let marker = marker.display().to_string();
         let config = config(serde_json::json!({
             "FileChanged": [{"hooks": [
-                {"command": format!("while [ ! -e '{marker}' ]; do sleep 0.01; done; printf first"), "timeout": 30},
-                {"command": format!("touch '{marker}'; printf second"), "timeout": 30}
+                {"type": "command", "command": format!("while [ ! -e '{marker}' ]; do sleep 0.01; done; printf first"), "timeout": 30},
+                {"type": "command", "command": format!("touch '{marker}'; printf second"), "timeout": 30}
             ]}]
         }));
         let hook_input = serde_json::json!({
@@ -620,7 +630,7 @@ mod tests {
         // The test was asserting the wrong branch, not catching a defect.
         let config = config(serde_json::json!({
             "CwdChanged": [{"hooks": [
-                {"command": "printf '{\"continue\": \"not-a-boolean\"}'", "timeout": 5}
+                {"type": "command", "command": "printf '{\"continue\": \"not-a-boolean\"}'", "timeout": 5}
             ]}]
         }));
 
@@ -647,7 +657,7 @@ mod tests {
 
     fn config_change_config(command: &str) -> RegisteredHooks {
         config(serde_json::json!({
-            "ConfigChange": [{"hooks": [{"command": command, "timeout": 5}]}]
+            "ConfigChange": [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]
         }))
     }
 

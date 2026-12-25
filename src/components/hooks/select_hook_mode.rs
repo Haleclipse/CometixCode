@@ -30,7 +30,7 @@ pub fn hook_source_description(hook: &IndividualHookConfig) -> String {
 /// all four and has no such text.
 fn hook_row_description(hook: &IndividualHookConfig) -> String {
     let source = hook_source_description(hook);
-    if hook.config.kind == crate::utils::hooks::hooks_settings::HookConfigKind::Command {
+    if matches!(hook.config, crate::schemas::hooks::HookCommand::Command(_)) {
         source
     } else {
         format!("{source} · not run by this build")
@@ -117,7 +117,7 @@ pub fn SelectHookMode<'a>(
         .map(|(index, hook)| SelectOptionData {
             label: format!(
                 "[{}] {}",
-                hook.config.kind.as_str(),
+                hook.config.hook_type(),
                 get_hook_display_text(&hook.config)
             ),
             value: index.to_string(),
@@ -160,17 +160,17 @@ pub fn SelectHookMode<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::hooks::hooks_settings::{HookConfigKind, HookDisplayConfig, HookSource};
+    use crate::schemas::hooks::{HookCommand, PromptHook};
+    use crate::utils::hooks::hooks_settings::HookSource;
     use crate::utils::theme;
 
     fn plugin_prompt() -> IndividualHookConfig {
         IndividualHookConfig {
             event: HookEvent::Stop,
-            config: HookDisplayConfig {
-                kind: HookConfigKind::Prompt,
-                prompt: Some("Review the answer".to_string()),
-                ..HookDisplayConfig::default()
-            },
+            config: HookCommand::Prompt(PromptHook {
+                prompt: "Review the answer".to_string(),
+                ..PromptHook::default()
+            }),
             matcher: None,
             source: HookSource::PluginHook,
             plugin_name: Some("reviewer".to_string()),

@@ -4728,6 +4728,7 @@ mod tests {
             "PermissionDenied": [{
                 "matcher": "Bash",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("cat > '{}'", capture.display()),
                     "timeout": 10
                 }]
@@ -4796,16 +4797,16 @@ mod tests {
             &session_id,
             crate::services::hooks::HookEvent::PreToolUse,
             "Bash",
-            crate::services::hooks::HookCommand {
+            crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
                 command: "true".to_string(),
                 shell: None,
                 timeout: None,
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
         let loaded = load_tool_hooks_config_and_env(&context);
         crate::utils::hooks::session_hooks::clear_session_hooks(&session_id);
@@ -4871,7 +4872,7 @@ mod tests {
             "agent_rails",
             crate::services::hooks::HookEvent::PreToolUse,
             "Bash",
-            crate::services::hooks::HookCommand {
+            crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
                 command: format!(
                     "cat > '{}'; printf '%s\\n%s\\n%s\\n%s\\n' \"${{CLAUDE_SESSION_ID-<unset>}}\" \"${{CLAUDE_TRANSCRIPT_PATH-<unset>}}\" \"${{CLAUDE_AGENT_ID-<unset>}}\" \"$CLAUDE_PROJECT_DIR\" > '{}'",
                     input_capture.display(),
@@ -4880,11 +4881,11 @@ mod tests {
                 shell: None,
                 timeout: Some(10.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
 
         let mut queue = Vec::new();
@@ -6102,6 +6103,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Edit",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("touch '{}'", marker.display()),
                     "timeout": 5
                 }]
@@ -6155,6 +6157,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Edit",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("touch '{}'", marker.display()),
                     "timeout": 5
                 }]
@@ -6225,6 +6228,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Edit",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("printf '%s' '{}'", hook_payload),
                     "timeout": 5
                 }]
@@ -6526,7 +6530,7 @@ mod tests {
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
                 "matcher": "Read",
-                "hooks": [{"command": "echo blocked-by-hook >&2; exit 2", "timeout": 5}]
+                "hooks": [{"type": "command", "command": "echo blocked-by-hook >&2; exit 2", "timeout": 5}]
             }]
         }))
         .unwrap();
@@ -6649,7 +6653,7 @@ mod tests {
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PostToolUse": [{
                 "matcher": "Read",
-                "hooks": [{"command": command, "timeout": 5}]
+                "hooks": [{"type": "command", "command": command, "timeout": 5}]
             }]
         }))
         .unwrap();
@@ -6765,6 +6769,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Read",
                 "hooks": [{
+                    "type": "command",
                     "command": "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"file_path\":5}}}'",
                     "timeout": 5
                 }]
@@ -6801,6 +6806,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Read",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("printf '%s' '{reroute_output}'"),
                     "timeout": 5
                 }]
@@ -6925,6 +6931,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Edit",
                 "hooks": [{
+                    "type": "command",
                     "command": format!("printf '%s' '{hook_output}'"),
                     "timeout": 5
                 }]
@@ -6975,6 +6982,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Bash",
                 "hooks": [{
+                    "type": "command",
                     "command": "printf '%s' '{\"decision\":\"block\",\"reason\":\"should not rerun\"}'",
                     "timeout": 5
                 }]
@@ -7056,6 +7064,7 @@ mod tests {
             "PreToolUse": [{
                 "matcher": "Grep",
                 "hooks": [{
+                    "type": "command",
                     "command": "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"pattern\":\"needle\",\"output_mode\":\"content\",\"-i\":\"true\",\"head_limit\":\"1\"}}}'",
                     "timeout": 5
                 }]
@@ -12305,7 +12314,7 @@ mod hook_stop_and_throw_tests {
             registered_from_value(json!({
                 "PreToolUse": [{
                     "matcher": "Read",
-                    "hooks": [{"command": "sleep 30", "timeout": 1}]
+                    "hooks": [{"type": "command", "command": "sleep 30", "timeout": 1}]
                 }]
             }))
         };
@@ -12373,7 +12382,7 @@ mod hook_stop_and_throw_tests {
             let config = registered_from_value(json!({
                 "PostToolUseFailure": [{
                     "matcher": "Read",
-                    "hooks": [{"command": format!("touch '{}'", marker.display()), "timeout": 10}]
+                    "hooks": [{"type": "command", "command": format!("touch '{}'", marker.display()), "timeout": 10}]
                 }]
             }));
             let request = mock_permission_request_with_input(
@@ -13880,7 +13889,7 @@ mod phase_tp_e_tests {
         let config: crate::services::hooks::HooksConfig =
             serde_json::from_value(serde_json::json!({
                 "PostToolUseFailure": [{
-                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                    "hooks": [{ "type": "command", "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
                 }]
             }))
             .unwrap();
@@ -14079,6 +14088,7 @@ mod phase_rs_c_tests {
                 "PermissionDenied": [{
                     "matcher": "Bash",
                     "hooks": [{
+                        "type": "command",
                         "command": format!("cat > '{}'", capture.display()),
                         "timeout": 10
                     }]

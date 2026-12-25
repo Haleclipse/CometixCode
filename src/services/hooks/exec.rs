@@ -106,7 +106,7 @@ pub async fn exec_callback_hook(
     let input: serde_json::Value =
         serde_json::from_str(json_input).unwrap_or(serde_json::Value::Null);
     // Past `setTimeout`'s 2^31-1 ms Node fires after 1 ms; per ENV_REDESIGN
-    // D9 such a value takes the default, as `HookCommand::timeout_ms` does.
+    // D9 such a value takes the default, as `hook_timeout_ms` does.
     let timeout = callback
         .timeout
         .filter(|&seconds| seconds > 0)
@@ -264,6 +264,16 @@ pub fn function_hook_without_messages(
 pub const FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT: &str =
     "Internal error: function hook executed outside REPL context";
 
+/// A prompt, agent or http hook this build does not run yet. The load leaves
+/// them out, so nothing gets here until it lets them through.
+pub fn log_unwired_hook(hook: &crate::schemas::hooks::HookCommand, event: super::HookEvent) {
+    crate::utils::debug::log_for_debugging(&format!(
+        "Skipping {} hook for {}: this build does not run it",
+        hook.hook_type(),
+        event.as_str()
+    ));
+}
+
 /// Maps to: CC `utils/hooks.ts:3174-3178` — the `logError` that goes with
 /// [`FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT`].
 pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {
@@ -298,7 +308,7 @@ pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {
 /// holding the pipes is not waited for.
 #[allow(clippy::too_many_arguments)]
 pub async fn exec_command_hook(
-    hook: &crate::schemas::hooks::HookCommand,
+    hook: &crate::schemas::hooks::BashCommandHook,
     hook_event: &str,
     hook_name: &str,
     json_input: &str,
@@ -876,8 +886,8 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
-    fn hook(command: &str) -> crate::schemas::hooks::HookCommand {
-        crate::schemas::hooks::HookCommand {
+    fn hook(command: &str) -> crate::schemas::hooks::BashCommandHook {
+        crate::schemas::hooks::BashCommandHook {
             command: command.to_string(),
             ..Default::default()
         }
@@ -1336,7 +1346,7 @@ mod tests {
             // one chunk; `printf` writes a pipe line by line.
             let output = gate.with_extension("output");
             std::fs::write(&output, printed.replace("\\n", "\n")).unwrap();
-            let async_hook = crate::schemas::hooks::HookCommand {
+            let async_hook = crate::schemas::hooks::BashCommandHook {
                 command: format!("cat '{}'; {}", output.display(), wait_for_gate(&gate)),
                 is_async: Some(true),
                 ..Default::default()
@@ -1406,7 +1416,7 @@ mod tests {
         crate::utils::hooks::async_hook_registry::clear_all_async_hooks();
         let queue_changed = subscribe_to_command_queue();
 
-        let rewake = crate::schemas::hooks::HookCommand {
+        let rewake = crate::schemas::hooks::BashCommandHook {
             command: "echo bad >&2; exit 2".to_string(),
             async_rewake: Some(true),
             ..Default::default()
@@ -1468,7 +1478,7 @@ mod tests {
 
         // `sleep 5` outlasts the one-second timeout; a hook that is not
         // killed exits 0 and fails the code check below.
-        let rewake = crate::schemas::hooks::HookCommand {
+        let rewake = crate::schemas::hooks::BashCommandHook {
             command: "sleep 5".to_string(),
             timeout: Some(1.0),
             async_rewake: Some(true),
@@ -1518,7 +1528,7 @@ mod tests {
         let controller = crate::tool::AbortController::default();
         let gate = temp_path("rewake-gate");
 
-        let rewake = crate::schemas::hooks::HookCommand {
+        let rewake = crate::schemas::hooks::BashCommandHook {
             command: format!("{}; echo late >&2; exit 2", wait_for_gate(&gate)),
             async_rewake: Some(true),
             ..Default::default()
@@ -1842,7 +1852,7 @@ mod tests {
         crate::utils::hooks::async_hook_registry::clear_all_async_hooks();
         let grandchild_file = temp_path("background-grandchild-pid");
         let count_file = temp_path("background-grandchild-count");
-        let background = crate::schemas::hooks::HookCommand {
+        let background = crate::schemas::hooks::BashCommandHook {
             command: format!(
                 "( i=0; while [ $i -lt 3000 ]; do echo y || exit 0; echo $i >> '{count}'; sleep 0.1; i=$((i+1)); done ) & echo $! > '{pid}'",
                 count = count_file.display(),

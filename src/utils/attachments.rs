@@ -5010,7 +5010,7 @@ mod tests {
         // The hook waits for `gate` (at most 30 s), so it is still running
         // until the test lets it go.
         let gate = project.path().join("gate");
-        let hook = crate::schemas::hooks::HookCommand {
+        let hook = crate::schemas::hooks::BashCommandHook {
             command: format!(
                 "i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo x; echo '{{\"systemMessage\":\"done\"}}'",
                 gate.display()

@@ -150,7 +150,7 @@ mod tests {
         let command = "echo no >&2; exit 2";
         let config: crate::services::hooks::HooksConfig =
             serde_json::from_value(serde_json::json!({
-                "TeammateIdle": [{ "hooks": [{ "command": command, "timeout": 5 }] }]
+                "TeammateIdle": [{ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }]
             }))
             .unwrap();
 

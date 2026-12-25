@@ -1025,7 +1025,7 @@ mod tests {
             "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]
         }))
         .expect("valid hooks");
-        assert_eq!(parsed["Stop"][0].hooks[0].command, "echo stop");
+        assert_eq!(parsed["Stop"][0].hooks[0].content(), "echo stop");
         assert!(
             parse_hooks_config_json_value(&serde_json::json!({
                 "Stop": [{"hooks": [{"command": "echo stop"}]}]
@@ -1200,7 +1200,7 @@ mod tests {
                     && config.args == vec!["server.js"]
         ));
         let hooks = reviewer.hooks.as_ref().expect("frontmatter hooks");
-        assert_eq!(hooks["Stop"][0].hooks[0].command, "echo stop");
+        assert_eq!(hooks["Stop"][0].hooks[0].content(), "echo stop");
         assert_eq!(reviewer.permission_mode, Some(PermissionMode::Plan));
         assert_eq!(
             reviewer.effort,
@@ -1301,7 +1301,7 @@ mod tests {
         assert_eq!(agent.permission_mode, Some(PermissionMode::Plan));
         let hooks = agent.hooks.as_ref().expect("json hooks");
         assert_eq!(hooks["PreToolUse"][0].matcher.as_deref(), Some("Bash"));
-        assert_eq!(hooks["PreToolUse"][0].hooks[0].command, "echo pre");
+        assert_eq!(hooks["PreToolUse"][0].hooks[0].content(), "echo pre");
         assert_eq!(agent.max_turns, Some(5));
         assert!(agent.background);
         assert_eq!(agent.initial_prompt.as_deref(), Some("Start"));

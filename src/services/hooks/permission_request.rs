@@ -133,7 +133,7 @@ pub async fn execute_permission_request_hooks_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::hooks::{HookCommand, HookConfigEntry, HookOutcome};
+    use crate::services::hooks::{BashCommandHook, HookCommand, HookConfigEntry, HookOutcome};
     use crate::types::permissions::{
         PermissionBehavior as RulePermissionBehavior, PermissionMode, PermissionRuleValue,
         PermissionUpdate, PermissionUpdateDestination,
@@ -158,16 +158,16 @@ mod tests {
             "PermissionRequest".to_string(),
             vec![HookConfigEntry {
                 matcher: Some("Bash".to_string()),
-                hooks: vec![HookCommand {
+                hooks: vec![HookCommand::Command(BashCommandHook {
                     command: command.to_string(),
                     shell: None,
                     timeout: Some(5.0),
                     condition: None,
-                    status: None,
+                    status_message: None,
                     once: None,
                     is_async: None,
                     async_rewake: None,
-                }],
+                })],
                 plugin_root: None,
                 plugin_name: None,
                 plugin_id: None,

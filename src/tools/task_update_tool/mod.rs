@@ -674,7 +674,7 @@ mod tests {
     /// `Ok(())` and the task completed unblocked. A silent pass, not a hang.
     #[tokio::test]
     async fn session_registered_task_completed_hook_runs_for_the_calling_agent() {
-        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookEvent};
         use crate::utils::hooks::session_hooks;
 
         let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
@@ -688,17 +688,17 @@ mod tests {
             "agent-task-update",
             HookEvent::TaskCompleted,
             "",
-            HookCommand {
+            HookCommand::Command(BashCommandHook {
                 command: r#"printf '%s' '{"decision":"block","reason":"verify first"}'"#
                     .to_string(),
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
 
         let blocked = super::run_task_completed_hooks(
@@ -748,7 +748,7 @@ mod tests {
     /// not an error row (`:373-381`).
     #[tokio::test]
     async fn an_exit_two_task_completed_hook_answers_success_false_like_official() {
-        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookEvent};
         use crate::tool::ToolCall;
         use crate::utils::hooks::session_hooks;
 
@@ -763,16 +763,16 @@ mod tests {
             "agent-task-update-exit-two",
             HookEvent::TaskCompleted,
             "",
-            HookCommand {
+            HookCommand::Command(BashCommandHook {
                 command: command.to_string(),
                 shell: None,
                 timeout: Some(30.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
         let mut context = crate::tool::ToolUseContext::default();
         context.agent_id = Some("agent-task-update-exit-two".to_string());
@@ -852,7 +852,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "PostToolUseFailure": [{
                     "matcher": "TaskUpdate",
-                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                    "hooks": [{ "type": "command", "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
                 }]
             }))
             .unwrap();
@@ -978,7 +978,7 @@ mod phase_tp_e_tests {
             serde_json::from_value(serde_json::json!({
                 "PostToolUseFailure": [{
                     "matcher": "TaskUpdate",
-                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                    "hooks": [{ "type": "command", "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
                 }]
             }))
             .unwrap();

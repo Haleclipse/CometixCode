@@ -1,6 +1,7 @@
 //! Maps to: CC `components/hooks/ViewHookMode.tsx`.
 
 use crate::components::design_system::dialog::Dialog;
+use crate::schemas::hooks::HookCommand;
 use crate::utils::hooks::hooks_settings::{
     IndividualHookConfig, hook_source_description_display_string,
 };
@@ -31,7 +32,16 @@ pub fn ViewHookMode<'a>(
         (props.on_cancel)(());
     }
     let mut pending_cancel_for_dialog = pending_cancel;
-    let status_message = selected_hook.config.status_message.clone();
+    let status_message = selected_hook
+        .config
+        .status_message()
+        .filter(|status| !status.is_empty())
+        .map(str::to_string);
+    let content_label = match selected_hook.config {
+        HookCommand::Command(_) => "Command",
+        HookCommand::Prompt(_) | HookCommand::Agent(_) => "Prompt",
+        HookCommand::Http(_) => "URL",
+    };
     let plugin_name = selected_hook.plugin_name.clone();
 
     element! {
@@ -60,7 +70,7 @@ pub fn ViewHookMode<'a>(
                     } else { None })
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Type: ".to_string(), wrap: TextWrap::NoWrap)
-                        Text(content: selected_hook.config.kind.as_str().to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
+                        Text(content: selected_hook.config.hook_type().to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                     }
                     View(flex_direction: FlexDirection::Row) {
                         Text(content: "Source: ".to_string(), wrap: TextWrap::NoWrap)
@@ -78,7 +88,7 @@ pub fn ViewHookMode<'a>(
                     }))
                 }
                 View(flex_direction: FlexDirection::Column) {
-                    Text(content: format!("{}:", selected_hook.config.content_label()), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: format!("{content_label}:"), color: theme.inactive, wrap: TextWrap::NoWrap)
                     View(
                         border_style: BorderStyle::Round,
                         // CC `:59-64` `borderDimColor` with no
@@ -87,7 +97,7 @@ pub fn ViewHookMode<'a>(
                         padding_left: 1u32,
                         padding_right: 1u32,
                     ) {
-                        Text(content: selected_hook.config.content_value().to_string(), wrap: TextWrap::Wrap)
+                        Text(content: selected_hook.config.content().to_string(), wrap: TextWrap::Wrap)
                     }
                 }
                 #(status_message.map(|status_message| element! {

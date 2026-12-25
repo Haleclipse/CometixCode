@@ -151,8 +151,8 @@ impl HookEvent {
 // importing schemas/hooks directly (utils/hooks.ts imports them from
 // utils/settings/types.js).
 pub use crate::schemas::hooks::{
-    HookCallback, HookCommand, HookConfigEntry, HooksConfig, RegisteredHook, RegisteredHookMatcher,
-    RegisteredHooks,
+    BashCommandHook, HookCallback, HookCommand, HookConfigEntry, HooksConfig, RegisteredHook,
+    RegisteredHookMatcher, RegisteredHooks,
 };
 
 /// Assemble settings-backed and registered plugin hooks without mutating the
@@ -817,16 +817,16 @@ pub(crate) mod test_support {
                 event.to_string(),
                 vec![super::HookConfigEntry {
                     matcher: matcher.map(str::to_string),
-                    hooks: vec![super::HookCommand {
+                    hooks: vec![super::HookCommand::Command(super::BashCommandHook {
                         command: r#"cat > "$COMETIX_TEST_HOOK_INPUT_CAPTURE""#.to_string(),
                         shell: None,
                         timeout: Some(10.0),
                         condition: None,
-                        status: None,
+                        status_message: None,
                         once: None,
                         is_async: None,
                         async_rewake: None,
-                    }],
+                    })],
                     plugin_root: None,
                     plugin_name: None,
                     plugin_id: None,
@@ -1070,7 +1070,7 @@ mod tests {
     #[cfg(not(windows))]
     fn hook_on_every_event_with(command: &str) -> RegisteredHooks {
         let entry = serde_json::json!({
-            "hooks": [{"command": command, "timeout": 5}]
+            "hooks": [{"type": "command", "command": command, "timeout": 5}]
         });
         let config: HooksConfig = serde_json::from_value(serde_json::Value::Object(
             HOOK_EVENTS
@@ -1468,16 +1468,16 @@ mod tests {
             "agent-managed-only",
             HookEvent::Stop,
             "",
-            HookCommand {
+            HookCommand::Command(BashCommandHook {
                 command: "echo agent stop".to_string(),
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
 
         let merged = load_hooks_config_with_session_hooks("agent-managed-only");

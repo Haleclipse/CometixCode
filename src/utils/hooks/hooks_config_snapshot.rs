@@ -236,8 +236,8 @@ mod tests {
     static TEST_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
 
     /// CC runs every hook type in a matcher. This build runs the command arm
-    /// only, but a prompt, agent or http hook next to a command hook must not
-    /// make the whole configuration fail to load and drop the command hook.
+    /// only; a prompt, agent or http hook next to a command hook is left out
+    /// and the command hook still loads.
     #[test]
     fn command_hooks_survive_other_hook_types_beside_them() {
         let settings: SettingsJson = serde_json::from_value(serde_json::json!({
@@ -262,15 +262,18 @@ mod tests {
         let config = hooks_config_from_settings(Some(&settings));
         assert_eq!(config["PreToolUse"].len(), 1);
         assert_eq!(config["PreToolUse"][0].hooks.len(), 1);
-        assert_eq!(config["PreToolUse"][0].hooks[0].command, "guard.sh");
+        assert_eq!(config["PreToolUse"][0].hooks[0].content(), "guard.sh");
         // Matchers stay even with no command hook left: CC counts them
         // (`hasWorktreeCreateHook`).
         assert_eq!(config["Stop"].len(), 1);
         assert!(config["Stop"][0].hooks.is_empty());
         assert_eq!(config["WorktreeCreate"].len(), 1);
         let post = &config["PostToolUse"][0].hooks;
-        assert_eq!(post[0].timeout_ms(60_000), 500);
-        assert_eq!(post[1].timeout_ms(60_000), 30_000);
+        let timeout_ms = |hook: &crate::schemas::hooks::HookCommand| {
+            crate::schemas::hooks::hook_timeout_ms(hook.timeout(), 60_000)
+        };
+        assert_eq!(timeout_ms(&post[0]), 500);
+        assert_eq!(timeout_ms(&post[1]), 30_000);
     }
 
     /// `hook.timeout ? hook.timeout * 1000 : timeoutMs`, whole milliseconds;
@@ -278,12 +281,12 @@ mod tests {
     /// (ENV_REDESIGN D9).
     #[test]
     fn command_hook_timeout_follows_cc_with_d9_for_overflow() {
-        let hook = |timeout: Option<f64>| crate::schemas::hooks::HookCommand {
+        let hook = |timeout: Option<f64>| crate::schemas::hooks::BashCommandHook {
             command: "x".to_string(),
             shell: None,
             timeout,
             condition: None,
-            status: None,
+            status_message: None,
             once: None,
             is_async: None,
             async_rewake: None,
@@ -314,7 +317,7 @@ mod tests {
             .first()?
             .hooks
             .first()
-            .map(|hook| hook.command.as_str())
+            .map(|hook| hook.content())
     }
 
     #[test]

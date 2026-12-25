@@ -1352,7 +1352,7 @@ mod tests {
             "skill",
         )
         .expect("valid hooks");
-        assert_eq!(parsed["Stop"][0].hooks[0].command, "echo stop");
+        assert_eq!(parsed["Stop"][0].hooks[0].content(), "echo stop");
         assert!(
             parse_hooks_from_frontmatter(
                 &frontmatter(serde_json::json!({"Stop": [{"hooks": [{"command": "echo stop"}]}]})),
@@ -1638,7 +1638,7 @@ mod tests {
             .get(&HookEvent::PreToolUse)
             .expect("PreToolUse hooks");
         assert_eq!(pre[0].matcher, "Bash");
-        assert_eq!(pre[0].hooks[0].command, "echo guard");
+        assert_eq!(pre[0].hooks[0].content(), "echo guard");
         // skillRoot rides along (CC registerSkillHooks.ts:52) so hook commands
         // can resolve CLAUDE_PLUGIN_ROOT.
         assert_eq!(

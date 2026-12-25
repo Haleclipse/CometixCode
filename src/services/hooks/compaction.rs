@@ -60,7 +60,9 @@ async fn execute_compact_hooks_in_parallel(
                         },
                     )
                 }
-                crate::schemas::hooks::RegisteredHook::Command(command) => {
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Command(command),
+                ) => {
                     // `timeoutMs = TOOL_HOOK_EXECUTION_TIMEOUT_MS` (`hooks.ts:
                     // 3967`, `:4040`), under the compaction's signal.
                     let timeout = command.timeout_ms(super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS);
@@ -78,6 +80,19 @@ async fn execute_compact_hooks_in_parallel(
                     )
                     .await;
                     (command.command.clone(), result)
+                }
+                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
+                    super::exec::log_unwired_hook(unwired, event);
+                    (
+                        unwired.content().to_string(),
+                        super::CommandExecResult {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            status: 0,
+                            aborted: false,
+                            backgrounded: false,
+                        },
+                    )
                 }
             }
         }

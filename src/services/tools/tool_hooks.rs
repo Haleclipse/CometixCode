@@ -920,6 +920,7 @@ mod tests {
                 event: [{
                     "matcher": "Read",
                     "hooks": [{
+                        "type": "command",
                         "command": format!(
                             "cat > '{}'",
                             std::env::temp_dir()
@@ -1059,7 +1060,7 @@ mod tests {
             let config = registered_from_value(serde_json::json!({
                 "PostToolUseFailure": [{
                     "matcher": "Read",
-                    "hooks": [{"command": format!("cat > '{}'", path.display()), "timeout": 10}]
+                    "hooks": [{"type": "command", "command": format!("cat > '{}'", path.display()), "timeout": 10}]
                 }]
             }))
             .expect("the capture fixture parses");

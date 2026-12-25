@@ -20,12 +20,86 @@ use crate::utils::zod::{self, Schema};
 // Inferred types — map to CC `z.infer` exports at schemas/hooks.ts:216-222
 // ════════════════════════════════════════════════════════════
 
-/// A user-configured shell command hook.
-///
-/// Maps to: CC `HookCommand` (`schemas/hooks.ts:217`). The serde shape covers
-/// the `command` arm's fields — the arm the execution chain consumes.
+/// Maps to: CC `HookCommand` (`schemas/hooks.ts:216`), the union of the hooks
+/// a settings file can declare.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum HookCommand {
+    Command(BashCommandHook),
+    Prompt(PromptHook),
+    Agent(AgentHook),
+    Http(HttpHook),
+}
+
+// `timeout` is read from JSON, which has no NaN, so equality is reflexive.
+impl Eq for HookCommand {}
+
+impl HookCommand {
+    /// The member every arm has, CC `hook.if`.
+    pub fn condition(&self) -> Option<&str> {
+        match self {
+            Self::Command(hook) => hook.condition.as_deref(),
+            Self::Prompt(hook) => hook.condition.as_deref(),
+            Self::Agent(hook) => hook.condition.as_deref(),
+            Self::Http(hook) => hook.condition.as_deref(),
+        }
+    }
+
+    /// CC `hook.timeout`, in seconds.
+    pub fn timeout(&self) -> Option<f64> {
+        match self {
+            Self::Command(hook) => hook.timeout,
+            Self::Prompt(hook) => hook.timeout,
+            Self::Agent(hook) => hook.timeout,
+            Self::Http(hook) => hook.timeout,
+        }
+    }
+
+    /// CC `hook.statusMessage`.
+    pub fn status_message(&self) -> Option<&str> {
+        match self {
+            Self::Command(hook) => hook.status_message.as_deref(),
+            Self::Prompt(hook) => hook.status_message.as_deref(),
+            Self::Agent(hook) => hook.status_message.as_deref(),
+            Self::Http(hook) => hook.status_message.as_deref(),
+        }
+    }
+
+    /// CC `hook.once`.
+    pub fn once(&self) -> Option<bool> {
+        match self {
+            Self::Command(hook) => hook.once,
+            Self::Prompt(hook) => hook.once,
+            Self::Agent(hook) => hook.once,
+            Self::Http(hook) => hook.once,
+        }
+    }
+
+    /// CC `hook.type`.
+    pub fn hook_type(&self) -> &'static str {
+        match self {
+            Self::Command(_) => "command",
+            Self::Prompt(_) => "prompt",
+            Self::Agent(_) => "agent",
+            Self::Http(_) => "http",
+        }
+    }
+
+    /// The arm's own text: `command`, `prompt`, `prompt` or `url`.
+    pub fn content(&self) -> &str {
+        match self {
+            Self::Command(hook) => &hook.command,
+            Self::Prompt(hook) => &hook.prompt,
+            Self::Agent(hook) => &hook.prompt,
+            Self::Http(hook) => &hook.url,
+        }
+    }
+}
+
+/// Maps to: CC `BashCommandHook` (`schemas/hooks.ts:217`), a user-configured
+/// shell command hook.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct HookCommand {
+pub struct BashCommandHook {
     /// Shell command string to execute.
     pub command: String,
     /// Optional shell type override (default: system shell).
@@ -41,7 +115,7 @@ pub struct HookCommand {
     /// Maps to: CC schemas/hooks.ts `statusMessage` field. CC's object schema
     /// strips a `status` key, so it is not read as this one.
     #[serde(rename = "statusMessage")]
-    pub status: Option<String>,
+    pub status_message: Option<String>,
     /// Run-once flag — hook is removed after first execution.
     /// Maps to: CC schemas/hooks.ts `once` field.
     pub once: Option<bool>,
@@ -56,37 +130,73 @@ pub struct HookCommand {
 }
 
 // `timeout` is read from JSON, which has no NaN, so equality is reflexive.
-impl Eq for HookCommand {}
+impl Eq for BashCommandHook {}
 
-impl HookCommand {
-    /// Maps to: CC `hook.timeout ? hook.timeout * 1000 : timeoutMs`
-    /// (`utils/hooks.ts:2195`), whole milliseconds as `setTimeout` takes them.
-    /// Past `setTimeout`'s 2^31-1 ms Node fires after 1 ms, timing the hook out
-    /// at once; per ENV_REDESIGN D9 such a value takes `default_ms` instead.
+impl BashCommandHook {
+    /// [`hook_timeout_ms`] of this hook's `timeout`.
     pub fn timeout_ms(&self, default_ms: u64) -> u64 {
-        match self.timeout {
-            Some(seconds) if seconds > 0.0 => {
-                let ms = (seconds * 1000.0).trunc();
-                if ms >= 1.0 && ms <= f64::from(i32::MAX) {
-                    ms as u64
-                } else {
-                    default_ms
-                }
-            }
-            _ => default_ms,
-        }
+        hook_timeout_ms(self.timeout, default_ms)
     }
 }
 
-/// Maps to: CC `schemas/hooks.ts#AgentHook` (agentHookSchema inferred type).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Maps to: CC `hook.timeout ? hook.timeout * 1000 : timeoutMs`
+/// (`utils/hooks.ts:2195`, `execHttpHook.ts:147-149`), whole milliseconds as
+/// `setTimeout` takes them. Past `setTimeout`'s 2^31-1 ms Node fires after
+/// 1 ms, timing the hook out at once; per ENV_REDESIGN D9 such a value takes
+/// `default_ms` instead.
+pub fn hook_timeout_ms(timeout: Option<f64>, default_ms: u64) -> u64 {
+    match timeout {
+        Some(seconds) if seconds > 0.0 => {
+            let ms = (seconds * 1000.0).trunc();
+            if ms >= 1.0 && ms <= f64::from(i32::MAX) {
+                ms as u64
+            } else {
+                default_ms
+            }
+        }
+        _ => default_ms,
+    }
+}
+
+/// Maps to: CC `PromptHook` (`schemas/hooks.ts:218`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptHook {
+    pub prompt: String,
+    #[serde(rename = "if")]
+    pub condition: Option<String>,
+    /// In seconds.
+    pub timeout: Option<f64>,
+    pub model: Option<String>,
+    pub status_message: Option<String>,
+    pub once: Option<bool>,
+}
+
+/// Maps to: CC `AgentHook` (`schemas/hooks.ts:219`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHook {
     pub prompt: String,
-    pub timeout: Option<f64>,
-    pub model: Option<String>,
     #[serde(rename = "if")]
     pub condition: Option<String>,
+    /// In seconds.
+    pub timeout: Option<f64>,
+    pub model: Option<String>,
+    pub status_message: Option<String>,
+    pub once: Option<bool>,
+}
+
+/// Maps to: CC `HttpHook` (`schemas/hooks.ts:220`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpHook {
+    pub url: String,
+    #[serde(rename = "if")]
+    pub condition: Option<String>,
+    /// In seconds.
+    pub timeout: Option<f64>,
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    pub allowed_env_vars: Option<Vec<String>>,
     pub status_message: Option<String>,
     pub once: Option<bool>,
 }
@@ -121,14 +231,12 @@ pub struct HookConfigEntry {
 /// `Partial<Record<HookEvent, HookMatcher[]>>`.
 pub type HooksConfig = std::collections::HashMap<String, Vec<HookConfigEntry>>;
 
-/// Rust-only carrier projection. `HooksConfig` holds the `command` arm only:
-/// the prompt, agent and http executors are not wired yet (registered seam,
-/// `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`), while CC runs all four. A value
-/// `HooksSchema` already accepted (`value` is its parse result) keeps every
-/// command hook; the other arms are left out here, with a debug log, so they
-/// cannot make the whole configuration fail to deserialize and take the
-/// command hooks next to them down with it. Every matcher stays, also when no
-/// command hook is left in it: CC counts matchers (`hasWorktreeCreateHook`,
+/// Rust-only projection of what is run: the prompt, agent and http executors
+/// are not wired yet (registered seam, `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`),
+/// while CC runs all four. From a value `HooksSchema` already accepted (`value`
+/// is its parse result) the other arms are left out here, with a debug log.
+/// Every matcher stays, also when no command hook is left in it: CC counts
+/// matchers (`hasWorktreeCreateHook`,
 /// `utils/hooks.ts:4910-4920`), so `"WorktreeCreate": [{"hooks": []}]` is
 /// still a configured hook. Only `type: "command"` runs; after `HooksSchema`
 /// every hook carries its `type`.
@@ -219,7 +327,7 @@ impl RegisteredHook {
     /// The hook's own timeout (seconds), whichever arm carries it.
     pub fn timeout(&self) -> Option<f64> {
         match self {
-            RegisteredHook::Command(command) => command.timeout,
+            RegisteredHook::Command(command) => command.timeout(),
             RegisteredHook::Callback(callback) => callback.timeout.map(|seconds| seconds as f64),
             // A function hook's timeout is in milliseconds (`hooks.ts:4757`).
             RegisteredHook::Function(function) => {
@@ -568,14 +676,14 @@ mod phase_tp_c_tests {
     /// read as the message, and next to `statusMessage` it fails nothing.
     #[test]
     fn a_hook_status_key_is_not_its_status_message_like_official() {
-        let alone: HookCommand =
+        let alone: BashCommandHook =
             serde_json::from_value(json!({"command": "x", "status": "s"})).unwrap();
-        assert_eq!(alone.status, None);
+        assert_eq!(alone.status_message, None);
 
-        let both: HookCommand =
+        let both: BashCommandHook =
             serde_json::from_value(json!({"command": "x", "status": "s", "statusMessage": "m"}))
                 .unwrap();
-        assert_eq!(both.status.as_deref(), Some("m"));
+        assert_eq!(both.status_message.as_deref(), Some("m"));
 
         let parsed = crate::utils::zod::safe_parse(
             hook_command_schema(),

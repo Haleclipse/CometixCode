@@ -360,7 +360,9 @@ impl DeniedMcpServerEntry {
 
 // Maps to: CC `utils/settings/types.ts:29` — hook types are imported from
 // schemas/hooks and re-exported for the rest of the tree.
-pub use crate::schemas::hooks::{HookCommand, HookConfigEntry, HooksConfig};
+pub use crate::schemas::hooks::{
+    AgentHook, BashCommandHook, HookCommand, HookConfigEntry, HooksConfig, HttpHook, PromptHook,
+};
 
 // ─── Zod carrier schemas ─────────────────────────────────────────────────
 //

@@ -611,7 +611,7 @@ mod tests {
             session,
             crate::services::hooks::HookEvent::UserPromptSubmit,
             "",
-            crate::services::hooks::HookCommand {
+            crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
                 command: format!(
                     "cat > '{}'; printf '%s' '{{\"decision\":\"block\",\"reason\":\"retry denied by fixture\"}}'",
                     input_path.display()
@@ -619,11 +619,11 @@ mod tests {
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
         let processed =
             super::super::process_user_input::process_slash_command::local_command_ui_done_result(
@@ -729,16 +729,18 @@ mod tests {
                     session,
                     crate::services::hooks::HookEvent::UserPromptSubmit,
                     "",
-                    crate::services::hooks::HookCommand {
-                        command: hook,
-                        shell: None,
-                        timeout: Some(5.0),
-                        condition: None,
-                        status: None,
-                        once: None,
-                        is_async: None,
-                        async_rewake: None,
-                    },
+                    crate::services::hooks::HookCommand::Command(
+                        crate::services::hooks::BashCommandHook {
+                            command: hook,
+                            shell: None,
+                            timeout: Some(5.0),
+                            condition: None,
+                            status_message: None,
+                            once: None,
+                            is_async: None,
+                            async_rewake: None,
+                        },
+                    ),
                 );
                 let mut context = crate::tool::ToolUseContext::default();
                 context.agent_id = Some(session.into());
@@ -1005,17 +1007,19 @@ mod tests {
             session,
             crate::services::hooks::HookEvent::UserPromptSubmit,
             "",
-            crate::services::hooks::HookCommand {
-                command: "printf '%s' '{\"decision\":\"block\",\"reason\":\"queued prompt denied by fixture\"}'"
-                    .to_string(),
-                shell: None,
-                timeout: Some(5.0),
-                condition: None,
-                status: None,
-                once: None,
-                is_async: None,
-                async_rewake: None,
-            },
+            crate::services::hooks::HookCommand::Command(
+                crate::services::hooks::BashCommandHook {
+                    command: "printf '%s' '{\"decision\":\"block\",\"reason\":\"queued prompt denied by fixture\"}'"
+                        .to_string(),
+                    shell: None,
+                    timeout: Some(5.0),
+                    condition: None,
+                    status_message: None,
+                    once: None,
+                    is_async: None,
+                    async_rewake: None,
+                },
+            ),
         );
         let mut context = crate::tool::ToolUseContext::default();
         context.agent_id = Some(session.into());

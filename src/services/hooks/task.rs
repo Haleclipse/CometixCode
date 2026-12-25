@@ -139,7 +139,9 @@ mod tests {
     fn task_config(event: &str, commands: &[&str]) -> RegisteredHooks {
         let hooks = commands
             .iter()
-            .map(|command| serde_json::json!({ "command": command, "timeout": 30 }))
+            .map(|command| {
+                serde_json::json!({ "type": "command", "command": command, "timeout": 30 })
+            })
             .collect::<Vec<_>>();
         let mut root = serde_json::Map::new();
         root.insert(event.to_string(), serde_json::json!([{ "hooks": hooks }]));

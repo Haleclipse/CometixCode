@@ -1129,17 +1129,19 @@ mod tests {
             session,
             crate::services::hooks::HookEvent::UserPromptSubmit,
             "",
-            crate::services::hooks::HookCommand {
-                command: r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"from the session hook"}}'"#
-                    .to_string(),
-                shell: None,
-                timeout: Some(5.0),
-                condition: None,
-                status: None,
-                once: None,
-                is_async: None,
-                async_rewake: None,
-            },
+            crate::services::hooks::HookCommand::Command(
+                crate::services::hooks::BashCommandHook {
+                    command: r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"from the session hook"}}'"#
+                        .to_string(),
+                    shell: None,
+                    timeout: Some(5.0),
+                    condition: None,
+                    status_message: None,
+                    once: None,
+                    is_async: None,
+                    async_rewake: None,
+                },
+            ),
         );
 
         let mut with_agent = params("hello");
@@ -1182,16 +1184,16 @@ mod tests {
             session,
             crate::services::hooks::HookEvent::UserPromptSubmit,
             "",
-            crate::services::hooks::HookCommand {
+            crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
                 command: format!("cat > '{}'; echo nope >&2; exit 2", captured.display()),
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
 
         let mut input = params("unused");
@@ -1236,16 +1238,16 @@ mod tests {
             session,
             crate::services::hooks::HookEvent::UserPromptSubmit,
             "",
-            crate::services::hooks::HookCommand {
+            crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
                 command,
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
         let mut input = params("hello");
         input.tool_use_context.agent_id = Some(session.to_string());

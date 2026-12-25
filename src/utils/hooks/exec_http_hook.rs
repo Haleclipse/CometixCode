@@ -6,30 +6,14 @@
 //! of hook matching/orchestration; callers decide when an HTTP hook should run.
 
 use super::ssrf_guard::ssrf_guarded_lookup;
+use crate::schemas::hooks::HttpHook;
 use crate::utils::settings::SettingsJson;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Duration;
 
 /// Maps to: CC `DEFAULT_HTTP_HOOK_TIMEOUT_MS`.
 pub const DEFAULT_HTTP_HOOK_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
-
-/// Maps to: CC `HttpHook` from `schemas/hooks.ts`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HttpHook {
-    pub url: String,
-    pub timeout: Option<u64>,
-    pub headers: Option<std::collections::HashMap<String, String>>,
-    pub allowed_env_vars: Option<Vec<String>>,
-    /// Maps to schemas/hooks.ts `statusMessage`; execution ignores it but UI
-    /// display helpers can show it.
-    pub status_message: Option<String>,
-    #[serde(rename = "if")]
-    pub condition: Option<String>,
-    pub once: Option<bool>,
-}
 
 /// Maps to: CC `getHttpHookPolicy()` return shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -316,10 +300,8 @@ pub async fn exec_http_hook_with_policy(
             }
         };
 
-    let timeout_ms = hook
-        .timeout
-        .map(|seconds| seconds * 1_000)
-        .unwrap_or(DEFAULT_HTTP_HOOK_TIMEOUT_MS);
+    let timeout_ms =
+        crate::schemas::hooks::hook_timeout_ms(hook.timeout, DEFAULT_HTTP_HOOK_TIMEOUT_MS);
     // CC posts through the global axios instance, whose interceptor
     // `configureGlobalAgents` installs; `create_axios_instance` resolves the
     // same proxy, NO_PROXY, mTLS and CA options. `proxy: sandboxProxy`
@@ -399,7 +381,7 @@ mod tests {
     fn http_hook(url: String) -> HttpHook {
         HttpHook {
             url,
-            timeout: Some(5),
+            timeout: Some(5.0),
             headers: None,
             allowed_env_vars: None,
             status_message: None,

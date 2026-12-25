@@ -6,6 +6,7 @@
 //! boundary; matching/orchestration remains in the shared hook runner.
 
 use super::hook_helpers::{HookResponse, add_arguments_to_prompt};
+use crate::schemas::hooks::PromptHook;
 use crate::services::api::claude::{Options, SystemPrompt, query_model_without_streaming};
 use crate::services::hooks::{HookBlockingError, HookEvent, HookOutcome, HookResult};
 use crate::tool::ToolUseContext;
@@ -17,17 +18,6 @@ use crate::utils::thinking::ThinkingConfig;
 use chrono::Utc;
 use futures::future::BoxFuture;
 use std::sync::Arc;
-
-/// Maps to: CC `PromptHook` from `utils/settings/types.ts` as consumed by
-/// `execPromptHook(...)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PromptHook {
-    pub prompt: String,
-    /// Timeout in seconds, matching CC settings shape.
-    pub timeout: Option<u64>,
-    pub model: Option<String>,
-    pub status_message: Option<String>,
-}
 
 /// Request assembled for the prompt-hook model call.
 /// Maps to the `queryModelWithoutStreaming({...})` argument object in CC
@@ -147,7 +137,7 @@ pub async fn exec_prompt_hook_with_executor(
     let mut messages_to_query = messages.map_or_else(Vec::new, ToOwned::to_owned);
     messages_to_query.push(user_message);
 
-    let timeout_ms = hook.timeout.unwrap_or(30) * 1000;
+    let timeout_ms = crate::schemas::hooks::hook_timeout_ms(hook.timeout, 30_000);
     let model = hook.model.clone().unwrap_or_else(small_fast_model);
     let request = PromptHookRequest {
         hook_name: hook_name.to_string(),

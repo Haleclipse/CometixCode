@@ -620,7 +620,7 @@ mod tests {
         reset_file_changed_watcher_for_testing();
 
         let cwd_only = config(serde_json::json!({
-            "CwdChanged": [{"hooks": [{"command": "true"}]}]
+            "CwdChanged": [{"hooks": [{"type": "command", "command": "true"}]}]
         }));
         initialize_file_changed_watcher_with_config("/repo", Some(&cwd_only));
         let snapshot = file_changed_watcher_snapshot();
@@ -634,9 +634,9 @@ mod tests {
         let absolute = project.0.join("abs/x.env").display().to_string();
         let file_changed = config(serde_json::json!({
             "FileChanged": [
-                {"matcher": format!(" .envrc | .env || {absolute} "), "hooks": [{"command": "true"}]},
-                {"matcher": ".env|sub/../.tool", "hooks": [{"command": "true"}]},
-                {"hooks": [{"command": "true"}]}
+                {"matcher": format!(" .envrc | .env || {absolute} "), "hooks": [{"type": "command", "command": "true"}]},
+                {"matcher": ".env|sub/../.tool", "hooks": [{"type": "command", "command": "true"}]},
+                {"hooks": [{"type": "command", "command": "true"}]}
             ]
         }));
         initialize_file_changed_watcher_with_config(&cwd, Some(&file_changed));
@@ -785,8 +785,8 @@ mod tests {
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
         reset_file_changed_watcher_for_testing();
         let config = config(serde_json::json!({
-            "CwdChanged": [{"hooks": [{"command": "printf '{\"systemMessage\":\"cwd ok\",\"hookSpecificOutput\":{\"hookEventName\":\"CwdChanged\",\"watchPaths\":[\"/new/dyn.env\"]}}'", "timeout": 5}]}],
-            "FileChanged": [{"matcher": ".env", "hooks": [{"command": "echo file"}]}]
+            "CwdChanged": [{"hooks": [{"type": "command", "command": "printf '{\"systemMessage\":\"cwd ok\",\"hookSpecificOutput\":{\"hookEventName\":\"CwdChanged\",\"watchPaths\":[\"/new/dyn.env\"]}}'", "timeout": 5}]}],
+            "FileChanged": [{"matcher": ".env", "hooks": [{"type": "command", "command": "echo file"}]}]
         }));
         initialize_file_changed_watcher_with_config("/old", Some(&config));
         let notifications = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
@@ -830,8 +830,8 @@ mod tests {
         reset_file_changed_watcher_for_testing();
         let config = config(serde_json::json!({
             "FileChanged": [{"matcher": ".env", "hooks": [
-                {"command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"FileChanged\",\"watchPaths\":[\"/repo/next.env\"]}}'", "timeout": 5},
-                {"command": "sh -c 'echo bad >&2; exit 1'", "timeout": 5}
+                {"type": "command", "command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"FileChanged\",\"watchPaths\":[\"/repo/next.env\"]}}'", "timeout": 5},
+                {"type": "command", "command": "sh -c 'echo bad >&2; exit 1'", "timeout": 5}
             ]}]
         }));
         initialize_file_changed_watcher_with_config("/repo", Some(&config));

@@ -6,7 +6,7 @@
 //! ~5k-line hook monolith; Rust keeps matcher policy in `services/hooks`.
 
 use super::HookEvent;
-use crate::schemas::hooks::{RegisteredHook, RegisteredHooks};
+use crate::schemas::hooks::{HookCommand, RegisteredHook, RegisteredHooks};
 
 /// A matched hook ready for execution.
 /// Maps to: CC `MatchedHook` type — `hook` carries the
@@ -172,55 +172,83 @@ pub fn get_matching_hooks(
         }
     }
 
-    // CC deduplicates COMMAND hooks by source root, effective shell, command,
-    // and `if`, with Map semantics: first-key order but the last matching entry
-    // supplies the retained value. Callback hooks never dedup — CC filters
-    // them into their own branch (hooks.ts:1796) — so each gets a unique key
-    // that preserves its position.
+    // Each configured type deduplicates on its own (`hooks.ts:1731-1794`), by
+    // source root, its content and `if` — a command also by effective shell —
+    // with Map semantics: first-key order, the last matching entry's value.
+    // Callback and function hooks never dedup (`:1796-1798`).
     let mut unique = indexmap::IndexMap::<String, MatchedHook>::new();
     for (index, entry) in matched.into_iter().enumerate() {
         let key = match &entry.hook {
-            RegisteredHook::Command(command) => {
+            RegisteredHook::Command(hook) => {
+                let shell = match hook {
+                    HookCommand::Command(command) => command.shell.as_deref().unwrap_or("bash"),
+                    _ => "",
+                };
                 let payload = format!(
-                    "{}\0{}\0{}",
-                    command.shell.as_deref().unwrap_or("bash"),
-                    command.command,
-                    command.condition.as_deref().unwrap_or("")
+                    "{}\0{}\0{shell}\0{}",
+                    hook.hook_type(),
+                    hook.content(),
+                    hook.condition().unwrap_or("")
                 );
                 hook_dedup_key(&entry, &payload)
             }
             RegisteredHook::Callback(_) => format!("\0callback\0{index}"),
-            // "Function hooks don't need deduplication - each callback is
-            // unique" (`:1797`).
             RegisteredHook::Function(_) => format!("\0function\0{index}"),
         };
         unique.insert(key, entry);
     }
     let mut matched = unique.into_values().collect::<Vec<_>>();
+    // `:1799-1806`: grouped by type. With only callback and function hooks CC
+    // returns them as matched (`:1723-1729`).
+    let type_rank = |entry: &MatchedHook| match &entry.hook {
+        RegisteredHook::Command(HookCommand::Command(_)) => 0,
+        RegisteredHook::Command(HookCommand::Prompt(_)) => 1,
+        RegisteredHook::Command(HookCommand::Agent(_)) => 2,
+        RegisteredHook::Command(HookCommand::Http(_)) => 3,
+        RegisteredHook::Callback(_) => 4,
+        RegisteredHook::Function(_) => 5,
+    };
+    if matched.iter().any(|entry| type_rank(entry) < 4) {
+        matched.sort_by_key(type_rank);
+    }
 
-    let command_condition = |entry: &MatchedHook| -> Option<String> {
+    // `if` is a field of the configured hooks; callback and function hooks
+    // always run (`:1811-1848`).
+    let if_condition = |entry: &MatchedHook| -> Option<String> {
         match &entry.hook {
-            RegisteredHook::Command(command) => command
-                .condition
-                .clone()
-                .filter(|condition| !condition.is_empty()),
-            // `if` is a command-hook field; callback and function hooks
-            // always run (`:1823-1831`).
+            RegisteredHook::Command(hook) => hook
+                .condition()
+                .filter(|condition| !condition.is_empty())
+                .map(str::to_string),
             RegisteredHook::Callback(_) | RegisteredHook::Function(_) => None,
         }
     };
-    let has_if_condition = matched
-        .iter()
-        .any(|entry| command_condition(entry).is_some());
+    let has_if_condition = matched.iter().any(|entry| if_condition(entry).is_some());
     if has_if_condition {
         let if_matcher = prepare_if_condition_matcher(event, match_query, tool_input);
         matched.retain(|entry| {
-            let Some(condition) = command_condition(entry) else {
+            let Some(condition) = if_condition(entry) else {
                 return true;
             };
             if_matcher
                 .as_ref()
                 .is_some_and(|matcher| matcher(&condition))
+        });
+    }
+
+    // `:1850-1864`: no HTTP hooks for SessionStart or Setup, whose ask callback
+    // would deadlock a headless launch.
+    if matches!(event, HookEvent::SessionStart | HookEvent::Setup) {
+        matched.retain(|entry| {
+            let RegisteredHook::Command(HookCommand::Http(hook)) = &entry.hook else {
+                return true;
+            };
+            crate::utils::debug::log_for_debugging(&format!(
+                "Skipping HTTP hook {} — HTTP hooks are not supported for {}",
+                hook.url,
+                event.as_str()
+            ));
+            false
         });
     }
 
@@ -245,7 +273,9 @@ pub fn hook_dedup_key(matched: &MatchedHook, payload: &str) -> String {
 mod tests {
     use super::super::HookConfigEntry;
     use super::*;
-    use crate::services::hooks::{HookCommand, HooksConfig, test_support::registered_config};
+    use crate::services::hooks::{
+        BashCommandHook, HookCommand, HooksConfig, test_support::registered_config,
+    };
 
     /// Test-side shim: fixtures stay in the settings-shaped `HooksConfig` (so
     /// they can be mutated field-by-field) and are folded into the
@@ -296,16 +326,16 @@ mod tests {
             event.as_str().to_string(),
             vec![HookConfigEntry {
                 matcher: Some(matcher.to_string()),
-                hooks: vec![HookCommand {
+                hooks: vec![HookCommand::Command(BashCommandHook {
                     command: "echo hook".to_string(),
                     shell: None,
                     timeout: None,
                     condition: Some(condition.to_string()),
-                    status: None,
+                    status_message: None,
                     once: None,
                     is_async: None,
                     async_rewake: None,
-                }],
+                })],
                 plugin_root: None,
                 plugin_name: None,
                 plugin_id: None,
@@ -372,7 +402,12 @@ mod tests {
     #[test]
     fn falsey_match_query_keeps_configured_matchers_like_official() {
         let mut stop = conditional_hook_for_event(HookEvent::Stop, "Read", "ignored");
-        stop.get_mut(HookEvent::Stop.as_str()).unwrap()[0].hooks[0].condition = None;
+        let HookCommand::Command(hook) =
+            &mut stop.get_mut(HookEvent::Stop.as_str()).unwrap()[0].hooks[0]
+        else {
+            panic!("the fixture is a command hook");
+        };
+        hook.condition = None;
 
         assert_eq!(
             get_matching_hooks(&stop, HookEvent::Stop, "", None).len(),
@@ -383,15 +418,17 @@ mod tests {
 
     #[test]
     fn command_dedup_uses_source_root_shell_command_condition_and_last_value() {
-        let hook = |shell: Option<&str>, condition: Option<&str>, timeout: u8| HookCommand {
-            command: "echo hook".to_string(),
-            shell: shell.map(str::to_string),
-            timeout: Some(f64::from(timeout)),
-            condition: condition.map(str::to_string),
-            status: None,
-            once: None,
-            is_async: None,
-            async_rewake: None,
+        let hook = |shell: Option<&str>, condition: Option<&str>, timeout: u8| {
+            HookCommand::Command(BashCommandHook {
+                command: "echo hook".to_string(),
+                shell: shell.map(str::to_string),
+                timeout: Some(f64::from(timeout)),
+                condition: condition.map(str::to_string),
+                status_message: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            })
         };
         let entry = |plugin_root: Option<&str>,
                      plugin_name: Option<&str>,

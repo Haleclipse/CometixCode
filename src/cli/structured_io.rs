@@ -2729,7 +2729,7 @@ mod tests {
     /// timeout after `hook_race`'s line.
     #[test]
     fn sdk_permission_race_runs_session_registered_hooks() {
-        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookEvent};
         use crate::utils::hooks::session_hooks;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2745,17 +2745,17 @@ mod tests {
                 "agent-7",
                 HookEvent::PermissionRequest,
                 "Bash",
-                HookCommand {
+                HookCommand::Command(BashCommandHook {
                     command: r#"printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"denied by session hook"}}}'"#
                         .to_string(),
                     shell: None,
                     timeout: Some(5.0),
                     condition: None,
-                    status: None,
+                    status_message: None,
                     once: None,
                     is_async: None,
                     async_rewake: None,
-                },
+                }),
             );
             let (bridge, outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();

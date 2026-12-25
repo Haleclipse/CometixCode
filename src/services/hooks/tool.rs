@@ -294,7 +294,9 @@ pub(super) async fn execute_hooks(
                     result.duration_ms = Some(start.elapsed().as_millis() as u64);
                     result
                 }
-                crate::schemas::hooks::RegisteredHook::Command(command) => {
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Command(command),
+                ) => {
                     let start = Instant::now();
                     // The builders' `timeoutMs = TOOL_HOOK_EXECUTION_TIMEOUT_MS`
                     // (`hooks.ts:3401`, `:3458`, `:3501`, `:3537`, `:4165`),
@@ -337,6 +339,10 @@ pub(super) async fn execute_hooks(
                     result.stdout = Some(exec_result.stdout.clone());
                     result.stderr = Some(exec_result.stderr.clone());
                     result
+                }
+                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
+                    super::exec::log_unwired_hook(unwired, event);
+                    Default::default()
                 }
             };
 
@@ -413,21 +419,21 @@ mod tests {
 
     #[cfg(not(windows))]
     fn post_hook_config(command: &str) -> RegisteredHooks {
-        use crate::services::hooks::{HookCommand, HookConfigEntry};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookConfigEntry};
         let config: crate::services::hooks::HooksConfig = std::collections::HashMap::from([(
             HookEvent::PostToolUse.as_str().to_string(),
             vec![HookConfigEntry {
                 matcher: Some("Read".to_string()),
-                hooks: vec![HookCommand {
+                hooks: vec![HookCommand::Command(BashCommandHook {
                     command: command.to_string(),
                     shell: None,
                     timeout: Some(5.0),
                     condition: None,
-                    status: None,
+                    status_message: None,
                     once: None,
                     is_async: None,
                     async_rewake: None,
-                }],
+                })],
                 plugin_root: None,
                 plugin_name: None,
                 plugin_id: None,

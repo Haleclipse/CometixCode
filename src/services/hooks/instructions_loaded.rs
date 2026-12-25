@@ -145,7 +145,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "InstructionsLoaded": [{
                     "matcher": "path_glob_match",
-                    "hooks": [{"command": command, "timeout": 5}]
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}]
                 }]
             }))
             .unwrap();

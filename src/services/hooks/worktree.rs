@@ -170,8 +170,8 @@ mod tests {
         let config = config(serde_json::json!({
             "WorktreeCreate": [
                 { "hooks": [
-                    { "command": "sh -c 'echo failed >&2; exit 1'", "timeout": 5 },
-                    { "command": "printf '/tmp/cometix-hook-worktree\\n'", "timeout": 5 }
+                    { "type": "command", "command": "sh -c 'echo failed >&2; exit 1'", "timeout": 5 },
+                    { "type": "command", "command": "printf '/tmp/cometix-hook-worktree\\n'", "timeout": 5 }
                 ] }
             ]
         }));
@@ -201,9 +201,9 @@ mod tests {
         let config = config(serde_json::json!({
             "WorktreeCreate": [
                 { "hooks": [
-                    { "command": first, "timeout": 5 },
-                    { "command": silent, "timeout": 5 },
-                    { "command": second, "timeout": 5 }
+                    { "type": "command", "command": first, "timeout": 5 },
+                    { "type": "command", "command": silent, "timeout": 5 },
+                    { "type": "command", "command": second, "timeout": 5 }
                 ] }
             ]
         }));
@@ -233,8 +233,8 @@ mod tests {
         let config = config(serde_json::json!({
             "WorktreeCreate": [
                 { "hooks": [
-                    { "command": "sleep 2; echo late >&2; exit 1", "timeout": 30 },
-                    { "command": "sleep 2; printf '/tmp/cometix-hook-worktree-b\\n'", "timeout": 30 }
+                    { "type": "command", "command": "sleep 2; echo late >&2; exit 1", "timeout": 30 },
+                    { "type": "command", "command": "sleep 2; printf '/tmp/cometix-hook-worktree-b\\n'", "timeout": 30 }
                 ] }
             ]
         }));

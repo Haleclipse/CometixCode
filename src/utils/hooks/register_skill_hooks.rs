@@ -35,7 +35,7 @@ pub fn register_skill_hooks(
         for matcher in matchers {
             let matcher_value = matcher.matcher.clone().unwrap_or_default();
             for hook in &matcher.hooks {
-                if hook.once == Some(true) {
+                if hook.once() == Some(true) {
                     result.one_shot_count += 1;
                 }
                 add_session_hook_with_skill_root(

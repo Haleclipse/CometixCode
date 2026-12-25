@@ -353,7 +353,7 @@ mod tests {
     /// `Ok(())` and the task stood. A silent pass, not a hang.
     #[tokio::test]
     async fn session_registered_task_created_hook_runs_for_the_calling_agent() {
-        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookEvent};
         use crate::utils::hooks::session_hooks;
 
         let _task_guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
@@ -365,17 +365,17 @@ mod tests {
             "agent-task-create",
             HookEvent::TaskCreated,
             "",
-            HookCommand {
+            HookCommand::Command(BashCommandHook {
                 command: r#"printf '%s' '{"decision":"block","reason":"tasks are frozen"}'"#
                     .to_string(),
                 shell: None,
                 timeout: Some(5.0),
                 condition: None,
-                status: None,
+                status_message: None,
                 once: None,
                 is_async: None,
                 async_rewake: None,
-            },
+            }),
         );
         let output = super::TaskCreateOutput {
             task: super::TaskCreateTaskOutput {
@@ -403,16 +403,16 @@ mod tests {
     }
 
     fn task_hook(command: &str) -> crate::services::hooks::HookCommand {
-        crate::services::hooks::HookCommand {
+        crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
             command: command.to_string(),
             shell: None,
             timeout: Some(30.0),
             condition: None,
-            status: None,
+            status_message: None,
             once: None,
             is_async: None,
             async_rewake: None,
-        }
+        })
     }
 
     fn create_request(args: &serde_json::Value) -> crate::types::permissions::PermissionRequest {
@@ -474,7 +474,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "PostToolUseFailure": [{
                     "matcher": "TaskCreate",
-                    "hooks": [{ "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
+                    "hooks": [{ "type": "command", "command": format!("touch '{}'", marker.display()), "timeout": 5 }]
                 }]
             }))
             .unwrap();

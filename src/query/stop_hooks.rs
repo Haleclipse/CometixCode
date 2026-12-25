@@ -818,8 +818,8 @@ mod tests {
     #[tokio::test]
     async fn the_summary_comes_from_the_progress_and_the_attachments_like_official() {
         let config = stop_config(serde_json::json!([
-            { "command": "printf first", "timeout": 5, "statusMessage": "Cleaning up" },
-            { "command": "printf second", "timeout": 5 }
+            { "type": "command", "command": "printf first", "timeout": 5, "statusMessage": "Cleaning up" },
+            { "type": "command", "command": "printf second", "timeout": 5 }
         ]));
         let (event_tx, event_rx) = async_channel::unbounded();
         let mut params = stop_hook_params_for_tests();
@@ -1011,6 +1011,7 @@ mod tests {
         let marker =
             std::env::temp_dir().join(format!("cometix-stop-hook-gone-{}", uuid::Uuid::new_v4()));
         let config = stop_config(serde_json::json!([{
+            "type": "command",
             "command": format!("touch '{}'", marker.display()),
             "timeout": 5
         }]));
@@ -1057,6 +1058,7 @@ mod tests {
             "Stop": [{
                 "matcher": "*",
                 "hooks": [{
+                    "type": "command",
                     "command": "grep -q '\"stop_hook_active\":true' && exit 0; printf 'once more' >&2; exit 2",
                     "timeout": 5
                 }]
@@ -1095,8 +1097,8 @@ mod tests {
     #[tokio::test]
     async fn abort_during_stop_hooks_drops_blocking_errors_and_marks_the_interrupt() {
         let config = stop_config(serde_json::json!([
-            { "command": "sleep 30", "timeout": 60 },
-            { "command": "printf 'more' >&2; exit 2", "timeout": 5 }
+            { "type": "command", "command": "sleep 30", "timeout": 60 },
+            { "type": "command", "command": "printf 'more' >&2; exit 2", "timeout": 5 }
         ]));
         let (event_tx, event_rx) = async_channel::unbounded();
         let mut params = stop_hook_params_for_tests();
@@ -1294,20 +1296,22 @@ mod tests {
     /// hooks and `get_matching_hooks` matched nothing. A silent skip, not a hang.
     #[test]
     fn stop_hooks_config_merges_the_agents_own_session_hooks_then_the_main_sessions() {
-        use crate::services::hooks::{HookCommand, HookEvent};
+        use crate::services::hooks::{BashCommandHook, HookCommand, HookEvent};
         use crate::utils::hooks::session_hooks;
 
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(None);
-        let hook = |command: &str| HookCommand {
-            command: command.to_string(),
-            shell: None,
-            timeout: Some(5.0),
-            condition: None,
-            status: None,
-            once: None,
-            is_async: None,
-            async_rewake: None,
+        let hook = |command: &str| {
+            HookCommand::Command(BashCommandHook {
+                command: command.to_string(),
+                shell: None,
+                timeout: Some(5.0),
+                condition: None,
+                status_message: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            })
         };
         let main_session = crate::bootstrap::state::get_session_id();
 
@@ -1329,7 +1333,7 @@ mod tests {
                         .flat_map(|entry| entry.hooks.iter())
                         .filter_map(|hook| match hook {
                             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                                Some(command.command.clone())
+                                Some(command.content().to_string())
                             }
                             crate::schemas::hooks::RegisteredHook::Callback(_)
                             | crate::schemas::hooks::RegisteredHook::Function(_) => None,

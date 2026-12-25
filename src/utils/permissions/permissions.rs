@@ -4047,18 +4047,18 @@ mod tests {
     /// A `PermissionRequest` command hook that denies with `message`, in the
     /// shape `registerFrontmatterHooks` installs (CC `runAgent.ts:568`).
     fn session_deny_hook(message: &str) -> crate::services::hooks::HookCommand {
-        crate::services::hooks::HookCommand {
+        crate::services::hooks::HookCommand::Command(crate::services::hooks::BashCommandHook {
             command: format!(
                 r#"printf '%s\n' '{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{{"behavior":"deny","message":"{message}"}}}}}}'"#
             ),
             shell: None,
             timeout: Some(5.0),
             condition: None,
-            status: None,
+            status_message: None,
             once: None,
             is_async: None,
             async_rewake: None,
-        }
+        })
     }
 
     fn headless_write_params<'a>(
