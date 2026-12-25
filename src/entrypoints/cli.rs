@@ -104,7 +104,12 @@ pub fn try_version_fast_path(args: &[String]) -> Option<i32> {
 pub fn run() -> ! {
     apply_cli_bootstrap_env();
 
-    let argv: Vec<String> = std::env::args().collect();
+    let mut argv: Vec<String> = std::env::args().collect();
+    // CC `cli.tsx:282-288`: redirect common update flag mistakes to the update
+    // subcommand.
+    if matches!(&argv[1..], [flag] if flag == "--update" || flag == "--upgrade") {
+        argv[1] = "update".to_string();
+    }
     let args: Vec<String> = argv.iter().skip(1).cloned().collect();
 
     if let Some(code) = try_version_fast_path(&args) {

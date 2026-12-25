@@ -12,6 +12,7 @@ pub mod print;
 /// CC `cli/structuredIO.ts`. Private to `cli`: `print` is its only consumer,
 /// mirroring `cli/print.ts` being the only file that constructs a `StructuredIO`.
 mod structured_io;
+pub mod update;
 
 pub use config::CliConfig;
 pub use dispatch::dispatch;

@@ -337,8 +337,18 @@ pub fn program_commands() -> Command {
             Command::new("doctor")
                 .action(|_, rt| crate::cli::handlers::util::doctor_handler(rt)),
         )
-        .command(Command::new("update").alias("upgrade"))
-        .command(Command::new("install"))
+        .command(
+            Command::new("update")
+                .alias("upgrade")
+                .action(|_, _| crate::cli::update::update()),
+        )
+        // CC `main.tsx:6206-6223`.
+        .command(
+            Command::new("install")
+                .argument("[target]")
+                .option("--force")
+                .action(|_, _| crate::cli::handlers::util::install_handler()),
+        )
 }
 
 /// Maps to CC `entrypoints/cli.tsx:171-252`: the words a build feature's fast

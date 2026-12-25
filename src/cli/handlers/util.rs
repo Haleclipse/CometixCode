@@ -1,4 +1,4 @@
-//! The `claude setup-token` and `claude doctor` handlers.
+//! The `claude setup-token`, `claude doctor` and `claude install` handlers.
 //! Maps to: CC `cli/handlers/util.tsx`.
 
 use crate::cli::exit::cli_error;
@@ -156,4 +156,23 @@ pub fn setup_token_handler(rt: &tokio::runtime::Runtime) -> i32 {
 pub fn doctor_handler(rt: &tokio::runtime::Runtime) -> i32 {
     crate::services::analytics::log_event("tengu_doctor_command", serde_json::json!({}));
     render_screen(rt, None, || element! { DoctorScreen }.into_any())
+}
+
+/// Maps to: CC `installHandler` (`util.tsx:105-127`), as its failed install
+/// ends (`commands/install.tsx:283-287`, exit 1).
+///
+/// `@cometix offset:` CC installs Anthropic's native build, which is not this
+/// program, and nothing publishes builds of this one; so it installs nothing,
+/// whatever the target, and its `--force` hint is left out.
+pub fn install_handler() -> i32 {
+    let title = format!(
+        "{} Installation failed",
+        crate::constants::figures::figures().cross
+    );
+    println!("{}\n", chalk::red(&title));
+    println!(
+        "{}",
+        chalk::red("This version of Cometix Code has no native build to install.")
+    );
+    1
 }
