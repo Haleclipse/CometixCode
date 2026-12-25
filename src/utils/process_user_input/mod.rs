@@ -712,15 +712,38 @@ pub async fn process_user_input_base(params: ProcessUserInputParams) -> ProcessU
                 params.image_content_blocks,
                 preceding_input_blocks,
             );
-            // The input itself has no attachments then (`:495-499`); a prompt
-            // command reads its own, `skipAttachments` or not.
-            process_slash_command::add_prompt_command_attachments(
-                &mut result,
-                leading_blocks,
-                &params.tool_use_context,
-            )
-            .await;
-            result
+            if let Some(SlashCommandAction::ForkedSlashCommand {
+                command_name,
+                display_name,
+                args,
+                skill,
+                preceding_input_blocks,
+            }) = result.local_action.clone()
+            {
+                let mut forked = process_slash_command::execute_forked_slash_command(
+                    &command_name,
+                    &display_name,
+                    &args,
+                    &skill,
+                    &params.tool_use_context,
+                    preceding_input_blocks,
+                )
+                .await;
+                // `processSlashCommand.tsx:675-681`: the dispatch had no
+                // messages to put the caveat before.
+                process_slash_command::prepend_local_command_caveat(&mut forked);
+                forked
+            } else {
+                // The input itself has no attachments then (`:495-499`); a
+                // prompt command reads its own, `skipAttachments` or not.
+                process_slash_command::add_prompt_command_attachments(
+                    &mut result,
+                    leading_blocks,
+                    &params.tool_use_context,
+                )
+                .await;
+                result
+            }
         }
         ProcessInputMode::Prompt => {
             // CC `processUserInput` reads

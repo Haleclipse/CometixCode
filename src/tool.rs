@@ -826,6 +826,9 @@ pub use crate::hooks::use_can_use_tool::CanUseToolCallback;
 pub enum LocalUiElement {
     BackgroundHint,
     It2SetupPrompt(crate::utils::swarm::it2_setup_prompt::It2SetupPromptRequest),
+    /// `renderToolUseProgressMessage(progressMessages, …)`, the progress of a
+    /// forked slash command (`processSlashCommand.tsx:282-292`).
+    ForkedCommandProgress(Vec<crate::types::message::ToolUseProgressMessage>),
 }
 
 /// The `args` of CC `SetToolJSXFn` (`Tool.ts:103-114`) as tools pass them.

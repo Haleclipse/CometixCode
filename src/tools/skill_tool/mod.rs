@@ -289,8 +289,9 @@ fn get_all_commands(context: &crate::tool::ToolUseContext) -> Vec<crate::command
     commands
 }
 
-/// Maps to CC `SkillTool.ts:209-214` command effort merge.
-fn forked_skill_agent_definition(
+/// Maps to CC `SkillTool.ts:209-214` command effort merge, which
+/// `processSlashCommand.tsx:145-148` repeats for a typed command.
+pub(crate) fn forked_skill_agent_definition(
     command: &crate::skills::load_skills_dir::SkillCommand,
     base_agent: &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
 ) -> crate::tools::agent_tool::load_agents_dir::AgentDefinition {

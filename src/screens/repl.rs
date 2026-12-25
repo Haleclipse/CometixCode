@@ -1542,6 +1542,10 @@ enum LocalCommandPanel {
     },
     Fast,
     Theme,
+    /// See `LocalUiElement::ForkedCommandProgress`.
+    ForkedCommandProgress {
+        progress_messages: Vec<crate::types::message::ToolUseProgressMessage>,
+    },
     Export(crate::commands::export::export::ExportDialogData),
     Permissions,
     Memory,
@@ -3548,6 +3552,9 @@ impl ActiveLocalCommandUi {
                 crate::tool::LocalUiElement::BackgroundHint => LocalCommandPanel::BackgroundHint,
                 crate::tool::LocalUiElement::It2SetupPrompt(request) => {
                     LocalCommandPanel::It2Setup { request }
+                }
+                crate::tool::LocalUiElement::ForkedCommandProgress(progress_messages) => {
+                    LocalCommandPanel::ForkedCommandProgress { progress_messages }
                 }
             },
             invocation: None,
@@ -9424,6 +9431,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // Its rows are the result: written above on the immediate
                     // path, through the `onQuery` tail below otherwise.
                     Some(SlashCommandAction::LocalCommandUiDone { .. }) => {}
+                    // `processUserInput` has already run the sub-agent.
+                    Some(SlashCommandAction::ForkedSlashCommand { .. }) => {}
                     Some(SlashCommandAction::CopyToClipboard {
                         content,
                         invocation,
@@ -12599,6 +12608,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::BackgroundHint => Some(element! {
                         crate::tools::bash_tool::ui::BackgroundHint
                     }.into_any()),
+                    LocalCommandPanel::ForkedCommandProgress { progress_messages } => Some(element! {
+                        crate::tools::agent_tool::ui::AgentToolUseProgressMessage(
+                            progress_messages: progress_messages.clone(),
+                        )
+                    }.into_any()),
                 }
             }))
 
@@ -12851,7 +12865,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
-                    LocalCommandPanel::It2Setup { .. } | LocalCommandPanel::BackgroundHint => None,
+                    LocalCommandPanel::It2Setup { .. }
+                    | LocalCommandPanel::BackgroundHint
+                    | LocalCommandPanel::ForkedCommandProgress { .. } => None,
                 }
             }))
 

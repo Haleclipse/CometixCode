@@ -165,6 +165,18 @@ pub(crate) fn defer_local_text_call(
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SlashCommandAction {
+    /// A `context: fork` command (`processSlashCommand.tsx:953-962`). The
+    /// sub-agent is awaited by `process_user_input_base`, so no caller of
+    /// `processUserInput` sees this; see [`execute_forked_slash_command`].
+    ForkedSlashCommand {
+        /// `command.name`.
+        command_name: String,
+        /// `getCommandName(command)`.
+        display_name: String,
+        args: String,
+        skill: std::sync::Arc<crate::skills::load_skills_dir::SkillCommand>,
+        preceding_input_blocks: Vec<UserContent>,
+    },
     /// See [`defer_local_text_call`].
     LocalTextCall {
         call: LocalTextCall,
@@ -575,6 +587,203 @@ pub(crate) fn process_prompt_slash_command(
         image_content_blocks,
         None,
     )
+}
+
+/// Maps to: CC `processSlashCommand.tsx:112-374#executeForkedSlashCommand`,
+/// with the catch a throw from it lands in (`:973-1003`). Its
+/// `feature('KAIROS')` background branch is off in the external build and not
+/// ported.
+pub(crate) async fn execute_forked_slash_command(
+    command_name: &str,
+    display_name: &str,
+    args: &str,
+    skill: &crate::skills::load_skills_dir::SkillCommand,
+    context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: Vec<UserContent>,
+) -> ProcessUserInputBaseResult {
+    use crate::tools::agent_tool::run_agent::{self, RunAgentInput, RunAgentOutcome};
+    use crate::types::message::{Message, ToolUseProgressMessage};
+
+    let answered = |messages: Vec<RenderableMessage>, result_text: Option<String>| {
+        ProcessUserInputBaseResult {
+            messages,
+            should_query: false,
+            allowed_tools: None,
+            local_action: None,
+            query_source: QuerySource::Prompt,
+            model: None,
+            effort: None,
+            result_text,
+        }
+    };
+    let failed = |outcome: RenderableMessage, preceding_input_blocks: Vec<UserContent>| {
+        answered(
+            vec![
+                command_message(
+                    Uuid::new_v4().to_string(),
+                    display_name,
+                    args,
+                    preceding_input_blocks,
+                ),
+                outcome,
+            ],
+            None,
+        )
+    };
+    let stderr =
+        |error: String| local_command_output_message(Uuid::new_v4().to_string(), error, true);
+
+    let prepared = match crate::utils::forked_agent::prepare_forked_command_context(
+        skill,
+        Some(args),
+        context,
+    ) {
+        Ok(prepared) => prepared,
+        // `String(e)` of the thrown `Error`.
+        Err(error) => {
+            return failed(stderr(format!("Error: {error}")), preceding_input_blocks);
+        }
+    };
+    let agent_definition =
+        crate::tools::skill_tool::forked_skill_agent_definition(skill, &prepared.base_agent);
+    crate::utils::debug::log_for_debugging(&format!(
+        "Executing forked slash command /{command_name} with agent {}",
+        agent_definition.agent_type
+    ));
+    let forked_context = context
+        .clone()
+        .with_get_app_state_override(prepared.modified_get_app_state.clone());
+    let agent_id = run_agent::create_agent_id(None);
+
+    let show = |rows: Vec<ToolUseProgressMessage>| {
+        context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+            element: crate::tool::LocalUiElement::ForkedCommandProgress(rows),
+            should_hide_prompt_input: false,
+            should_continue_animation: true,
+            show_spinner: true,
+        }));
+    };
+    // The `Initializing…` state, and `finally { setToolJSX(null) }`.
+    show(Vec::new());
+    let _clear = crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
+    let progress = std::sync::Mutex::new(Vec::new());
+    let on_message = |message: &Message| {
+        // `:316-337`: each assistant and tool-result message is a row.
+        if !matches!(message, Message::Assistant(_) | Message::User(_)) {
+            return;
+        }
+        // `:316-321` counts the whole assistant message; `run_agent` has
+        // counted its text, so the tool inputs are what is left.
+        if let Message::Assistant(assistant) = message {
+            let inputs = assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    crate::types::message::AssistantContent::ToolUse(tool_use) => Some(
+                        crate::utils::slow_operations::json_stringify(&tool_use.input, 0)
+                            .encode_utf16()
+                            .count(),
+                    ),
+                    _ => None,
+                })
+                .sum::<usize>();
+            context.response_length_sink.add(inputs);
+        }
+        let mut rows = progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for normalized in crate::utils::messages::normalize_messages(std::slice::from_ref(message))
+        {
+            rows.push(ToolUseProgressMessage::AgentProgress {
+                message: Box::new(normalized),
+                // CC puts the skill's text on every row, read only in
+                // transcript mode, which this panel never is.
+                prompt: String::new(),
+                agent_id: agent_id.clone(),
+            });
+        }
+        show(rows.clone());
+    };
+
+    let run = run_agent::run_agent(RunAgentInput {
+        agent_definition: &agent_definition,
+        prompt: &prepared.skill_content,
+        description: None,
+        model_override: skill.model.as_deref(),
+        context: &forked_context,
+        query_source: crate::constants::query_source::QuerySource::AgentCustom,
+        is_async: false,
+        can_show_permission_prompts: None,
+        available_tools: Some(forked_context.tools.clone()),
+        fork_context_messages: None,
+        preserve_tool_use_results: false,
+        transcript_subdir: None,
+        r#override: run_agent::RunAgentOverride {
+            agent_id: Some(agent_id.as_str()),
+            ..Default::default()
+        },
+        use_exact_tools: false,
+        allowed_tools: None,
+        worktree_path: None,
+        cwd_registration: None,
+        parent_tool_use_id: None,
+        on_progress: None,
+        background_task_id: None,
+        background_start_time_ms: None,
+        background_progress_messages: &[],
+        content_replacement_state: None,
+        background_signal: None,
+        on_message: Some(&on_message),
+        prompt_messages: Some(prepared.prompt_messages.clone()),
+    })
+    .await;
+
+    match run {
+        Ok(RunAgentOutcome::Completed(completed)) => {
+            let result_text = crate::utils::forked_agent::extract_result_text(
+                &completed.messages,
+                "Command completed",
+            );
+            crate::utils::debug::log_for_debugging(&format!(
+                "Forked slash command /{command_name} completed with agent {agent_id}"
+            ));
+            let typed = format!("/{display_name} {args}");
+            answered(
+                vec![
+                    RenderableMessage::user_blocks(
+                        Uuid::new_v4().to_string(),
+                        crate::utils::messages::prepare_user_content(
+                            crate::utils::string_utils::JsTrim::js_trim(typed.as_str()).to_string(),
+                            preceding_input_blocks,
+                        ),
+                    ),
+                    local_command_output_message(
+                        Uuid::new_v4().to_string(),
+                        format!("\n{result_text}\n"),
+                        false,
+                    ),
+                ],
+                Some(result_text),
+            )
+        }
+        Ok(RunAgentOutcome::Backgrounded(_)) => failed(
+            stderr(format!(
+                "Error: Command {command_name} forked execution was backgrounded unexpectedly"
+            )),
+            preceding_input_blocks,
+        ),
+        Err(error) if error.is::<run_agent::AgentExecutionAborted>() => failed(
+            RenderableMessage::user(
+                Uuid::new_v4().to_string(),
+                crate::utils::messages::INTERRUPT_MESSAGE,
+            ),
+            preceding_input_blocks,
+        ),
+        Err(error) => failed(
+            stderr(crate::utils::errors::js_error_string(&error)),
+            preceding_input_blocks,
+        ),
+    }
 }
 
 /// Maps to: CC `processSlashCommand.tsx:1114-1263#getMessagesForPromptSlashCommand`.
@@ -1982,6 +2191,30 @@ fn process_slash_command_inner(
     // CC :507-510 forwards parsedArgs without a second trim.
     let args = parsed.args.as_str();
     if command.kind == CommandKind::Prompt {
+        // CC `:953-962`.
+        if let Some(skill) = command.prompt_command.as_ref().filter(|skill| {
+            skill.execution_context == crate::skills::load_skills_dir::SkillExecutionContext::Fork
+        }) {
+            crate::utils::suggestions::skill_usage_tracking::record_skill_usage(
+                commands::get_command_name(command),
+            );
+            return ProcessUserInputBaseResult {
+                messages: Vec::new(),
+                should_query: false,
+                allowed_tools: None,
+                local_action: Some(SlashCommandAction::ForkedSlashCommand {
+                    command_name: command.name.to_string(),
+                    display_name: commands::get_command_name(command).to_string(),
+                    args: args.to_string(),
+                    skill: skill.clone(),
+                    preceding_input_blocks,
+                }),
+                query_source: QuerySource::Prompt,
+                model: None,
+                effort: None,
+                result_text: None,
+            };
+        }
         return get_messages_for_prompt_slash_command(
             command,
             args,
