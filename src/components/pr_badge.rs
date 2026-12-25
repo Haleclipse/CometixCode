@@ -2,14 +2,7 @@
 
 use iocraft::prelude::*;
 
-/// Maps to: CC `utils/ghPrStatus.ts#PrReviewState` values consumed by PrBadge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrReviewState {
-    Approved,
-    ChangesRequested,
-    Pending,
-    Merged,
-}
+pub use crate::utils::gh_pr_status::PrReviewState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrStatusColor {
@@ -34,7 +27,7 @@ pub fn get_pr_status_color(state: Option<PrReviewState>) -> Option<PrStatusColor
         Some(PrReviewState::ChangesRequested) => Some(PrStatusColor::Error),
         Some(PrReviewState::Pending) => Some(PrStatusColor::Warning),
         Some(PrReviewState::Merged) => Some(PrStatusColor::Merged),
-        None => None,
+        Some(PrReviewState::Draft | PrReviewState::Closed) | None => None,
     }
 }
 

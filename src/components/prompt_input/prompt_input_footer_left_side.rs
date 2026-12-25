@@ -364,6 +364,13 @@ fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyE
     let has_task_items =
         crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
     let theme = hooks.use_context::<Theme>();
+    // CC `:216`, `:232`.
+    let (columns, _) = hooks.use_terminal_size();
+    let pr_status = crate::hooks::use_pr_status::use_pr_status(
+        &mut hooks,
+        props.is_loading,
+        is_pr_status_enabled(),
+    );
 
     // Matches the source's first ModeIndicator return. Bash mode replaces the
     // permission/task/hint composition.
@@ -381,6 +388,18 @@ fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyE
     let primary_item_count =
         usize::from(has_active_mode) + usize::from(has_background_tasks) + usize::from(has_teams);
     let show_mode_hint = primary_item_count < 2;
+    // CC `:350-360`: the badge is short, so it shows on an 80-column
+    // terminal beside one primary item.
+    let pr_badge = match (&pr_status.number, &pr_status.url, pr_status.review_state) {
+        (Some(number), Some(url), Some(review_state))
+            if is_pr_status_enabled()
+                && primary_item_count < 2
+                && (primary_item_count == 0 || columns >= 80) =>
+        {
+            Some((*number, url.clone(), review_state))
+        }
+        _ => None,
+    };
     let has_teammate_pills = tasks_state.has_teammate_pills();
 
     let mode_part = has_mode_part(props.permission_mode).then(|| {
@@ -432,6 +451,19 @@ fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyE
                         Text(content: " · Enter to view".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
                     }))
                 }
+            }
+            .into_any(),
+        );
+    }
+    // CC `:423-432`.
+    if let Some((number, url, review_state)) = pr_badge {
+        parts.push(
+            element! {
+                crate::components::pr_badge::PrBadge(
+                    number: number,
+                    url: url,
+                    review_state: Some(review_state),
+                )
             }
             .into_any(),
         );
@@ -615,6 +647,13 @@ fn PermissionModePart(
             }))
         }
     }
+}
+
+/// Maps to: CC `isPrStatusEnabled()` (`:702-704`).
+fn is_pr_status_enabled() -> bool {
+    crate::utils::config::load_global_config()
+        .pr_status_footer_enabled
+        .unwrap_or(true)
 }
 
 #[cfg(test)]

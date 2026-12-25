@@ -45,6 +45,7 @@ pub mod use_min_display_time;
 pub mod use_notify_after_timeout;
 pub mod use_paste_handler;
 pub mod use_plugin_recommendation_base;
+pub mod use_pr_status;
 pub mod use_prompt_suggestion;
 pub mod use_queue_processor;
 pub mod use_scheduled_tasks;

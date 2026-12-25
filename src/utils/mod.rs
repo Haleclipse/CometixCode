@@ -99,6 +99,7 @@ pub mod fuse;
 pub mod generic_process_utils;
 pub mod get_worktree_paths;
 pub mod get_worktree_paths_portable;
+pub mod gh_pr_status;
 pub mod git;
 pub mod git_diff;
 pub mod git_settings;
