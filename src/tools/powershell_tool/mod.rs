@@ -49,6 +49,11 @@ const PS_READ_COMMANDS: [&str; 11] = [
 /// `PS_SEMANTIC_NEUTRAL_COMMANDS`.
 const PS_SEMANTIC_NEUTRAL_COMMANDS: [&str; 2] = ["write-output", "write-host"];
 
+/// Maps to: CC `PowerShellTool.tsx:190-191` `PROGRESS_THRESHOLD_MS`,
+/// `PROGRESS_INTERVAL_MS`.
+const PROGRESS_THRESHOLD_MS: u64 = 2_000;
+const PROGRESS_INTERVAL_MS: u64 = 1_000;
+
 /// Maps to: CC `PowerShellTool.tsx:193` `ASSISTANT_BLOCKING_BUDGET_MS`.
 const ASSISTANT_BLOCKING_BUDGET_MS: u64 = 15_000;
 
@@ -352,29 +357,86 @@ impl PowerShellExecutionError {
     }
 }
 
-/// Maps to: CC `PowerShellTool.tsx:863-1265` `runPowerShellCommand` — its
-/// timeout, the pre-flight checks and `exec` (`:902-976`), then the settled
-/// result and the `finally` cleanup (`:1255-1264`). Not ported: explicit
-/// `run_in_background`, the auto-background `onTimeout` handler, the
-/// assistant-mode budget, interrupt backgrounding, Ctrl+B, the background
-/// hint (`:1217-1240`) and the progress loop (`:977-1254`); the command runs
-/// in the foreground until it settles.
+/// Maps to: CC `runPowerShellCommand`'s nested `spawnBackgroundTask()`
+/// (`:978-999`).
+fn spawn_background_task(
+    command: &str,
+    description: &str,
+    shell_command: &crate::utils::shell_command::ShellCommand,
+    context: &crate::tool::ToolUseContext,
+    tool_use_id: Option<&str>,
+) -> Result<String, String> {
+    crate::tasks::local_shell_task::spawn_shell_task(
+        crate::tasks::local_shell_task::LocalShellSpawnInput {
+            command: command.to_string(),
+            description: description.to_string(),
+            shell_command: shell_command.clone(),
+            tool_use_id: tool_use_id.map(ToOwned::to_owned),
+            agent_id: context.agent_id.clone(),
+            kind: None,
+        },
+        context.app_store.store_for_tasks(),
+    )
+}
+
+/// Maps to: CC `runPowerShellCommand`'s nested `startBackgrounding(...)`
+/// (`:1001-1052`): a registered foreground task moves in place, else a task is
+/// spawned. `None` when the command had already settled.
 ///
-/// What a user sees from that gap: submitting a new message while a command
-/// runs neither backgrounds it nor (with background tasks disabled) kills it
-/// (CC `:1178-1194`), so the tool blocks until the command ends;
-/// `run_in_background: true` is ignored and the command runs in the
-/// foreground (`:1087-1104`); and when the timeout fires, a command CC would
-/// move to the background (`:1054-1062`; all but `Start-Sleep`/`sleep`, and
-/// only while background tasks are enabled) is killed instead, with
-/// `Command timed out after ...`.
+/// The caller holds the foreground slot's lock, which CC has no need of: the
+/// timeout runs on the monitor thread here, and must not interleave with the
+/// tool thread registering or moving the same command.
+fn start_backgrounding(
+    command: &str,
+    description: &str,
+    shell_command: &crate::utils::shell_command::ShellCommand,
+    context: &crate::tool::ToolUseContext,
+    tool_use_id: Option<&str>,
+    foreground_task_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(id) = foreground_task_id {
+        let moved = crate::tasks::local_shell_task::background_existing_foreground_task(
+            id,
+            shell_command,
+            description,
+            context.app_store.store_for_tasks(),
+            tool_use_id,
+            false,
+        );
+        return Ok(moved.then(|| id.to_string()));
+    }
+    spawn_background_task(command, description, shell_command, context, tool_use_id).map(Some)
+}
+
+/// Maps to: CC `PowerShellTool.tsx:863-1267` `runPowerShellCommand`. The
+/// progress records it yields are not reported yet (`PowerShellProgress`).
 fn run_powershell_command(
     args: &serde_json::Value,
     command: &str,
     context: &crate::tool::ToolUseContext,
     prevent_cwd_changes: bool,
-) -> crate::utils::shell_command::ExecResult {
-    use crate::utils::shell_command::ExecResult;
+    tool_use_id: Option<&str>,
+) -> Result<crate::utils::shell_command::ExecResult, String> {
+    use crate::utils::shell_command::{ExecResult, ShellCommandStatus};
+
+    let description = args
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .filter(|description| !description.is_empty())
+        .unwrap_or(command);
+    let run_in_background = args
+        .get("run_in_background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let background_disabled = *IS_BACKGROUND_TASKS_DISABLED;
+    // Rust-only write gate: with session writes off nothing can move to the
+    // background (`write_gate`).
+    let write_enabled = crate::utils::session_storage::is_session_write_enabled();
+    if run_in_background && !background_disabled && !write_enabled {
+        return Err(
+            crate::tools::shared::write_gate::BACKGROUND_COMMAND_DISABLED_ERROR.to_string(),
+        );
+    }
 
     // `Math.min(timeout || getDefaultTimeoutMs(), getMaxTimeoutMs())`, then
     // Node's `setTimeout` coercion: a delay outside 1..=2^31-1 is 1ms.
@@ -391,17 +453,17 @@ fn run_powershell_command(
     };
 
     let should_auto_background =
-        !*IS_BACKGROUND_TASKS_DISABLED && is_autobackgrounding_allowed(command);
+        !background_disabled && is_autobackgrounding_allowed(command) && write_enabled;
 
     if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
         // Pre-flight failure: pwsh not installed. Return code 0 so call()
         // surfaces this as a graceful stderr message rather than throwing
         // ShellError — the command never ran, so there is no meaningful
         // non-zero exit to report.
-        return ExecResult {
+        return Ok(ExecResult {
             stderr: "PowerShell is not available on this system.".to_string(),
             ..Default::default()
-        };
+        });
     }
 
     let dangerously_disable_sandbox = args
@@ -436,25 +498,249 @@ fn run_powershell_command(
             // Pre-flight failure: spawn/exec rejected before the command ran.
             // Use code 0 so call() returns stderr gracefully instead of
             // throwing ShellError.
-            return ExecResult {
+            return Ok(ExecResult {
                 stderr: format!("Failed to execute PowerShell command: {error}"),
                 ..Default::default()
-            };
+            });
         }
     };
 
-    let result = shell_command.wait_result();
-    shell_command.cleanup();
-    result
+    let foreground_task_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let background_task_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    if should_auto_background {
+        let command = command.to_string();
+        let description = description.to_string();
+        let shell = shell_command.clone();
+        let context = context.clone();
+        let tool_use_id = tool_use_id.map(ToOwned::to_owned);
+        let foreground = std::sync::Arc::clone(&foreground_task_id);
+        let background = std::sync::Arc::clone(&background_task_id);
+        shell_command.on_timeout(move || {
+            let registered = foreground
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match start_backgrounding(
+                &command,
+                &description,
+                &shell,
+                &context,
+                tool_use_id.as_deref(),
+                registered.as_deref(),
+            ) {
+                Ok(Some(id)) => {
+                    if let Ok(mut slot) = background.lock() {
+                        *slot = Some(id);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => shell.kill(),
+            }
+        });
+    }
+
+    // An explicit request is honored whatever the command (`:1087-1104`).
+    if run_in_background && !background_disabled {
+        let id = spawn_background_task(command, description, &shell_command, context, tool_use_id)?;
+        return Ok(ExecResult {
+            background_task_id: Some(id),
+            ..Default::default()
+        });
+    }
+
+    let started = std::time::Instant::now();
+    let mut next_progress = started + std::time::Duration::from_millis(PROGRESS_THRESHOLD_MS);
+    let mut full_output = String::new();
+    let mut interrupt_backgrounding_started = false;
+    let mut assistant_auto_backgrounded = false;
+    loop {
+        if let Some(mut result) =
+            shell_command.wait_result_timeout(std::time::Duration::from_millis(50))
+        {
+            if let Some(id) = result.background_task_id.take() {
+                // Backgrounded as it finished: a completed command, with no
+                // notification to follow (`:1141-1161`).
+                crate::tasks::local_shell_task::mark_task_notified(
+                    &id,
+                    context.app_store.store_for_tasks(),
+                );
+                let output = shell_command.task_output();
+                if output.stdout_to_file() && !output.output_file_redundant() {
+                    result.output_file_path = Some(output.path().display().to_string());
+                    result.output_file_size = Some(output.output_file_size());
+                    result.output_task_id = Some(output.task_id().to_string());
+                }
+                shell_command.cleanup();
+            } else if shell_command.status() != ShellCommandStatus::Backgrounded
+                && background_task_id.lock().is_ok_and(|id| id.is_none())
+            {
+                if let Some(id) = foreground_task_id.lock().ok().and_then(|id| id.clone()) {
+                    crate::tasks::local_shell_task::unregister_foreground(
+                        &id,
+                        context.app_store.store_for_tasks(),
+                    );
+                }
+                shell_command.cleanup();
+            }
+            return Ok(result);
+        }
+
+        // Backgrounded by the timeout or an interrupt (`:1166-1176`).
+        if let Some(id) = background_task_id.lock().ok().and_then(|id| id.clone()) {
+            return Ok(ExecResult {
+                stdout: if interrupt_backgrounding_started {
+                    full_output
+                } else {
+                    String::new()
+                },
+                background_task_id: Some(id),
+                assistant_auto_backgrounded: Some(assistant_auto_backgrounded),
+                ..Default::default()
+            });
+        }
+
+        // A new message was submitted: background instead of killing
+        // (`:1178-1194`).
+        if !interrupt_backgrounding_started
+            && context.abort_controller.reason().as_deref() == Some("interrupt")
+            && shell_command.status() == ShellCommandStatus::Running
+        {
+            if background_disabled || !write_enabled {
+                interrupt_backgrounding_started = true;
+                shell_command.kill();
+            } else {
+                let registered = foreground_task_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The timeout may have taken the command since the check.
+                if shell_command.status() == ShellCommandStatus::Running {
+                    interrupt_backgrounding_started = true;
+                    if let Some(progress) = shell_command.task_output().poll_progress() {
+                        full_output = progress.all_lines;
+                    }
+                    if let Some(id) = start_backgrounding(
+                        command,
+                        description,
+                        &shell_command,
+                        context,
+                        tool_use_id,
+                        registered.as_deref(),
+                    )? {
+                        if let Ok(mut slot) = background_task_id.lock() {
+                            *slot = Some(id);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        if shell_command.status() == ShellCommandStatus::Backgrounded {
+            // Ctrl+B on the registered foreground task (`:1196-1208`).
+            if foreground_task_id.lock().is_ok_and(|id| id.is_some())
+                && shell_command.was_backgrounded_by_user()
+            {
+                return Ok(ExecResult {
+                    background_task_id: Some(shell_command.task_output().task_id().to_string()),
+                    backgrounded_by_user: true,
+                    ..Default::default()
+                });
+            }
+            // The timeout runs on the monitor thread, which backgrounds the
+            // command before its id reaches the slot: wait for it.
+            continue;
+        }
+
+        // Assistant mode (`:1067-1085`).
+        if !assistant_auto_backgrounded
+            && started.elapsed() >= std::time::Duration::from_millis(ASSISTANT_BLOCKING_BUDGET_MS)
+            && shell_command.status() == ShellCommandStatus::Running
+            && crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::Kairos,
+            )
+            && crate::bootstrap::state::get_kairos_active()
+            && context.agent_id.is_none()
+            && !background_disabled
+            && write_enabled
+            && !run_in_background
+        {
+            let registered = foreground_task_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if shell_command.status() == ShellCommandStatus::Running {
+                assistant_auto_backgrounded = true;
+                if let Some(id) = start_backgrounding(
+                    command,
+                    description,
+                    &shell_command,
+                    context,
+                    tool_use_id,
+                    registered.as_deref(),
+                )? {
+                    if let Ok(mut slot) = background_task_id.lock() {
+                        *slot = Some(id);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if std::time::Instant::now() >= next_progress {
+            next_progress =
+                std::time::Instant::now() + std::time::Duration::from_millis(PROGRESS_INTERVAL_MS);
+            if let Some(progress) = shell_command.task_output().poll_progress() {
+                full_output = progress.all_lines;
+            }
+            // The command may have ended or been handed off while the output
+            // was read; the checks above take it.
+            if shell_command.status() != ShellCommandStatus::Running {
+                continue;
+            }
+            // Register the command as a foreground task, so Ctrl+B can
+            // background it, and mount the hint (`:1214-1240`). A context
+            // with no `setToolJSX` does neither.
+            if context.set_local_ui.is_set() && !background_disabled && write_enabled {
+                {
+                    let mut registered = foreground_task_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Registering a command the timeout just moved would put
+                    // its task back in the foreground.
+                    if shell_command.status() != ShellCommandStatus::Running {
+                        continue;
+                    }
+                    if registered.is_none() {
+                        *registered = Some(crate::tasks::local_shell_task::register_foreground(
+                            crate::tasks::local_shell_task::LocalShellSpawnInput {
+                                command: command.to_string(),
+                                description: description.to_string(),
+                                shell_command: shell_command.clone(),
+                                tool_use_id: tool_use_id.map(ToOwned::to_owned),
+                                agent_id: context.agent_id.clone(),
+                                kind: None,
+                            },
+                            context.app_store.store_for_tasks(),
+                        ));
+                    }
+                }
+                context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+                    element: crate::tool::LocalUiElement::BackgroundHint,
+                    should_hide_prompt_input: false,
+                    should_continue_animation: true,
+                    show_spinner: true,
+                }));
+            }
+        }
+    }
 }
 
 /// Execute a permitted PowerShell tool use.
 /// Maps to: CC `tools/PowerShellTool/PowerShellTool.tsx:595-854` `call`. The
-/// `Out` it returns, or the error it throws; `run_powershell_command` lists
-/// the backgrounding half that is not ported.
+/// `Out` it returns, or the error it throws. `tool_use_id` is
+/// `toolUseContext.toolUseId`, which a direct caller does not set.
 pub(crate) fn powershell_output(
     args: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
+    tool_use_id: Option<&str>,
 ) -> Result<PowerShellOutput, PowerShellExecutionError> {
     // Load-bearing guard. Maps to: CC `PowerShellTool.tsx:602-608` — direct
     // callers (`promptShellExecution.ts`, `processBashCommand.tsx`) bypass
@@ -476,12 +762,12 @@ pub(crate) fn powershell_output(
     let is_main_thread = context.agent_id.is_none();
     let mut result = {
         // CC `PowerShellTool.tsx:851-853`: the `finally` takes the background
-        // hint down. Mounting it belongs to the progress loop, which is not
-        // ported (see `run_powershell_command`); the rest of `call` after the
-        // run is synchronous, so clearing here is clearing at its end.
+        // hint down. The rest of `call` after the run is synchronous, so
+        // clearing here is clearing at its end.
         let _finally = crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
-        run_powershell_command(args, command, context, !is_main_thread)
-    };
+        run_powershell_command(args, command, context, !is_main_thread, tool_use_id)
+    }
+    .map_err(PowerShellExecutionError::error)?;
     // Rust-only no-write fallback: without an output file, ShellCommand pipes
     // the child's stderr apart from its stdout. CC's file mode gives the
     // child one fd for both (`Shell.ts:289-313`), so the child's stderr joins
@@ -874,14 +1160,14 @@ impl crate::tool::ToolCall for PowerShellTool {
     fn call<'a>(
         &'a self,
         args: &'a serde_json::Value,
-        _request: &'a crate::types::permissions::PermissionRequest,
+        request: &'a crate::types::permissions::PermissionRequest,
         context: &'a crate::tool::ToolUseContext,
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         _parent_message: Option<&'a crate::types::message::AssistantMessage>,
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match powershell_output(args, context) {
+            match powershell_output(args, context, Some(&request.tool_use_id)) {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::PowerShell(output),
                     new_messages: Vec::new(),
@@ -1236,7 +1522,123 @@ mod tests {
         command: &str,
         context: &crate::tool::ToolUseContext,
     ) -> Result<PowerShellOutput, PowerShellExecutionError> {
-        powershell_output(&serde_json::json!({ "command": command }), context)
+        powershell_output(&serde_json::json!({ "command": command }), context, None)
+    }
+
+    // The paths that return before the command settles (`:1087-1104`,
+    // `:1054-1062`, `:1178-1194`).
+    #[test]
+    fn explicit_timeout_and_interrupt_backgrounding_return_a_task_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let run = |args: serde_json::Value, context: &crate::tool::ToolUseContext| {
+            powershell_output(&args, context, None)
+                .unwrap_or_else(|error| panic!("{}", error.content()))
+        };
+
+        let context = crate::tool::ToolUseContext::default();
+        let explicit = run(
+            serde_json::json!({ "command": "Start-Sleep 1", "run_in_background": true }),
+            &context,
+        );
+        assert!(explicit.background_task_id.is_some());
+        assert!(!explicit.interrupted);
+
+        // Long enough for pwsh to start before the timeout fires.
+        let timed_out = run(
+            serde_json::json!({ "command": "'a'; Start-Sleep 10", "timeout": 5000 }),
+            &context,
+        );
+        assert!(timed_out.background_task_id.is_some());
+        assert_eq!(timed_out.assistant_auto_backgrounded, Some(false));
+
+        // Unlike the timeout's, an interrupt's result carries the output so
+        // far.
+        let interrupted = crate::tool::ToolUseContext::default();
+        let interrupt = interrupt_after(&interrupted, 6);
+        let moved = run(
+            serde_json::json!({ "command": "'b'; Start-Sleep 15" }),
+            &interrupted,
+        );
+        interrupt.join().unwrap();
+        assert!(moved.background_task_id.is_some());
+        assert!(!moved.interrupted);
+        assert!(moved.stdout.contains('b'), "{:?}", moved.stdout);
+    }
+
+    fn interrupt_after(
+        context: &crate::tool::ToolUseContext,
+        seconds: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let abort = context.abort_controller.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            abort.abort_with_reason("interrupt");
+        })
+    }
+
+    // With nothing able to move to the background, an interrupt kills
+    // (`:1185-1193`).
+    #[test]
+    fn interrupt_kills_when_nothing_can_be_backgrounded() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let _closed = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
+        let context = crate::tool::ToolUseContext::default();
+        let interrupt = interrupt_after(&context, 3);
+        let args = serde_json::json!({ "command": "Start-Sleep 30" });
+
+        let stopped = powershell_output(&args, &context, None)
+            .unwrap_or_else(|error| panic!("{}", error.content()));
+
+        interrupt.join().unwrap();
+        assert!(stopped.interrupted);
+        assert!(stopped.background_task_id.is_none());
+    }
+
+    // Ctrl+B on the registered command, and no task left behind by one that
+    // ends in the foreground (`:1196-1240`, `:1255-1264`).
+    #[test]
+    fn a_registered_command_moves_on_ctrl_b_and_is_unregistered_when_it_ends() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let (shown, hints) = std::sync::mpsc::channel();
+        let mut context = crate::tool::ToolUseContext::default();
+        context.set_local_ui = crate::tool::SetLocalUi::new(move |args| {
+            let _ = shown.send(args.is_some());
+        });
+        let run = |command: &str| {
+            powershell_output(&serde_json::json!({ "command": command }), &context, None)
+                .unwrap_or_else(|error| panic!("{}", error.content()))
+        };
+
+        let finished = run("Start-Sleep 4");
+        assert!(finished.background_task_id.is_none());
+        assert!(context.app_store.store_for_tasks().get().tasks.is_empty());
+        // Drained, so the next command's hint is the next one received.
+        let shown: Vec<bool> = hints.try_iter().collect();
+        assert!(shown.contains(&true));
+
+        let ui = context.clone();
+        let ctrl_b = std::thread::spawn(move || {
+            let shown = hints.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(shown, Ok(true));
+            assert!(crate::tasks::local_shell_task::background_all(
+                ui.app_store.store_for_tasks()
+            ));
+        });
+        let moved = run("Start-Sleep 10");
+        ctrl_b.join().unwrap();
+        assert_eq!(moved.backgrounded_by_user, Some(true));
+        assert!(moved.background_task_id.is_some());
     }
 
     /// CC `powershellProvider.ts:65` + `Shell.ts:394-411`: on the main thread

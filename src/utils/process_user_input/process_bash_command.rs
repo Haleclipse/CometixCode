@@ -42,10 +42,10 @@ pub fn use_powershell() -> bool {
 ///
 /// `context` is the turn's, controller included, with a setter of the
 /// command's own (`:70-76`), which keeps what the tool sets for the next
-/// progress render; having one is also what lets Bash register the command
-/// as a foreground task past its threshold (`BashTool.tsx:1427-1445`), whose
-/// cleanup kills it at exit. PowerShell's progress loop is not ported
-/// (`run_powershell_command`), so it reports no progress.
+/// progress render; having one is also what lets the shell tool register the
+/// command as a foreground task past its threshold (`BashTool.tsx:1427-1445`),
+/// whose cleanup kills it at exit. PowerShell's progress records are not
+/// ported yet (`run_powershell_command`), so it reports no progress.
 pub fn execute_bash_command(
     input: &str,
     mut context: crate::tool::ToolUseContext,
@@ -74,7 +74,7 @@ pub fn execute_bash_command(
         "dangerouslyDisableSandbox": true,
     });
     if use_powershell() {
-        return match crate::tools::powershell_tool::powershell_output(&args, &context) {
+        return match crate::tools::powershell_tool::powershell_output(&args, &context, None) {
             Ok(output) => {
                 let stdout = output.stdout.clone();
                 let stderr = output.stderr.clone();

@@ -230,7 +230,7 @@ fn execute_powershell_prompt_command(
     pattern: &str,
 ) -> Result<String, MalformedCommandError> {
     // CC `promptShellExecution.ts:115` `shellTool.call({ command }, context)`.
-    match crate::tools::powershell_tool::powershell_output(input, context) {
+    match crate::tools::powershell_tool::powershell_output(input, context, None) {
         Ok(output) => {
             let (stdout, stderr) = (output.stdout.clone(), output.stderr.clone());
             Ok(processed_output(
