@@ -198,9 +198,15 @@ fn compile_term_patterns(terms: &[String]) -> std::collections::HashMap<String, 
     patterns
 }
 
-fn tool_search_hint(tool_name: &str) -> String {
-    crate::services::tools::tool_execution::find_tool_call(tool_name)
-        .and_then(|call| call.search_hint())
+/// CC `tool.searchHint?.toLowerCase() ?? ''` (`ToolSearchTool.ts:243`, `:264`):
+/// an MCP tool's from its `_meta`, a built-in's from its definition.
+fn tool_search_hint(tool: &crate::types::tools::Tool) -> String {
+    tool.search_hint
+        .as_deref()
+        .or_else(|| {
+            crate::services::tools::tool_execution::find_tool_call(&tool.name)
+                .and_then(|call| call.search_hint())
+        })
         .unwrap_or_default()
         .to_lowercase()
 }
@@ -340,7 +346,7 @@ pub(crate) fn tool_search_matches(
         }
         let parsed = parse_tool_name(&tool.name);
         let desc_normalized = tool_search_description(&tool.name, tools).to_lowercase();
-        let hint_normalized = tool_search_hint(&tool.name);
+        let hint_normalized = tool_search_hint(tool);
         required_terms.iter().all(|term| {
             let pattern = term_patterns.get(term);
             parsed.parts.iter().any(|part| part == term)
@@ -359,7 +365,7 @@ pub(crate) fn tool_search_matches(
             let parsed = parse_tool_name(&tool.name);
             // CC :262 — the same resolved read as the pre-filter above.
             let desc_normalized = tool_search_description(&tool.name, tools).to_lowercase();
-            let hint_normalized = tool_search_hint(&tool.name);
+            let hint_normalized = tool_search_hint(tool);
             let mut score = 0usize;
             for term in &scoring_terms {
                 let pattern = term_patterns.get(term);
@@ -511,6 +517,29 @@ impl crate::tool::ToolCall for ToolSearchTool {
 
 #[cfg(test)]
 mod tests {
+    // An MCP tool's `_meta` hint scores, and `alwaysLoad` keeps it out of the
+    // deferred set (`client.ts:1779-1785`, `prompt.ts:63-65`).
+    #[test]
+    fn an_mcp_tools_meta_hint_scores_and_always_load_is_never_deferred() {
+        let mcp = |name: &str, hint: Option<&str>, always_load: bool| crate::types::tools::Tool {
+            name: format!("mcp__srv__{name}"),
+            description: "Does a thing".into(),
+            is_mcp: true,
+            search_hint: hint.map(str::to_string),
+            always_load,
+            ..Default::default()
+        };
+        let hinted = mcp("grab", Some("Screenshot Capture"), false);
+        let eager = mcp("pinned", None, true);
+        assert!(super::prompt::is_deferred_tool(&hinted));
+        assert!(!super::prompt::is_deferred_tool(&eager));
+        let tools = vec![hinted, mcp("other", None, false)];
+        assert_eq!(
+            super::tool_search_matches("capture", &tools, &tools, 5),
+            vec!["mcp__srv__grab"]
+        );
+    }
+
     #[test]
     fn tool_search_consumes_task_behavior_defer_and_search_hint_metadata() {
         let tools = vec![

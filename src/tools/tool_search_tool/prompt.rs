@@ -31,6 +31,10 @@ pub fn get_prompt() -> String {
 /// implemented `should_defer`. `ToolSearch`, `Agent`, and
 /// `Brief`/`SendUserMessage` remain eager like CC.
 pub fn is_deferred_tool(tool: &crate::types::tools::Tool) -> bool {
+    // An explicit opt-out, checked before any other rule (`prompt.ts:63-65`).
+    if tool.always_load {
+        return false;
+    }
     if tool.name == TOOL_SEARCH_TOOL_NAME || tool.name == "Agent" || tool.name == "SendUserMessage"
     {
         return false;

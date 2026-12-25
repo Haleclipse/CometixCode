@@ -514,10 +514,28 @@ fn mcp_tool_from_server_tool(
     skip_prefix: bool,
     tool: rmcp::model::Tool,
 ) -> crate::types::tools::Tool {
+    use crate::utils::string_utils::is_js_whitespace;
     let server_name = client.name.as_str();
     let annotations = tool.annotations.unwrap_or_default();
     let tool_name = tool.name.to_string();
     let description = tool.description.map(|description| description.to_string());
+    let meta = tool.meta.as_deref();
+    // `_meta` is open to any server, and a newline would inject lines into the
+    // deferred-tool list: `.replace(/\s+/g, ' ').trim() || undefined`.
+    let search_hint = meta
+        .and_then(|meta| meta.get("anthropic/searchHint"))
+        .and_then(Value::as_str)
+        .map(|hint| {
+            hint.split(is_js_whitespace)
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|hint| !hint.is_empty());
+    let always_load = meta
+        .and_then(|meta| meta.get("anthropic/alwaysLoad"))
+        .and_then(Value::as_bool)
+        == Some(true);
     crate::types::tools::Tool {
         name: if skip_prefix {
             tool_name.clone()
@@ -547,6 +565,8 @@ fn mcp_tool_from_server_tool(
             client.clone(),
         )),
         mcp_rendering_overrides: mcp_rendering_overrides(server_name, &client.config),
+        search_hint,
+        always_load,
         ..Default::default()
     }
 }

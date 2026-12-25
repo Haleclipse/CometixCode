@@ -280,6 +280,16 @@ pub struct Tool {
     /// set when it is fetched; `None` keeps the default MCP ones.
     #[serde(skip)]
     pub mcp_rendering_overrides: Option<McpRenderingOverrides>,
+    /// Maps to: CC `Tool.searchHint` of an MCP tool, from its
+    /// `_meta['anthropic/searchHint']` (`client.ts:1779-1784`). A built-in's
+    /// is its `ToolCall::search_hint`.
+    #[serde(skip)]
+    pub search_hint: Option<String>,
+    /// Maps to: CC `Tool.alwaysLoad` (`Tool.ts:443-449`), set from an MCP
+    /// tool's `_meta['anthropic/alwaysLoad'] === true` (`client.ts:1785`):
+    /// never deferred.
+    #[serde(skip)]
+    pub always_load: bool,
     /// Maps to: CC `Tool.strict` after model/gate filtering in `toolToAPISchema`.
     pub strict: Option<bool>,
 }
