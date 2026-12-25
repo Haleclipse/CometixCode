@@ -6627,8 +6627,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // register and last change last as long as CC's mount.
     let mut prompt_vim_refs = hooks.use_ref(crate::hooks::use_vim_input::VimRefs::default);
     // Maps to: CC REPL-owned controlled `input`; PromptInput may unmount while
-    // a local command panel is shown, but unsent text survives remount.
-    let prompt_input_snapshot = hooks.use_state(String::new);
+    // a local command panel is shown, but unsent text survives remount. It
+    // starts as what was typed before the REPL was ready (`REPL.tsx:1816-1818`).
+    let prompt_input_snapshot = hooks.use_state(crate::utils::early_input::consume_early_input);
     let mut restored_input =
         hooks.use_state(|| Option::<crate::components::prompt_input::PromptInputTextUpdate>::None);
     // Maps to: CC REPL.tsx:1406 `isPromptInputActive` — true while the user is

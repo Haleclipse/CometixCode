@@ -129,6 +129,8 @@ fn render_screen(
             AppStateProvider(children: children, on_change_app_state: on_change_app_state)
         }
     };
+    // Ink's App ends the early capture as it mounts (`App.tsx:292-295`).
+    crate::utils::early_input::stop_capturing_early_input();
     let rendered = rt.block_on(async {
         app.render_loop()
             .ignore_ctrl_c()

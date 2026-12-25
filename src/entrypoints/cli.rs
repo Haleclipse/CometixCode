@@ -118,6 +118,10 @@ pub fn run() -> ! {
 
     evaluate_import_time_constants();
 
+    // CC `cli.tsx:296-298`: with no fast path taken, keep what is typed
+    // while the rest starts.
+    crate::utils::early_input::start_capturing_early_input(&args);
+
     // Maps to: CC `main.tsx:1104-1120`, which sits in `main()` between the
     // `claude ssh` argv rewrite and Commander's `.parse()`. `args` is
     // `process.argv.slice(2)`: Rust's `args()` puts the binary at [0] where

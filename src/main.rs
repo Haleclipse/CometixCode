@@ -1529,6 +1529,8 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else if resolved_initial_tools.read().is_none() || org_validation.read().is_none() {
         element! {
             View(flex_direction: FlexDirection::Row) {
+                // CC is still capturing here: it has no Ink frame yet.
+                crate::utils::early_input::EarlyInputCollector
                 Spinner
                 Text(content: " Loading commands…".to_string(), wrap: TextWrap::NoWrap)
             }
@@ -1644,6 +1646,9 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         }
                         element! {
                             View(flex_direction: FlexDirection::Row) {
+                                // CC loads before its first Ink frame, so its
+                                // capture is still on.
+                                crate::utils::early_input::EarlyInputCollector
                                 Spinner
                                 Text(
                                     content: " Resuming conversation…".to_string(),
@@ -1718,13 +1723,13 @@ pub fn compute_is_non_interactive(cli_args: &[String], stdout_is_tty: bool) -> b
 }
 
 /// Maps to: CC `main.tsx:1113-1120` — the effect half of the same block.
-///
-/// CC's `stopCapturingEarlyInput()` (`:1114-1116`) has no counterpart: the port
-/// has no `utils/earlyInput.ts` (no `seedEarlyInput`/capture buffer exists to
-/// stop), so only the `setIsInteractive` line ports. `initializeEntrypoint`
-/// (`:1122-1123`) follows it in [`initialize_is_interactive`].
+/// `initializeEntrypoint` (`:1122-1123`) follows it in
+/// [`initialize_is_interactive`].
 pub(crate) fn apply_is_interactive(cli_args: &[String], stdout_is_tty: bool) {
     let is_non_interactive = compute_is_non_interactive(cli_args, stdout_is_tty);
+    if is_non_interactive {
+        crate::utils::early_input::stop_capturing_early_input();
+    }
     let is_interactive = !is_non_interactive;
     crate::bootstrap::state::set_is_interactive(is_interactive);
 }
@@ -2531,6 +2536,9 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         .into_any()
     };
 
+    // CC `ink/components/App.tsx:292-295`: the render loop reads the terminal
+    // from here; what was typed is in the buffer for the REPL.
+    utils::early_input::stop_capturing_early_input();
     if utils::debug::frame_profile_enabled() || utils::debug::frame_timing_log_path().is_some() {
         let stats = Arc::new(Mutex::new(RenderFrameProfileStats::default()));
         let stats_for_callback = Arc::clone(&stats);

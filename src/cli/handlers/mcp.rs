@@ -421,7 +421,9 @@ pub fn mcp_add_from_desktop_handler(scope: Option<&str>, rt: &tokio::runtime::Ru
             AppStateProvider(children: children)
         }
     };
-    // `exitOnCtrlC: true` (`:435`).
+    // `exitOnCtrlC: true` (`:435`). Ink's App ends the early capture as it
+    // mounts (`App.tsx:292-295`).
+    crate::utils::early_input::stop_capturing_early_input();
     let rendered = rt.block_on(async {
         app.render_loop()
             .stdout(crate::utils::asciicast::RecordingStdout(std::io::stdout()))

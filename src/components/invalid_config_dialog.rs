@@ -163,9 +163,11 @@ fn InvalidConfigDialogMount(
 /// ends the process itself. The theme is fixed: the config that names one is
 /// what did not parse.
 pub fn show_invalid_config_dialog(error: ConfigParseError) -> ! {
-    // CC captures what is typed before Ink reads the terminal
-    // (`cli.tsx:297-298`; `utils/earlyInput.ts` is not ported), so no dialog
-    // sees it. Here a typed-ahead `2` would reset the config.
+    // What was typed before Ink reads the terminal is captured
+    // (`cli.tsx:297-298`), so no dialog sees it; a typed-ahead `2` would
+    // reset the config. The capture stops as Ink's App mounts
+    // (`App.tsx:292-295`), and what reached the terminal after it is dropped.
+    crate::utils::early_input::stop_capturing_early_input();
     #[cfg(unix)]
     if std::io::stdin().is_terminal() {
         // SAFETY: only discards the input the descriptor has not read.
