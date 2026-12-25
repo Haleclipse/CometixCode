@@ -10,7 +10,7 @@ pub fn clear_all_plugin_caches() {
     super::plugin_loader::clear_plugin_cache(None);
     super::load_plugin_commands::clear_plugin_command_cache();
     super::load_plugin_commands::clear_plugin_skills_cache();
-    // Agent/output-style caches retain their existing separate owner boundary.
+    // The agent cache retains its existing separate owner boundary.
     super::load_plugin_hooks::clear_plugin_hook_cache();
     if crate::bootstrap::state::get_registered_hooks().is_some() {
         crate::utils::process_runtime::runtime_handle_for_detached_work()
@@ -24,6 +24,9 @@ pub fn clear_all_plugin_caches() {
             });
     }
     super::plugin_options_storage::clear_plugin_options_cache();
+    // `clearAllOutputStylesCache()` too in CC; `get_all_output_styles` is not
+    // memoized here.
+    super::load_plugin_output_styles::clear_plugin_output_style_cache();
 }
 /// Maps to: CC cacheUtils.ts:46-52#clearAllCaches.
 pub fn clear_all_caches() {

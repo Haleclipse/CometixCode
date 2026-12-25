@@ -64,16 +64,43 @@ fn upsert_style_ordered(
     }
 }
 
-/// Maps to CC `constants/outputStyles.ts#getAllOutputStyles` preserving the
-/// `Object.entries(...)` order consumed by `OutputStylePicker`.
+/// `await loadPluginOutputStyles()` for this module's synchronous callers. A
+/// failed load, or a process with no runtime to load on (tests that never
+/// publish one), adds no plugin styles.
 ///
-/// Plugin output style loading (`loadPluginOutputStyles`) remains an explicit
-/// no-op until plugin runtime parity lands; directory styles are now loaded via
-/// the official `.claude/output-styles/*.md` path and source priority.
+/// On a current-thread runtime's thread only a finished load is read: the
+/// load spawns onto the process runtime, which may be this very thread (print
+/// mode's), and waiting here would stop it. Print awaits the load at startup.
+fn plugin_output_styles() -> Vec<OutputStyleConfig> {
+    use futures::FutureExt as _;
+    if crate::utils::process_runtime::runtime_handle_for_detached_work().is_none() {
+        return Vec::new();
+    }
+    let load = crate::utils::plugins::load_plugin_output_styles::load_plugin_output_styles();
+    let on_current_thread_runtime = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+    });
+    let loaded = if on_current_thread_runtime {
+        load.now_or_never()
+    } else {
+        crate::utils::process_runtime::block_on_from_sync(load)
+    };
+    match loaded {
+        Some(Ok(styles)) => styles.as_ref().clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Maps to CC `constants/outputStyles.ts#getAllOutputStyles` preserving the
+/// `Object.entries(...)` order consumed by `OutputStylePicker`: built-in, then
+/// plugin, user, project and managed, each overriding the one before.
 pub fn get_all_output_styles_ordered(cwd: &Path) -> Vec<(String, Option<OutputStyleConfig>)> {
     let mut all_styles = built_in_output_styles_ordered();
     let custom_styles =
         crate::output_styles::load_output_styles_dir::get_output_style_dir_styles(cwd);
+    for style in plugin_output_styles() {
+        upsert_style_ordered(&mut all_styles, style.name.clone(), Some(style));
+    }
     for source in ["userSettings", "projectSettings", "policySettings"] {
         for style in custom_styles.iter().filter(|style| style.source == source) {
             upsert_style_ordered(&mut all_styles, style.name.clone(), Some(style.clone()));
@@ -89,6 +116,39 @@ pub fn get_all_output_styles(cwd: &Path) -> BTreeMap<String, Option<OutputStyleC
 
 /// Maps to CC `constants/outputStyles.ts#getOutputStyleConfig()`.
 pub fn get_output_style_config(settings: &SettingsJson) -> Option<OutputStyleConfig> {
+    // CC `outputStyles.ts:182` `getAllOutputStyles(getCwd())`.
+    let cwd = crate::utils::cwd::get_cwd();
+    let all_styles = get_all_output_styles_ordered(&cwd);
+
+    // A plugin can force its style whatever the setting (`:184-204`); the
+    // first in `Object.values` order wins.
+    let forced: Vec<&OutputStyleConfig> = all_styles
+        .iter()
+        .filter_map(|(_, style)| style.as_ref())
+        .filter(|style| style.source == "plugin" && style.force_for_plugin == Some(true))
+        .collect();
+    if let Some(first) = forced.first() {
+        if forced.len() > 1 {
+            crate::utils::debug::log_for_debugging_with_level(
+                &format!(
+                    "Multiple plugins have forced output styles: {}. Using: {}",
+                    forced
+                        .iter()
+                        .map(|style| style.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    first.name
+                ),
+                crate::utils::debug::DebugLogLevel::Warn,
+            );
+        }
+        crate::utils::debug::log_for_debugging(&format!(
+            "Using forced plugin output style: {}",
+            first.name
+        ));
+        return Some((*first).clone());
+    }
+
     let style = settings
         .output_style
         .as_deref()
@@ -99,9 +159,7 @@ pub fn get_output_style_config(settings: &SettingsJson) -> Option<OutputStyleCon
         return None;
     }
 
-    // CC `outputStyles.ts:182` `getAllOutputStyles(getCwd())`.
-    let cwd = crate::utils::cwd::get_cwd();
-    get_all_output_styles(&cwd)
+    all_styles
         .into_iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(style))
         .and_then(|(_, config)| config)

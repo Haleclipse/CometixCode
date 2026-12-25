@@ -9,6 +9,7 @@ pub mod install_counts;
 pub mod installed_plugins_manager;
 pub mod load_plugin_agents;
 pub mod load_plugin_hooks;
+pub mod load_plugin_output_styles;
 pub mod lsp_plugin_integration;
 pub mod managed_plugins;
 pub mod marketplace_helpers;

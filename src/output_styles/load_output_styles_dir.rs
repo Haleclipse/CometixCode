@@ -60,8 +60,10 @@ pub fn get_output_style_dir_styles(cwd: &Path) -> Vec<OutputStyleConfig> {
 }
 
 /// Maps to: CC `outputStyles/loadOutputStylesDir.ts#clearOutputStyleCaches`.
-/// Current Rust loader is synchronous and uncached, so clearing is a safe no-op.
-pub fn clear_output_style_caches() {}
+/// The directory loader here is uncached; the plugin styles are not.
+pub fn clear_output_style_caches() {
+    crate::utils::plugins::load_plugin_output_styles::clear_plugin_output_style_cache();
+}
 
 #[cfg(test)]
 mod tests {

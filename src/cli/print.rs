@@ -1432,6 +1432,10 @@ async fn headless_launch_commands(
     let commands = tokio::task::spawn_blocking(move || crate::commands::get_commands(&cwd))
         .await
         .map_err(|error| error.to_string())?;
+    // CC awaits `getOutputStyleConfig()` where it builds the system prompt;
+    // here that reader is synchronous and does not wait on this runtime's
+    // thread, so the plugin styles are loaded now, awaited on it.
+    let _ = crate::utils::plugins::load_plugin_output_styles::load_plugin_output_styles().await;
     let mut commands = crate::main::headless_commands(&commands, config.disable_slash_commands);
     commands.extend(mcp_state.commands.iter().cloned());
     Ok(std::sync::Arc::new(commands))
