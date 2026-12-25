@@ -759,9 +759,10 @@ fn shell_timeout_ms_from_progress(
     progress_messages: &[crate::types::message::ToolUseProgressMessage],
 ) -> Option<u64> {
     match progress_messages.last()? {
-        crate::types::message::ToolUseProgressMessage::BashProgress { timeout_ms, .. } => {
-            *timeout_ms
-        }
+        crate::types::message::ToolUseProgressMessage::BashProgress { timeout_ms, .. }
+        | crate::types::message::ToolUseProgressMessage::PowerShellProgress {
+            timeout_ms, ..
+        } => *timeout_ms,
         _ => None,
     }
 }

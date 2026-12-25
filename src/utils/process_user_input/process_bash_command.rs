@@ -44,8 +44,7 @@ pub fn use_powershell() -> bool {
 /// command's own (`:70-76`), which keeps what the tool sets for the next
 /// progress render; having one is also what lets the shell tool register the
 /// command as a foreground task past its threshold (`BashTool.tsx:1427-1445`),
-/// whose cleanup kills it at exit. PowerShell's progress records are not
-/// ported yet (`run_powershell_command`), so it reports no progress.
+/// whose cleanup kills it at exit.
 pub fn execute_bash_command(
     input: &str,
     mut context: crate::tool::ToolUseContext,
@@ -74,7 +73,26 @@ pub fn execute_bash_command(
         "dangerouslyDisableSandbox": true,
     });
     if use_powershell() {
-        return match crate::tools::powershell_tool::powershell_output(&args, &context, None) {
+        let mut progress = |data: crate::tools::powershell_tool::PowerShellProgressData| {
+            on_progress(BashModeProgressUpdate {
+                progress: crate::components::bash_mode_progress::BashModeShellProgress {
+                    output: data.output,
+                    full_output: data.full_output,
+                    elapsed_time_seconds: Some(data.elapsed_time_seconds),
+                    total_lines: Some(data.total_lines),
+                    total_bytes: Some(data.total_bytes),
+                    timeout_ms: data.timeout_ms,
+                },
+                background_hint: background_hint.load(Ordering::Acquire),
+            });
+        };
+        let outcome = crate::tools::powershell_tool::powershell_output(
+            &args,
+            &context,
+            None,
+            Some(&mut progress),
+        );
+        return match outcome {
             Ok(output) => {
                 let stdout = output.stdout.clone();
                 let stderr = output.stderr.clone();

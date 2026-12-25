@@ -1234,6 +1234,15 @@ fn tool_use_progress_auxiliary_element(
                 // tool's own `setToolJSX` UI, not a progress row.
                 task_id: _,
                 timeout_ms,
+            })
+            | Some(ToolUseProgressMessage::PowerShellProgress {
+                output,
+                full_output,
+                elapsed_time_seconds,
+                total_lines,
+                total_bytes,
+                task_id: _,
+                timeout_ms,
             }) => element! {
                 ShellProgressMessage(
                     output: output.clone(),

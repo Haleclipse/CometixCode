@@ -471,7 +471,19 @@ fn normalize_progress_message(progress: &crate::types::message::ProgressMessage)
             elapsed_time_seconds,
             task_id,
             ..
+        }
+        | ToolUseProgressMessage::PowerShellProgress {
+            elapsed_time_seconds,
+            task_id,
+            ..
         } => {
+            // CC `:191-192`.
+            let tool_name = match &progress.data {
+                ToolUseProgressMessage::PowerShellProgress { .. } => {
+                    crate::tools::powershell_tool::tool_name::POWERSHELL_TOOL_NAME
+                }
+                _ => BASH_TOOL_NAME,
+            };
             if !crate::utils::env_utils::is_env_truthy(
                 crate::utils::process_env::var("CLAUDE_CODE_REMOTE").as_deref(),
             ) && crate::utils::process_env::var("CLAUDE_CODE_CONTAINER_ID")
@@ -503,7 +515,7 @@ fn normalize_progress_message(progress: &crate::types::message::ProgressMessage)
             let mut value = serde_json::Map::new();
             value.insert("type".into(), "tool_progress".into());
             value.insert("tool_use_id".into(), progress.tool_use_id.clone().into());
-            value.insert("tool_name".into(), BASH_TOOL_NAME.into());
+            value.insert("tool_name".into(), tool_name.into());
             value.insert(
                 "parent_tool_use_id".into(),
                 progress.parent_tool_use_id.clone().into(),

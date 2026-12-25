@@ -408,14 +408,27 @@ fn start_backgrounding(
     spawn_background_task(command, description, shell_command, context, tool_use_id).map(Some)
 }
 
-/// Maps to: CC `PowerShellTool.tsx:863-1267` `runPowerShellCommand`. The
-/// progress records it yields are not reported yet (`PowerShellProgress`).
+/// Maps to: CC the records `runPowerShellCommand` yields (`:881-892`).
+pub(crate) struct PowerShellProgressData {
+    pub(crate) output: String,
+    pub(crate) full_output: String,
+    pub(crate) elapsed_time_seconds: u64,
+    pub(crate) total_lines: usize,
+    /// 0 while the output is all in memory.
+    pub(crate) total_bytes: u64,
+    pub(crate) task_id: String,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+/// Maps to: CC `PowerShellTool.tsx:863-1267` `runPowerShellCommand`;
+/// `on_progress` takes what it yields.
 fn run_powershell_command(
     args: &serde_json::Value,
     command: &str,
     context: &crate::tool::ToolUseContext,
     prevent_cwd_changes: bool,
     tool_use_id: Option<&str>,
+    mut on_progress: Option<&mut dyn FnMut(PowerShellProgressData)>,
 ) -> Result<crate::utils::shell_command::ExecResult, String> {
     use crate::utils::shell_command::{ExecResult, ShellCommandStatus};
 
@@ -549,7 +562,12 @@ fn run_powershell_command(
 
     let started = std::time::Instant::now();
     let mut next_progress = started + std::time::Duration::from_millis(PROGRESS_THRESHOLD_MS);
+    // What the last read of the output gave; a tick that reads nothing
+    // reports it again.
     let mut full_output = String::new();
+    let mut last_output = String::new();
+    let mut last_total_lines = 0;
+    let mut last_total_bytes = 0;
     let mut interrupt_backgrounding_started = false;
     let mut assistant_auto_backgrounded = false;
     loop {
@@ -689,6 +707,13 @@ fn run_powershell_command(
                 std::time::Instant::now() + std::time::Duration::from_millis(PROGRESS_INTERVAL_MS);
             if let Some(progress) = shell_command.task_output().poll_progress() {
                 full_output = progress.all_lines;
+                last_output = progress.last_lines;
+                last_total_lines = progress.total_lines;
+                last_total_bytes = if progress.is_incomplete {
+                    progress.total_bytes
+                } else {
+                    0
+                };
             }
             // The command may have ended or been handed off while the output
             // was read; the checks above take it.
@@ -729,6 +754,22 @@ fn run_powershell_command(
                     show_spinner: true,
                 }));
             }
+            if let Some(report) = on_progress.as_deref_mut() {
+                report(PowerShellProgressData {
+                    output: last_output.clone(),
+                    full_output: full_output.clone(),
+                    elapsed_time_seconds: started.elapsed().as_secs(),
+                    total_lines: last_total_lines,
+                    total_bytes: last_total_bytes,
+                    task_id: shell_command.task_output().task_id().to_string(),
+                    // `...(timeout ? { timeoutMs } : undefined)`: 0 is none.
+                    timeout_ms: args
+                        .get("timeout")
+                        .and_then(serde_json::Value::as_f64)
+                        .is_some_and(|timeout| timeout != 0.0)
+                        .then_some(timeout_ms),
+                });
+            }
         }
     }
 }
@@ -741,6 +782,7 @@ pub(crate) fn powershell_output(
     args: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
     tool_use_id: Option<&str>,
+    on_progress: Option<&mut dyn FnMut(PowerShellProgressData)>,
 ) -> Result<PowerShellOutput, PowerShellExecutionError> {
     // Load-bearing guard. Maps to: CC `PowerShellTool.tsx:602-608` — direct
     // callers (`promptShellExecution.ts`, `processBashCommand.tsx`) bypass
@@ -765,7 +807,14 @@ pub(crate) fn powershell_output(
         // hint down. The rest of `call` after the run is synchronous, so
         // clearing here is clearing at its end.
         let _finally = crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
-        run_powershell_command(args, command, context, !is_main_thread, tool_use_id)
+        run_powershell_command(
+            args,
+            command,
+            context,
+            !is_main_thread,
+            tool_use_id,
+            on_progress,
+        )
     }
     .map_err(PowerShellExecutionError::error)?;
     // Rust-only no-write fallback: without an output file, ShellCommand pipes
@@ -1164,10 +1213,38 @@ impl crate::tool::ToolCall for PowerShellTool {
         context: &'a crate::tool::ToolUseContext,
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         _parent_message: Option<&'a crate::types::message::AssistantMessage>,
-        _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
+        on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match powershell_output(args, context, Some(&request.tool_use_id)) {
+            // `let progressCounter = 0` (`:614`), per call.
+            let mut progress_counter = 0usize;
+            let mut forward = on_progress.map(|progress| {
+                move |update: PowerShellProgressData| {
+                    let tool_use_id = format!("ps-progress-{progress_counter}");
+                    progress_counter += 1;
+                    progress(crate::types::tools::ToolProgress::PowerShellProgress {
+                        parent_tool_use_id: crate::types::ids::ToolUseId(
+                            request.tool_use_id.clone(),
+                        ),
+                        tool_use_id,
+                        output: update.output,
+                        full_output: update.full_output,
+                        elapsed_time_seconds: update.elapsed_time_seconds,
+                        total_lines: update.total_lines,
+                        total_bytes: Some(update.total_bytes),
+                        task_id: Some(update.task_id),
+                        timeout_ms: update.timeout_ms,
+                    });
+                }
+            });
+            match powershell_output(
+                args,
+                context,
+                Some(&request.tool_use_id),
+                forward
+                    .as_mut()
+                    .map(|report| report as &mut dyn FnMut(PowerShellProgressData)),
+            ) {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::PowerShell(output),
                     new_messages: Vec::new(),
@@ -1522,7 +1599,12 @@ mod tests {
         command: &str,
         context: &crate::tool::ToolUseContext,
     ) -> Result<PowerShellOutput, PowerShellExecutionError> {
-        powershell_output(&serde_json::json!({ "command": command }), context, None)
+        powershell_output(
+            &serde_json::json!({ "command": command }),
+            context,
+            None,
+            None,
+        )
     }
 
     // The paths that return before the command settles (`:1087-1104`,
@@ -1535,7 +1617,7 @@ mod tests {
         }
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let run = |args: serde_json::Value, context: &crate::tool::ToolUseContext| {
-            powershell_output(&args, context, None)
+            powershell_output(&args, context, None, None)
                 .unwrap_or_else(|error| panic!("{}", error.content()))
         };
 
@@ -1580,6 +1662,31 @@ mod tests {
         })
     }
 
+    // `call` reports each yielded record (`:631-648`): the first after two
+    // seconds, then one a second.
+    #[test]
+    fn progress_is_reported_from_two_seconds_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let mut records = Vec::new();
+        let mut report = |data: PowerShellProgressData| {
+            records.push((data.elapsed_time_seconds, data.output, data.total_bytes));
+        };
+        let args = serde_json::json!({ "command": "'tick'; Start-Sleep 5" });
+        let context = crate::tool::ToolUseContext::default();
+
+        powershell_output(&args, &context, None, Some(&mut report))
+            .unwrap_or_else(|error| panic!("{}", error.content()));
+
+        assert!(records.len() >= 2, "{records:?}");
+        assert!(records[0].0 >= 2, "{records:?}");
+        let (_, output, total_bytes) = records.last().unwrap();
+        assert!(output.contains("tick"), "{records:?}");
+        assert_eq!(*total_bytes, 0);
+    }
+
     // With nothing able to move to the background, an interrupt kills
     // (`:1185-1193`).
     #[test]
@@ -1593,7 +1700,7 @@ mod tests {
         let interrupt = interrupt_after(&context, 3);
         let args = serde_json::json!({ "command": "Start-Sleep 30" });
 
-        let stopped = powershell_output(&args, &context, None)
+        let stopped = powershell_output(&args, &context, None, None)
             .unwrap_or_else(|error| panic!("{}", error.content()));
 
         interrupt.join().unwrap();
@@ -1616,8 +1723,13 @@ mod tests {
             let _ = shown.send(args.is_some());
         });
         let run = |command: &str| {
-            powershell_output(&serde_json::json!({ "command": command }), &context, None)
-                .unwrap_or_else(|error| panic!("{}", error.content()))
+            powershell_output(
+                &serde_json::json!({ "command": command }),
+                &context,
+                None,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{}", error.content()))
         };
 
         let finished = run("Start-Sleep 4");

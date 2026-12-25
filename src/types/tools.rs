@@ -26,6 +26,19 @@ pub enum ToolProgress {
         task_id: Option<String>,
         timeout_ms: Option<u64>,
     },
+    /// Maps to CC the `onProgress` payload of PowerShellTool's `call`
+    /// (`PowerShellTool.tsx:633-647`), `toolUseID` `ps-progress-N`.
+    PowerShellProgress {
+        parent_tool_use_id: ToolUseId,
+        tool_use_id: String,
+        output: String,
+        full_output: String,
+        elapsed_time_seconds: u64,
+        total_lines: usize,
+        total_bytes: Option<u64>,
+        task_id: Option<String>,
+        timeout_ms: Option<u64>,
+    },
     /// Maps to CC `tools/WebSearchTool/UI.tsx` `WebSearchProgress`
     /// `query_update` rows forwarded through `ToolCallProgress`.
     WebSearchQueryUpdate {

@@ -2017,7 +2017,7 @@ pub enum ToolUseStatus {
 /// CC 2.1.88 vocabulary, with the producer behind every tag:
 /// - `bash_progress`          — `tools/BashTool/BashTool.tsx:900-912`
 /// - `powershell_progress`    — `tools/PowerShellTool/PowerShellTool.tsx:635-647`
-///   (same fields as `bash_progress`; seam: Cometix has no PowerShell tool)
+///   (same fields as `bash_progress`)
 /// - `mcp_progress`           — `services/mcp/client.ts:1847-1855` (started),
 ///   `:1885-1894` (completed), `:1926-1935` (failed), `:3104-3112` (progress)
 /// - `query_update`           — `tools/WebSearchTool/WebSearchTool.ts:347-353`
@@ -2055,6 +2055,17 @@ pub enum ToolUseProgressMessage {
     /// `runShellCommand` yield type (`BashTool.tsx:1123-1132`): `totalBytes`,
     /// `taskId`, and `timeoutMs` are the only optional keys.
     BashProgress {
+        output: String,
+        full_output: String,
+        elapsed_time_seconds: u64,
+        total_lines: usize,
+        total_bytes: Option<u64>,
+        task_id: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+    /// CC `powershell_progress` (`PowerShellTool.tsx:635-647`): the same keys,
+    /// `totalBytes` always a number.
+    PowerShellProgress {
         output: String,
         full_output: String,
         elapsed_time_seconds: u64,
@@ -2146,6 +2157,7 @@ impl ToolUseProgressMessage {
     pub fn wire_type(&self) -> &'static str {
         match self {
             Self::BashProgress { .. } => "bash_progress",
+            Self::PowerShellProgress { .. } => "powershell_progress",
             Self::QueryUpdate { .. } => "query_update",
             Self::SearchResultsReceived { .. } => "search_results_received",
             Self::WaitingForTask { .. } => "waiting_for_task",

@@ -1842,44 +1842,32 @@ pub(crate) fn apply_assistant_delta_to_agent_messages(
 /// usage in CC too, and Rust's owned `Box<Message>` clone reproduces that
 /// exactly. Pinned end to end by
 /// `agent_progress_usage_is_the_emission_time_snapshot_like_cc`.
-/// Maps to: CC `AgentTool.tsx:1455-1466` — the subagent's `bash_progress`
-/// (yielded by `runAgent`, `runAgent.ts:793-806`, as a recordable message)
-/// goes to the parent's `onProgress` with its own `toolUseID` and data, so
-/// the parent's tool execution files it under the Agent call and the SDK
-/// gets the subagent's `tool_progress` as it does the main agent's.
-/// `powershell_progress` has no producer in the port; other progress stays
-/// inside the subagent.
+/// Maps to: CC `AgentTool.tsx:1455-1466` — the subagent's `bash_progress` and
+/// `powershell_progress` (yielded by `runAgent`, `runAgent.ts:793-806`, as a
+/// recordable message) go to the parent's `onProgress` with their own
+/// `toolUseID` and data, so the parent's tool execution files them under the
+/// Agent call and the SDK gets the subagent's `tool_progress` as it does the
+/// main agent's. Other progress stays inside the subagent.
 fn forward_subagent_tool_progress(
-    progress: crate::types::tools::ToolProgress,
+    mut progress: crate::types::tools::ToolProgress,
     parent_tool_use_id: Option<&str>,
     on_progress: Option<ToolCallProgressFn<'_>>,
 ) {
+    use crate::types::tools::ToolProgress;
     let (Some(parent_tool_use_id), Some(on_progress)) = (parent_tool_use_id, on_progress) else {
         return;
     };
-    if let crate::types::tools::ToolProgress::BashProgress {
-        tool_use_id,
-        output,
-        full_output,
-        elapsed_time_seconds,
-        total_lines,
-        total_bytes,
-        task_id,
-        timeout_ms,
+    if let ToolProgress::BashProgress {
+        parent_tool_use_id: parent,
         ..
-    } = progress
+    }
+    | ToolProgress::PowerShellProgress {
+        parent_tool_use_id: parent,
+        ..
+    } = &mut progress
     {
-        on_progress(crate::types::tools::ToolProgress::BashProgress {
-            parent_tool_use_id: crate::types::ids::ToolUseId(parent_tool_use_id.to_string()),
-            tool_use_id,
-            output,
-            full_output,
-            elapsed_time_seconds,
-            total_lines,
-            total_bytes,
-            task_id,
-            timeout_ms,
-        });
+        *parent = crate::types::ids::ToolUseId(parent_tool_use_id.to_string());
+        on_progress(progress);
     }
 }
 

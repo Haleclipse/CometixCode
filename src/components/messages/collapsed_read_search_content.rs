@@ -523,8 +523,7 @@ pub fn CollapsedReadSearchContent(
     }
 
     // CC `:296-325` — the slowest in-progress shell command's progress, after
-    // 2s, on the hint's last line. CC also reads `powershell_progress`
-    // (`:307-310`); this port has no PowerShell progress variant (seam).
+    // 2s, on the hint's last line.
     let shell_progress_suffix = if is_fullscreen && is_active_group {
         let slowest = tool_use_ids
             .iter()
@@ -536,6 +535,11 @@ pub fn CollapsedReadSearchContent(
                     .last()?
                 {
                     ToolUseProgressMessage::BashProgress {
+                        elapsed_time_seconds,
+                        total_lines,
+                        ..
+                    }
+                    | ToolUseProgressMessage::PowerShellProgress {
                         elapsed_time_seconds,
                         total_lines,
                         ..
