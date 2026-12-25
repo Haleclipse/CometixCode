@@ -92,16 +92,19 @@ async fn execute_compact_hooks_in_parallel(
                     .await;
                     (command.command.clone(), result)
                 }
-                crate::schemas::hooks::RegisteredHook::Command(
-                    crate::schemas::hooks::HookCommand::Http(http),
-                ) => {
-                    let outside = super::env::outside_result_from_http(
-                        http,
-                        event,
-                        input,
-                        Some(abort_controller),
-                    )
-                    .await;
+                crate::schemas::hooks::RegisteredHook::Command(config) => {
+                    let outside = match config {
+                        crate::schemas::hooks::HookCommand::Http(http) => {
+                            super::env::outside_result_from_http(
+                                http,
+                                event,
+                                input,
+                                Some(abort_controller),
+                            )
+                            .await
+                        }
+                        model_hook => super::env::outside_result_from_model_hook(model_hook),
+                    };
                     // The callers read a process result: the output on the
                     // stream its success names.
                     let (stdout, stderr) = if outside.succeeded {
@@ -115,19 +118,6 @@ async fn execute_compact_hooks_in_parallel(
                             stdout,
                             stderr,
                             status: i32::from(!outside.succeeded),
-                            aborted: false,
-                            backgrounded: false,
-                        },
-                    )
-                }
-                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
-                    super::exec::log_unwired_hook(unwired, event);
-                    (
-                        unwired.content().to_string(),
-                        super::CommandExecResult {
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            status: 0,
                             aborted: false,
                             backgrounded: false,
                         },

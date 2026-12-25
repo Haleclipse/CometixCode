@@ -347,7 +347,7 @@ impl HandlePromptSubmit {
             &input.to_js_string(),
             mode,
             hook_session_id,
-            &context.abort_controller,
+            &context,
         )
         .await?;
         // The command's own message, which comes first.

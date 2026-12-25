@@ -1589,8 +1589,19 @@ async fn resolve_headless_ask_async(
         tool_use_context
             .map(|context| context.app_store.clone())
             .unwrap_or_default(),
+        tool_use_context.map(context_for_permission_hooks),
     )
     .await
+}
+
+/// The context prompt hooks query with, without the conversation: a
+/// PermissionRequest hook is given no `messages`.
+fn context_for_permission_hooks(
+    context: &crate::tool::ToolUseContext,
+) -> crate::tool::ToolUseContext {
+    let mut context = context.clone();
+    context.messages = Vec::new();
+    context
 }
 
 /// The body of [`resolve_headless_ask_async`], over OWNED inputs only.
@@ -1634,6 +1645,7 @@ async fn resolve_headless_ask_owned(
     agent_id: Option<String>,
     agent_type: Option<String>,
     app_store: crate::tool::AppStoreRef,
+    tool_use_context: Option<crate::tool::ToolUseContext>,
 ) -> HasPermissionsToUseToolResult {
     let loaded = crate::services::hooks::load_hooks_config();
     let mut config = loaded.config;
@@ -1690,6 +1702,7 @@ async fn resolve_headless_ask_owned(
             agent_type.as_deref(),
             Vec::new(),
             abort_controller.as_ref(),
+            tool_use_context.as_ref(),
         )
         .await;
         for result in &results {
@@ -1844,6 +1857,7 @@ fn resolve_headless_ask_sync(
     let app_store = tool_use_context
         .map(|context| context.app_store.clone())
         .unwrap_or_default();
+    let hook_context = tool_use_context.map(context_for_permission_hooks);
     let fallback_request = request.clone();
     let resolved = crate::utils::process_runtime::block_on_from_sync(resolve_headless_ask_owned(
         input,
@@ -1852,6 +1866,7 @@ fn resolve_headless_ask_sync(
         agent_id,
         agent_type,
         app_store,
+        hook_context,
     ));
     match resolved {
         Some(result) => result,

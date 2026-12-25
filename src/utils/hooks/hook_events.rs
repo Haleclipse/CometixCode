@@ -188,9 +188,18 @@ pub fn emit_hook_progress(event: HookProgressEvent) {
 
 /// Maps to: CC `emitHookResponse(...)`.
 pub fn emit_hook_response(event: HookResponseEvent) {
-    // CC always writes full hook output to debug logs here. Cometix keeps that
-    // observability boundary for future tracing integration but does not emit
-    // telemetry/analytics from this module.
+    // Always log the full output to the debug log (`hookEvents.ts:163-169`).
+    let output = [&event.stdout, &event.stderr, &event.output]
+        .into_iter()
+        .find(|text| !text.is_empty());
+    if let Some(output) = output {
+        crate::utils::debug::log_for_debugging(&format!(
+            "Hook {} ({}) {}:\n{output}",
+            event.hook_name,
+            event.hook_event,
+            event.outcome.as_str()
+        ));
+    }
     emit(HookExecutionEvent::Response(event));
 }
 

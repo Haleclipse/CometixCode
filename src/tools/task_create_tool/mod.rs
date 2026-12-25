@@ -118,8 +118,7 @@ pub(crate) fn task_create_output(input: &serde_json::Value) -> Result<TaskCreate
 async fn run_task_created_hooks(
     output: &TaskCreateOutput,
     description: Option<&str>,
-    agent_id: Option<&str>,
-    abort: Option<&crate::tool::AbortController>,
+    context: Option<&crate::tool::ToolUseContext>,
 ) -> Result<Result<(), String>, String> {
     // CC `TaskCreateTool.ts:93-103` passes `context` as
     // `executeTaskCreatedHooks`' ninth argument, which reaches
@@ -128,11 +127,11 @@ async fn run_task_created_hooks(
     // (`utils/hooks.ts:2001-2010`, `:1541-1563`). `load_hooks_config()` covers
     // only settings + registered hooks, so a session-registered TaskCreated
     // hook (agent frontmatter / skill) never ran. Gate mirrors CC `:1516`.
-    let session_id = agent_id
-        .map(str::to_string)
+    let session_id = context
+        .and_then(|context| context.agent_id.clone())
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
     let config = crate::services::hooks::load_hooks_config_with_session_hooks(&session_id);
-    run_task_created_hooks_with_config(&config, output, description, abort).await
+    run_task_created_hooks_with_config(&config, output, description, context).await
 }
 
 /// Config-injecting half, mirroring `handle_stop_hooks_with_config`'s split:
@@ -141,7 +140,7 @@ async fn run_task_created_hooks_with_config(
     config: &crate::services::hooks::RegisteredHooks,
     output: &TaskCreateOutput,
     description: Option<&str>,
-    abort: Option<&crate::tool::AbortController>,
+    context: Option<&crate::tool::ToolUseContext>,
 ) -> Result<Result<(), String>, String> {
     let results = crate::services::hooks::task::execute_task_created_hooks(
         config,
@@ -153,7 +152,8 @@ async fn run_task_created_hooks_with_config(
         crate::utils::teammate::get_team_name(None).as_deref(),
         Vec::new(),
         // CC `context?.abortController?.signal` (`:100`).
-        abort,
+        context.map(|context| &context.abort_controller),
+        context,
     )
     .await;
     if let Some(thrown) = results.thrown {
@@ -254,14 +254,7 @@ impl crate::tool::ToolCall for TaskCreateTool {
             // A batch that throws fails the call the same way, with the task
             // left in place.
             let description = args.get("description").and_then(|value| value.as_str());
-            match run_task_created_hooks(
-                &output,
-                description,
-                context.agent_id.as_deref(),
-                Some(&context.abort_controller),
-            )
-            .await
-            {
+            match run_task_created_hooks(&output, description, Some(context)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(feedback)) => {
                     crate::utils::tasks::delete_task(
@@ -384,10 +377,14 @@ mod tests {
             },
         };
 
+        let agent = |id: &str| crate::tool::ToolUseContext {
+            agent_id: Some(id.to_string()),
+            ..Default::default()
+        };
         let blocked =
-            super::run_task_created_hooks(&output, None, Some("agent-task-create"), None).await;
+            super::run_task_created_hooks(&output, None, Some(&agent("agent-task-create"))).await;
         let other_agent =
-            super::run_task_created_hooks(&output, None, Some("some-other-agent"), None).await;
+            super::run_task_created_hooks(&output, None, Some(&agent("some-other-agent"))).await;
         session_hooks::clear_all_session_hooks();
 
         assert_eq!(

@@ -1018,10 +1018,7 @@ fn parse_hooks_from_frontmatter(
             return None;
         }
     };
-    serde_json::from_value::<crate::services::hooks::HooksConfig>(
-        crate::schemas::hooks::command_hook_projection(&parsed),
-    )
-    .ok()
+    serde_json::from_value::<crate::services::hooks::HooksConfig>(parsed).ok()
 }
 
 fn parse_skill_frontmatter_fields(

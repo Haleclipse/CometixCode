@@ -264,16 +264,6 @@ pub fn function_hook_without_messages(
 pub const FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT: &str =
     "Internal error: function hook executed outside REPL context";
 
-/// A prompt or agent hook this build does not run yet. The load leaves them
-/// out, so nothing gets here until it lets them through.
-pub fn log_unwired_hook(hook: &crate::schemas::hooks::HookCommand, event: super::HookEvent) {
-    crate::utils::debug::log_for_debugging(&format!(
-        "Skipping {} hook for {}: this build does not run it",
-        hook.hook_type(),
-        event.as_str()
-    ));
-}
-
 /// Maps to: CC `utils/hooks.ts:3174-3178` — the `logError` that goes with
 /// [`FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT`].
 pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {

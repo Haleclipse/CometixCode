@@ -16,6 +16,7 @@ pub async fn execute_pre_tool_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     crate::utils::debug::log_for_debugging(&format!(
         "executePreToolHooks called for tool: {tool_name}"
@@ -41,6 +42,7 @@ pub async fn execute_pre_tool_hooks(
         &base_env,
         abort_controller,
         on_progress,
+        tool_use_context,
     )
     .await
 }
@@ -75,6 +77,7 @@ mod tests {
             &serde_json::json!({"file_path": "/tmp/source.txt"}),
             &HookContext::default(),
             vec![],
+            None,
             None,
             None,
         )

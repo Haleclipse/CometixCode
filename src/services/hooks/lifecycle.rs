@@ -49,6 +49,8 @@ pub enum HookProgress {
         tool_use_id: String,
         hook_event: String,
         command: String,
+        /// A prompt hook's prompt (`hooks.ts:2104`).
+        prompt_text: Option<String>,
         status_message: Option<String>,
         total: usize,
     },
@@ -122,6 +124,9 @@ pub(super) struct EventExecution<'a> {
     /// CC `messages?: Message[]`, which only `executeStopHooks` passes
     /// (`:3694`); a function hook needs it (`:2165-2179`).
     pub(super) messages: Option<&'a std::sync::Arc<[crate::types::message::Message]>>,
+    /// CC `toolUseContext?: ToolUseContext`, which the prompt and agent hooks
+    /// need: Stop, UserPromptSubmit, TaskCreated and TaskCompleted pass it.
+    pub(super) tool_use_context: Option<&'a crate::tool::ToolUseContext>,
     /// CC `forceSyncExecution?: boolean` (`:1960`, `:1971`), handed to
     /// `execCommandHook` (`:2459`): an async hook is waited for instead of
     /// backgrounded. Only SessionStart (`:3874`) and Setup (`:3906`) take
@@ -197,6 +202,7 @@ pub async fn execute_session_start_hooks(
             abort,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution,
         },
     )
@@ -233,6 +239,7 @@ pub async fn execute_setup_hooks(
             abort,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution,
         },
     )
@@ -269,6 +276,7 @@ pub async fn execute_stop_hooks(
     subagent_id: Option<&str>,
     messages: Option<&std::sync::Arc<[crate::types::message::Message]>>,
     agent_type: Option<&str>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<AggregatedHookResult> {
     // CC hooks.ts:3653,3670-3685: a subagent stops with SubagentStop, never Stop.
     let event = if subagent_id.is_some_and(|id| !id.is_empty()) {
@@ -327,6 +335,7 @@ pub async fn execute_stop_hooks(
             abort,
             progress,
             messages,
+            tool_use_context,
             force_sync_execution: false,
         },
     )
@@ -372,6 +381,7 @@ pub async fn execute_stop_failure_hooks(
             abort: None,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution: false,
         },
     )
@@ -410,6 +420,7 @@ pub async fn execute_notification_hooks(
             abort: None,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution: false,
         },
     )
@@ -532,16 +543,19 @@ pub async fn execute_session_end_hooks(
                 attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
                 (result, failure)
             }
-            crate::schemas::hooks::RegisteredHook::Command(
-                crate::schemas::hooks::HookCommand::Http(http),
-            ) => {
-                let outside = super::env::outside_result_from_http(
-                    http,
-                    HookEvent::SessionEnd,
-                    input_str,
-                    signal,
-                )
-                .await;
+            crate::schemas::hooks::RegisteredHook::Command(config) => {
+                let outside = match config {
+                    crate::schemas::hooks::HookCommand::Http(http) => {
+                        super::env::outside_result_from_http(
+                            http,
+                            HookEvent::SessionEnd,
+                            input_str,
+                            signal,
+                        )
+                        .await
+                    }
+                    model_hook => super::env::outside_result_from_model_hook(model_hook),
+                };
                 let failure = (!outside.succeeded && !outside.output.is_empty()).then(|| {
                     format!(
                         "SessionEnd hook [{}] failed: {}\n",
@@ -558,10 +572,6 @@ pub async fn execute_session_end_hooks(
                     ..Default::default()
                 };
                 (result, failure)
-            }
-            crate::schemas::hooks::RegisteredHook::Command(unwired) => {
-                super::exec::log_unwired_hook(unwired, HookEvent::SessionEnd);
-                (HookResult::default(), None)
             }
         }
     }))
@@ -620,6 +630,7 @@ async fn execute_event(
         abort,
         progress,
         messages,
+        tool_use_context,
         force_sync_execution,
     } = execution;
 
@@ -668,6 +679,7 @@ async fn execute_event(
                 tool_use_id: batch_tool_use_id.clone(),
                 hook_event: event.as_str().to_string(),
                 command,
+                prompt_text: hook_prompt_text(&hook.hook),
                 status_message,
                 total,
             })
@@ -821,30 +833,51 @@ async fn execute_event(
                         }
                     }
                 }
-                crate::schemas::hooks::RegisteredHook::Command(
-                    crate::schemas::hooks::HookCommand::Http(http),
-                ) => match executor {
+                crate::schemas::hooks::RegisteredHook::Command(config) => match executor {
                     Executor::InRepl {
                         tool_use_id,
                         hook_name,
-                    } => {
-                        in_repl_http_hook_result(
-                            http,
-                            event,
-                            hook_name,
-                            tool_use_id,
-                            &hook_display_text(&hook.hook),
-                            input_str,
-                            abort,
-                        )
-                        .await
-                    }
+                    } => match config {
+                        crate::schemas::hooks::HookCommand::Http(http) => {
+                            in_repl_http_hook_result(
+                                http,
+                                event,
+                                hook_name,
+                                tool_use_id,
+                                &hook_display_text(&hook.hook),
+                                input_str,
+                                abort,
+                            )
+                            .await
+                        }
+                        model_hook => {
+                            in_repl_model_hook_result(
+                                model_hook,
+                                event,
+                                hook_name,
+                                tool_use_id,
+                                &hook_display_text(&hook.hook),
+                                input_str,
+                                input.get("agent_type").and_then(serde_json::Value::as_str),
+                                abort,
+                                ModelHookContext {
+                                    tool_use_context,
+                                    messages: messages.map(|messages| &messages[..]),
+                                },
+                            )
+                            .await
+                        }
+                    },
                     // Its callers here (Notification, StopFailure) read no
                     // more than whether it succeeded.
                     Executor::OutsideRepl => {
-                        let outside =
-                            super::env::outside_result_from_http(http, event, input_str, abort)
-                                .await;
+                        let outside = match config {
+                            crate::schemas::hooks::HookCommand::Http(http) => {
+                                super::env::outside_result_from_http(http, event, input_str, abort)
+                                    .await
+                            }
+                            model_hook => super::env::outside_result_from_model_hook(model_hook),
+                        };
                         HookResult {
                             outcome: if outside.succeeded {
                                 HookOutcome::Success
@@ -856,10 +889,6 @@ async fn execute_event(
                         }
                     }
                 },
-                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
-                    super::exec::log_unwired_hook(unwired, event);
-                    HookResult::default()
-                }
             };
 
             // The outer loop's `matchingHooks.find(m => m.hook === result.hook)
@@ -1149,7 +1178,7 @@ pub(super) fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) ->
 }
 
 /// JS truthiness of a JSON value (ECMAScript `ToBoolean`).
-fn is_truthy(value: &serde_json::Value) -> bool {
+pub(crate) fn is_truthy(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
         serde_json::Value::Bool(value) => *value,
@@ -1182,6 +1211,133 @@ fn mismatched_event_error(json: &HookJsonOutput, hook_event: &str, body: &str) -
     Some(format!(
         "Hook returned incorrect event name: expected '{hook_event}' but got '{got}'. Full stdout: {full_stdout}"
     ))
+}
+
+/// The context the in-REPL executor hands its prompt and agent hooks: CC's
+/// `toolUseContext` and `messages`.
+#[derive(Clone, Copy, Default)]
+pub struct ModelHookContext<'a> {
+    pub tool_use_context: Option<&'a crate::tool::ToolUseContext>,
+    pub messages: Option<&'a [crate::types::message::Message]>,
+}
+
+/// One prompt or agent hook's result in the in-REPL family. `config` is one of
+/// those two arms; `agent_type` is the hook input's.
+///
+/// Maps to: CC `executeHooks`' prompt and agent branches (`hooks.ts:2224-2294`)
+/// and the per-hook `catch` a missing context lands in (`:2698-2729`). CC puts
+/// the run's signal under `hook.timeout` or the executor's ten minutes; each
+/// executor's own shorter limit covers that.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn in_repl_model_hook_result(
+    config: &crate::schemas::hooks::HookCommand,
+    event: HookEvent,
+    hook_name: &str,
+    tool_use_id: &str,
+    display_text: &str,
+    json_input: &str,
+    agent_type: Option<&str>,
+    signal: Option<&crate::tool::AbortController>,
+    context: ModelHookContext<'_>,
+) -> HookResult {
+    use crate::schemas::hooks::HookCommand;
+    use crate::utils::hooks::hook_events::{
+        HookResponseEvent, HookResponseOutcome, emit_hook_response,
+    };
+    let start = Instant::now();
+    let kind = config.hook_type();
+    let missing = match (config, context.tool_use_context, context.messages) {
+        (_, None, _) => Some(format!(
+            "ToolUseContext is required for {kind} hooks. This is a bug."
+        )),
+        (HookCommand::Agent(_), Some(_), None) => {
+            Some("Messages are required for agent hooks. This is a bug.".to_string())
+        }
+        _ => None,
+    };
+    let mut result = match (config, context.tool_use_context) {
+        (HookCommand::Prompt(prompt), Some(tool_use_context)) if missing.is_none() => {
+            crate::utils::hooks::exec_prompt_hook::exec_prompt_hook(
+                prompt,
+                hook_name,
+                event,
+                json_input,
+                signal,
+                tool_use_context,
+                context.messages,
+                Some(tool_use_id),
+            )
+            .await
+        }
+        (HookCommand::Agent(agent), Some(tool_use_context)) if missing.is_none() => {
+            let never = crate::tool::AbortController::default();
+            let answer = crate::utils::hooks::exec_agent_hook::exec_agent_hook(
+                agent,
+                hook_name,
+                event,
+                json_input,
+                signal.unwrap_or(&never),
+                tool_use_context,
+                Some(tool_use_id),
+                context.messages.unwrap_or_default(),
+                agent_type,
+            )
+            .await;
+            HookResult {
+                outcome: answer.outcome,
+                message: answer.message,
+                blocking_error: answer.blocking_error,
+                ..Default::default()
+            }
+        }
+        _ => {
+            let error = format!("Failed to run: {}", missing.unwrap_or_default());
+            emit_hook_response(HookResponseEvent {
+                hook_id: uuid::Uuid::new_v4().to_string(),
+                hook_name: hook_name.to_string(),
+                hook_event: event.as_str().to_string(),
+                output: error.clone(),
+                stdout: String::new(),
+                stderr: error.clone(),
+                exit_code: Some(1),
+                outcome: HookResponseOutcome::Error,
+            });
+            HookResult {
+                outcome: HookOutcome::NonBlockingError,
+                message: Some(AttachmentMessage::new(Attachment::HookNonBlockingError {
+                    hook_name: hook_name.to_string(),
+                    stderr: error,
+                    stdout: String::new(),
+                    exit_code: 1,
+                    tool_use_id: tool_use_id.to_string(),
+                    hook_event: event.as_str().to_string(),
+                    command: None,
+                    duration_ms: None,
+                })),
+                ..Default::default()
+            }
+        }
+    };
+    // `:2240-2250`: the timing fields, on the two attachments that carry them.
+    if let Some(AttachmentMessage {
+        attachment:
+            Attachment::HookSuccess {
+                command,
+                duration_ms,
+                ..
+            }
+            | Attachment::HookNonBlockingError {
+                command,
+                duration_ms,
+                ..
+            },
+        ..
+    }) = &mut result.message
+    {
+        *command = Some(display_text.to_string());
+        *duration_ms = Some(start.elapsed().as_millis() as u64);
+    }
+    result
 }
 
 /// One HTTP hook's result in the in-REPL family.
@@ -1551,6 +1707,16 @@ pub(super) fn hook_progress_text(
     (hook_display_text(hook), status_message)
 }
 
+/// `hook.type === 'prompt' && { promptText: hook.prompt }` (`hooks.ts:2104`).
+pub(super) fn hook_prompt_text(hook: &crate::schemas::hooks::RegisteredHook) -> Option<String> {
+    match hook {
+        crate::schemas::hooks::RegisteredHook::Command(
+            crate::schemas::hooks::HookCommand::Prompt(prompt),
+        ) => Some(prompt.prompt.clone()),
+        _ => None,
+    }
+}
+
 fn attach_hook_execution_metadata(
     result: &mut HookResult,
     command: &str,
@@ -1613,6 +1779,7 @@ mod tests {
                 abort: None,
                 progress: None,
                 messages: None,
+                tool_use_context: None,
                 force_sync_execution: false,
             },
         )
@@ -2086,6 +2253,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         execute_session_start_hooks(&config, "resume", None, None, None, Vec::new(), None, false)
@@ -2137,6 +2305,7 @@ mod tests {
             false,
             None,
             Vec::new(),
+            None,
             None,
             None,
             None,
@@ -2222,6 +2391,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             )
             .await
@@ -2275,6 +2445,7 @@ mod tests {
                         abort: Some(&abort),
                         progress: None,
                         messages: None,
+                        tool_use_context: None,
                         force_sync_execution: false,
                     },
                 )
@@ -2369,6 +2540,7 @@ mod tests {
             None,
             Vec::new(),
             Some(&abort),
+            None,
             None,
             None,
             None,
@@ -2583,6 +2755,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -2701,6 +2874,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -2754,6 +2928,7 @@ mod tests {
                 abort: None,
                 progress: None,
                 messages: None,
+                tool_use_context: None,
                 force_sync_execution: false,
             },
         )
@@ -2811,6 +2986,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         // The user interrupts once the hooks are running.
         let interrupt = async {
@@ -2844,6 +3020,7 @@ mod tests {
             false,
             None,
             Vec::new(),
+            None,
             None,
             None,
             None,

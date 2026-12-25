@@ -4476,6 +4476,7 @@ mod input_contract_tests {
                 tool_use_id: "toolu-agent-stop".to_string(),
                 hook_event: "SubagentStop".to_string(),
                 command: "exit 1".to_string(),
+                prompt_text: None,
                 status_message: None,
                 total: 1,
             }],

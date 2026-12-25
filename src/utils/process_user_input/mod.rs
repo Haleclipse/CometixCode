@@ -439,7 +439,8 @@ pub fn apply_user_prompt_submit_hook_results(
         }
 
         if hook_result.prevent_continuation {
-            let message = match &hook_result.stop_reason {
+            // A truthiness test (`:214`): an empty reason is none.
+            let message = match hook_result.stop_reason.as_ref().filter(|r| !r.is_empty()) {
                 Some(reason) => format!("Operation stopped by hook: {reason}"),
                 None => "Operation stopped by hook".to_string(),
             };
@@ -516,7 +517,7 @@ pub fn apply_user_prompt_submit_hook_results(
 /// rejection a hook batch that throws leaves `processUserInput` with (CC's
 /// `error.message`), for the caller to handle as CC's does.
 pub async fn process_user_input(
-    params: ProcessUserInputParams,
+    mut params: ProcessUserInputParams,
 ) -> Result<ProcessUserInputBaseResult, String> {
     // The hooks get `getContentText(input) || ''` (`:180`) and the blocking
     // message quotes `${input}` (`:202`): the submitted input, not anything
@@ -540,7 +541,11 @@ pub async fn process_user_input(
         .clone()
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
     // CC `hooks.ts:3850`: the hooks run under `toolUseContext.abortController`.
-    let abort = params.tool_use_context.abort_controller.clone();
+    // CC hands the hooks the same `context` the input was processed with.
+    // They are given no `messages`, so the history is set aside for the copy.
+    let history = std::mem::take(&mut params.tool_use_context.messages);
+    let tool_use_context = params.tool_use_context.clone();
+    params.tool_use_context.messages = history;
 
     let result = process_user_input_base(params).await;
     continue_processed_user_input(
@@ -549,7 +554,7 @@ pub async fn process_user_input(
         &quoted_input,
         permission_mode,
         &session_id,
-        &abort,
+        &tool_use_context,
     )
     .await
 }
@@ -561,15 +566,16 @@ pub async fn process_user_input(
 /// `hook_input` is what the hooks get (`getContentText(input) || ''`,
 /// `:180`), `quoted_input` what a blocking message quotes (`${input}`,
 /// `:202`, [`PromptValue::to_js_string`]); for a string input both are the
-/// string. `abort` is the turn's controller, the signal CC's hooks run under
-/// (`hooks.ts:3850`). `Err` as for [`process_user_input`].
+/// string. `tool_use_context` is the turn's: CC's hooks run under its abort
+/// signal (`hooks.ts:3850`), and prompt hooks query with it. `Err` as for
+/// [`process_user_input`].
 pub(crate) async fn continue_processed_user_input(
     mut result: ProcessUserInputBaseResult,
     hook_input: &str,
     quoted_input: &str,
     permission_mode: &str,
     session_id: &str,
-    abort: &crate::tool::AbortController,
+    tool_use_context: &crate::tool::ToolUseContext,
 ) -> Result<ProcessUserInputBaseResult, String> {
     if !result.should_query {
         return Ok(result);
@@ -594,7 +600,8 @@ pub(crate) async fn continue_processed_user_input(
         hook_input,
         permission_mode,
         Vec::new(),
-        Some(abort),
+        Some(&tool_use_context.abort_controller),
+        Some(tool_use_context),
     )
     .await;
     apply_user_prompt_submit_hook_results(&mut result, quoted_input, &hook_results);

@@ -5,9 +5,8 @@
 //!
 //! These hooks run outside the REPL transcript path and return summaries to the
 //! caller instead of injecting model-visible messages. The outside-REPL
-//! executor runs command, http and callback hooks and refuses a function hook,
-//! as CC's does; prompt and agent hooks do not reach it (the hook config keeps
-//! neither).
+//! executor runs command, http and callback hooks, and refuses function, prompt
+//! and agent hooks, as CC's does.
 
 use super::exec::exec_command_hook;
 use super::load_hooks_config;
@@ -79,6 +78,23 @@ fn match_query_from_hook_input(event: HookEvent, hook_input: &Value) -> Option<S
             .and_then(|value| value.as_str())
             .map(ToString::to_string),
         _ => None,
+    }
+}
+
+/// CC `executeHooksOutsideREPL`'s answer for a prompt or agent hook
+/// (`hooks.ts:3152-3170`): neither runs there.
+pub(super) fn outside_result_from_model_hook(
+    hook: &crate::schemas::hooks::HookCommand,
+) -> HookOutsideReplResult {
+    let kind = if matches!(hook, crate::schemas::hooks::HookCommand::Agent(_)) {
+        "Agent"
+    } else {
+        "Prompt"
+    };
+    HookOutsideReplResult {
+        command: hook.content().to_string(),
+        output: format!("{kind} stop hooks are not yet supported outside REPL"),
+        ..Default::default()
     }
 }
 
@@ -189,8 +205,8 @@ fn outside_result_from_exec(
 }
 
 /// Maps to: CC `executeHooksOutsideREPL(...)` (`hooks.ts:3002-3380`) for the
-/// command, http, callback and function hooks the port runs; prompt and agent
-/// hooks are not registered (`schemas/hooks.rs`).
+/// every hook type: command, http and callback hooks run, the rest are
+/// answered with a refusal.
 ///
 /// `signal` is CC's: a signal already aborted runs no hook (`:3051-3053`),
 /// and each command hook runs under it and its own timeout together
@@ -343,12 +359,8 @@ pub async fn execute_hooks_outside_repl_with_config(
                     crate::schemas::hooks::RegisteredHook::Command(
                         crate::schemas::hooks::HookCommand::Http(http),
                     ) => outside_result_from_http(http, event, json_input, signal).await,
-                    crate::schemas::hooks::RegisteredHook::Command(unwired) => {
-                        super::exec::log_unwired_hook(unwired, event);
-                        HookOutsideReplResult {
-                            command: unwired.content().to_string(),
-                            ..Default::default()
-                        }
+                    crate::schemas::hooks::RegisteredHook::Command(model_hook) => {
+                        outside_result_from_model_hook(model_hook)
                     }
                 }
             }

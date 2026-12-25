@@ -341,6 +341,7 @@ pub async fn handle_stop_hooks_with_config(
         params.tool_use_context.agent_id.as_deref(),
         Some(&messages),
         params.tool_use_context.agent_type.as_deref(),
+        Some(&params.tool_use_context),
     )
     .await;
     let announced = std::mem::take(
@@ -429,6 +430,7 @@ async fn yield_stop_hook_results(
         if let HookProgress::Started {
             tool_use_id,
             command,
+            prompt_text,
             ..
         } = progress
         {
@@ -437,12 +439,10 @@ async fn yield_stop_hook_results(
             }
             stop_hook_tool_use_id = tool_use_id.clone();
             hook_count += 1;
-            // `promptText` is a prompt hook's; the lifecycle executor runs
-            // command, callback and function hooks.
             if !command.is_empty() {
                 hook_infos.push(StopHookInfo {
                     command: Some(command.clone()),
-                    prompt_text: None,
+                    prompt_text: prompt_text.clone(),
                     duration_ms: None,
                     output: None,
                     error: None,
@@ -673,6 +673,8 @@ fn stop_hook_progress_event(
             command,
             status_message,
             total,
+            // Read by the summary, above; the spinner counts and names.
+            prompt_text: _,
         } => super::StopHookProgressEvent::Started {
             tool_use_id,
             hook_event,

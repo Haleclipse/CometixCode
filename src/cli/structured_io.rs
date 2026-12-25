@@ -841,7 +841,7 @@ pub(crate) fn create_can_use_tool(
                     &request,
                     request_id,
                     &context.abort_controller,
-                    context.agent_id.as_deref(),
+                    Some(&context),
                     &context.app_store,
                 )
                 .await;
@@ -864,9 +864,8 @@ pub(crate) fn create_can_use_tool(
 /// request raced against the PermissionRequest hooks, and the
 /// `PermissionToolOutput` response it awaits.
 ///
-/// `agent_id` is CC's `toolUseContext.agentId` (`Tool.ts:245`, "Only set for
-/// subagents"); this port threads it from the same `ToolUseContext` the abort
-/// controller comes from, because the resolver closure has no context of its own.
+/// `tool_use_context` is CC's: the PermissionRequest hooks read its `agentId`
+/// (`Tool.ts:245`, "Only set for subagents"), and prompt hooks query with it.
 ///
 /// Race shape (CC `:561-638`): the SDK prompt is sent immediately and the
 /// hook evaluation starts in parallel. The hook leg always resolves — CC's
@@ -884,7 +883,7 @@ pub(super) async fn request_sdk_tool_permission(
     request: &crate::types::permissions::PermissionRequest,
     request_id: String,
     abort: &crate::tool::AbortController,
-    agent_id: Option<&str>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
     app_store: &crate::tool::AppStoreRef,
 ) -> SdkToolPermission {
     let mut still_pending = None;
@@ -893,7 +892,7 @@ pub(super) async fn request_sdk_tool_permission(
         request,
         request_id,
         abort,
-        agent_id,
+        tool_use_context,
         app_store,
         &mut still_pending,
     )
@@ -919,10 +918,11 @@ async fn sdk_tool_permission_response(
     request: &crate::types::permissions::PermissionRequest,
     request_id: String,
     abort: &crate::tool::AbortController,
-    agent_id: Option<&str>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
     app_store: &crate::tool::AppStoreRef,
     still_pending: &mut Option<PendingPermissionRequest>,
 ) -> crate::types::permissions::PermissionPromptResponse {
+    let agent_id = tool_use_context.and_then(|context| context.agent_id.as_deref());
     let (sender, receiver) = async_channel::bounded(1);
     if !bridge.register_pending(&request_id, sender) {
         // CC `:480-482` — `sendRequest` throws `new Error('Stream closed')`
@@ -991,17 +991,19 @@ async fn sdk_tool_permission_response(
         let request = request.clone();
         let abort = abort.clone();
         let app_store = app_store.clone();
-        // CC reaches the session id through the same `toolUseContext` it hands
-        // `executePermissionRequestHooksForSDK` (`:580`); this port only has
-        // the `agentId` projection of it, which is the half that matters —
-        // `executeHooks` reads `toolUseContext?.agentId ?? getSessionId()`
-        // (`hooks.ts:2003`).
-        let agent_id = agent_id.map(str::to_string);
+        // CC hands `executePermissionRequestHooksForSDK` the `toolUseContext`
+        // (`:580`). The hooks outlive this request and read no conversation,
+        // so their copy carries none.
+        let tool_use_context = tool_use_context.map(|context| {
+            let mut context = context.clone();
+            context.messages = Vec::new();
+            context
+        });
         let hooks = async move {
             execute_permission_request_hooks_for_sdk(
                 &request,
                 &abort,
-                agent_id.as_deref(),
+                tool_use_context.as_ref(),
                 &app_store,
             )
             .await
@@ -1169,13 +1171,17 @@ async fn sdk_tool_permission_response(
 async fn execute_permission_request_hooks_for_sdk(
     request: &crate::types::permissions::PermissionRequest,
     abort: &crate::tool::AbortController,
-    agent_id: Option<&str>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
     app_store: &crate::tool::AppStoreRef,
 ) -> SdkPermissionHooks {
     use crate::types::permissions::{
         PermissionDecisionReason, PermissionPromptChoice, PermissionPromptResponse,
     };
     use SdkPermissionHooks::{Decided, PassedThrough, Rejected};
+
+    // `executeHooks` reads `toolUseContext?.agentId ?? getSessionId()`
+    // (`hooks.ts:2003`).
+    let agent_id = tool_use_context.and_then(|context| context.agent_id.as_deref());
 
     let loaded = crate::services::hooks::load_hooks_config();
     let mut config = loaded.config;
@@ -1207,6 +1213,7 @@ async fn execute_permission_request_hooks_for_sdk(
         None,
         Vec::new(),
         Some(abort),
+        tool_use_context,
     )
     .await;
     for result in &results {
@@ -2760,12 +2767,16 @@ mod tests {
             let (bridge, outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();
             // No SDK response is ever delivered: only the hook can resolve.
+            let subagent = crate::tool::ToolUseContext {
+                agent_id: Some("agent-7".to_string()),
+                ..Default::default()
+            };
             let response = hook_race(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
                 uuid::Uuid::new_v4().to_string(),
                 &abort,
-                Some("agent-7"),
+                Some(&subagent),
                 &crate::tool::AppStoreRef::default(),
             ))
             .await

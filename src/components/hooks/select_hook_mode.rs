@@ -23,20 +23,6 @@ pub fn hook_source_description(hook: &IndividualHookConfig) -> String {
     hook_source_header_display_string(hook.source).to_string()
 }
 
-/// The row's description: CC's source line. Cometix-specific deviation: the
-/// prompt and agent executors are not wired in this build
-/// (`schemas::hooks::command_hook_projection` leaves them out), so those rows
-/// say the hook does not run; CC runs all four and has no such text.
-fn hook_row_description(hook: &IndividualHookConfig) -> String {
-    let source = hook_source_description(hook);
-    use crate::schemas::hooks::HookCommand;
-    if matches!(hook.config, HookCommand::Command(_) | HookCommand::Http(_)) {
-        source
-    } else {
-        format!("{source} · not run by this build")
-    }
-}
-
 #[derive(Props)]
 pub struct SelectHookModeProps<'a> {
     pub selected_event: HookEvent,
@@ -121,7 +107,7 @@ pub fn SelectHookMode<'a>(
                 get_hook_display_text(&hook.config)
             ),
             value: index.to_string(),
-            description: Some(hook_row_description(hook)),
+            description: Some(hook_source_description(hook)),
             ..SelectOptionData::default()
         })
         .collect::<Vec<_>>();
@@ -194,7 +180,10 @@ mod tests {
         }
         .render(Some(100))
         .to_string();
-        // Prompt hooks have no executor in this build; the row says so.
-        assert!(text.contains("not run by this build"), "canvas=\n{text}");
+        assert!(
+            text.contains("[prompt] Review the answer"),
+            "canvas=\n{text}"
+        );
+        assert!(text.contains("(reviewer)"), "canvas=\n{text}");
     }
 }

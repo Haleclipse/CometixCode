@@ -123,26 +123,25 @@ fn task_id_of(input: &serde_json::Value) -> String {
 /// before the block check, as a tool error.
 async fn run_task_completed_hooks(
     input: &serde_json::Value,
-    agent_id: Option<&str>,
-    abort: Option<&crate::tool::AbortController>,
+    context: Option<&crate::tool::ToolUseContext>,
 ) -> Result<Result<(), String>, String> {
     // CC `TaskUpdateTool.ts:235-245` passes `context` as
     // `executeTaskCompletedHooks`' ninth argument, so `executeHooks` keys the
     // config on `toolUseContext.agentId ?? getSessionId()`
     // (`utils/hooks.ts:2003`) and `getHooksConfig` merges that session's own
     // hooks (`:1541-1563`). Same gap and same gate as TaskCreate.
-    let session_id = agent_id
-        .map(str::to_string)
+    let session_id = context
+        .and_then(|context| context.agent_id.clone())
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
     let config = crate::services::hooks::load_hooks_config_with_session_hooks(&session_id);
-    run_task_completed_hooks_with_config(&config, input, abort).await
+    run_task_completed_hooks_with_config(&config, input, context).await
 }
 
 /// Config-injecting half, mirroring `handle_stop_hooks_with_config`.
 async fn run_task_completed_hooks_with_config(
     config: &crate::services::hooks::RegisteredHooks,
     input: &serde_json::Value,
-    abort: Option<&crate::tool::AbortController>,
+    context: Option<&crate::tool::ToolUseContext>,
 ) -> Result<Result<(), String>, String> {
     let Some("completed") = input.get("status").and_then(|value| value.as_str()) else {
         return Ok(Ok(()));
@@ -168,7 +167,8 @@ async fn run_task_completed_hooks_with_config(
         crate::utils::teammate::get_team_name(None).as_deref(),
         Vec::new(),
         // CC `context?.abortController?.signal` (`:242`).
-        abort,
+        context.map(|context| &context.abort_controller),
+        context,
     )
     .await;
     if let Some(thrown) = results.thrown {
@@ -525,13 +525,7 @@ impl crate::tool::ToolCall for TaskUpdateTool {
             // CC returns from the whole function, so a block also drops the
             // other field updates in the same call. A batch that throws
             // rejects the call instead: a tool error, nothing written.
-            match run_task_completed_hooks(
-                args,
-                context.agent_id.as_deref(),
-                Some(&context.abort_controller),
-            )
-            .await
-            {
+            match run_task_completed_hooks(args, Some(context)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     return crate::tool::ToolResult {
@@ -701,16 +695,18 @@ mod tests {
             }),
         );
 
+        let agent = |id: &str| crate::tool::ToolUseContext {
+            agent_id: Some(id.to_string()),
+            ..Default::default()
+        };
         let blocked = super::run_task_completed_hooks(
             &serde_json::json!({"taskId": "4", "status": "completed"}),
-            Some("agent-task-update"),
-            None,
+            Some(&agent("agent-task-update")),
         )
         .await;
         let other_agent = super::run_task_completed_hooks(
             &serde_json::json!({"taskId": "4", "status": "completed"}),
-            Some("some-other-agent"),
-            None,
+            Some(&agent("some-other-agent")),
         )
         .await;
         session_hooks::clear_all_session_hooks();

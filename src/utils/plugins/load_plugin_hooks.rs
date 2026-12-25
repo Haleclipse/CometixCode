@@ -28,10 +28,7 @@ pub fn convert_plugin_hooks_to_matchers(plugin: &LoadedPlugin) -> Result<HooksCo
     let Some(value) = plugin.hooks_config.as_ref() else {
         return Ok(HooksConfig::new());
     };
-    let mut config = serde_json::from_value::<HooksConfig>(
-        crate::schemas::hooks::command_hook_projection(value),
-    )
-    .map_err(|error| {
+    let mut config = serde_json::from_value::<HooksConfig>(value.clone()).map_err(|error| {
         format!(
             "Failed to parse hooks for plugin {} ({}): {error}",
             plugin.name,

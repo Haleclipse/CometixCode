@@ -1112,6 +1112,7 @@ mod tests {
                     vec![],
                     None,
                     None,
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1162,6 +1163,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1183,6 +1185,7 @@ mod tests {
                     None,
                     vec![],
                     None,
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1194,6 +1197,7 @@ mod tests {
                     "a prompt",
                     "default",
                     vec![],
+                    None,
                     None,
                 )
                 .await
@@ -1578,6 +1582,7 @@ mod tests {
             capture.base_env(),
             None,
             None,
+            None,
         )
         .await;
         assert_key_set(
@@ -1598,6 +1603,7 @@ mod tests {
             &serde_json::json!({"type": "text"}),
             &HookContext::default(),
             capture.base_env(),
+            None,
             None,
             None,
         )
@@ -1632,6 +1638,7 @@ mod tests {
             capture.base_env(),
             None,
             None,
+            None,
         )
         .await;
         assert_key_set(
@@ -1658,6 +1665,7 @@ mod tests {
             "Permission denied",
             &HookContext::default(),
             capture.base_env(),
+            None,
             None,
         )
         .await;
@@ -1691,6 +1699,7 @@ mod tests {
             None,
             None,
             capture.base_env(),
+            None,
             None,
         )
         .await;
@@ -1734,6 +1743,7 @@ mod tests {
             false,
             Some("final answer"),
             capture.base_env(),
+            None,
             None,
             None,
             None,
@@ -1862,6 +1872,7 @@ mod tests {
             "default",
             capture.base_env(),
             None,
+            None,
         )
         .await;
         assert_key_set(
@@ -1889,6 +1900,7 @@ mod tests {
             None,
             capture.base_env(),
             None,
+            None,
         )
         .await;
         assert_key_set(&capture.read(), &task_schema("TaskCreated"));
@@ -1902,6 +1914,7 @@ mod tests {
             None,
             None,
             capture.base_env(),
+            None,
             None,
         )
         .await;
@@ -1956,6 +1969,7 @@ mod tests {
             Some("agent-1"),
             None,
             Some("general-purpose"),
+            None,
         )
         .await;
         assert_key_set(
@@ -2043,6 +2057,7 @@ mod tests {
                 Some("a1"),
                 None,
                 Some("explorer"),
+                None,
             )
             .await;
             let lifecycle_subagent_stop = shape(capture.read());
@@ -2098,6 +2113,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
             let stop = shape(capture.read());
@@ -2129,6 +2145,7 @@ mod tests {
                 Some("a1"),
                 Some("explorer"),
                 capture.base_env(),
+                None,
                 None,
             )
             .await;
@@ -2409,6 +2426,7 @@ mod foundation_tests {
             vec![],
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(
@@ -2424,7 +2442,7 @@ mod foundation_tests {
         let results = pre_tool::execute_pre_tool_hooks(&config(HookEvent::PreToolUse, vec![
             immediate(json!({"continue": false})),
             immediate(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}})),
-        ]), "Read", "toolu_siblings", &json!({}), &HookContext::default(), vec![], None, None).await;
+        ]), "Read", "toolu_siblings", &json!({}), &HookContext::default(), vec![], None, None, None).await;
         assert!(results.iter().any(|result| result.prevent_continuation));
         assert!(
             results
@@ -2456,6 +2474,7 @@ mod foundation_tests {
             vec![],
             None,
             None,
+            None,
         )
         .await;
         // CC hooks.ts:2855-2880 emits the accumulated decision, THEN an independent
@@ -2479,6 +2498,7 @@ mod foundation_tests {
             vec![],
             None,
             &crate::tool::ToolProgressSink::default(),
+            None,
         )
         .await;
         assert_eq!(seam.permission_behavior, Some(PermissionBehavior::Ask));

@@ -60,6 +60,7 @@ pub async fn execute_teammate_idle_hooks(
             abort,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution: false,
         },
     )
@@ -98,6 +99,7 @@ pub async fn execute_subagent_start_hooks(
             abort,
             progress: None,
             messages: None,
+            tool_use_context: None,
             force_sync_execution: false,
         },
     )

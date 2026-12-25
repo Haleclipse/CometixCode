@@ -4435,17 +4435,28 @@ fn schedule_stop_failure_hooks_for_api_error(
     context: &crate::tool::ToolUseContext,
 ) {
     let agent = (context.agent_id.clone(), context.agent_type.clone());
-    // Maps to CC `query.ts` `void executeStopFailureHooks(...)`: fire-and-forget.
+    // Maps to CC `query.ts` `void executeStopFailureHooks(...)`: detached work
+    // whose lifetime is the process, so not the per-query runtime, which
+    // cancels what it still holds when the query ends (PORTING.md
+    // § "Node-async → tokio" A3, A5).
     #[cfg(not(test))]
     {
-        tokio::spawn(async move {
+        let hooks = async move {
             execute_stop_failure_hooks_for_api_error(
                 &error,
                 agent.0.as_deref(),
                 agent.1.as_deref(),
             )
             .await;
-        });
+        };
+        let hooks = crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks);
+        if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            runtime.spawn(hooks);
+        } else {
+            std::thread::spawn(move || {
+                let _ = crate::utils::process_runtime::block_on_from_sync(hooks);
+            });
+        }
     }
     #[cfg(test)]
     {

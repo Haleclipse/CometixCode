@@ -2266,6 +2266,7 @@ async fn tool_call_threw_result(
                 base_env,
                 Some(&new_context.abort_controller),
                 &new_context.tool_progress_sink,
+                Some(&new_context),
             )
             .await
         }
@@ -2412,6 +2413,7 @@ pub async fn prepare_permission_request_before_prompt_with_config(
         base_env,
         abort_controller,
         &context.tool_progress_sink,
+        Some(context),
     )
     .await;
     let hook_model_messages = hook_result.model_messages.clone();
@@ -2555,6 +2557,7 @@ async fn prepare_permission_prompt_hooks_with_config(
         &tool_hook_context(context),
         base_env,
         abort_controller,
+        Some(context),
     )
     .await;
     let mut prepared_request = request.clone();
@@ -3660,6 +3663,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
                 base_env.clone(),
                 Some(&context.abort_controller),
                 &context.tool_progress_sink,
+                Some(context),
             )
             .await,
             false,
@@ -3857,6 +3861,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             base_env.clone(),
             Some(&new_context.abort_controller),
             &new_context.tool_progress_sink,
+            Some(&new_context),
         )
         .await
     } else if permission_denied_hook_is_applicable(
@@ -3882,6 +3887,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
             &hook_context,
             base_env.clone(),
             Some(&new_context.abort_controller),
+            Some(&new_context),
         )
         .await;
         // The retry message follows the denial (`:1092-1100`). No row goes

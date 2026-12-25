@@ -53,8 +53,8 @@ pub fn get_user_prompt_submit_hook_blocking_message(blocking_error: &HookBlockin
 ///
 /// Seams shared with the other in-REPL builders: the `onHookSuccess`
 /// callback `executeHooks` runs when a `toolUseContext` is passed
-/// (`:2905-2927`, `:3852`) is not ported; prompt, agent and http hooks are
-/// not run; and the batch reaches `processUserInput`'s loop only once every
+/// (`:2905-2927`, `:3852`) is not ported; and the batch reaches
+/// `processUserInput`'s loop only once every
 /// hook has settled, so a fast blocking hook waits for the slowest one,
 /// where CC's loop returns on it (`processUserInput.ts:193-224`) and leaves
 /// the rest running unobserved. The outcome is the same: the results come in
@@ -66,6 +66,7 @@ pub async fn execute_user_prompt_submit_hooks(
     permission_mode: &str,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<AggregatedHookResult> {
     // Maps to: CC `hooks.ts:3841-3845` — `createBaseHookInput(permissionMode)`
     // plus `hook_event_name` and `prompt` only
@@ -100,6 +101,7 @@ pub async fn execute_user_prompt_submit_hooks(
             abort,
             progress: None,
             messages: None,
+            tool_use_context,
             force_sync_execution: false,
         },
     )
@@ -143,9 +145,15 @@ mod tests {
         let command = "echo 'nope, not this prompt' >&2; exit 2";
         let config = config_with(command);
 
-        let results =
-            execute_user_prompt_submit_hooks(&config, "a prompt", "default", Vec::new(), None)
-                .await;
+        let results = execute_user_prompt_submit_hooks(
+            &config,
+            "a prompt",
+            "default",
+            Vec::new(),
+            None,
+            None,
+        )
+        .await;
 
         assert_eq!(results.len(), 1);
         let blocking = results[0]
@@ -169,9 +177,15 @@ mod tests {
                 r#"printf '%s' '{{"decision":"block","reason":"r"}}'; exit {code}"#
             ));
 
-            let results =
-                execute_user_prompt_submit_hooks(&config, "a prompt", "default", Vec::new(), None)
-                    .await;
+            let results = execute_user_prompt_submit_hooks(
+                &config,
+                "a prompt",
+                "default",
+                Vec::new(),
+                None,
+                None,
+            )
+            .await;
 
             let blocking: Vec<_> = results
                 .iter()

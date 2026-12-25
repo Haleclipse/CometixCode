@@ -231,45 +231,6 @@ pub struct HookConfigEntry {
 /// `Partial<Record<HookEvent, HookMatcher[]>>`.
 pub type HooksConfig = std::collections::HashMap<String, Vec<HookConfigEntry>>;
 
-/// Rust-only projection of what is run: the prompt and agent executors are not
-/// wired yet (registered seam, `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`), while
-/// CC runs all four. From a value `HooksSchema` already accepted (`value` is
-/// its parse result) those two arms are left out here, with a debug log.
-/// Every matcher stays, also when no hook is left in it: CC counts matchers
-/// (`hasWorktreeCreateHook`,
-/// `utils/hooks.ts:4910-4920`), so `"WorktreeCreate": [{"hooks": []}]` is
-/// still a configured hook. After `HooksSchema` every hook carries its `type`.
-pub fn command_hook_projection(value: &serde_json::Value) -> serde_json::Value {
-    let mut projected = value.clone();
-    let Some(events) = projected.as_object_mut() else {
-        return projected;
-    };
-    for (event, matchers) in events.iter_mut() {
-        let Some(matchers) = matchers.as_array_mut() else {
-            continue;
-        };
-        for matcher in matchers.iter_mut() {
-            if let Some(hooks) = matcher
-                .get_mut("hooks")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                hooks.retain(|hook| {
-                    let kind = hook.get("type").and_then(serde_json::Value::as_str);
-                    let runs = matches!(kind, Some("command" | "http"));
-                    if !runs {
-                        crate::utils::debug::log_for_debugging(&format!(
-                            "Skipping {} hook for {event}: this build does not run it",
-                            kind.unwrap_or("untyped")
-                        ));
-                    }
-                    runs
-                });
-            }
-        }
-    }
-    projected
-}
-
 /// Maps to: CC `HookCallback` (`types/hooks.ts:211-226`) — an SDK-registered
 /// hook resolved by calling back into the consumer instead of spawning a
 /// command. The Rust callback receives (input, tool_use_id) and returns the

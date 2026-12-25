@@ -90,6 +90,7 @@ pub async fn run_pre_tool_use_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_tool_progress: &crate::tool::ToolProgressSink,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> ToolHookSeamResult {
     // `toolExecution.ts:799` `preToolHookStart`.
     let hook_start = std::time::Instant::now();
@@ -105,6 +106,7 @@ pub async fn run_pre_tool_use_hooks(
         base_env,
         abort_controller,
         Some(&forward_progress),
+        tool_use_context,
     )
     .await;
     let hook_name = format!("PreToolUse:{}", request.tool_name);
@@ -152,7 +154,8 @@ pub async fn run_pre_tool_use_hooks(
         }
         if result.prevent_continuation {
             output.prevent_continuation = true;
-            if let Some(stop_reason) = result.stop_reason.as_ref() {
+            // `if (result.stopReason)`: an empty reason is none.
+            if let Some(stop_reason) = result.stop_reason.as_ref().filter(|r| !r.is_empty()) {
                 output.stop_reason = Some(stop_reason.clone());
             }
         }
@@ -224,7 +227,11 @@ pub async fn run_pre_tool_use_hooks(
     // hook yielded one, as in CC; the throw a batch ends with is then never
     // reached.
     let aborted = abort_controller.is_some_and(crate::tool::AbortController::is_aborted);
-    if aborted && !results.is_empty() {
+    // A cancelled prompt or agent hook yields nothing.
+    let yielded_a_value = results.iter().any(|result| {
+        result.outcome != crate::services::hooks::HookOutcome::Cancelled || result.message.is_some()
+    });
+    if aborted && yielded_a_value {
         yield_hook_message(
             &mut output,
             &mut hook_infos,
@@ -274,6 +281,7 @@ pub async fn run_post_tool_use_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_tool_progress: &crate::tool::ToolProgressSink,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> ToolHookSeamResult {
     let response = raw_tool_response
         .cloned()
@@ -297,6 +305,7 @@ pub async fn run_post_tool_use_hooks(
         base_env,
         abort_controller,
         Some(&collect_progress),
+        tool_use_context,
     )
     .await;
     for data in announced
@@ -315,7 +324,7 @@ pub async fn run_post_tool_use_hooks(
     // so none of them gives the timing row an info either.
     let mut stopped = false;
     for result in &results {
-        if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
+        if yielded_hook_cancelled(result) {
             // CC `:67-86`: its own `hook_cancelled` instead of the hook's,
             // then `continue`.
             yield_hook_message(
@@ -339,6 +348,7 @@ pub async fn run_post_tool_use_hooks(
                     message: result
                         .stop_reason
                         .clone()
+                        .filter(|reason| !reason.is_empty())
                         .unwrap_or_else(|| "Execution stopped by PostToolUse hook".to_string()),
                     hook_name: hook_name.clone(),
                     tool_use_id: request.tool_use_id.clone(),
@@ -438,6 +448,7 @@ pub async fn run_post_tool_use_failure_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_tool_progress: &crate::tool::ToolProgressSink,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> ToolHookSeamResult {
     let error = tool_result_content(message).unwrap_or_else(|| "Tool execution failed".to_string());
     let announced = std::sync::Mutex::new(Vec::new());
@@ -458,6 +469,7 @@ pub async fn run_post_tool_use_failure_hooks(
         base_env,
         abort_controller,
         Some(&collect_progress),
+        tool_use_context,
     )
     .await;
     for data in announced
@@ -471,7 +483,7 @@ pub async fn run_post_tool_use_failure_hooks(
     // `toolExecution.ts:1695-1735` makes no timing row for these.
     let mut hook_infos = Vec::new();
     for result in &results {
-        if result.outcome == crate::services::hooks::HookOutcome::Cancelled {
+        if yielded_hook_cancelled(result) {
             // CC `:222-243`: its own `hook_cancelled`, then `continue`.
             yield_hook_message(
                 &mut output,
@@ -561,6 +573,7 @@ pub async fn run_permission_denied_hooks_with_config(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> ToolHookSeamResult {
     let reason = match decision_reason {
         Some(PermissionDecisionReason::Classifier { reason, .. }) => reason.as_str(),
@@ -575,6 +588,7 @@ pub async fn run_permission_denied_hooks_with_config(
         hook_context,
         base_env,
         abort_controller,
+        tool_use_context,
     )
     .await;
     let mut output = ToolHookSeamResult::default();
@@ -602,6 +616,7 @@ pub async fn run_permission_request_hooks_with_config(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> ToolHookSeamResult {
     let results =
         crate::services::hooks::permission_request::execute_permission_request_hooks_with_context(
@@ -610,6 +625,7 @@ pub async fn run_permission_request_hooks_with_config(
             hook_context,
             base_env,
             abort_controller,
+            tool_use_context,
         )
         .await;
     let mut output = ToolHookSeamResult::default();
@@ -696,6 +712,15 @@ fn yield_hook_message(
 /// (`StreamingToolExecutor.ts:367-369`). Their run functions therefore collect
 /// them and send them through this transport once the batch has settled,
 /// before the result: the port's carrier for that release.
+/// `result.message?.attachment.type === 'hook_cancelled'` (`toolHooks.ts`): a
+/// cancelled prompt or agent hook carries no message.
+fn yielded_hook_cancelled(result: &crate::services::hooks::HookResult) -> bool {
+    matches!(
+        result.message.as_ref().map(|message| &message.attachment),
+        Some(Attachment::HookCancelled { .. })
+    )
+}
+
 fn forward_hook_progress(
     on_tool_progress: &crate::tool::ToolProgressSink,
     tool_use_id: &str,
@@ -946,6 +971,7 @@ mod tests {
                         Vec::new(),
                         None,
                         &crate::tool::ToolProgressSink::default(),
+                        None,
                     ),
                 )
                 .await,
@@ -963,6 +989,7 @@ mod tests {
                         Vec::new(),
                         None,
                         &crate::tool::ToolProgressSink::default(),
+                        None,
                     ),
                 )
                 .await,
@@ -980,6 +1007,7 @@ mod tests {
                         Vec::new(),
                         None,
                         &crate::tool::ToolProgressSink::default(),
+                        None,
                     ),
                 )
                 .await,
@@ -995,6 +1023,7 @@ mod tests {
                         &context,
                         Vec::new(),
                         None,
+                        None,
                     ),
                 )
                 .await,
@@ -1008,6 +1037,7 @@ mod tests {
                         &config("PermissionRequest"),
                         &context,
                         Vec::new(),
+                        None,
                         None,
                     ),
                 )
@@ -1073,6 +1103,7 @@ mod tests {
                 Vec::new(),
                 None,
                 &crate::tool::ToolProgressSink::default(),
+                None,
             )
             .await;
             let raw = std::fs::read_to_string(&path).expect("the hook received its stdin");
@@ -1172,6 +1203,7 @@ mod tests {
             Vec::new(),
             None,
             &crate::tool::ToolProgressSink::default(),
+            None,
         )
         .await;
 
@@ -1303,6 +1335,7 @@ mod phase_tp_a_tests {
             Vec::new(),
             None,
             &crate::tool::ToolProgressSink::default(),
+            None,
         )
         .await;
 
@@ -1383,6 +1416,7 @@ mod phase_tp_a_tests {
             Vec::new(),
             None,
             &crate::tool::ToolProgressSink::default(),
+            None,
         )
         .await;
 
@@ -1426,6 +1460,7 @@ mod phase_tp_a_tests {
             &config,
             &HookContext::default(),
             Vec::new(),
+            None,
             None,
         )
         .await;

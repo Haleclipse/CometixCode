@@ -15,21 +15,19 @@ static HOOKS_CONFIG_SNAPSHOT: LazyLock<Mutex<Option<HooksConfig>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// `settings.hooks` is `HooksSchema`'s parse result (settings load runs the
-/// schema); the command and http hooks in it reach the execution carrier even
-/// when a prompt or agent hook sits next to them.
+/// schema).
 fn hooks_config_from_settings(settings: Option<&SettingsJson>) -> HooksConfig {
     let Some(hooks) = settings.and_then(|settings| settings.hooks.as_ref()) else {
         return HooksConfig::default();
     };
-    serde_json::from_value::<HooksConfig>(crate::schemas::hooks::command_hook_projection(hooks))
-        .unwrap_or_else(|error| {
-            // A schema-valid value the carrier cannot hold is a carrier gap;
-            // say so instead of dropping every hook in silence.
-            crate::utils::debug::log_for_debugging(&format!(
-                "Failed to load settings hooks into the execution carrier: {error}"
-            ));
-            HooksConfig::default()
-        })
+    serde_json::from_value::<HooksConfig>(hooks.clone()).unwrap_or_else(|error| {
+        // A schema-valid value the carrier cannot hold is a carrier gap;
+        // say so instead of dropping every hook in silence.
+        crate::utils::debug::log_for_debugging(&format!(
+            "Failed to load settings hooks into the execution carrier: {error}"
+        ));
+        HooksConfig::default()
+    })
 }
 
 /// Maps to: CC `hooksConfigSnapshot.ts#getHooksFromAllowedSources()`.
@@ -235,11 +233,9 @@ mod tests {
 
     static TEST_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
 
-    /// CC runs every hook type in a matcher. This build runs the command and
-    /// http arms; a prompt or agent hook beside them is left out and the
-    /// others still load.
+    /// Every hook type in a matcher reaches the execution carrier, as in CC.
     #[test]
-    fn command_hooks_survive_other_hook_types_beside_them() {
+    fn every_hook_type_reaches_the_carrier() {
         let settings: SettingsJson = serde_json::from_value(serde_json::json!({
             "hooks": {
                 "PreToolUse": [{"matcher": "Bash", "hooks": [
@@ -261,16 +257,19 @@ mod tests {
         .unwrap();
         let config = hooks_config_from_settings(Some(&settings));
         assert_eq!(config["PreToolUse"].len(), 1);
-        assert_eq!(config["PreToolUse"][0].hooks.len(), 2);
-        assert_eq!(config["PreToolUse"][0].hooks[0].content(), "guard.sh");
+        let kinds = |hooks: &[crate::schemas::hooks::HookCommand]| {
+            hooks
+                .iter()
+                .map(|hook| hook.hook_type())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            config["PreToolUse"][0].hooks[1].content(),
-            "https://hooks.example.com/x"
+            kinds(&config["PreToolUse"][0].hooks),
+            ["command", "prompt", "http", "agent"]
         );
-        // Matchers stay even with no hook left: CC counts them
+        assert_eq!(kinds(&config["Stop"][0].hooks), ["prompt"]);
+        // A matcher with no hook stays: CC counts matchers
         // (`hasWorktreeCreateHook`).
-        assert_eq!(config["Stop"].len(), 1);
-        assert!(config["Stop"][0].hooks.is_empty());
         assert_eq!(config["WorktreeCreate"].len(), 1);
         let post = &config["PostToolUse"][0].hooks;
         let timeout_ms = |hook: &crate::schemas::hooks::HookCommand| {

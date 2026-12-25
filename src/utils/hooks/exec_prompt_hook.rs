@@ -5,281 +5,214 @@
 //! `{ok:boolean, reason?:string}`. This module owns the prompt-hook execution
 //! boundary; matching/orchestration remains in the shared hook runner.
 
-use super::hook_helpers::{HookResponse, add_arguments_to_prompt};
+use super::hook_helpers::{add_arguments_to_prompt, hook_response_schema};
 use crate::schemas::hooks::PromptHook;
-use crate::services::api::claude::{Options, SystemPrompt, query_model_without_streaming};
+use crate::services::api::claude::{Options, query_model_without_streaming};
 use crate::services::hooks::{HookBlockingError, HookEvent, HookOutcome, HookResult};
-use crate::tool::ToolUseContext;
-use crate::types::message::{
-    AssistantContent, AssistantMessage, Message, UserContent, UserMessage,
-};
-use crate::types::tools::Tool;
+use crate::tool::{AbortController, ToolUseContext};
+use crate::types::message::{AssistantContent, Attachment, AttachmentMessage, Message};
+use crate::utils::debug::log_for_debugging;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::thinking::ThinkingConfig;
-use chrono::Utc;
-use futures::future::BoxFuture;
-use std::sync::Arc;
+use std::time::Duration;
 
-/// Request assembled for the prompt-hook model call.
-/// Maps to the `queryModelWithoutStreaming({...})` argument object in CC
-/// `execPromptHook(...)`.
-#[derive(Clone, Debug)]
-pub struct PromptHookRequest {
-    pub hook_name: String,
-    pub hook_event: HookEvent,
-    pub processed_prompt: String,
-    pub messages: Vec<Message>,
-    pub system_prompt: SystemPrompt,
-    pub tools: Vec<Tool>,
-    pub model: String,
-    pub timeout_ms: u64,
-    pub agent_id: Option<String>,
-}
+const SYSTEM_PROMPT: &str = "You are evaluating a hook in Claude Code.\n\nYour response must be a JSON object matching one of the following schemas:\n1. If the condition is met, return: {\"ok\": true}\n2. If the condition is not met, return: {\"ok\": false, \"reason\": \"Reason for why it is not met\"}";
 
-/// Maps to the assistant response consumed by CC `extractTextContent(...)`.
-#[derive(Clone, Debug)]
-pub struct PromptHookResponse {
-    pub message: AssistantMessage,
-}
-
-pub type PromptHookExecutor = Arc<
-    dyn Fn(PromptHookRequest) -> BoxFuture<'static, anyhow::Result<PromptHookResponse>>
-        + Send
-        + Sync,
->;
-
-fn small_fast_model() -> String {
-    crate::utils::process_env::var("COMETIX_SMALL_FAST_MODEL")
-        .unwrap_or_else(|| "claude-3-5-haiku-latest".into())
-}
-
-fn assistant_text_content(message: &AssistantMessage) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.as_str()),
-            AssistantContent::Advisor { content, .. } => content.text(),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn hook_event_name(event: HookEvent) -> &'static str {
-    event.as_str()
-}
-
-fn hook_success_message(hook_name: &str, tool_use_id: &str, hook_event: HookEvent) -> String {
-    serde_json::json!({
-        "type": "hook_success",
-        "hookName": hook_name,
-        "toolUseID": tool_use_id,
-        "hookEvent": hook_event_name(hook_event),
-        "content": "",
-    })
-    .to_string()
-}
-
-fn hook_error_message(
-    hook_name: &str,
-    tool_use_id: &str,
-    hook_event: HookEvent,
-    stderr: &str,
-    stdout: &str,
-) -> String {
-    serde_json::json!({
-        "type": "hook_non_blocking_error",
-        "hookName": hook_name,
-        "toolUseID": tool_use_id,
-        "hookEvent": hook_event_name(hook_event),
-        "stderr": stderr,
-        "stdout": stdout,
-        "exitCode": 1,
-    })
-    .to_string()
-}
-
-fn message_from_prompt(prompt: String) -> Message {
-    Message::User(UserMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        timestamp: Utc::now(),
-        content: vec![UserContent::Text(prompt.into())],
-        is_compact_summary: false,
-        plan_content: None,
-        image_paste_ids: None,
-        is_visible_in_transcript_only: false,
-        mcp_meta: None,
-        source_tool_assistant_uuid: None,
-        permission_mode: None,
-        origin: None,
-        summarize_metadata: None,
-    })
-}
-
-/// Maps to: CC `execPromptHook(...)`, with the model executor injected for
-/// deterministic tests and safe orchestration.
-pub async fn exec_prompt_hook_with_executor(
-    hook: &PromptHook,
-    hook_name: &str,
-    hook_event: HookEvent,
-    json_input: &str,
-    tool_use_context: &ToolUseContext,
-    messages: Option<&[Message]>,
-    tool_use_id: Option<&str>,
-    executor: PromptHookExecutor,
-) -> HookResult {
-    let effective_tool_use_id = tool_use_id
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("hook-{}", uuid::Uuid::new_v4()));
-
-    let processed_prompt = add_arguments_to_prompt(&hook.prompt, json_input);
-    let user_message = message_from_prompt(processed_prompt.clone());
-    let mut messages_to_query = messages.map_or_else(Vec::new, ToOwned::to_owned);
-    messages_to_query.push(user_message);
-
-    let timeout_ms = crate::schemas::hooks::hook_timeout_ms(hook.timeout, 30_000);
-    let model = hook.model.clone().unwrap_or_else(small_fast_model);
-    let request = PromptHookRequest {
-        hook_name: hook_name.to_string(),
-        hook_event,
-        processed_prompt,
-        messages: messages_to_query,
-        system_prompt: vec!["You are evaluating a hook in Claude Code.\n\nYour response must be a JSON object matching one of the following schemas:\n1. If the condition is met, return: {\"ok\": true}\n2. If the condition is not met, return: {\"ok\": false, \"reason\": \"Reason for why it is not met\"}".to_string()],
-        tools: tool_use_context.tools.clone(),
-        model: model.clone(),
-        timeout_ms,
-        agent_id: tool_use_context.agent_id.clone(),
-    };
-
-    let response = match executor(request).await {
-        Ok(response) => response,
-        Err(error) => {
-            return HookResult {
-                outcome: HookOutcome::NonBlockingError,
-                system_message: Some(hook_error_message(
-                    hook_name,
-                    &effective_tool_use_id,
-                    hook_event,
-                    &format!("Error executing prompt hook: {error}"),
-                    "",
-                )),
-                ..Default::default()
-            };
-        }
-    };
-
-    let full_response = assistant_text_content(&response.message).trim().to_string();
-    let json = match serde_json::from_str::<serde_json::Value>(&full_response) {
-        Ok(json) => json,
-        Err(_) => {
-            return HookResult {
-                outcome: HookOutcome::NonBlockingError,
-                system_message: Some(hook_error_message(
-                    hook_name,
-                    &effective_tool_use_id,
-                    hook_event,
-                    "JSON validation failed",
-                    &full_response,
-                )),
-                ..Default::default()
-            };
-        }
-    };
-
-    let parsed = match serde_json::from_value::<HookResponse>(json) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return HookResult {
-                outcome: HookOutcome::NonBlockingError,
-                system_message: Some(hook_error_message(
-                    hook_name,
-                    &effective_tool_use_id,
-                    hook_event,
-                    &format!("Schema validation failed: {error}"),
-                    &full_response,
-                )),
-                ..Default::default()
-            };
-        }
-    };
-
-    if !parsed.ok {
-        let reason = parsed.reason.unwrap_or_default();
-        return HookResult {
-            outcome: HookOutcome::Blocking,
-            blocking_error: Some(HookBlockingError {
-                blocking_error: format!("Prompt hook condition was not met: {reason}"),
-                command: hook.prompt.clone(),
-            }),
-            prevent_continuation: true,
-            stop_reason: Some(reason),
-            ..Default::default()
-        };
-    }
-
-    HookResult {
-        outcome: HookOutcome::Success,
-        system_message: Some(hook_success_message(
-            hook_name,
-            &effective_tool_use_id,
-            hook_event,
-        )),
-        ..Default::default()
-    }
-}
-
-/// Maps to: CC `execPromptHook(...)` using the production Claude API executor.
+/// Maps to: CC `execPromptHook(...)` (`:21-211`). `signal` is the hook's: the
+/// run's abort under the executor's timeout.
+#[allow(clippy::too_many_arguments)]
 pub async fn exec_prompt_hook(
     hook: &PromptHook,
     hook_name: &str,
     hook_event: HookEvent,
     json_input: &str,
+    signal: Option<&AbortController>,
     tool_use_context: &ToolUseContext,
     messages: Option<&[Message]>,
     tool_use_id: Option<&str>,
 ) -> HookResult {
-    exec_prompt_hook_with_executor(
-        hook,
-        hook_name,
-        hook_event,
-        json_input,
-        tool_use_context,
-        messages,
-        tool_use_id,
-        Arc::new(default_prompt_hook_executor),
-    )
-    .await
-}
+    let tool_use_id = tool_use_id
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("hook-{}", uuid::Uuid::new_v4()));
+    let non_blocking = |stderr: String, stdout: String| HookResult {
+        outcome: HookOutcome::NonBlockingError,
+        message: Some(AttachmentMessage::new(Attachment::HookNonBlockingError {
+            hook_name: hook_name.to_string(),
+            stderr,
+            stdout,
+            exit_code: 1,
+            tool_use_id: tool_use_id.clone(),
+            hook_event: hook_event.as_str().to_string(),
+            command: None,
+            duration_ms: None,
+        })),
+        ..Default::default()
+    };
+    let cancelled = || HookResult {
+        outcome: HookOutcome::Cancelled,
+        ..Default::default()
+    };
 
-fn default_prompt_hook_executor(
-    request: PromptHookRequest,
-) -> BoxFuture<'static, anyhow::Result<PromptHookResponse>> {
-    Box::pin(async move {
-        let mut options = Options::new(request.model, "hook_prompt".to_string());
-        options.is_non_interactive_session = true;
-        options.has_append_system_prompt = false;
-        options.tool_choice = None;
-        options.output_format = Some(serde_json::json!({
-            "type": "json_schema",
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "ok": {"type": "boolean"},
-                    "reason": {"type": "string"}
-                },
-                "required": ["ok"],
-                "additionalProperties": false
+    let processed_prompt = add_arguments_to_prompt(&hook.prompt, json_input);
+    log_for_debugging(&format!(
+        "Hooks: Processing prompt hook with prompt: {processed_prompt}"
+    ));
+    // No `processUserInput`: it would run the UserPromptSubmit hooks again.
+    let mut messages_to_query = messages.map_or_else(Vec::new, <[Message]>::to_vec);
+    messages_to_query.push(Message::User(crate::utils::messages::create_user_message(
+        processed_prompt,
+    )));
+    log_for_debugging(&format!(
+        "Hooks: Querying model with {} messages",
+        messages_to_query.len()
+    ));
+
+    // `createCombinedAbortSignal(signal, { timeoutMs })` (`:55-59`).
+    let timeout =
+        Duration::from_millis(crate::schemas::hooks::hook_timeout_ms(hook.timeout, 30_000));
+    let stopped = crate::services::hooks::exec::combined_signal_fires(signal, timeout);
+    let combined = AbortController::default();
+
+    let mut options = Options::new(
+        hook.model
+            .clone()
+            .unwrap_or_else(crate::utils::model::model::get_small_fast_model),
+        "hook_prompt".to_string(),
+    );
+    options.is_non_interactive_session = true;
+    options.has_append_system_prompt = false;
+    options.tool_choice = None;
+    options.output_format = Some(serde_json::json!({
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "reason": {"type": "string"}
+            },
+            "required": ["ok"],
+            "additionalProperties": false
+        }
+    }));
+    options.agent_id = tool_use_context
+        .agent_id
+        .clone()
+        .map(crate::types::ids::AgentId);
+    // `getToolPermissionContext` (`:75-78`): the tool descriptions read it.
+    options.tool_permission_context =
+        Some((*tool_use_context.get_app_state().tool_permission_context).clone());
+    options.abort_signal = Some(combined.signal());
+
+    let system_prompt = vec![SYSTEM_PROMPT.to_string()];
+    let request = query_model_without_streaming(
+        &messages_to_query,
+        &system_prompt,
+        &ThinkingConfig::Disabled,
+        &tool_use_context.tools,
+        &options,
+    );
+    // `stopped` first: an already aborted signal sends nothing.
+    let response =
+        match futures::future::select(std::pin::pin!(stopped), std::pin::pin!(request)).await {
+            futures::future::Either::Left(_) => {
+                combined.abort();
+                return cancelled();
             }
-        }));
-        options.agent_id = request.agent_id.clone().map(crate::types::ids::AgentId);
-        let message = query_model_without_streaming(
-            &request.messages,
-            &request.system_prompt,
-            &ThinkingConfig::Disabled,
-            &request.tools,
-            &options,
-        )
-        .await?;
-        Ok(PromptHookResponse { message })
-    })
+            futures::future::Either::Right((response, _)) => response,
+        };
+    // CC's `queryModelWithoutStreaming` hands an API error back as the reply,
+    // so its `API Error:` text is what gets parsed.
+    let response = response.or_else(|error| {
+        error
+            .downcast::<crate::services::api::claude::QueryModelApiErrorMessage>()
+            .map(|api_error| api_error.0.to_assistant_message())
+    });
+    let response = match response {
+        Ok(response) => response,
+        Err(_) if signal.is_some_and(AbortController::is_aborted) => return cancelled(),
+        Err(error) => {
+            log_for_debugging(&format!("Hooks: Prompt hook error: {error}"));
+            return non_blocking(
+                format!("Error executing prompt hook: {error}"),
+                String::new(),
+            );
+        }
+    };
+
+    // `extractTextContent` joins the text blocks with nothing.
+    let content = response
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    let units = content.encode_utf16().count();
+    tool_use_context
+        .response_length_sink
+        .set(move |length| length + units);
+    let full_response = content.js_trim();
+    log_for_debugging(&format!("Hooks: Model response: {full_response}"));
+
+    let json = crate::utils::json::safe_parse_json(Some(full_response), true);
+    if !crate::services::hooks::lifecycle::is_truthy(&json) {
+        log_for_debugging(&format!(
+            "Hooks: error parsing response as JSON: {full_response}"
+        ));
+        return non_blocking(
+            "JSON validation failed".to_string(),
+            full_response.to_string(),
+        );
+    }
+    let data = match crate::utils::zod::safe_parse(hook_response_schema(), &json) {
+        Ok(data) => data,
+        Err(error) => {
+            let message = error.message();
+            log_for_debugging(&format!(
+                "Hooks: model response does not conform to expected schema: {message}"
+            ));
+            return non_blocking(
+                format!("Schema validation failed: {message}"),
+                full_response.to_string(),
+            );
+        }
+    };
+
+    if data["ok"] != true {
+        let reason = data["reason"].as_str().map(str::to_owned);
+        // A template literal spells an absent reason `undefined`.
+        let shown = reason.as_deref().unwrap_or("undefined");
+        log_for_debugging(&format!(
+            "Hooks: Prompt hook condition was not met: {shown}"
+        ));
+        return HookResult {
+            outcome: HookOutcome::Blocking,
+            blocking_error: Some(HookBlockingError {
+                blocking_error: format!("Prompt hook condition was not met: {shown}"),
+                command: hook.prompt.clone(),
+            }),
+            prevent_continuation: true,
+            stop_reason: reason,
+            ..Default::default()
+        };
+    }
+
+    log_for_debugging("Hooks: Prompt hook condition was met");
+    HookResult {
+        outcome: HookOutcome::Success,
+        message: Some(AttachmentMessage::new(Attachment::HookSuccess {
+            content: String::new(),
+            hook_name: hook_name.to_string(),
+            tool_use_id: tool_use_id.clone(),
+            hook_event: hook_event.as_str().to_string(),
+            stdout: None,
+            stderr: None,
+            exit_code: None,
+            command: None,
+            duration_ms: None,
+        })),
+        ..Default::default()
+    }
 }

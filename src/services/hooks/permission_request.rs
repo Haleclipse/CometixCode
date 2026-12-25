@@ -26,6 +26,7 @@ pub async fn execute_permission_request_hooks(
     agent_type: Option<&str>,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     let hook_context = HookContext {
         permission_mode: Some(
@@ -42,6 +43,7 @@ pub async fn execute_permission_request_hooks(
         &hook_context,
         base_env,
         abort_controller,
+        tool_use_context,
     )
     .await
 }
@@ -86,6 +88,7 @@ pub async fn execute_permission_request_hooks_with_context(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     crate::utils::debug::log_for_debugging(&format!(
         "executePermissionRequestHooks called for tool: {}",
@@ -126,6 +129,7 @@ pub async fn execute_permission_request_hooks_with_context(
         abort_controller,
         // Its consumers read only `permissionRequestResult`.
         None,
+        tool_use_context,
     )
     .await
 }
@@ -198,6 +202,7 @@ mod tests {
                 capture.display().to_string(),
             )],
             None,
+            None,
         )
         .await;
         let raw = std::fs::read_to_string(&capture).expect("the hook received its stdin");
@@ -225,7 +230,8 @@ mod tests {
         }];
 
         let results =
-            execute_permission_request_hooks(&config, &request, None, None, vec![], None).await;
+            execute_permission_request_hooks(&config, &request, None, None, vec![], None, None)
+                .await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, HookOutcome::Success);
         assert_eq!(

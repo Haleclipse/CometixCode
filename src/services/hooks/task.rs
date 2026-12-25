@@ -49,6 +49,7 @@ pub async fn execute_task_created_hooks(
     team_name: Option<&str>,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<AggregatedHookResult> {
     let input = task_base_input()
         .set("hook_event_name", "TaskCreated")
@@ -58,7 +59,15 @@ pub async fn execute_task_created_hooks(
         .set_optional("teammate_name", teammate_name)
         .set_optional("team_name", team_name)
         .build();
-    execute_task_event(config, HookEvent::TaskCreated, &input, base_env, abort).await
+    execute_task_event(
+        config,
+        HookEvent::TaskCreated,
+        &input,
+        base_env,
+        abort,
+        tool_use_context,
+    )
+    .await
 }
 
 /// Maps to: CC `executeTaskCompletedHooks()` (hooks.ts:3789-3817). `abort` is
@@ -73,6 +82,7 @@ pub async fn execute_task_completed_hooks(
     team_name: Option<&str>,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<AggregatedHookResult> {
     let input = task_base_input()
         .set("hook_event_name", "TaskCompleted")
@@ -82,7 +92,15 @@ pub async fn execute_task_completed_hooks(
         .set_optional("teammate_name", teammate_name)
         .set_optional("team_name", team_name)
         .build();
-    execute_task_event(config, HookEvent::TaskCompleted, &input, base_env, abort).await
+    execute_task_event(
+        config,
+        HookEvent::TaskCompleted,
+        &input,
+        base_env,
+        abort,
+        tool_use_context,
+    )
+    .await
 }
 
 /// Both builders' `yield* executeHooks({hookInput, toolUseID: randomUUID(),
@@ -91,10 +109,9 @@ pub async fn execute_task_completed_hooks(
 /// signal and the executor's 10-minute default. No `matchQuery`, so CC's
 /// `hookName` is the bare event name. The `toolUseContext` supplies the app
 /// state whose session hooks, keyed by its `agentId`, join the set
-/// (`:2001-2010`, `:1538`), which the callers merge into `config`. Seams:
-/// what it gives prompt and agent hooks (`:2224-2273`), which the port does
-/// not run, so a TaskCreated prompt hook that would block is skipped; the
-/// callback hooks' `context` argument (`:4858-4863`); and the session hooks'
+/// (`:2001-2010`, `:1538`), which the callers merge into `config`, and it is
+/// what prompt and agent hooks run with (`:2224-2273`). Seams: the callback
+/// hooks' `context` argument (`:4858-4863`) and the session hooks'
 /// `onHookSuccess` (`:2905-2927`).
 async fn execute_task_event(
     config: &RegisteredHooks,
@@ -102,6 +119,7 @@ async fn execute_task_event(
     input: &serde_json::Value,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<AggregatedHookResult> {
     let tool_use_id = uuid::Uuid::new_v4().to_string();
     let name = hook_name(event, None);
@@ -119,6 +137,7 @@ async fn execute_task_event(
             abort,
             progress: None,
             messages: None,
+            tool_use_context,
             force_sync_execution: false,
         },
     )
@@ -168,6 +187,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            None,
         )
         .await;
         let completed = execute_task_completed_hooks(
@@ -178,6 +198,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            None,
             None,
         )
         .await;
@@ -225,6 +246,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            None,
         )
         .await;
         let elapsed = started.elapsed();
@@ -258,6 +280,7 @@ mod tests {
             None,
             Vec::new(),
             Some(&signal),
+            None,
         )
         .await;
 

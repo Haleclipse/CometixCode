@@ -44,6 +44,7 @@ pub async fn execute_post_tool_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUse")
@@ -62,6 +63,7 @@ pub async fn execute_post_tool_hooks(
         &base_env,
         abort_controller,
         on_progress,
+        tool_use_context,
     )
     .await
 }
@@ -90,6 +92,7 @@ pub async fn execute_post_tool_use_failure_hooks(
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
     on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PostToolUseFailure")
@@ -109,6 +112,7 @@ pub async fn execute_post_tool_use_failure_hooks(
         &base_env,
         abort_controller,
         on_progress,
+        tool_use_context,
     )
     .await
 }
@@ -123,6 +127,7 @@ pub async fn execute_permission_denied_hooks(
     hook_context: &HookContext,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     let hook_input = tool_event_base_input(hook_context)
         .set("hook_event_name", "PermissionDenied")
@@ -142,6 +147,7 @@ pub async fn execute_permission_denied_hooks(
         abort_controller,
         // `toolExecution.ts:1081-1083` reads only `retry`.
         None,
+        tool_use_context,
     )
     .await
 }
@@ -166,6 +172,7 @@ pub(super) async fn execute_hooks(
     base_env: &[(String, String)],
     abort_controller: Option<&crate::tool::AbortController>,
     on_progress: Option<&(dyn Fn(crate::types::hooks::HookProgress) + Send + Sync)>,
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
 ) -> HookBatch<HookResult> {
     // Maps to: CC `utils/hooks.ts:1978-1999` — the gate block `executeHooks`
     // opens with, BEFORE it resolves the session id, assembles `getHooksConfig`,
@@ -240,9 +247,7 @@ pub(super) async fn execute_hooks(
                 hook_event: event.as_str().to_string(),
                 hook_name: hook_name.clone(),
                 command,
-                // A prompt hook's (`:2105`); this executor runs command,
-                // callback and function hooks.
-                prompt_text: None,
+                prompt_text: super::lifecycle::hook_prompt_text(&hook.hook),
                 status_message,
             });
         }
@@ -358,9 +363,26 @@ pub(super) async fn execute_hooks(
                     result.duration_ms = Some(start.elapsed().as_millis() as u64);
                     result
                 }
-                crate::schemas::hooks::RegisteredHook::Command(unwired) => {
-                    super::exec::log_unwired_hook(unwired, event);
-                    Default::default()
+                // Tool events pass no `messages`, so an agent hook fails here
+                // as in CC (`:2262-2266`).
+                crate::schemas::hooks::RegisteredHook::Command(model_hook) => {
+                    super::lifecycle::in_repl_model_hook_result(
+                        model_hook,
+                        event,
+                        &super::lifecycle::hook_name(event, Some(tool_name)),
+                        tool_use_id,
+                        &super::lifecycle::hook_display_text(&hook.hook),
+                        input_str,
+                        input_json
+                            .get("agent_type")
+                            .and_then(serde_json::Value::as_str),
+                        abort_controller,
+                        super::lifecycle::ModelHookContext {
+                            tool_use_context,
+                            messages: None,
+                        },
+                    )
+                    .await
                 }
             };
 
@@ -487,6 +509,7 @@ mod tests {
             capture.base_env(),
             None,
             None,
+            None,
         )
         .await;
         let payload = capture.read();
@@ -511,6 +534,7 @@ mod tests {
             &serde_json::json!({"type": "text"}),
             &HookContext::default(),
             vec![],
+            None,
             None,
             None,
         )
