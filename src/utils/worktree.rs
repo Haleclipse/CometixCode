@@ -817,6 +817,88 @@ pub fn remove_agent_worktree(
     true
 }
 
+/// Maps to: CC `EPHEMERAL_WORKTREE_PATTERNS`: the throwaway slugs of the Agent
+/// tool, workflows, the bridge and template jobs. Exact shapes, so a worktree
+/// the user named is never swept.
+fn is_ephemeral_worktree_slug(slug: &str) -> bool {
+    static PATTERNS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"^agent-a[0-9a-f]{7}$",
+            r"^wf_[0-9a-f]{8}-[0-9a-f]{3}-[0-9]+$",
+            r"^wf-[0-9]+$",
+            r"^bridge-[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*$",
+            r"^job-[a-zA-Z0-9._-]{1,55}-[0-9a-f]{8}$",
+        ])
+        .expect("ephemeral worktree patterns")
+    });
+    PATTERNS.is_match(slug)
+}
+
+/// Maps to: CC `utils/worktree.ts#cleanupStaleAgentWorktrees`: the agent and
+/// workflow worktrees a killed process left, older than the cutoff. It fails
+/// closed: a tracked change, a commit no remote has, or a git that cannot say
+/// keeps the worktree. Returns how many were removed.
+pub fn cleanup_stale_agent_worktrees(cutoff_date: std::time::SystemTime) -> usize {
+    let Some(git_root) = crate::utils::git::find_canonical_git_root(&crate::utils::cwd::get_cwd())
+    else {
+        return 0;
+    };
+    let dir = worktrees_dir(&git_root);
+    let fs = crate::utils::fs_operations::get_fs_implementation();
+    let Ok(entries) = fs.readdir_sync(&dir) else {
+        return 0;
+    };
+    let current_path = get_current_worktree_session().map(|session| session.worktree_path);
+    let root = git_root.to_string_lossy();
+    let mut removed = 0;
+
+    for entry in entries {
+        let slug = entry.name.to_string_lossy();
+        if !is_ephemeral_worktree_slug(&slug) {
+            continue;
+        }
+        let worktree_path = dir.join(&entry.name);
+        let path_text = worktree_path.to_string_lossy();
+        if current_path.as_deref() == Some(path_text.as_ref()) {
+            continue;
+        }
+        let stale = fs
+            .stat_sync(&worktree_path)
+            .and_then(|stats| stats.mtime())
+            .is_ok_and(|modified| modified < cutoff_date);
+        if !stale {
+            continue;
+        }
+        // Both must succeed and print nothing. `-uno`: untracked files in a
+        // month-old crashed agent's worktree are build output.
+        let silent = |args: &[&str]| {
+            git_command_output(&worktree_path, args)
+                .is_ok_and(|(code, stdout, _)| code == 0 && stdout.trim().is_empty())
+        };
+        if !silent(&["--no-optional-locks", "status", "--porcelain", "-uno"])
+            || !silent(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"])
+        {
+            continue;
+        }
+        if remove_agent_worktree(
+            &path_text,
+            Some(&worktree_branch_name(&slug)),
+            Some(&root),
+            None,
+        ) {
+            removed += 1;
+        }
+    }
+
+    if removed > 0 {
+        let _ = git_command_output(&git_root, &["worktree", "prune"]);
+        crate::utils::debug::log_for_debugging(&format!(
+            "cleanupStaleAgentWorktrees: removed {removed} stale worktree(s)"
+        ));
+    }
+    removed
+}
+
 /// Maps to: CC `utils/worktree.ts` `hasWorktreeChanges(...)`.
 pub fn has_worktree_changes(worktree_path: &str, head_commit: &str) -> bool {
     let path = Path::new(worktree_path);

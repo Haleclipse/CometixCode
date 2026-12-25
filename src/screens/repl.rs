@@ -5655,6 +5655,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `REPL.tsx:1945` `submitCount`: the submits that processed
     // now (`:4526`), not the queued ones.
     let submit_count = hooks.use_state(|| 0u64);
+    // `REPL.tsx:5206-5210`: housekeeping starts with the first submit.
+    let submitted = submit_count.get();
+    hooks.use_effect(
+        move || {
+            if submitted == 1 {
+                crate::utils::background_housekeeping::start_background_housekeeping();
+            }
+        },
+        submitted,
+    );
     // Maps to CC `REPL.tsx:2005` `lastQueryCompletionTime`: 0 until a turn
     // has ended.
     let last_query_completion_time = hooks.use_state(|| 0u64);

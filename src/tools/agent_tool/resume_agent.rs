@@ -513,20 +513,13 @@ fn resolve_resumed_worktree_path(
 /// Maps to CC `resumeAgent.ts:93-97` — "Bump mtime so stale-worktree cleanup
 /// doesn't delete a just-resumed worktree (#22355)".
 ///
-/// Deviation: CC's `fsp.utimes` is path-based and its rejection would propagate
-/// out of `resumeAgentBackground`. Rust's only std equivalent takes an open
-/// handle, and opening a DIRECTORY is not portable, so a failure here is a
-/// Rust-side platform limitation rather than a CC error condition — it is
-/// logged and the resume continues.
+/// Deviation: a failure is logged and the resume continues, where CC's
+/// rejection would propagate out of `resumeAgentBackground`.
 fn bump_resumed_worktree_mtime(worktree_path: &str) {
-    let now = std::time::SystemTime::now();
-    let result = std::fs::File::open(worktree_path).and_then(|handle| {
-        handle.set_times(
-            std::fs::FileTimes::new()
-                .set_accessed(now)
-                .set_modified(now),
-        )
-    });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
+    let result = crate::utils::lockfile::set_mtime(std::path::Path::new(worktree_path), now_ms);
     if let Err(error) = result {
         tracing::debug!(
             worktree_path,

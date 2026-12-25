@@ -16,6 +16,23 @@ where
     }
 }
 
+/// Any non-negative whole JSON number the schema passed, `30.0` and `1e4`
+/// among them; past `u32` it saturates. A `u32` read directly would refuse
+/// those and drop the whole file, and the cleanup would then use 30 days.
+fn whole_days<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(days) = Option::<f64>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if days < 0.0 || days.fract() != 0.0 {
+        return Err(serde::de::Error::custom("expected a non-negative integer"));
+    }
+    // A float-to-integer cast saturates.
+    Ok(Some(days as u32))
+}
+
 fn deserialize_settings_env<'de, D>(
     deserializer: D,
 ) -> Result<Option<Arc<IndexMap<String, String>>>, D::Error>
@@ -143,6 +160,7 @@ pub struct SettingsJson {
     pub use_auto_mode_during_plan: Option<bool>,
 
     pub respect_gitignore: Option<bool>,
+    #[serde(default, deserialize_with = "whole_days")]
     pub cleanup_period_days: Option<u32>,
     pub file_suggestion: Option<FileSuggestionSettings>,
     pub attribution: Option<AttributionSettings>,

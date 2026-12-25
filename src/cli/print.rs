@@ -403,6 +403,11 @@ pub fn run(config: &CliConfig) -> i32 {
         eprintln!("{message}");
         return 1;
     }
+    // CC `main.tsx:3912-3916`: headless starts its housekeeping with the other
+    // deferred work, unless bare.
+    if !crate::utils::env_utils::is_bare_mode() {
+        crate::utils::background_housekeeping::start_background_housekeeping();
+    }
     // Maps to CC `main.tsx:3001-3002`, `:3052-3071`, after the tool permission
     // context: the main-thread agent type and the launch model override, in
     // place before any control request can read or move it. The result is

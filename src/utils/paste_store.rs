@@ -110,9 +110,8 @@ pub fn retrieve_pasted_text(hash: &str) -> Option<String> {
 }
 
 /// Maps to: CC `utils/pasteStore.ts:72-104` `cleanupOldPastes`: removes the
-/// `.txt` files modified before `cutoff`, ignoring per-file errors. CC calls
-/// it from `utils/cleanup.ts:594`, which is not ported; a caller deleting
-/// from this directory, which CC shares, must honor the write gate.
+/// `.txt` files modified before `cutoff`, ignoring per-file errors. Its caller
+/// (`utils::cleanup`) honors the write gate; CC shares this directory.
 pub fn cleanup_old_pastes(cutoff: SystemTime) {
     let paste_dir = get_paste_store_dir();
     let Ok(entries) = std::fs::read_dir(&paste_dir) else {
