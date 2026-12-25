@@ -1,9 +1,9 @@
 //! Hook JSON output parsing.
-//! Maps to: CC utils/hooks.ts lines 382-640 (validateHookJson, parseHookOutput,
+//! Maps to: CC utils/hooks.ts lines 380-640 (validateHookJson, parseHookOutput,
 //! parseHttpHookOutput, processHookJSONOutput).
 //!
-//! Hook commands write JSON to stdout. This module parses and validates that
-//! output into typed HookResult fields.
+//! Hook commands write JSON to stdout and HTTP hooks answer it. This module
+//! parses and validates that output into typed HookResult fields.
 
 use super::{HookBlockingError, HookElicitationResponse, HookResult, PermissionBehavior};
 // The decision union is types/hooks.ts material (#162); utils/hooks.ts imports
@@ -104,28 +104,29 @@ pub fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
             return ParsedHookOutput::PlainText(stdout.to_string());
         }
     };
-    // Maps to: CC `validateHookJson` — hookJSONOutputSchema().safeParse; the
-    // serde struct projects from the validated data.
-    match crate::utils::zod::safe_parse(crate::types::hooks::hook_json_output_schema(), &value) {
-        Ok(data) => {
-            crate::utils::debug::log_for_debugging(
-                "Successfully parsed and validated hook JSON output",
+    match validate_hook_json(&value) {
+        Ok(json) => ParsedHookOutput::Json(json),
+        Err(validation_error) => {
+            // For command hooks CC adds the schema hint (`:413-446`).
+            let error = format!(
+                "{validation_error}\n\nExpected schema:\n{}",
+                expected_schema_hint()
             );
-            match serde_json::from_value::<HookJsonOutput>(data) {
-                Ok(json) => ParsedHookOutput::Json(json),
-                Err(error) => {
-                    // The projection lagging the schema is a porting bug, not
-                    // a user error; degrade like a validation failure.
-                    ParsedHookOutput::ValidationError {
-                        plain_text: stdout.to_string(),
-                        error: format!("Invalid hook JSON: {error}"),
-                    }
-                }
+            crate::utils::debug::log_for_debugging(&error);
+            ParsedHookOutput::ValidationError {
+                plain_text: stdout.to_string(),
+                error,
             }
         }
-        Err(zod_error) => {
-            // CC's three-part copy (hooks.ts:391-446): the per-issue list,
-            // the echoed output, and — for command hooks — the schema hint.
+    }
+}
+
+/// Maps to: CC `validateHookJson` (`hooks.ts:380-397`): the parsed output, or
+/// why `hookJSONOutputSchema` refuses it. The serde struct projects from the
+/// validated data.
+fn validate_hook_json(value: &serde_json::Value) -> Result<HookJsonOutput, String> {
+    let data = crate::utils::zod::safe_parse(crate::types::hooks::hook_json_output_schema(), value)
+        .map_err(|zod_error| {
             let issues = zod_error
                 .issues
                 .iter()
@@ -143,21 +144,52 @@ pub fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let echoed = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-            let validation_error = format!(
+            let echoed = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+            format!(
                 "Hook JSON output validation failed:\n{issues}\n\nThe hook's output was: {echoed}"
-            );
-            let error = format!(
-                "{validation_error}\n\nExpected schema:\n{}",
-                expected_schema_hint()
-            );
-            crate::utils::debug::log_for_debugging(&error);
-            ParsedHookOutput::ValidationError {
-                plain_text: stdout.to_string(),
-                error,
-            }
-        }
+            )
+        })?;
+    crate::utils::debug::log_for_debugging("Successfully parsed and validated hook JSON output");
+    // The projection lagging the schema is a porting bug, not a user error;
+    // report it like a validation failure.
+    serde_json::from_value::<HookJsonOutput>(data)
+        .map_err(|error| format!("Invalid hook JSON: {error}"))
+}
+
+/// Maps to: CC `parseHttpHookOutput` (`hooks.ts:453-486`): an HTTP hook must
+/// answer JSON; an empty body is `{}`.
+pub fn parse_http_hook_output(body: &str) -> Result<HookJsonOutput, String> {
+    use crate::utils::string_utils::JsTrim;
+    let trimmed = body.js_trim();
+    if trimmed.is_empty()
+        && let Ok(json) = validate_hook_json(&serde_json::json!({}))
+    {
+        crate::utils::debug::log_for_debugging(
+            "HTTP hook returned empty body, treating as empty JSON object",
+        );
+        return Ok(json);
     }
+    if !trimmed.starts_with('{') {
+        // `trimmed.slice(0, 200)` counts UTF-16 units.
+        let units = trimmed.encode_utf16().collect::<Vec<_>>();
+        let shown = if units.len() > 200 {
+            format!("{}\u{2026}", String::from_utf16_lossy(&units[..200]))
+        } else {
+            trimmed.to_string()
+        };
+        let error = format!("HTTP hook must return JSON, but got non-JSON response body: {shown}");
+        crate::utils::debug::log_for_debugging(&error);
+        return Err(error);
+    }
+    let value = crate::utils::json::parse_json_value(trimmed).map_err(|error| {
+        // CC interpolates the caught `SyntaxError`; the text after its name is
+        // the JS engine's.
+        let error =
+            format!("HTTP hook must return valid JSON, but parsing failed: SyntaxError: {error}");
+        crate::utils::debug::log_for_debugging(&error);
+        error
+    })?;
+    validate_hook_json(&value).inspect_err(|error| crate::utils::debug::log_for_debugging(error))
 }
 
 /// Maps to: CC `parseHookOutput`'s schema hint (hooks.ts:414-446) — the fixed

@@ -6,6 +6,17 @@ use super::matching::{MatchedHook, get_matching_hooks};
 use super::{HookContext, HookEvent, RegisteredHooks, create_base_hook_input};
 use std::time::Duration;
 
+/// CC `createBaseHookInput(undefined)` (`hooks.ts:3973`, `:4045`): neither
+/// compaction event carries a permission mode or the caller's agent.
+fn compact_hook_base(hook_context: &HookContext) -> serde_json::Value {
+    create_base_hook_input(&HookContext {
+        permission_mode: None,
+        agent_id: None,
+        agent_type: None,
+        ..hook_context.clone()
+    })
+}
+
 async fn execute_compact_hooks_in_parallel(
     event: HookEvent,
     match_query: &str,
@@ -81,6 +92,34 @@ async fn execute_compact_hooks_in_parallel(
                     .await;
                     (command.command.clone(), result)
                 }
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Http(http),
+                ) => {
+                    let outside = super::env::outside_result_from_http(
+                        http,
+                        event,
+                        input,
+                        Some(abort_controller),
+                    )
+                    .await;
+                    // The callers read a process result: the output on the
+                    // stream its success names.
+                    let (stdout, stderr) = if outside.succeeded {
+                        (outside.output, String::new())
+                    } else {
+                        (String::new(), outside.output)
+                    };
+                    (
+                        outside.command,
+                        super::CommandExecResult {
+                            stdout,
+                            stderr,
+                            status: i32::from(!outside.succeeded),
+                            aborted: false,
+                            backgrounded: false,
+                        },
+                    )
+                }
                 crate::schemas::hooks::RegisteredHook::Command(unwired) => {
                     super::exec::log_unwired_hook(unwired, event);
                     (
@@ -129,7 +168,7 @@ pub async fn execute_pre_compact_hooks(
         return PreCompactResult::default();
     }
 
-    let mut hook_input = create_base_hook_input(hook_context);
+    let mut hook_input = compact_hook_base(hook_context);
     if let Some(object) = hook_input.as_object_mut() {
         object.insert(
             "hook_event_name".to_string(),
@@ -206,7 +245,7 @@ pub async fn execute_post_compact_hooks(
         return PostCompactResult::default();
     }
 
-    let mut hook_input = create_base_hook_input(hook_context);
+    let mut hook_input = compact_hook_base(hook_context);
     if let Some(object) = hook_input.as_object_mut() {
         object.insert(
             "hook_event_name".to_string(),

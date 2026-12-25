@@ -5,14 +5,16 @@
 //!
 //! These hooks run outside the REPL transcript path and return summaries to the
 //! caller instead of injecting model-visible messages. The outside-REPL
-//! executor runs command and callback hooks and refuses a function hook, as
-//! CC's does; HTTP, prompt and agent hooks do not reach it (the hook config
-//! keeps none of them).
+//! executor runs command, http and callback hooks and refuses a function hook,
+//! as CC's does; prompt and agent hooks do not reach it (the hook config keeps
+//! neither).
 
 use super::exec::exec_command_hook;
 use super::load_hooks_config;
 use super::matching::get_matching_hooks;
-use super::parsing::{ParsedHookOutput, parse_hook_output, process_hook_json_output};
+use super::parsing::{
+    ParsedHookOutput, parse_hook_output, parse_http_hook_output, process_hook_json_output,
+};
 use super::{HookContext, HookEvent, RegisteredHooks, create_base_hook_input};
 use serde_json::Value;
 use std::path::Path;
@@ -80,6 +82,60 @@ fn match_query_from_hook_input(event: HookEvent, hook_input: &Value) -> Option<S
     }
 }
 
+/// Maps to: CC `executeHooksOutsideREPL`'s http branch (`hooks.ts:3188-3277`):
+/// the body must be JSON; a `block` decision blocks, and WorktreeCreate reads
+/// its path from `hookSpecificOutput`.
+pub(super) async fn outside_result_from_http(
+    hook: &crate::schemas::hooks::HttpHook,
+    event: HookEvent,
+    json_input: &str,
+    signal: Option<&crate::tool::AbortController>,
+) -> HookOutsideReplResult {
+    let failed = |output: String| HookOutsideReplResult {
+        command: hook.url.clone(),
+        succeeded: false,
+        output,
+        ..Default::default()
+    };
+    let answer =
+        crate::utils::hooks::exec_http_hook::exec_http_hook(hook, json_input, signal).await;
+    if answer.aborted {
+        return failed("Hook cancelled".to_string());
+    }
+    let request_error = answer.error.filter(|error| !error.is_empty());
+    if request_error.is_some() || !answer.ok {
+        return failed(request_error.unwrap_or_else(|| {
+            let status = answer
+                .status_code
+                .map_or_else(|| "undefined".to_string(), |code| code.to_string());
+            format!("HTTP {status} from {}", hook.url)
+        }));
+    }
+    let json = match parse_http_hook_output(&answer.body) {
+        Ok(json) => json,
+        Err(validation_error) => return failed(validation_error),
+    };
+    let answered = json.is_async != Some(true);
+    let output = if event == HookEvent::WorktreeCreate {
+        json.hook_specific_output
+            .as_ref()
+            .filter(|specific| {
+                answered && specific.hook_event_name.as_deref() == Some("WorktreeCreate")
+            })
+            .and_then(|specific| specific.worktree_path.clone())
+            .unwrap_or_default()
+    } else {
+        answer.body
+    };
+    HookOutsideReplResult {
+        command: hook.url.clone(),
+        succeeded: true,
+        output,
+        blocked: answered && json.decision.as_deref() == Some("block"),
+        ..Default::default()
+    }
+}
+
 fn outside_result_from_exec(
     command: &str,
     exec_result: &super::CommandExecResult,
@@ -133,8 +189,8 @@ fn outside_result_from_exec(
 }
 
 /// Maps to: CC `executeHooksOutsideREPL(...)` (`hooks.ts:3002-3380`) for the
-/// command, callback and function hooks the port runs; prompt, agent and
-/// http hooks are not registered (`schemas/hooks.rs`).
+/// command, http, callback and function hooks the port runs; prompt and agent
+/// hooks are not registered (`schemas/hooks.rs`).
 ///
 /// `signal` is CC's: a signal already aborted runs no hook (`:3051-3053`),
 /// and each command hook runs under it and its own timeout together
@@ -284,6 +340,9 @@ pub async fn execute_hooks_outside_repl_with_config(
                         .await;
                         outside_result_from_exec(&command.command, &exec_result)
                     }
+                    crate::schemas::hooks::RegisteredHook::Command(
+                        crate::schemas::hooks::HookCommand::Http(http),
+                    ) => outside_result_from_http(http, event, json_input, signal).await,
                     crate::schemas::hooks::RegisteredHook::Command(unwired) => {
                         super::exec::log_unwired_hook(unwired, event);
                         HookOutsideReplResult {

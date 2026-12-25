@@ -15,8 +15,8 @@
 use super::exec::{exec_command_hook, get_session_end_hook_timeout_ms};
 use super::matching::get_matching_hooks;
 use super::parsing::{
-    HookJsonOutput, ParsedHookOutput, parse_hook_output, process_hook_json_output,
-    rejected_callback_output,
+    HookJsonOutput, ParsedHookOutput, parse_hook_output, parse_http_hook_output,
+    process_hook_json_output, rejected_callback_output,
 };
 use super::{
     AggregatedHookResult, CommandExecResult, HookBatch, HookBlockingError, HookContext, HookEvent,
@@ -532,6 +532,33 @@ pub async fn execute_session_end_hooks(
                 attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
                 (result, failure)
             }
+            crate::schemas::hooks::RegisteredHook::Command(
+                crate::schemas::hooks::HookCommand::Http(http),
+            ) => {
+                let outside = super::env::outside_result_from_http(
+                    http,
+                    HookEvent::SessionEnd,
+                    input_str,
+                    signal,
+                )
+                .await;
+                let failure = (!outside.succeeded && !outside.output.is_empty()).then(|| {
+                    format!(
+                        "SessionEnd hook [{}] failed: {}\n",
+                        outside.command, outside.output
+                    )
+                });
+                let result = HookResult {
+                    outcome: if outside.succeeded {
+                        HookOutcome::Success
+                    } else {
+                        HookOutcome::NonBlockingError
+                    },
+                    command: Some(outside.command),
+                    ..Default::default()
+                };
+                (result, failure)
+            }
             crate::schemas::hooks::RegisteredHook::Command(unwired) => {
                 super::exec::log_unwired_hook(unwired, HookEvent::SessionEnd);
                 (HookResult::default(), None)
@@ -794,6 +821,41 @@ async fn execute_event(
                         }
                     }
                 }
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Http(http),
+                ) => match executor {
+                    Executor::InRepl {
+                        tool_use_id,
+                        hook_name,
+                    } => {
+                        in_repl_http_hook_result(
+                            http,
+                            event,
+                            hook_name,
+                            tool_use_id,
+                            &hook_display_text(&hook.hook),
+                            input_str,
+                            abort,
+                        )
+                        .await
+                    }
+                    // Its callers here (Notification, StopFailure) read no
+                    // more than whether it succeeded.
+                    Executor::OutsideRepl => {
+                        let outside =
+                            super::env::outside_result_from_http(http, event, input_str, abort)
+                                .await;
+                        HookResult {
+                            outcome: if outside.succeeded {
+                                HookOutcome::Success
+                            } else {
+                                HookOutcome::NonBlockingError
+                            },
+                            command: Some(outside.command),
+                            ..Default::default()
+                        }
+                    }
+                },
                 crate::schemas::hooks::RegisteredHook::Command(unwired) => {
                     super::exec::log_unwired_hook(unwired, event);
                     HookResult::default()
@@ -1097,6 +1159,172 @@ fn is_truthy(value: &serde_json::Value) -> bool {
     }
 }
 
+/// `processHookJSONOutput` throws on an answer naming another event
+/// (`hooks.ts:582-590`): the thrown message. `body` is what the hook answered,
+/// printed as CC prints its parsed `json`.
+fn mismatched_event_error(json: &HookJsonOutput, hook_event: &str, body: &str) -> Option<String> {
+    use crate::utils::string_utils::JsTrim;
+    let specific = json.hook_specific_output.as_ref()?;
+    let got = specific.hook_event_name.as_deref().unwrap_or("undefined");
+    if got == hook_event {
+        return None;
+    }
+    // `jsonParse`, which takes what a strict parser refuses (`1e400`), then
+    // the schema.
+    let full_stdout = crate::utils::json::parse_json_value(body.js_trim())
+        .ok()
+        .and_then(|value| {
+            crate::utils::zod::safe_parse(crate::types::hooks::hook_json_output_schema(), &value)
+                .ok()
+        })
+        .map(|validated| crate::utils::slow_operations::json_stringify(&validated, 2))
+        .unwrap_or_default();
+    Some(format!(
+        "Hook returned incorrect event name: expected '{hook_event}' but got '{got}'. Full stdout: {full_stdout}"
+    ))
+}
+
+/// One HTTP hook's result in the in-REPL family.
+///
+/// Maps to: CC `executeHooks`' http branch (`hooks.ts:2296-2443`): the request
+/// runs under the run's signal (the hook's own timeout is the request's), and
+/// its body must be JSON.
+pub(super) async fn in_repl_http_hook_result(
+    hook: &crate::schemas::hooks::HttpHook,
+    event: HookEvent,
+    hook_name: &str,
+    tool_use_id: &str,
+    display_text: &str,
+    json_input: &str,
+    signal: Option<&crate::tool::AbortController>,
+) -> HookResult {
+    use crate::utils::hooks::hook_events::{
+        HookResponseEvent, HookResponseOutcome, emit_hook_response, emit_hook_started,
+    };
+    let start = Instant::now();
+    let hook_event = event.as_str();
+    let hook_id = uuid::Uuid::new_v4().to_string();
+    emit_hook_started(hook_id.clone(), hook_name, hook_event);
+    let respond = |output: &str,
+                   stdout: &str,
+                   stderr: &str,
+                   exit_code: Option<u16>,
+                   outcome: HookResponseOutcome| {
+        emit_hook_response(HookResponseEvent {
+            hook_id: hook_id.clone(),
+            hook_name: hook_name.to_string(),
+            hook_event: hook_event.to_string(),
+            output: output.to_string(),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            exit_code: exit_code.map(i32::from),
+            outcome,
+        });
+    };
+    let failed = |stderr: String,
+                  stdout: String,
+                  exit_code: i64,
+                  command: Option<String>,
+                  duration_ms: Option<u64>| HookResult {
+        outcome: HookOutcome::NonBlockingError,
+        message: Some(AttachmentMessage::new(Attachment::HookNonBlockingError {
+            hook_name: hook_name.to_string(),
+            stderr,
+            stdout,
+            exit_code,
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+            command,
+            duration_ms,
+        })),
+        ..Default::default()
+    };
+
+    let answer =
+        crate::utils::hooks::exec_http_hook::exec_http_hook(hook, json_input, signal).await;
+    if answer.aborted {
+        respond(
+            "Hook cancelled",
+            "",
+            "",
+            None,
+            HookResponseOutcome::Cancelled,
+        );
+        return HookResult {
+            outcome: HookOutcome::Cancelled,
+            message: Some(AttachmentMessage::new(Attachment::HookCancelled {
+                hook_name: hook_name.to_string(),
+                tool_use_id: tool_use_id.to_string(),
+                hook_event: hook_event.to_string(),
+                command: None,
+                duration_ms: None,
+            })),
+            ..Default::default()
+        };
+    }
+    let status = answer.status_code;
+    let exit_code = i64::from(status.unwrap_or(0));
+    let request_error = answer.error.filter(|error| !error.is_empty());
+    if request_error.is_some() || !answer.ok {
+        let stderr = request_error.unwrap_or_else(|| {
+            let status = status.map_or_else(|| "undefined".to_string(), |code| code.to_string());
+            format!("HTTP {status} from {}", hook.url)
+        });
+        respond(&stderr, "", &stderr, status, HookResponseOutcome::Error);
+        return failed(stderr, String::new(), exit_code, None, None);
+    }
+    let body = answer.body;
+    let json = match parse_http_hook_output(&body) {
+        Ok(json) => json,
+        Err(validation_error) => {
+            let stderr = format!("JSON validation failed: {validation_error}");
+            respond(&body, &body, &stderr, status, HookResponseOutcome::Error);
+            return failed(stderr, body, exit_code, None, None);
+        }
+    };
+    if json.is_async == Some(true) {
+        respond(&body, &body, "", status, HookResponseOutcome::Success);
+        return HookResult::default();
+    }
+    if let Some(error) = mismatched_event_error(&json, hook_event, &body) {
+        let error = format!("Failed to run: {error}");
+        respond(&error, "", &error, Some(1), HookResponseOutcome::Error);
+        return failed(
+            error,
+            String::new(),
+            1,
+            Some(display_text.to_string()),
+            Some(start.elapsed().as_millis() as u64),
+        );
+    }
+    let processed = process_hook_json_output(&json, &hook.url);
+    respond(&body, &body, "", status, HookResponseOutcome::Success);
+    let message = match &processed.blocking_error {
+        Some(blocking_error) => AttachmentMessage::new(Attachment::HookBlockingError {
+            blocking_error: blocking_error.clone(),
+            hook_name: hook_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+        }),
+        None => AttachmentMessage::new(Attachment::HookSuccess {
+            content: String::new(),
+            hook_name: hook_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+            stdout: Some(body),
+            stderr: Some(String::new()),
+            exit_code: status.map(i64::from),
+            command: Some(hook.url.clone()),
+            duration_ms: None,
+        }),
+    };
+    HookResult {
+        message: Some(message),
+        outcome: HookOutcome::Success,
+        ..processed
+    }
+}
+
 /// One command hook's result in the in-REPL family, once `execCommandHook`
 /// has returned.
 ///
@@ -1183,34 +1411,12 @@ pub(super) fn in_repl_command_hook_result(
             if json.is_async == Some(true) {
                 return result;
             }
-            // `processHookJSONOutput` throws on a mismatched event name
-            // (`:582-590`), which the branch's catch turns into a
-            // non-blocking error (`:2698-2729`).
-            if let Some(got) = json.hook_specific_output.as_ref().and_then(|specific| {
-                let got = specific.hook_event_name.as_deref().unwrap_or("undefined");
-                (got != hook_event).then(|| got.to_string())
-            }) {
-                // The `json` `parseHookOutput` produced: `jsonParse`, which
-                // takes what a strict parser refuses (`1e400`), then the schema.
-                let full_stdout =
-                    crate::utils::json::parse_json_value(exec_result.stdout.js_trim())
-                        .ok()
-                        .and_then(|value| {
-                            crate::utils::zod::safe_parse(
-                                crate::types::hooks::hook_json_output_schema(),
-                                &value,
-                            )
-                            .ok()
-                        })
-                        .map(|validated| {
-                            crate::utils::slow_operations::json_stringify(&validated, 2)
-                        })
-                        .unwrap_or_default();
+            // The branch's catch turns the throw into a non-blocking error
+            // (`:2698-2729`).
+            if let Some(error) = mismatched_event_error(&json, hook_event, &exec_result.stdout) {
                 result.outcome = HookOutcome::NonBlockingError;
                 result.message = Some(non_blocking_error(
-                    format!(
-                        "Failed to run: Hook returned incorrect event name: expected '{hook_event}' but got '{got}'. Full stdout: {full_stdout}"
-                    ),
+                    format!("Failed to run: {error}"),
                     String::new(),
                     1,
                 ));

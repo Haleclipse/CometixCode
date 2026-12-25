@@ -24,13 +24,13 @@ pub fn hook_source_description(hook: &IndividualHookConfig) -> String {
 }
 
 /// The row's description: CC's source line. Cometix-specific deviation: the
-/// prompt, agent and http executors are not wired in this build (the
-/// execution carrier keeps command hooks only, `schemas::hooks::
-/// command_hook_projection`), so those rows say the hook does not run; CC runs
-/// all four and has no such text.
+/// prompt and agent executors are not wired in this build
+/// (`schemas::hooks::command_hook_projection` leaves them out), so those rows
+/// say the hook does not run; CC runs all four and has no such text.
 fn hook_row_description(hook: &IndividualHookConfig) -> String {
     let source = hook_source_description(hook);
-    if matches!(hook.config, crate::schemas::hooks::HookCommand::Command(_)) {
+    use crate::schemas::hooks::HookCommand;
+    if matches!(hook.config, HookCommand::Command(_) | HookCommand::Http(_)) {
         source
     } else {
         format!("{source} · not run by this build")

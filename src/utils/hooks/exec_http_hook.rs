@@ -1,14 +1,16 @@
 //! HTTP hook execution.
 //! Maps to: CC `utils/hooks/execHttpHook.ts`.
 //!
-//! This module owns HTTP hook policy checks, header interpolation, SSRF guard
-//! preflight, timeout handling, and response shaping. It deliberately stays out
-//! of hook matching/orchestration; callers decide when an HTTP hook should run.
+//! This module owns HTTP hook policy checks, header interpolation, where the
+//! SSRF guard applies, timeout handling, and response shaping. It deliberately
+//! stays out of hook matching/orchestration; callers decide when an HTTP hook
+//! should run.
 
-use super::ssrf_guard::ssrf_guarded_lookup;
+use super::ssrf_guard::{SsrfGuardError, ssrf_guarded_lookup};
 use crate::schemas::hooks::HttpHook;
+use crate::utils::debug::DebugLogLevel;
 use crate::utils::settings::SettingsJson;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -64,6 +66,22 @@ fn is_env_var_continue(ch: u8) -> bool {
     ch == b'_' || ch.is_ascii_uppercase() || ch.is_ascii_digit()
 }
 
+fn push_env_var(
+    output: &mut String,
+    name: &str,
+    allowed_env_vars: &HashSet<String>,
+    get_env: &impl Fn(&str) -> Option<String>,
+) {
+    if allowed_env_vars.contains(name) {
+        output.push_str(&get_env(name).unwrap_or_default());
+        return;
+    }
+    crate::utils::debug::log_for_debugging_with_level(
+        &format!("Hooks: env var ${name} not in allowedEnvVars, skipping interpolation"),
+        DebugLogLevel::Warn,
+    );
+}
+
 /// Testable form of CC `interpolateEnvVars(...)`.
 pub fn interpolate_env_vars_with(
     value: &str,
@@ -76,8 +94,12 @@ pub fn interpolate_env_vars_with(
 
     while index < bytes.len() {
         if bytes[index] != b'$' {
-            output.push(bytes[index] as char);
-            index += 1;
+            // `$` is ASCII, so the run up to it ends on a char boundary.
+            let end = value[index..]
+                .find('$')
+                .map_or(bytes.len(), |offset| index + offset);
+            output.push_str(&value[index..end]);
+            index = end;
             continue;
         }
 
@@ -90,9 +112,7 @@ pub fn interpolate_env_vars_with(
                 }
                 if name_end < bytes.len() && bytes[name_end] == b'}' {
                     let name = &value[name_start..name_end];
-                    if allowed_env_vars.contains(name) {
-                        output.push_str(&get_env(name).unwrap_or_default());
-                    }
+                    push_env_var(&mut output, name, allowed_env_vars, &get_env);
                     index = name_end + 1;
                     continue;
                 }
@@ -104,9 +124,7 @@ pub fn interpolate_env_vars_with(
                 name_end += 1;
             }
             let name = &value[name_start..name_end];
-            if allowed_env_vars.contains(name) {
-                output.push_str(&get_env(name).unwrap_or_default());
-            }
+            push_env_var(&mut output, name, allowed_env_vars, &get_env);
             index = name_end;
             continue;
         }
@@ -146,6 +164,13 @@ fn build_headers_with(
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // axios's defaults; a hook header of the same name replaces one. Its
+    // `Accept-Encoding` is left out: this client decompresses nothing.
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    headers.insert(USER_AGENT, HeaderValue::from_static("axios/1.13.6"));
 
     let Some(hook_headers) = &hook.headers else {
         return Ok(headers);
@@ -154,14 +179,23 @@ fn build_headers_with(
     let allowed_env_vars = effective_allowed_env_vars(hook, policy);
     for (name, value) in hook_headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| format!("Invalid HTTP hook header name {name:?}: {error}"))?;
+            .map_err(|_| format!("Header name must be a valid HTTP token [\"{name}\"]"))?;
         let value = interpolate_env_vars_with(value, &allowed_env_vars, &get_env);
-        let header_value = HeaderValue::from_str(&value)
-            .map_err(|error| format!("Invalid HTTP hook header value for {name:?}: {error}"))?;
-        headers.insert(header_name, header_value);
+        headers.insert(header_name, latin1_header_value(name, &value)?);
     }
 
     Ok(headers)
+}
+
+/// Node writes a header value as latin-1 and refuses anything else
+/// (`ERR_INVALID_CHAR`).
+fn latin1_header_value(name: &str, value: &str) -> Result<HeaderValue, String> {
+    let invalid = || format!("Invalid character in header content [\"{name}\"]");
+    let bytes = value
+        .chars()
+        .map(|character| u8::try_from(character).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    HeaderValue::from_bytes(&bytes).map_err(|_| invalid())
 }
 
 fn validate_url_policy(hook: &HttpHook, policy: &HttpHookPolicy) -> Option<String> {
@@ -178,13 +212,71 @@ fn validate_url_policy(hook: &HttpHook, policy: &HttpHookPolicy) -> Option<Strin
     ))
 }
 
-fn validate_ssrf_preflight(url: &reqwest::Url) -> Result<(), String> {
-    let Some(host) = url.host_str() else {
-        return Err(format!("HTTP hook URL has no host: {url}"));
-    };
+/// A URL's host without the brackets it puts around an IPv6 literal.
+fn bare_host(url: &reqwest::Url) -> &str {
+    url.host_str().unwrap_or_default().trim_matches(['[', ']'])
+}
+
+/// The guard for a host that is already an address, which never reaches the
+/// resolver.
+/// @cometix offset: CC's `lookup` states this check (`ssrfGuard.ts:230-243`),
+/// but Node and Bun connect to a literal without calling `lookup`, so there
+/// `http://169.254.169.254/` goes through. It is refused here.
+fn validate_ssrf_literal(url: &reqwest::Url) -> Result<(), String> {
+    let host = bare_host(url);
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Ok(());
+    }
     ssrf_guarded_lookup(host)
         .map(|_| ())
         .map_err(|error| error.message)
+}
+
+/// Node's code for a socket that never connected.
+fn node_connect_code(kind: std::io::ErrorKind) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => Some("ECONNREFUSED"),
+        ErrorKind::TimedOut => Some("ETIMEDOUT"),
+        ErrorKind::HostUnreachable => Some("EHOSTUNREACH"),
+        ErrorKind::NetworkUnreachable => Some("ENETUNREACH"),
+        _ => None,
+    }
+}
+
+/// What axios puts in `error.message`. reqwest's own text stops at "error
+/// sending request", so the cause comes from its source chain.
+fn request_error_message(error: &reqwest::Error, url: &reqwest::Url) -> String {
+    let mut source = std::error::Error::source(error);
+    let mut root = None;
+    while let Some(cause) = source {
+        if let Some(refused) = cause.downcast_ref::<SsrfGuardError>() {
+            return refused.message.clone();
+        }
+        if let Some(code) = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| node_connect_code(io.kind()))
+        {
+            let port = url.port_or_known_default().unwrap_or_default();
+            return format!("connect {code} {}:{port}", bare_host(url));
+        }
+        root = Some(cause);
+        source = cause.source();
+    }
+    root.map_or_else(|| error.to_string(), ToString::to_string)
+}
+
+/// The request failed for a reason of its own, not the abort signal (`:238-240`).
+fn request_failed(error: String) -> ExecHttpHookResult {
+    crate::utils::debug::log_for_debugging_with_level(
+        &format!("Hooks: HTTP hook error: {error}"),
+        DebugLogLevel::Error,
+    );
+    ExecHttpHookResult {
+        ok: false,
+        error: Some(error),
+        ..Default::default()
+    }
 }
 
 /// The sandbox network proxy an HTTP hook goes through, CC's
@@ -219,8 +311,10 @@ pub async fn exec_http_hook_with_policy(
     hook: &HttpHook,
     json_input: &str,
     policy: &HttpHookPolicy,
+    signal: Option<&crate::tool::AbortController>,
 ) -> ExecHttpHookResult {
     if let Some(error) = validate_url_policy(hook, policy) {
+        crate::utils::debug::log_for_debugging_with_level(&error, DebugLogLevel::Warn);
         return ExecHttpHookResult {
             ok: false,
             body: String::new(),
@@ -272,102 +366,101 @@ pub async fn exec_http_hook_with_policy(
         crate::utils::debug::log_for_debugging(&format!("Hooks: HTTP hook POST to {}", hook.url));
     }
 
-    // SSRF guard (`:210-215`): skipped when a proxy is in use. The proxy
+    // SSRF guard (`:211-216`): skipped when a proxy is in use. The proxy
     // resolves the target, and a corporate proxy on a private IP must not be
-    // blocked. Cometix checks the target before connecting, where CC guards
-    // the connection's DNS lookup.
-    if sandbox_proxy.is_none() && !env_proxy_active {
-        if let Err(error) = validate_ssrf_preflight(&url) {
-            return ExecHttpHookResult {
-                ok: false,
-                body: String::new(),
-                error: Some(error),
-                ..Default::default()
-            };
-        }
+    // blocked. A hostname is guarded by the client's resolver below.
+    let direct = sandbox_proxy.is_none() && !env_proxy_active;
+    if direct && let Err(error) = validate_ssrf_literal(&url) {
+        return request_failed(error);
     }
 
     let headers =
         match build_headers_with(hook, policy, |name| crate::utils::process_env::var(name)) {
             Ok(headers) => headers,
-            Err(error) => {
-                return ExecHttpHookResult {
-                    ok: false,
-                    body: String::new(),
-                    error: Some(error),
-                    ..Default::default()
-                };
-            }
+            Err(error) => return request_failed(error),
         };
 
     let timeout_ms =
         crate::schemas::hooks::hook_timeout_ms(hook.timeout, DEFAULT_HTTP_HOOK_TIMEOUT_MS);
     // CC posts through the global axios instance, whose interceptor
     // `configureGlobalAgents` installs; `create_axios_instance` resolves the
-    // same proxy, NO_PROXY, mTLS and CA options. `proxy: sandboxProxy`
-    // replaces that proxy with the sandbox's. `maxRedirects: 0`.
+    // same proxy, NO_PROXY, mTLS and CA options. `proxy: sandboxProxy ?? false`
+    // (`:207-210`): the sandbox's proxy replaces that one, and with neither
+    // there is none, the system proxy included. `maxRedirects: 0`.
     let client = match crate::utils::proxy::create_axios_instance().and_then(|builder| {
         let builder = match &sandbox_proxy {
             Some(sandbox_proxy) => builder.no_proxy().proxy(reqwest::Proxy::all(format!(
                 "{}://{}:{}",
                 sandbox_proxy.protocol, sandbox_proxy.host, sandbox_proxy.port
             ))?),
+            None if direct => builder
+                .no_proxy()
+                .dns_resolver(super::ssrf_guard::SsrfGuardedResolver),
             None => builder,
         };
         builder
-            .timeout(Duration::from_millis(timeout_ms))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(anyhow::Error::from)
     }) {
         Ok(client) => client,
-        Err(error) => {
-            return ExecHttpHookResult {
-                ok: false,
-                body: String::new(),
-                error: Some(error.to_string()),
-                ..Default::default()
-            };
-        }
+        Err(error) => return request_failed(error.to_string()),
     };
 
-    match client
-        .post(url)
-        .headers(headers)
-        .body(json_input.to_string())
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            ExecHttpHookResult {
-                ok: status.is_success(),
-                status_code: Some(status.as_u16()),
-                body,
-                error: None,
-                aborted: false,
-            }
+    // CC posts under `createCombinedAbortSignal(signal, { timeoutMs })`
+    // (`:165-168`): the caller's abort or the timeout cancels the request.
+    let stopped = crate::services::hooks::exec::combined_signal_fires(
+        signal,
+        Duration::from_millis(timeout_ms),
+    );
+    let answered = async {
+        let response = match client
+            .post(url.clone())
+            .headers(headers)
+            .body(json_input.to_string())
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => return request_failed(request_error_message(&error, &url)),
+        };
+        let status = response.status();
+        // A body cut short fails the request (`:231-240`); it is no empty
+        // reply. The text is axios's.
+        let Ok(body) = response.text().await else {
+            return request_failed("stream has been aborted".to_string());
+        };
+        crate::utils::debug::log_for_debugging(&format!(
+            "Hooks: HTTP hook response status {}, body length {}",
+            status.as_u16(),
+            body.encode_utf16().count()
+        ));
+        ExecHttpHookResult {
+            ok: status.is_success(),
+            status_code: Some(status.as_u16()),
+            body,
+            error: None,
+            aborted: false,
         }
-        Err(error) => ExecHttpHookResult {
-            ok: false,
-            status_code: error.status().map(|status| status.as_u16()),
-            body: String::new(),
-            error: if error.is_timeout() {
-                None
-            } else {
-                Some(error.to_string())
-            },
-            aborted: error.is_timeout(),
+    };
+    match futures::future::select(std::pin::pin!(answered), std::pin::pin!(stopped)).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => ExecHttpHookResult {
+            aborted: true,
+            ..Default::default()
         },
     }
 }
 
 /// Maps to: CC `execHttpHook(...)` loading merged settings internally.
-pub async fn exec_http_hook(hook: &HttpHook, json_input: &str) -> ExecHttpHookResult {
+pub async fn exec_http_hook(
+    hook: &HttpHook,
+    json_input: &str,
+    signal: Option<&crate::tool::AbortController>,
+) -> ExecHttpHookResult {
     let settings = crate::utils::settings::get_initial_settings();
     let policy = get_http_hook_policy_from_settings(&settings);
-    exec_http_hook_with_policy(hook, json_input, &policy).await
+    exec_http_hook_with_policy(hook, json_input, &policy, signal).await
 }
 
 #[cfg(test)]
@@ -454,6 +547,7 @@ mod tests {
                 allowed_urls: Some(vec!["https://other.example.com/*".to_string()]),
                 ..Default::default()
             },
+            None,
         )
         .await;
         assert!(!result.ok);
@@ -466,9 +560,7 @@ mod tests {
         );
     }
 
-    /// No env-var proxy. The system-proxy fallback reads the OS `NO_PROXY`,
-    /// which `just test` pins to loopback; the carrier value set here no
-    /// longer reaches it.
+    /// No env-var proxy, so a hook goes direct.
     fn without_env_proxy() -> Vec<EnvVarGuard> {
         let mut guards: Vec<_> = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
             .into_iter()
@@ -520,7 +612,8 @@ mod tests {
 
         let hook = http_hook(format!("http://{addr}/hook"));
         let result =
-            exec_http_hook_with_policy(&hook, r#"{"hello":"world"}"#, &Default::default()).await;
+            exec_http_hook_with_policy(&hook, r#"{"hello":"world"}"#, &Default::default(), None)
+                .await;
         server.await.unwrap();
 
         assert!(result.ok, "{result:?}");
@@ -535,7 +628,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _env = without_env_proxy();
         let hook = http_hook("http://169.254.169.254/latest/meta-data".to_string());
-        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default()).await;
+        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default(), None).await;
         assert!(!result.ok);
         assert!(
             result
@@ -579,7 +672,7 @@ mod tests {
 
         // A host only the proxy could resolve.
         let hook = http_hook("http://hooks.invalid/hook".to_string());
-        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default()).await;
+        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default(), None).await;
         assert!(result.ok, "{result:?}");
         let request = server.await.unwrap();
         assert!(
@@ -589,7 +682,7 @@ mod tests {
 
         // Bypassed by NO_PROXY: direct, and the guard applies again.
         let hook = http_hook("http://169.254.169.254/latest/meta-data".to_string());
-        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default()).await;
+        let result = exec_http_hook_with_policy(&hook, "{}", &Default::default(), None).await;
         assert!(
             result
                 .error

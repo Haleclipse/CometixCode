@@ -131,7 +131,7 @@ pub async fn exec_callback_hook(
 ///
 /// It stands in for awaiting that signal; `createCombinedAbortSignal` itself
 /// (`utils/combinedAbortSignal.ts`) is not ported (`docs/MODULE_MAP.tsv`).
-pub(super) fn combined_signal_fires(
+pub(crate) fn combined_signal_fires(
     abort: Option<&crate::tool::AbortController>,
     timeout: Duration,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -264,8 +264,8 @@ pub fn function_hook_without_messages(
 pub const FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT: &str =
     "Internal error: function hook executed outside REPL context";
 
-/// A prompt, agent or http hook this build does not run yet. The load leaves
-/// them out, so nothing gets here until it lets them through.
+/// A prompt or agent hook this build does not run yet. The load leaves them
+/// out, so nothing gets here until it lets them through.
 pub fn log_unwired_hook(hook: &crate::schemas::hooks::HookCommand, event: super::HookEvent) {
     crate::utils::debug::log_for_debugging(&format!(
         "Skipping {} hook for {}: this build does not run it",

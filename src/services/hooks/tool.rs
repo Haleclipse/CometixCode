@@ -340,6 +340,24 @@ pub(super) async fn execute_hooks(
                     result.stderr = Some(exec_result.stderr.clone());
                     result
                 }
+                crate::schemas::hooks::RegisteredHook::Command(
+                    crate::schemas::hooks::HookCommand::Http(http),
+                ) => {
+                    let start = Instant::now();
+                    let mut result = super::lifecycle::in_repl_http_hook_result(
+                        http,
+                        event,
+                        &super::lifecycle::hook_name(event, Some(tool_name)),
+                        tool_use_id,
+                        &super::lifecycle::hook_display_text(&hook.hook),
+                        input_str,
+                        abort_controller,
+                    )
+                    .await;
+                    result.command = Some(http.url.clone());
+                    result.duration_ms = Some(start.elapsed().as_millis() as u64);
+                    result
+                }
                 crate::schemas::hooks::RegisteredHook::Command(unwired) => {
                     super::exec::log_unwired_hook(unwired, event);
                     Default::default()

@@ -231,15 +231,14 @@ pub struct HookConfigEntry {
 /// `Partial<Record<HookEvent, HookMatcher[]>>`.
 pub type HooksConfig = std::collections::HashMap<String, Vec<HookConfigEntry>>;
 
-/// Rust-only projection of what is run: the prompt, agent and http executors
-/// are not wired yet (registered seam, `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`),
-/// while CC runs all four. From a value `HooksSchema` already accepted (`value`
-/// is its parse result) the other arms are left out here, with a debug log.
-/// Every matcher stays, also when no command hook is left in it: CC counts
-/// matchers (`hasWorktreeCreateHook`,
+/// Rust-only projection of what is run: the prompt and agent executors are not
+/// wired yet (registered seam, `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`), while
+/// CC runs all four. From a value `HooksSchema` already accepted (`value` is
+/// its parse result) those two arms are left out here, with a debug log.
+/// Every matcher stays, also when no hook is left in it: CC counts matchers
+/// (`hasWorktreeCreateHook`,
 /// `utils/hooks.ts:4910-4920`), so `"WorktreeCreate": [{"hooks": []}]` is
-/// still a configured hook. Only `type: "command"` runs; after `HooksSchema`
-/// every hook carries its `type`.
+/// still a configured hook. After `HooksSchema` every hook carries its `type`.
 pub fn command_hook_projection(value: &serde_json::Value) -> serde_json::Value {
     let mut projected = value.clone();
     let Some(events) = projected.as_object_mut() else {
@@ -256,7 +255,7 @@ pub fn command_hook_projection(value: &serde_json::Value) -> serde_json::Value {
             {
                 hooks.retain(|hook| {
                     let kind = hook.get("type").and_then(serde_json::Value::as_str);
-                    let runs = kind == Some("command");
+                    let runs = matches!(kind, Some("command" | "http"));
                     if !runs {
                         crate::utils::debug::log_for_debugging(&format!(
                             "Skipping {} hook for {event}: this build does not run it",

@@ -15,8 +15,8 @@ static HOOKS_CONFIG_SNAPSHOT: LazyLock<Mutex<Option<HooksConfig>>> =
     LazyLock::new(|| Mutex::new(None));
 
 /// `settings.hooks` is `HooksSchema`'s parse result (settings load runs the
-/// schema); the command hooks in it reach the execution carrier even when a
-/// prompt, agent or http hook sits next to them.
+/// schema); the command and http hooks in it reach the execution carrier even
+/// when a prompt or agent hook sits next to them.
 fn hooks_config_from_settings(settings: Option<&SettingsJson>) -> HooksConfig {
     let Some(hooks) = settings.and_then(|settings| settings.hooks.as_ref()) else {
         return HooksConfig::default();
@@ -235,9 +235,9 @@ mod tests {
 
     static TEST_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
 
-    /// CC runs every hook type in a matcher. This build runs the command arm
-    /// only; a prompt, agent or http hook next to a command hook is left out
-    /// and the command hook still loads.
+    /// CC runs every hook type in a matcher. This build runs the command and
+    /// http arms; a prompt or agent hook beside them is left out and the
+    /// others still load.
     #[test]
     fn command_hooks_survive_other_hook_types_beside_them() {
         let settings: SettingsJson = serde_json::from_value(serde_json::json!({
@@ -261,9 +261,13 @@ mod tests {
         .unwrap();
         let config = hooks_config_from_settings(Some(&settings));
         assert_eq!(config["PreToolUse"].len(), 1);
-        assert_eq!(config["PreToolUse"][0].hooks.len(), 1);
+        assert_eq!(config["PreToolUse"][0].hooks.len(), 2);
         assert_eq!(config["PreToolUse"][0].hooks[0].content(), "guard.sh");
-        // Matchers stay even with no command hook left: CC counts them
+        assert_eq!(
+            config["PreToolUse"][0].hooks[1].content(),
+            "https://hooks.example.com/x"
+        );
+        // Matchers stay even with no hook left: CC counts them
         // (`hasWorktreeCreateHook`).
         assert_eq!(config["Stop"].len(), 1);
         assert!(config["Stop"][0].hooks.is_empty());

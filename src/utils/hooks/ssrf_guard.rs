@@ -6,7 +6,7 @@
 //! or cloud metadata endpoints. Loopback remains allowed for local development,
 //! matching Claude Code.
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 /// Maps to: CC `isBlockedAddress(address)`.
 pub fn is_blocked_address(address: &str) -> bool {
@@ -100,11 +100,9 @@ pub fn ssrf_error(hostname: &str, address: &str) -> SsrfGuardError {
 
 /// Rust equivalent of CC `ssrfGuardedLookup(...)`.
 ///
-/// Node passes this as Axios's `lookup` callback so the socket uses the same
-/// IPs that were validated. Rust callers can use the returned validated address
-/// list when constructing HTTP clients. IP literals are validated directly;
-/// hostnames are resolved with the platform resolver and every result is
-/// checked before any address is returned.
+/// IP literals are validated directly; hostnames are resolved with the platform
+/// resolver and every result is checked before any address is returned.
+/// [`SsrfGuardedResolver`] is the form an HTTP client takes it in.
 pub fn ssrf_guarded_lookup(hostname: &str) -> Result<Vec<IpAddr>, SsrfGuardError> {
     if let Ok(ip) = hostname.parse::<IpAddr>() {
         let address = ip.to_string();
@@ -116,22 +114,12 @@ pub fn ssrf_guarded_lookup(hostname: &str) -> Result<Vec<IpAddr>, SsrfGuardError
 
     let addresses = (hostname, 0)
         .to_socket_addrs()
-        .map_err(|error| SsrfGuardError {
-            code: "ENOTFOUND",
-            hostname: hostname.to_string(),
-            address: String::new(),
-            message: format!("ENOTFOUND {hostname}: {error}"),
-        })?
+        .map_err(|_| not_found(hostname))?
         .map(|socket| socket.ip())
         .collect::<Vec<_>>();
 
     if addresses.is_empty() {
-        return Err(SsrfGuardError {
-            code: "ENOTFOUND",
-            hostname: hostname.to_string(),
-            address: String::new(),
-            message: format!("ENOTFOUND {hostname}"),
-        });
+        return Err(not_found(hostname));
     }
 
     for address in &addresses {
@@ -142,6 +130,36 @@ pub fn ssrf_guarded_lookup(hostname: &str) -> Result<Vec<IpAddr>, SsrfGuardError
     }
 
     Ok(addresses)
+}
+
+/// Node's `dns.lookup` failure text.
+fn not_found(hostname: &str) -> SsrfGuardError {
+    SsrfGuardError {
+        code: "ENOTFOUND",
+        hostname: hostname.to_string(),
+        address: String::new(),
+        message: format!("getaddrinfo ENOTFOUND {hostname}"),
+    }
+}
+
+/// [`ssrf_guarded_lookup`] in the shape reqwest takes it, as CC's is written to
+/// axios's `lookup` signature: the addresses checked are the ones the socket
+/// connects to, so there is no rebinding window.
+pub struct SsrfGuardedResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let hostname = name.as_str().to_string();
+        Box::pin(async move {
+            let addresses =
+                tokio::task::spawn_blocking(move || ssrf_guarded_lookup(&hostname)).await??;
+            // Port 0: reqwest puts the URL's port on it.
+            let sockets = addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address, 0));
+            Ok(Box::new(sockets) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 #[cfg(test)]
