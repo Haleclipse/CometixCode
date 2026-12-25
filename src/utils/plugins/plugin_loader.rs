@@ -2197,6 +2197,31 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
+    // `@cometix offset:` CC stages into `cache/<name>`, which is the versioned
+    // cache of a marketplace of the same name.
+    #[tokio::test]
+    async fn staging_a_plugin_spares_the_cache_of_a_marketplace_with_its_name() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = temp_dir("staging-same-name");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let source = root.join("source");
+        write_file(
+            &source.join(".claude-plugin/plugin.json"),
+            r#"{"name":"same"}"#,
+        );
+        let kept = get_plugin_cache_path().join("same/other/1.0/README.md");
+        write_file(&kept, "other");
+
+        let cached = cache_plugin(&serde_json::json!(source.to_str().unwrap()), None)
+            .await
+            .unwrap();
+
+        assert!(kept.is_file());
+        assert!(cached.path.join(".claude-plugin/plugin.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn marketplace_loader_matches_official_catalog_and_installed_cache_gates() {
         // The production entrypoint publishes the process executor before

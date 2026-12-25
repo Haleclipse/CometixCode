@@ -227,6 +227,45 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
+    // `@cometix offset:` CC's loop ends at the first rejected server.
+    #[test]
+    fn a_rejected_server_does_not_stop_the_import_of_the_rest() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-desktop-reject-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _project = TempProjectDir::with_files(&[]);
+        let previous = crate::utils::config::replace_test_global_config(None);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let file = crate::utils::env::get_global_claude_file();
+        assert!(file.starts_with(&root), "{}", file.display());
+        let servers: IndexMap<String, Value> = [
+            ("alpha", serde_json::json!({"command": "alpha"})),
+            ("broken", serde_json::json!({"type": "nope"})),
+            ("beta", serde_json::json!({"command": "beta"})),
+        ]
+        .into_iter()
+        .map(|(name, config)| (name.to_string(), config))
+        .collect();
+        let selected: Vec<String> = servers.keys().cloned().collect();
+
+        let (imported, failed) = import_servers(&selected, &servers, &[], ConfigScope::User);
+
+        assert_eq!(imported, 2);
+        let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["broken"]);
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(disk["mcpServers"]["alpha"].is_object());
+        assert!(disk["mcpServers"]["beta"].is_object());
+        assert!(disk["mcpServers"]["broken"].is_null());
+
+        crate::utils::config::replace_test_global_config(previous);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The configs are read after the first frame: the name they show in use
     /// is unchecked then (`use-multi-select-state.ts:172-180`), and takes the
     /// first free suffix when checked (`:49-56`).

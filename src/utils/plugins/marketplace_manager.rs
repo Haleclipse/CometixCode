@@ -2051,6 +2051,30 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
+    // `@cometix offset:` CC rewrites the official cache before it checks the
+    // name.
+    #[tokio::test]
+    async fn a_reserved_name_is_refused_before_its_cache_is_touched() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("cometix-reserved-{}", uuid::Uuid::new_v4()));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let cached = get_marketplaces_cache_dir()
+            .join("claude-plugins-official/.claude-plugin/marketplace.json");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "official").unwrap();
+
+        let source = serde_json::json!({
+            "source":"settings","name":"claude-plugins-official","plugins":[]
+        });
+        let Err(_) = load_and_cache_marketplace(&source, None).await else {
+            panic!("a reserved name from another source must be refused");
+        };
+
+        assert_eq!(std::fs::read_to_string(&cached).unwrap(), "official");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     tokio::task_local! {
         // Native I/O fixture seam only: provide the two byte strings read from
         // the same config pathname, as the official fs.readFile oracle does.

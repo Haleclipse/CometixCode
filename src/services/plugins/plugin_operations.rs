@@ -833,6 +833,60 @@ async fn perform_plugin_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, PinnedProjectDir, TEST_ENV_LOCK};
+
+    // `@cometix offset:` CC removes whichever `p` the settings list first.
+    // Loading plugins needs a runtime that outlives a turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uninstall_by_bare_name_refuses_when_two_marketplaces_share_it() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("cometix-uninstall-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _home = EnvVarGuard::set(HOME_VAR, &root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _project = PinnedProjectDir::at(&root);
+        let record = |market: &str| {
+            let path = root.join("plugins/cache").join(market).join("p/1.0");
+            serde_json::json!([{"scope":"user","installPath":path,"version":"1.0"}])
+        };
+        let registry_path = root.join("plugins/installed_plugins.json");
+        let settings_path = root.join("settings.json");
+        let registry = serde_json::json!({"version":2,"plugins":{
+            "p@one": record("one"), "p@two": record("two")
+        }})
+        .to_string();
+        let settings = r#"{"enabledPlugins":{"p@one":true,"p@two":true}}"#;
+        std::fs::write(&registry_path, &registry).unwrap();
+        std::fs::write(&settings_path, settings).unwrap();
+        crate::utils::plugins::installed_plugins_manager::clear_installed_plugins_cache();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+
+        let refused = uninstall_plugin_op("p", PluginScope::User, false)
+            .await
+            .unwrap();
+        assert!(!refused.success);
+        assert!(
+            refused.message.contains("p@one, p@two"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(read(&registry_path), registry);
+        assert_eq!(read(&settings_path), settings);
+
+        let removed = uninstall_plugin_op("p@two", PluginScope::User, false)
+            .await
+            .unwrap();
+        assert!(removed.success, "{}", removed.message);
+        let after: Value = serde_json::from_str(&read(&registry_path)).unwrap();
+        assert!(after["plugins"].get("p@one").is_some());
+        assert!(after["plugins"].get("p@two").is_none());
+        let after: Value = serde_json::from_str(&read(&settings_path)).unwrap();
+        assert_eq!(after["enabledPlugins"], serde_json::json!({"p@one":true}));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn update_raw_location_type_error_matches_official_bun_stat() {
         for location in [

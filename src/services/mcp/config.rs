@@ -1657,6 +1657,35 @@ mod tests {
         }
     }
 
+    // `@cometix offset:` CC reads a file it cannot parse as no servers, and
+    // the write replaces it.
+    #[test]
+    fn a_project_file_not_read_in_full_is_left_alone() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("cometix-mcp-keep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir.join("config"));
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _project = ProjectRootGuard::pin(&dir);
+        let file = dir.join(".mcp.json");
+        let added = serde_json::json!({"command": "x"});
+
+        for content in ["{ not json", r#"{"mcpServers":{"bad":{"type":"nope"}}}"#] {
+            std::fs::write(&file, content).unwrap();
+            assert!(add_mcp_config("added", &added, ConfigScope::Project).is_err());
+            assert!(remove_mcp_config("bad", ConfigScope::Project).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        }
+
+        // Nothing to lose: the file is written.
+        for content in ["", "{}", r#"{"mcpServers":{}}"#] {
+            std::fs::write(&file, content).unwrap();
+            add_mcp_config("added", &added, ConfigScope::Project).unwrap();
+            assert!(std::fs::read_to_string(&file).unwrap().contains("added"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_scoped_config(
         name: &str,
         transport: Transport,
