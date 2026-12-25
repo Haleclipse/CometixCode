@@ -498,27 +498,31 @@ fn spawn_background_task(
 }
 
 /// Maps to CC `runShellCommand` nested `startBackgrounding(...)`.
+///
+/// The caller holds the foreground slot's lock, which CC has no need of: the
+/// timeout runs on the monitor thread here, and must not interleave with the
+/// tool thread registering or moving the same command.
 fn start_backgrounding(
     command: &str,
     description: &str,
     shell_command: &crate::utils::shell_command::ShellCommand,
     context: &crate::tool::ToolUseContext,
     tool_use_id: Option<&str>,
-    foreground_task_id: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    foreground_task_id: Option<&str>,
     by_user: bool,
 ) -> Result<BackgroundStart, String> {
-    if let Some(id) = foreground_task_id.lock().ok().and_then(|id| id.clone()) {
+    if let Some(id) = foreground_task_id {
         // CC `BashTool.tsx:1217-1225`.
         return Ok(
             if crate::tasks::local_shell_task::background_existing_foreground_task(
-                &id,
+                id,
                 shell_command,
                 description,
                 context.app_store.store_for_tasks(),
                 tool_use_id,
                 by_user,
             ) {
-                BackgroundStart::Started(id)
+                BackgroundStart::Started(id.to_string())
             } else {
                 // A failed in-place transition means the command settled in the
                 // race window. Never re-register it as a second task.
@@ -587,8 +591,8 @@ fn run_shell_command(
         },
     )?;
 
-    let foreground_task_id = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let background_task_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let foreground_task_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let background_task_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     if should_auto_background {
         let command = command.to_string();
         let description = description.to_string();
@@ -598,13 +602,16 @@ fn run_shell_command(
         let foreground = std::sync::Arc::clone(&foreground_task_id);
         let background = std::sync::Arc::clone(&background_task_id);
         shell_command.on_timeout(move || {
+            let registered = foreground
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match start_backgrounding(
                 &command,
                 &description,
                 &shell,
                 &context,
                 tool_use_id.as_deref(),
-                &foreground,
+                registered.as_deref(),
                 false,
             ) {
                 Ok(BackgroundStart::Started(id)) => {
@@ -721,22 +728,28 @@ fn run_shell_command(
             && !run_in_background
             && elapsed >= std::time::Duration::from_millis(ASSISTANT_BLOCKING_BUDGET_MS);
         if kairos_auto_background && !assistant_auto_backgrounded {
-            assistant_auto_backgrounded = true;
-            match start_backgrounding(
-                command,
-                description,
-                &shell_command,
-                context,
-                tool_use_id,
-                &foreground_task_id,
-                false,
-            )? {
-                BackgroundStart::Started(id) => {
-                    if let Ok(mut slot) = background_task_id.lock() {
-                        *slot = Some(id);
+            let registered = foreground_task_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The timeout may have taken the command since the check.
+            if shell_command.status() == ShellCommandStatus::Running {
+                assistant_auto_backgrounded = true;
+                match start_backgrounding(
+                    command,
+                    description,
+                    &shell_command,
+                    context,
+                    tool_use_id,
+                    registered.as_deref(),
+                    false,
+                )? {
+                    BackgroundStart::Started(id) => {
+                        if let Ok(mut slot) = background_task_id.lock() {
+                            *slot = Some(id);
+                        }
                     }
+                    BackgroundStart::AlreadySettled => {}
                 }
-                BackgroundStart::AlreadySettled => {}
             }
             continue;
         }
@@ -768,20 +781,27 @@ fn run_shell_command(
                 && !background_disabled
                 && crate::utils::session_storage::is_session_write_enabled()
             {
-                if foreground_task_id.lock().is_ok_and(|id| id.is_none()) {
-                    let id = crate::tasks::local_shell_task::register_foreground(
-                        crate::tasks::local_shell_task::LocalShellSpawnInput {
-                            command: command.to_string(),
-                            description: description.to_string(),
-                            shell_command: shell_command.clone(),
-                            tool_use_id: tool_use_id.map(ToOwned::to_owned),
-                            agent_id: context.agent_id.clone(),
-                            kind: None,
-                        },
-                        context.app_store.store_for_tasks(),
-                    );
-                    if let Ok(mut slot) = foreground_task_id.lock() {
-                        *slot = Some(id);
+                {
+                    let mut registered = foreground_task_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Registering a command the timeout just moved would put
+                    // its task back in the foreground.
+                    if shell_command.status() != ShellCommandStatus::Running {
+                        continue;
+                    }
+                    if registered.is_none() {
+                        *registered = Some(crate::tasks::local_shell_task::register_foreground(
+                            crate::tasks::local_shell_task::LocalShellSpawnInput {
+                                command: command.to_string(),
+                                description: description.to_string(),
+                                shell_command: shell_command.clone(),
+                                tool_use_id: tool_use_id.map(ToOwned::to_owned),
+                                agent_id: context.agent_id.clone(),
+                                kind: None,
+                            },
+                            context.app_store.store_for_tasks(),
+                        ));
                     }
                 }
                 context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
