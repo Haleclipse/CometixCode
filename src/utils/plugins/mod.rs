@@ -2,6 +2,15 @@
 //!
 //! Maps to: CC `utils/plugins/`.
 
+/// @cometix offset: plugin automation is ported but its automatic triggers
+/// are off — the official marketplace auto-install and the background
+/// installation of declared marketplaces when the REPL starts, and the
+/// marketplace and plugin autoupdate of the background housekeeping. The
+/// plugin directories and `known_marketplaces.json` are shared with CC, so
+/// each would change the plugins CC runs. Each trigger keeps its CC call
+/// site behind this constant.
+pub const PLUGIN_AUTO_TRIGGERS_ENABLED: bool = false;
+
 pub mod fetch_telemetry;
 pub mod git_availability;
 pub mod hint_recommendation;
@@ -18,13 +27,16 @@ pub mod marketplace_manager;
 pub mod mcp_plugin_integration;
 pub mod mcpb_handler;
 pub mod official_marketplace;
+pub mod official_marketplace_startup_check;
 pub mod orphaned_plugin_filter;
+pub mod perform_startup_checks;
 pub mod plugin_directories;
 pub mod plugin_identifier;
 pub mod plugin_installation_helpers;
 pub mod plugin_loader;
 pub mod plugin_options_storage;
 pub mod plugin_policy;
+pub mod reconciler;
 pub mod schemas;
 pub mod validate_plugin;
 

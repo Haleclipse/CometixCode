@@ -1,9 +1,10 @@
 //! Maps to: CC `hooks/notifs/usePluginAutoupdateNotification.tsx` and
 //! `hooks/notifs/usePluginInstallationStatus.tsx`.
 //!
-//! Cometix does not have a live plugin state store yet, so these are pure
-//! main-screen notification producers. They flatten official JSX notifications
-//! into visible text while preserving keys, priorities, timeouts, and copy.
+//! The two hooks read `plugins.installationStatus` and the background
+//! autoupdate's callback; the producers flatten the official JSX
+//! notifications into visible text while preserving keys, priorities,
+//! timeouts, and copy.
 
 use crate::context::notifications::{
     Notification, NotificationColor, NotificationPriority, NotificationSegment,
@@ -85,4 +86,113 @@ fn plugin_display_name(plugin_id: &str) -> String {
         Some(index) if index > 0 => plugin_id[..index].to_string(),
         _ => plugin_id.to_string(),
     }
+}
+
+/// Maps to: CC `usePluginInstallationStatus()`: one notification whenever
+/// the failed marketplace or plugin counts in
+/// `plugins.installationStatus` change to something other than zero. The
+/// status always exists here, so CC's "No installation status to monitor"
+/// branch has nothing to report.
+pub fn use_plugin_installation_status(hooks: &mut iocraft::prelude::Hooks) {
+    use iocraft::prelude::UseEffect as _;
+    let notifications = crate::context::notifications::use_notifications(hooks);
+    let (failed_marketplaces_count, failed_plugins_count) =
+        crate::state::app_state::use_app_state(hooks, |state| {
+            let status = &state.plugins.installation_status;
+            (
+                status
+                    .marketplaces
+                    .iter()
+                    .filter(|marketplace| marketplace.status == "failed")
+                    .count(),
+                status
+                    .plugins
+                    .iter()
+                    .filter(|plugin| plugin.status == "failed")
+                    .count(),
+            )
+        });
+    hooks.use_effect(
+        move || {
+            if crate::bootstrap::state::get_is_remote_mode() {
+                return;
+            }
+            let total_failed = failed_marketplaces_count + failed_plugins_count;
+            if total_failed == 0 {
+                return;
+            }
+            crate::utils::debug::log_for_debugging(&format!(
+                "Plugin installation status: {failed_marketplaces_count} failed marketplaces, {failed_plugins_count} failed plugins"
+            ));
+            crate::utils::debug::log_for_debugging(&format!(
+                "Adding notification for {total_failed} failed installations"
+            ));
+            let mut notifications = notifications;
+            if let Some(notification) =
+                plugin_install_failed_notification(failed_marketplaces_count, failed_plugins_count)
+            {
+                notifications.add_notification(notification);
+            }
+        },
+        (failed_marketplaces_count, failed_plugins_count),
+    );
+}
+
+/// Maps to: CC `usePluginAutoupdateNotification()`: registers for the
+/// background autoupdate's result and shows the `/reload-plugins` notice.
+///
+/// iocraft effects have no cleanup, so CC's unsubscribe on unmount is not
+/// run: the registration lasts the REPL's session, and once the REPL is gone
+/// its callback's State write does nothing.
+pub fn use_plugin_autoupdate_notification(hooks: &mut iocraft::prelude::Hooks) {
+    use iocraft::prelude::{UseEffect as _, UseState as _};
+    let notifications = crate::context::notifications::use_notifications(hooks);
+    let updated_plugins = hooks.use_state(Vec::<String>::new);
+
+    // Register for autoupdate notifications.
+    hooks.use_effect(
+        move || {
+            if crate::bootstrap::state::get_is_remote_mode() {
+                return;
+            }
+            let _unsubscribe = crate::utils::plugins::plugin_autoupdate::on_plugins_auto_updated(
+                std::sync::Arc::new(move |plugins: Vec<String>| {
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "Plugin autoupdate notification: {} plugin(s) updated",
+                        plugins.len()
+                    ));
+                    let mut updated_plugins = updated_plugins;
+                    updated_plugins.set(plugins);
+                }),
+            );
+        },
+        (),
+    );
+
+    // Show the notification when plugins are updated.
+    let plugins = updated_plugins.read().clone();
+    hooks.use_effect(
+        {
+            let plugins = plugins.clone();
+            move || {
+                if crate::bootstrap::state::get_is_remote_mode() {
+                    return;
+                }
+                let Some(notification) = plugin_autoupdate_notification(&plugins) else {
+                    return;
+                };
+                let mut notifications = notifications;
+                notifications.add_notification(notification);
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Showing plugin autoupdate notification for: {}",
+                    plugins
+                        .iter()
+                        .map(|id| plugin_display_name(id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        },
+        plugins,
+    );
 }

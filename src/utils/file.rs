@@ -2,6 +2,12 @@ use crate::utils::fs_operations::{get_fs_implementation, safe_resolve_path};
 
 pub use crate::utils::file_read::{FileEncoding, LineEndingType};
 
+/// Maps to: CC `utils/file.ts:39-46` `pathExists(path)`: whether `stat`
+/// succeeds (following symlinks).
+pub async fn path_exists(path: &std::path::Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok()
+}
+
 /// Maps to: CC `utils/file.ts` `MAX_OUTPUT_SIZE` — 0.25 MiB default text-read gate.
 pub const MAX_OUTPUT_SIZE: u64 = 262_144;
 

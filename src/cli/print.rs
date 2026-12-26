@@ -468,6 +468,10 @@ pub fn run(config: &CliConfig) -> i32 {
     // CC `main.tsx:3912-3913`: a headless launch starts the deferred
     // prefetches as soon as MCP is up — the change detectors among them.
     crate::main::start_settings_change_detector();
+    // CC `main.tsx:3914-3916`: and the background housekeeping, unless bare.
+    if !crate::utils::env_utils::is_bare_mode() {
+        crate::utils::background_housekeeping::start_background_housekeeping();
+    }
     // The headless store subscribes once the engine makes it (below); until
     // then the latest change is held for it.
     let held_settings_change = crate::query_engine::HeldSettingsChange::hold();

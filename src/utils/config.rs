@@ -740,6 +740,16 @@ pub struct GlobalConfig {
     pub has_used_background_task: Option<bool>,
     /// Maps to CC `GlobalConfig.claudeCodeHints` show-once state.
     pub claude_code_hints: Option<ClaudeCodeHintsConfig>,
+    /// Maps to CC `utils/config.ts:483-492`, the official marketplace
+    /// auto-install state and its retry backoff. The fail reason is one of
+    /// `policy_blocked`, `git_unavailable`, `gcs_unavailable`, `unknown`;
+    /// the two times are `Date.now()` milliseconds.
+    pub official_marketplace_auto_install_attempted: Option<bool>,
+    pub official_marketplace_auto_installed: Option<bool>,
+    pub official_marketplace_auto_install_fail_reason: Option<String>,
+    pub official_marketplace_auto_install_retry_count: Option<u32>,
+    pub official_marketplace_auto_install_last_attempt_time: Option<u64>,
+    pub official_marketplace_auto_install_next_retry_time: Option<u64>,
     /// Maps to CC `utils/config.ts:505-508`, the LSP plugin recommendation
     /// preferences.
     pub lsp_recommendation_disabled: Option<bool>,
@@ -957,6 +967,12 @@ impl Default for GlobalConfig {
             has_used_stash: None,
             has_used_background_task: None,
             claude_code_hints: None,
+            official_marketplace_auto_install_attempted: None,
+            official_marketplace_auto_installed: None,
+            official_marketplace_auto_install_fail_reason: None,
+            official_marketplace_auto_install_retry_count: None,
+            official_marketplace_auto_install_last_attempt_time: None,
+            official_marketplace_auto_install_next_retry_time: None,
             lsp_recommendation_disabled: None,
             lsp_recommendation_never_plugins: None,
             lsp_recommendation_ignored_count: None,
