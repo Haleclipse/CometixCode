@@ -10206,6 +10206,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         && !show_ide_onboarding.get()
         && !show_remote_callout
         && !show_desktop_upsell_startup.get()
+        && lsp_recommendation.is_none()
         && hint_recommendation.read().is_none()
         && !prompt_modal_overlay_active.get();
     let pending_command = pending_keybinding_command.read().clone();
@@ -12170,7 +12171,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     };
     let mut plugin_hint_notifications =
         crate::context::notifications::NotificationsWriter::new(app_store.clone());
-    let app_store_for_plugin_install = app_store.clone();
     let mut hint_recommendation_for_response = hint_recommendation;
     let on_plugin_hint_response =
         move |response: crate::components::claude_code_hint::PluginHintResponse| {
@@ -12193,7 +12193,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         recommendation.plugin_id.clone(),
                         recommendation.plugin_name.clone(),
                         "hint-plugin",
-                        app_store_for_plugin_install.clone(),
+                        plugin_hint_notifications.clone(),
                         {
                             // CC useClaudeCodeHintRecommendation.tsx:96-108:
                             // the common notification helper receives its install callback.

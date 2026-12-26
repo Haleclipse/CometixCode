@@ -90,8 +90,9 @@ pub fn set_is_remote_mode(value: bool) {
     *IS_REMOTE_MODE.write().unwrap_or_else(|p| p.into_inner()) = value;
 }
 
-/// Maps to: CC `STATE.lspRecommendationShownThisSession`: one LSP plugin
-/// recommendation a session.
+/// Maps to: CC `bootstrap/state.ts:163`, `:373`
+/// `STATE.lspRecommendationShownThisSession`: one LSP plugin recommendation a
+/// session.
 static LSP_RECOMMENDATION_SHOWN_THIS_SESSION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

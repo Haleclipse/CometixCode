@@ -4,10 +4,10 @@
 //! Maps to: CC `hooks/usePluginRecommendationBase.tsx`:
 //! `usePluginRecommendationBase<T>()` and `installPluginAndNotify(...)`.
 //!
-//! `tryResolve`'s `void resolve()` promise runs on the process runtime and
-//! outlives the component, as a detached promise does; only its delivery to
-//! the recommendation State is mount-scoped, through a channel drained by a
-//! component future.
+//! `tryResolve`'s `void resolve()` promise runs to its end on the process
+//! runtime (`run_to_end`) and outlives the component, as a detached promise
+//! does; only its delivery to the recommendation State is mount-scoped,
+//! through a channel drained by a component future.
 //!
 //! CC starts `installPluginAndNotify`'s promise from the React callback. The
 //! Rust TUI adapts that promise to a tracked dedicated worker, using the
@@ -15,16 +15,21 @@
 //! interactive runtime has been dropped; filesystem materialization never
 //! occupies the shared TUI runtime.
 
+use futures::FutureExt as _;
 use iocraft::prelude::*;
 use std::sync::{Arc, LazyLock, Mutex, Once};
 
-/// Maps to: CC `usePluginRecommendationBase<T>()`'s return value:
-/// `recommendation`, `clearRecommendation` and `tryResolve`.
+/// One `resolve()` waited on by the mounted delivery.
+type Resolution<T> = futures::future::BoxFuture<'static, Result<Option<T>, tokio::task::JoinError>>;
+
+/// Maps to: CC `usePluginRecommendationBase.tsx:24-57`
+/// `usePluginRecommendationBase<T>()`'s return value: `recommendation`,
+/// `clearRecommendation` and `tryResolve`.
 pub struct PluginRecommendationBase<T: Send + Sync + Unpin + 'static> {
     pub recommendation: State<Option<T>>,
     /// CC `isCheckingRef`.
     is_checking: Ref<bool>,
-    resolutions: async_channel::Sender<tokio::task::JoinHandle<Option<T>>>,
+    resolutions: async_channel::Sender<Resolution<T>>,
 }
 
 impl<T: Send + Sync + Unpin + 'static> Clone for PluginRecommendationBase<T> {
@@ -38,7 +43,7 @@ impl<T: Send + Sync + Unpin + 'static> Clone for PluginRecommendationBase<T> {
 }
 
 impl<T: Send + Sync + Unpin + 'static> PluginRecommendationBase<T> {
-    /// Maps to: CC `tryResolve(resolve)`: the remote-mode, already-showing
+    /// Maps to: CC `:32-49` `tryResolve(resolve)`: the remote-mode, already-showing
     /// and in-flight gates, then `resolve()`. The closure is the synchronous
     /// head of CC's async `resolve` (everything before its first `await`);
     /// the future it returns is the rest.
@@ -56,29 +61,22 @@ impl<T: Send + Sync + Unpin + 'static> PluginRecommendationBase<T> {
         if self.is_checking.get() {
             return;
         }
-        let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work()
-        else {
-            crate::utils::log::log_error(crate::utils::log::LogError::new(
-                "Process runtime unavailable for plugin recommendation resolution".to_string(),
-            ));
-            return;
-        };
         self.is_checking.set(true);
-        let task = runtime.spawn(resolve());
+        let task = crate::utils::process_runtime::run_to_end(resolve()).boxed();
         if self.resolutions.try_send(task).is_err() {
-            // Dropping the JoinHandle detaches the task, as an unawaited
-            // promise is; only its delivery is lost.
+            // The work still runs to its end on the process runtime, as an
+            // unawaited promise does; only its delivery is lost.
             self.is_checking.set(false);
         }
     }
 
-    /// Maps to: CC `clearRecommendation()`.
+    /// Maps to: CC `:51-54` `clearRecommendation()`.
     pub fn clear_recommendation(&mut self) {
         self.recommendation.set(None);
     }
 }
 
-/// Maps to: CC `usePluginRecommendationBase<T>()`. Pass a dependency that
+/// Maps to: CC `:24-57` `usePluginRecommendationBase<T>()`. Pass a dependency that
 /// changes with `recommendation` to the caller's effect, as CC's effect
 /// depends on `tryResolve`, whose identity does: clearing the recommendation
 /// re-triggers resolution.
@@ -88,8 +86,7 @@ where
 {
     let recommendation = hooks.use_state(|| Option::<T>::None);
     let is_checking = hooks.use_ref(|| false);
-    let resolutions = hooks
-        .use_const(|| Arc::new(async_channel::unbounded::<tokio::task::JoinHandle<Option<T>>>()));
+    let resolutions = hooks.use_const(|| Arc::new(async_channel::unbounded::<Resolution<T>>()));
     hooks.use_future({
         let receiver = resolutions.1.clone();
         let mut recommendation = recommendation;
@@ -138,12 +135,14 @@ fn ensure_install_cleanup_registered() {
     });
 }
 
-/// Maps to CC `installPluginAndNotify(pluginId, pluginName, keyPrefix, ...)`.
+/// Maps to CC `usePluginRecommendationBase.tsx:60-92`
+/// `installPluginAndNotify(pluginId, pluginName, keyPrefix, addNotification,
+/// install)`.
 pub fn install_plugin_and_notify<F, Fut>(
     plugin_id: String,
     plugin_name: String,
     key_prefix: &'static str,
-    app_store: crate::state::store::AppStore,
+    mut notifications: crate::context::notifications::NotificationsWriter,
     install: F,
 ) -> std::io::Result<()>
 where
@@ -173,8 +172,6 @@ where
                     "plugin installation runtime could not be created"
                 ))
             });
-            let mut notifications =
-                crate::context::notifications::NotificationsWriter::new(app_store);
             match result {
                 Ok(_) => notifications.add_notification(
                     crate::context::notifications::Notification::text(

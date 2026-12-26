@@ -1,9 +1,10 @@
 //! Maps to: CC `components/LspRecommendation/LspRecommendationMenu.tsx`.
 //!
 //! LSP plugin recommendation prompt, including the official 30-second
-//! automatic `no` response. The `<Select>` is the inline Select state carrier
-//! (`use_select_state` + `use_select_input`): `onChange` maps the value,
-//! `onCancel` answers `no`.
+//! automatic `no` response. The menu always renders its Select and CC's
+//! `PermissionDialog` listens to nothing, so the menu is the Select's
+//! dedicated host and calls `use_select_state` + `use_select_input` itself:
+//! `onChange` maps the value, `onCancel` answers `no`.
 
 use crate::components::custom_select::select::SelectOptionLabel;
 use crate::components::custom_select::{
@@ -15,7 +16,7 @@ use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
 
-/// Maps to: CC `AUTO_DISMISS_MS`.
+/// Maps to: CC `LspRecommendationMenu.tsx:13` `AUTO_DISMISS_MS`.
 pub const AUTO_DISMISS_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +114,9 @@ pub fn LspRecommendationMenu<'a>(
     let options = lsp_recommendation_options(&props.plugin_name);
     let mut timed_out = hooks.use_state(|| false);
 
-    // CC's 30-second auto-dismiss timer, set once on mount and cleared on
-    // unmount; it counts as ignored (`no`).
+    // CC `:25-33`: the 30-second auto-dismiss timer, set once on mount and
+    // cleared on unmount; it counts as ignored (`no`). An interval stands in
+    // for the one-shot timeout: the first answer unmounts the menu.
     hooks.use_interval(
         move || timed_out.set(true),
         Some(std::time::Duration::from_millis(AUTO_DISMISS_MS)),
@@ -144,19 +146,21 @@ pub fn LspRecommendationMenu<'a>(
             ..Default::default()
         },
     );
-    if let Some(response) = events
-        .take_accepted()
+    let accepted = events.take_accepted();
+    let cancelled = events.take_cancelled();
+    let timer_fired = timed_out.get();
+    if timer_fired {
+        timed_out.set(false);
+    }
+    // One answer per frame: in CC the first `onResponse` clears the
+    // recommendation, which unmounts the menu and clears its timer.
+    let response = accepted
         .as_deref()
         .and_then(response_from_value)
-    {
+        .or(cancelled.then_some(LspRecommendationResponse::No))
+        .or(timer_fired.then_some(LspRecommendationResponse::No));
+    if let Some(response) = response {
         (props.on_response)(response);
-    }
-    if events.take_cancelled() {
-        (props.on_response)(LspRecommendationResponse::No);
-    }
-    if timed_out.get() {
-        timed_out.set(false);
-        (props.on_response)(LspRecommendationResponse::No);
     }
     let navigation = state.navigation.snapshot();
 

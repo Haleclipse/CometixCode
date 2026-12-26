@@ -107,17 +107,22 @@ pub(super) fn update_settings_for_source(
     settings_cache::reset_settings_cache();
 
     // CC `settings.ts:508-514`: okay to add to gitignore async without
-    // awaiting. A test run must not write the host's global gitignore: the
-    // test recipe gives git an excludesFile of its own but leaves HOME alone.
+    // awaiting. The `void` carries the caller's async context, which an agent
+    // chain may hold (PORTING A5). A test run must not write the host's
+    // global gitignore: the test recipe gives git an excludesFile of its own
+    // but leaves HOME alone.
     if matches!(source, SettingSource::Local) && !cfg!(test) {
         let cwd = crate::bootstrap::state::get_original_cwd();
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let _ = std::thread::Builder::new()
             .name("cometix-gitignore-local-settings".to_string())
             .spawn(move || {
-                crate::utils::git::gitignore::add_file_glob_rule_to_gitignore(
-                    super::get_relative_settings_file_path_for_source(SettingSource::Local),
-                    &cwd,
-                )
+                async_context.sync_scope(|| {
+                    crate::utils::git::gitignore::add_file_glob_rule_to_gitignore(
+                        super::get_relative_settings_file_path_for_source(SettingSource::Local),
+                        &cwd,
+                    )
+                })
             });
     }
     Ok(())

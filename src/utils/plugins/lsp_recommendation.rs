@@ -9,7 +9,7 @@ use crate::utils::debug::log_for_debugging;
 use serde_json::Value;
 use std::path::Path;
 
-/// Maps to: CC `LspPluginRecommendation`.
+/// Maps to: CC `lspRecommendation.ts:30-38` `LspPluginRecommendation`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LspPluginRecommendation {
     pub plugin_id: String,
@@ -21,10 +21,11 @@ pub struct LspPluginRecommendation {
     pub command: String,
 }
 
-/// Maps to: CC `MAX_IGNORED_COUNT`: recommendations stop after five ignored.
+/// Maps to: CC `lspRecommendation.ts:41` `MAX_IGNORED_COUNT`: recommendations
+/// stop after five ignored.
 const MAX_IGNORED_COUNT: u32 = 5;
 
-/// Maps to: CC `isOfficialMarketplace(name)`.
+/// Maps to: CC `lspRecommendation.ts:46-48` `isOfficialMarketplace(name)`.
 fn is_official_marketplace(name: &str) -> bool {
     super::schemas::ALLOWED_OFFICIAL_MARKETPLACE_NAMES.contains(&name.to_lowercase().as_str())
 }
@@ -36,7 +37,7 @@ struct LspInfo {
     command: String,
 }
 
-/// Maps to: CC `extractLspInfoFromManifest(lspServers)`: a path string
+/// Maps to: CC `lspRecommendation.ts:67-100` `extractLspInfoFromManifest(lspServers)`: a path string
 /// cannot be read from the marketplace; an array is searched for its first
 /// inline record that yields one.
 fn extract_lsp_info_from_manifest(lsp_servers: &Value) -> Option<LspInfo> {
@@ -58,24 +59,27 @@ fn extract_lsp_info_from_manifest(lsp_servers: &Value) -> Option<LspInfo> {
     }
 }
 
-/// Maps to: CC `extractFromServerConfigRecord(serverConfigs)`: the first
-/// server's command and every server's extensions, lowercased.
+/// Maps to: CC `lspRecommendation.ts:112-142`
+/// `extractFromServerConfigRecord(serverConfigs)`: the first server's
+/// non-empty command and every server's extensions, lowercased, walked in
+/// `Object.entries`/`Object.keys` order (integer-like keys first).
 fn extract_from_server_config_record(server_configs: &Value) -> Option<LspInfo> {
     let configs = server_configs.as_object()?;
     let mut extensions = Vec::<String>::new();
-    let mut command = None;
-    for config in configs.values() {
+    let mut command = None::<String>;
+    for (_server_name, config) in crate::utils::process_env::ecmascript_object_entries(configs) {
         let Some(config) = config.as_object() else {
             continue;
         };
-        if command.is_none() {
-            command = config
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+        // `!command && typeof config.command === 'string'`: an empty command
+        // does not stick.
+        if command.as_deref().is_none_or(str::is_empty)
+            && let Some(server_command) = config.get("command").and_then(Value::as_str)
+        {
+            command = Some(server_command.to_string());
         }
         if let Some(mapping) = config.get("extensionToLanguage").and_then(Value::as_object) {
-            for extension in mapping.keys() {
+            for (extension, _) in crate::utils::process_env::ecmascript_object_entries(mapping) {
                 let extension = extension.to_lowercase();
                 if !extensions.contains(&extension) {
                     extensions.push(extension);
@@ -83,7 +87,7 @@ fn extract_from_server_config_record(server_configs: &Value) -> Option<LspInfo> 
             }
         }
     }
-    let command = command?;
+    let command = command.filter(|command| !command.is_empty())?;
     if extensions.is_empty() {
         return None;
     }
@@ -102,7 +106,9 @@ struct LspPluginInfo {
     is_official: bool,
 }
 
-/// Maps to: CC `getLspPluginsFromMarketplaces()`, in `Map` insertion order.
+/// Maps to: CC `lspRecommendation.ts:160-206`
+/// `getLspPluginsFromMarketplaces()`: the marketplaces in `Object.keys`
+/// order, the result in `Map` insertion order.
 async fn get_lsp_plugins_from_marketplaces() -> Vec<LspPluginInfo> {
     let mut result = Vec::<LspPluginInfo>::new();
     let config = match super::marketplace_manager::load_known_marketplaces_config().await {
@@ -114,7 +120,7 @@ async fn get_lsp_plugins_from_marketplaces() -> Vec<LspPluginInfo> {
             return result;
         }
     };
-    for marketplace_name in config.keys() {
+    for (marketplace_name, _) in crate::utils::process_env::ecmascript_object_entries(&config) {
         let marketplace = match super::marketplace_manager::get_marketplace(marketplace_name).await
         {
             Ok(marketplace) => marketplace,
@@ -140,7 +146,7 @@ async fn get_lsp_plugins_from_marketplaces() -> Vec<LspPluginInfo> {
             let plugin = LspPluginInfo {
                 plugin_id: plugin_id.clone(),
                 entry: entry.clone(),
-                marketplace_name: marketplace_name.clone(),
+                marketplace_name: marketplace_name.to_string(),
                 info,
                 is_official,
             };
@@ -154,7 +160,7 @@ async fn get_lsp_plugins_from_marketplaces() -> Vec<LspPluginInfo> {
     result
 }
 
-/// Maps to: CC `getMatchingLspPlugins(filePath)`: the plugins for the file's
+/// Maps to: CC `lspRecommendation.ts:222-309` `getMatchingLspPlugins(filePath)`: the plugins for the file's
 /// extension whose server is installed, that are neither installed nor on the
 /// never list; official marketplaces first.
 pub async fn get_matching_lsp_plugins(file_path: &str) -> Vec<LspPluginRecommendation> {
@@ -235,7 +241,7 @@ pub async fn get_matching_lsp_plugins(file_path: &str) -> Vec<LspPluginRecommend
         .collect()
 }
 
-/// Maps to: CC `addToNeverSuggest(pluginId)`.
+/// Maps to: CC `lspRecommendation.ts:316-328` `addToNeverSuggest(pluginId)`.
 pub fn add_to_never_suggest(plugin_id: &str) {
     let _ = crate::utils::config::save_global_config(|config| {
         let current = config
@@ -250,7 +256,7 @@ pub fn add_to_never_suggest(plugin_id: &str) {
     ));
 }
 
-/// Maps to: CC `incrementIgnoredCount()`.
+/// Maps to: CC `lspRecommendation.ts:334-343` `incrementIgnoredCount()`.
 pub fn increment_ignored_count() {
     let _ = crate::utils::config::save_global_config(|config| {
         config.lsp_recommendation_ignored_count =
@@ -259,20 +265,13 @@ pub fn increment_ignored_count() {
     log_for_debugging("[lspRecommendation] Incremented ignored count");
 }
 
-/// Maps to: CC `isLspRecommendationsDisabled()`: turned off, or ignored five
-/// times.
+/// Maps to: CC `lspRecommendation.ts:351-357` `isLspRecommendationsDisabled()`:
+/// turned off, or ignored five times. `resetIgnoredCount` (`:362-374`) has no
+/// caller in CC and is not ported.
 pub fn is_lsp_recommendations_disabled() -> bool {
     let config = crate::utils::config::load_global_config();
     config.lsp_recommendation_disabled == Some(true)
         || config.lsp_recommendation_ignored_count.unwrap_or(0) >= MAX_IGNORED_COUNT
-}
-
-/// Maps to: CC `saveGlobalConfig(...)` of the `'disable'` response
-/// (`useLspPluginRecommendation.tsx:165-170`).
-pub fn disable_lsp_recommendations() {
-    let _ = crate::utils::config::save_global_config(|config| {
-        config.lsp_recommendation_disabled = Some(true);
-    });
 }
 
 #[cfg(test)]

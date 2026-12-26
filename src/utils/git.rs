@@ -175,6 +175,11 @@ fn normalize_unicode(path: PathBuf) -> PathBuf {
     PathBuf::from(path.to_string_lossy().nfc().collect::<String>())
 }
 
+/// Maps to: CC `utils/git.ts:231-233` `getGitDir(cwd)`: `resolveGitDir(cwd)`.
+pub fn get_git_dir(cwd: &Path) -> Option<PathBuf> {
+    git_filesystem::resolve_git_dir(cwd)
+}
+
 /// Maps to: CC `utils/git.ts:253-255` `dirIsInGitRepo`: a filesystem walk
 /// for the `.git` marker, no subprocess.
 pub fn dir_is_in_git_repo(cwd: &Path) -> bool {

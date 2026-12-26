@@ -98,10 +98,8 @@ fn strip_final_newline(mut stdout: String) -> String {
 
 /// Maps to: CC `utils/gitDiff.ts:307-326` `isInTransientGitState`.
 async fn is_in_transient_git_state() -> bool {
-    // CC `:308` `getGitDir(getCwd())` (`git.ts:231` → `resolveGitDir`).
-    let Some(git_dir) =
-        crate::utils::git::git_filesystem::resolve_git_dir(&crate::utils::cwd::get_cwd())
-    else {
+    // CC `:308` `getGitDir(getCwd())`.
+    let Some(git_dir) = crate::utils::git::get_git_dir(&crate::utils::cwd::get_cwd()) else {
         return false;
     };
     [

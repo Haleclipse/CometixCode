@@ -76,7 +76,11 @@ pub(crate) fn get_settings_root_path_for_source(source: SettingSource) -> PathBu
     }
 }
 
-/// Maps to: CC `utils/settings/settings.ts#getRelativeSettingsFilePathForSource`.
+/// Maps to: CC `utils/settings/settings.ts:298-307`
+/// `getRelativeSettingsFilePathForSource`. CC builds it with `path.join`, so
+/// on Windows it is `.claude\settings.local.json`; this is `/` on every
+/// platform, which reaches disk in the global gitignore entry
+/// (`git/gitignore.rs`; `docs/WINDOWS_TEST_CHECKLIST.md`).
 pub(crate) fn get_relative_settings_file_path_for_source(source: SettingSource) -> &'static str {
     match source {
         SettingSource::Project => ".claude/settings.json",

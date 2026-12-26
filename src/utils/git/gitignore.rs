@@ -29,13 +29,16 @@ pub fn get_global_gitignore_path() -> PathBuf {
         .join("ignore")
 }
 
-/// Maps to: CC `utils/git/gitignore.ts:47-104` `addFileGlobRuleToGitignore`:
+/// Maps to: CC `utils/git/gitignore.ts:47-99` `addFileGlobRuleToGitignore`:
 /// inside a git repository, adds `**/<filename>` to the global gitignore
 /// unless git already ignores the file (a directory pattern, ending in `/`,
 /// is checked with a sample file inside it) or the entry is already there.
-/// Errors are logged, as CC's `catch (error) { logError(error) }`.
+/// Errors are logged in Node's wording, as CC's
+/// `catch (error) { logError(error) }`. A missing home directory panics in
+/// `homedir()`, where CC's `os.homedir()` throws into that catch.
 pub fn add_file_glob_rule_to_gitignore(filename: &str, cwd: &Path) {
-    let result = (|| -> std::io::Result<()> {
+    use crate::utils::errors::format_native_file_error;
+    let result = (|| -> Result<(), String> {
         if !crate::utils::git::dir_is_in_git_repo(cwd) {
             return Ok(());
         }
@@ -54,29 +57,39 @@ pub fn add_file_glob_rule_to_gitignore(filename: &str, cwd: &Path) {
 
         let global_gitignore_path = get_global_gitignore_path();
         let config_git_dir = crate::utils::fs_operations::native::dirname(&global_gitignore_path);
-        std::fs::create_dir_all(&config_git_dir)?;
+        std::fs::create_dir_all(&config_git_dir)
+            .map_err(|error| format_native_file_error(&error, "mkdir", Some(&config_git_dir)))?;
 
-        match std::fs::read(&global_gitignore_path) {
-            Ok(content) => {
-                // `readFile(..., { encoding: 'utf-8' })` decodes lossily.
-                if String::from_utf8_lossy(&content).contains(&gitignore_entry) {
-                    return Ok(());
-                }
-                // `appendFile` opens with flag `'a'`, which creates the file.
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(&global_gitignore_path)?
-                    .write_all(format!("\n{gitignore_entry}\n").as_bytes())
+        // CC's inner try covers both the read and the append: ENOENT from
+        // either creates the file with the entry.
+        let appended = std::fs::read(&global_gitignore_path).and_then(|content| {
+            // `readFile(..., { encoding: 'utf-8' })` decodes lossily.
+            if String::from_utf8_lossy(&content).contains(&gitignore_entry) {
+                return Ok(());
             }
+            // `appendFile` opens with flag `'a'`, which creates the file.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&global_gitignore_path)?
+                .write_all(format!("\n{gitignore_entry}\n").as_bytes())
+        });
+        match appended {
+            Ok(()) => Ok(()),
             Err(error) if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") => {
-                std::fs::write(&global_gitignore_path, format!("{gitignore_entry}\n"))
+                std::fs::write(&global_gitignore_path, format!("{gitignore_entry}\n")).map_err(
+                    |error| format_native_file_error(&error, "open", Some(&global_gitignore_path)),
+                )
             }
-            Err(error) => Err(error),
+            Err(error) => Err(format_native_file_error(
+                &error,
+                "open",
+                Some(&global_gitignore_path),
+            )),
         }
     })();
     if let Err(error) = result {
-        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+        crate::utils::log::log_error(crate::utils::log::LogError::new(error));
     }
 }
 

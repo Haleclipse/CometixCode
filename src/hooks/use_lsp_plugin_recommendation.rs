@@ -17,11 +17,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Maps to: CC `TIMEOUT_THRESHOLD_MS`: the menu auto-dismisses at 30s, so a
-/// `no` past 28s is taken for a timeout rather than a choice.
+/// Maps to: CC `useLspPluginRecommendation.tsx:39-41` `TIMEOUT_THRESHOLD_MS`:
+/// the menu auto-dismisses at 30s, so a `no` past 28s is taken for a timeout
+/// rather than a choice.
 const TIMEOUT_THRESHOLD: Duration = Duration::from_millis(28_000);
 
-/// Maps to: CC `LspRecommendationState` (its non-null branch).
+/// Maps to: CC `:43-49` `LspRecommendationState` (its non-null branch).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LspRecommendationState {
     pub plugin_id: String,
@@ -32,23 +33,26 @@ pub struct LspRecommendationState {
     pub shown_at: Instant,
 }
 
-/// Maps to: CC `UseLspPluginRecommendationResult`.
+/// Maps to: CC `:51-54` `UseLspPluginRecommendationResult`.
 pub struct UseLspPluginRecommendationResult {
     pub recommendation: Option<LspRecommendationState>,
     pub handle_response: Arc<dyn Fn(LspRecommendationResponse) + Send + Sync>,
 }
 
-/// Maps to: CC `useLspPluginRecommendation()`.
+/// Maps to: CC `:56-179` `useLspPluginRecommendation()`. The selector takes
+/// the whole `fileHistory` (CC subscribes to `trackedFiles` alone), so the
+/// REPL also re-renders on snapshots; the effect still runs only when the
+/// tracked files change.
 pub fn use_lsp_plugin_recommendation(hooks: &mut Hooks) -> UseLspPluginRecommendationResult {
     let file_history =
         crate::state::app_state::use_app_state(hooks, |state| Arc::clone(&state.file_history));
-    let app_store = crate::state::app_state::use_app_state_store(hooks);
+    let notifications = crate::context::notifications::use_notifications(hooks);
     let checked_files = hooks.use_ref(HashSet::<String>::new);
     let base = use_plugin_recommendation_base::<LspRecommendationState>(hooks);
     let recommendation = base.recommendation.read().clone();
 
-    // CC `useEffect(..., [trackedFiles, tryResolve])`; `tryResolve`'s identity
-    // follows `recommendation`.
+    // CC `:63-98` `useEffect(..., [trackedFiles, tryResolve])`; `tryResolve`'s
+    // identity follows `recommendation`.
     let deps = (&file_history.tracked_files, recommendation.is_some());
     hooks.use_effect(
         {
@@ -107,6 +111,7 @@ pub fn use_lsp_plugin_recommendation(hooks: &mut Hooks) -> UseLspPluginRecommend
         deps,
     );
 
+    // CC `:100-176` `handleResponse`.
     let handle_response: Arc<dyn Fn(LspRecommendationResponse) + Send + Sync> = Arc::new({
         let recommendation = recommendation.clone();
         let base = base.clone();
@@ -124,7 +129,7 @@ pub fn use_lsp_plugin_recommendation(hooks: &mut Hooks) -> UseLspPluginRecommend
                     install_lsp_plugin(
                         recommendation.plugin_id.clone(),
                         recommendation.plugin_name.clone(),
-                        app_store.clone(),
+                        notifications.clone(),
                     );
                 }
                 LspRecommendationResponse::No => {
@@ -143,7 +148,11 @@ pub fn use_lsp_plugin_recommendation(hooks: &mut Hooks) -> UseLspPluginRecommend
                     );
                 }
                 LspRecommendationResponse::Disable => {
-                    crate::utils::plugins::lsp_recommendation::disable_lsp_recommendations();
+                    // `saveGlobalConfig` returns `current` unchanged when it is
+                    // already disabled; an unchanged config is not written.
+                    let _ = crate::utils::config::save_global_config(|current| {
+                        current.lsp_recommendation_disabled = Some(true);
+                    });
                 }
             }
             base.clone().clear_recommendation();
@@ -156,19 +165,19 @@ pub fn use_lsp_plugin_recommendation(hooks: &mut Hooks) -> UseLspPluginRecommend
     }
 }
 
-/// Maps to: CC `useLspPluginRecommendation.tsx` `case 'yes'`: the
+/// Maps to: CC `useLspPluginRecommendation.tsx:111-148` `case 'yes'`: the
 /// `installPluginAndNotify(pluginId, pluginName, 'lsp-plugin', ...)` call
 /// and its install callback.
 fn install_lsp_plugin(
     plugin_id: String,
     plugin_name: String,
-    app_store: crate::state::store::AppStore,
+    mut notifications: crate::context::notifications::NotificationsWriter,
 ) {
     let spawn_result = install_plugin_and_notify(
         plugin_id.clone(),
         plugin_name.clone(),
         "lsp-plugin",
-        app_store.clone(),
+        notifications.clone(),
         move |plugin_data| async move {
             log_for_debugging(&format!(
                 "[useLspPluginRecommendation] Installing plugin: {plugin_id}"
@@ -229,7 +238,7 @@ fn install_lsp_plugin(
         log_for_debugging(&format!(
             "LSP plugin installer thread could not start: {error}"
         ));
-        crate::context::notifications::NotificationsWriter::new(app_store).add_notification(
+        notifications.add_notification(
             crate::context::notifications::Notification::text(
                 "lsp-plugin-install-failed",
                 format!("Failed to install {plugin_name}"),
