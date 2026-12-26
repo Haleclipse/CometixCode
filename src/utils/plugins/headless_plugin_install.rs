@@ -9,8 +9,9 @@ use crate::utils::debug::log_for_debugging;
 /// Maps to: CC `headlessPluginInstall.ts:43-174` `installPluginsForHeadless()`:
 /// whether plugins changed (the caller then refreshes plugin state and MCP).
 /// The seed registration and the zip cache directories come before CC's
-/// try, so their failures are this function's `Err`; everything after is
-/// logged and answers `false`, and the metrics event is always sent.
+/// try, so their failures are this function's `Err` and send no metrics;
+/// everything after is logged and answers `false`, and the metrics event is
+/// sent either way, as CC's finally.
 pub async fn install_plugins_for_headless() -> anyhow::Result<bool> {
     let zip_cache_mode = super::zip_cache::is_plugin_zip_cache_enabled();
     log_for_debugging(&format!(

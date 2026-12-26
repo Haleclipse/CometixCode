@@ -620,25 +620,6 @@ pub fn run(config: &CliConfig) -> i32 {
         config.replay_user_messages,
         config.workload.clone(),
     );
-    // CC `print.ts:1729-1745`: background plugin installation for every
-    // headless user, which the first `run()` awaits under
-    // CLAUDE_CODE_SYNC_PLUGIN_INSTALL; bare skips it.
-    //
-    // @cometix offset: off with the other plugin automation triggers
-    // (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
-    if !crate::utils::env_utils::is_bare_mode()
-        && crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED
-    {
-        let task = runtime.spawn(
-            crate::utils::process_runtime::AsyncContextSnapshot::capture()
-                .scope(install_plugins_and_apply_mcp_in_background()),
-        );
-        if crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL").as_deref(),
-        ) {
-            session.plugin_install_promise = Some(task);
-        }
-    }
     if let Err(error) = runtime.block_on(session.read_input()) {
         json_line(ask_error_result(&error));
         return turn_until_exit(&runtime, headless_shutdown(1));
@@ -1459,7 +1440,7 @@ async fn headless_org_validation_failure() -> Option<String> {
     crate::main::org_validation_failure(Some(&result))
 }
 
-/// Maps to: CC `print.ts:1708-1727` `installPluginsAndApplyMcpInBackground()`:
+/// Maps to: CC `print.ts:1704-1729` `installPluginsAndApplyMcpInBackground()`:
 /// the declared marketplaces and missing plugins installed for a headless
 /// session, then the MCP configs re-diffed when plugins changed. Errors are
 /// logged.
@@ -1467,7 +1448,7 @@ async fn headless_org_validation_failure() -> Option<String> {
 /// CC first joins the user settings download (`DOWNLOAD_USER_SETTINGS`,
 /// remote only; `services/settingsSync` is not ported) and the wait for
 /// remotely managed settings (not ported, `docs/NOT_PORTING.md`). Its
-/// `applyPluginMcpDiff()` (`:1792-1823`) goes through
+/// `applyPluginMcpDiff()` (`:1792-1821`) goes through
 /// `applyMcpServerChanges`, the dynamic MCP server set of `mcp_set_servers`,
 /// which is not ported either: newly installed plugin MCP servers are not
 /// connected for this session.
@@ -2454,7 +2435,7 @@ impl HeadlessInput {
     }
 }
 
-/// CC `runHeadlessStreaming`'s session (`print.ts:1010-1260`, `:1746-1863`):
+/// CC `runHeadlessStreaming`'s session (`print.ts:1010-1260`, `:1731-1863`):
 /// what its stdin loop and `run()` share. Both run on this one task: the
 /// loop is [`Self::read_input`], and `run()` takes the inputs that arrive
 /// while it awaits — during an ask ([`HeadlessInput::take_without_engine`]),
@@ -2516,6 +2497,34 @@ impl HeadlessStreaming {
         workload: Option<String>,
     ) -> Self {
         let engine_control = engine.control_handle();
+        // CC `print.ts:1731-1744`: background plugin installation for every
+        // headless user, which the first `run()` awaits under
+        // CLAUDE_CODE_SYNC_PLUGIN_INSTALL; bare skips it.
+        //
+        // @cometix offset: off with the other plugin automation triggers
+        // (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
+        let mut plugin_install_promise = None;
+        if !crate::utils::env_utils::is_bare_mode()
+            && crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED
+        {
+            match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                Some(runtime) => {
+                    let task = runtime.spawn(
+                        crate::utils::process_runtime::AsyncContextSnapshot::capture()
+                            .scope(install_plugins_and_apply_mcp_in_background()),
+                    );
+                    if crate::utils::env_utils::is_env_truthy(
+                        crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL")
+                            .as_deref(),
+                    ) {
+                        plugin_install_promise = Some(task);
+                    }
+                }
+                None => crate::utils::debug::log_for_debugging(
+                    "Process runtime unavailable for the headless plugin installation",
+                ),
+            }
+        }
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let idle_timeout = crate::utils::idle_timeout::create_idle_timeout_manager({
             let running = running.clone();
@@ -2528,7 +2537,7 @@ impl HeadlessStreaming {
             input_closed,
             cron_fires: async_channel::unbounded(),
             cron_ticks: None,
-            plugin_install_promise: None,
+            plugin_install_promise,
             input: HeadlessInput {
                 rx,
                 held: None,
@@ -2753,31 +2762,42 @@ impl HeadlessStreaming {
     /// `refreshActivePlugins` (the cache sweep, the plugin reload,
     /// `AppState.plugins` and `agentDefinitions`, the hooks, the MCP
     /// reconnect key), then a fresh `getCommands(cwd())` for the next ask.
-    /// CC's `currentAgents` keeps the SDK's `flagSettings` agents; here the
-    /// agents live in the store's agent definitions, which the refresh reads
-    /// back with the CLI's agents. A failure is logged, where CC's rejects
-    /// out of `run()`.
+    /// CC's `currentAgents` (`:1783-1784`) becomes the refresh's
+    /// non-deduplicated `allAgents` plus the SDK's `flagSettings` agents;
+    /// here the agents stay the store's agent definitions, which the refresh
+    /// reads back with the CLI's agents, and asks keep using their
+    /// deduplicated `activeAgents` (`PHASE_VALIDATION_CHECKLIST.md` PA-12).
+    ///
+    /// @cometix offset: a failure is logged and the session goes on. CC's
+    /// rejection escapes `run()` before its try (`:1910`, `:1926`), leaving
+    /// `running` set, so no later `run()` starts and the session never
+    /// writes its result.
     async fn refresh_plugin_state(&mut self) {
-        let Some(store) = self.engine.app_store().cloned() else {
-            return;
-        };
-        if let Err(error) = crate::utils::plugins::refresh::refresh_active_plugins(&store).await {
+        if let Some(store) = self.engine.app_store().cloned()
+            && let Err(error) = crate::utils::plugins::refresh::refresh_active_plugins(&store).await
+        {
             crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
             return;
         }
-        let Ok(cwd) = std::env::current_dir() else {
-            return;
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                return;
+            }
         };
         // A4: command loading awaits the plugin readers on this executor.
-        if let Ok(commands) =
-            tokio::task::spawn_blocking(move || crate::commands::get_commands(&cwd)).await
-        {
-            self.engine.set_commands(commands);
+        match tokio::task::spawn_blocking(move || crate::commands::get_commands(&cwd)).await {
+            Ok(commands) => self.engine.set_commands(commands),
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()))
+            }
         }
     }
 
-    /// Maps to: CC `print.ts:1865-2495` `run()`, from the drain to the
-    /// re-check of the queue. Its `running` mutex is this loop's structure:
+    /// Maps to: CC `print.ts:1865-2495` `run()`, from the deferred plugin
+    /// installation and the drain to the re-check of the queue. Its
+    /// `running` mutex is this loop's structure:
     /// nothing calls it while it runs. `Err` is its catch (`:2424-2452`).
     /// Each pass of the outer loop is one CC `run()`: the re-check's `void
     /// run()` enters again.
@@ -2791,39 +2811,62 @@ impl HeadlessStreaming {
                 None,
             );
             self.idle_timeout.stop();
-            // `:1880-1918`: the deferred plugin installation
+            // `:1881-1918`: the deferred plugin installation
             // (CLAUDE_CODE_SYNC_PLUGIN_INSTALL), awaited before the first ask,
             // within CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS when that is
             // set; past it the session goes on without the plugins and the
-            // installation keeps running.
+            // installation keeps running. CC's stdin loop keeps answering
+            // meanwhile (`:2813-2816`, `void run()` returning while
+            // `running`), so input is taken here too, as `wait_for_agents`.
             if let Some(mut plugin_install) = self.plugin_install_promise.take() {
                 let timeout_ms = crate::utils::string_utils::js_parse_int(
                     &crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS")
                         .unwrap_or_default(),
                     Some(10),
                 );
-                if timeout_ms > 0.0 {
-                    let deadline = std::time::Duration::from_millis(timeout_ms as u64);
-                    if tokio::time::timeout(deadline, &mut plugin_install)
-                        .await
-                        .is_err()
-                    {
-                        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
-                            "CLAUDE_CODE_SYNC_PLUGIN_INSTALL: plugin installation timed out after {timeout_ms}ms"
-                        )));
-                        crate::services::analytics::log_event(
-                            "tengu_sync_plugin_install_timeout",
-                            serde_json::json!({"timeout_ms": timeout_ms as i64}),
-                        );
+                // `sleep(timeoutMs)` is a `setTimeout`, which takes a delay
+                // outside 1..=2147483647 ms as 1 ms.
+                let deadline = (timeout_ms > 0.0).then(|| {
+                    tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(
+                            if (1.0..=2_147_483_647.0).contains(&timeout_ms) {
+                                timeout_ms as u64
+                            } else {
+                                1
+                            },
+                        )
+                });
+                loop {
+                    let input = tokio::select! {
+                        biased;
+                        _ = &mut plugin_install => break,
+                        () = async {
+                            match deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+                                "CLAUDE_CODE_SYNC_PLUGIN_INSTALL: plugin installation timed out after {timeout_ms}ms"
+                            )));
+                            crate::services::analytics::log_event(
+                                "tengu_sync_plugin_install_timeout",
+                                serde_json::json!({"timeout_ms": timeout_ms as i64}),
+                            );
+                            break;
+                        }
+                        input = self.input.next(), if !self.input.closed || self.input.held.is_some() => input,
+                    };
+                    if let Some(input) = input {
+                        self.handle_input(input).await;
                     }
-                } else {
-                    let _ = plugin_install.await;
                 }
                 // Refresh commands, agents, and hooks now that plugins are
                 // installed.
                 self.refresh_plugin_state().await;
                 // Hot reload for plugin hooks now that the initial install is
-                // done; setup skips it in sync-install mode.
+                // done. (CC's setup sets it up otherwise, skipping it in
+                // sync-install mode; that setup step has no print port.)
                 crate::utils::plugins::load_plugin_hooks::setup_plugin_hook_hot_reload();
             }
             // `:2368-2406`: drain, then wait while background tasks run.
@@ -3911,25 +3954,6 @@ async fn run_stream_json(
         config.replay_user_messages,
         config.workload.clone(),
     );
-    // CC `print.ts:1729-1745`, as for text input in `run`.
-    //
-    // @cometix offset: off with the other plugin automation triggers
-    // (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
-    if !crate::utils::env_utils::is_bare_mode()
-        && crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED
-    {
-        if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
-            let task = runtime.spawn(
-                crate::utils::process_runtime::AsyncContextSnapshot::capture()
-                    .scope(install_plugins_and_apply_mcp_in_background()),
-            );
-            if crate::utils::env_utils::is_env_truthy(
-                crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL").as_deref(),
-            ) {
-                session.plugin_install_promise = Some(task);
-            }
-        }
-    }
     if let Err(error) = session.read_input().await {
         // `print.ts:2424-2452`: `run()` threw; the result goes out and the
         // session shuts down with 1.

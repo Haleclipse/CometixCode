@@ -253,6 +253,11 @@ pub(crate) struct QueryEngine {
     /// `getInitJsonSchema() ?? options.jsonSchema`).
     init_schema: Option<serde_json::Value>,
     overrides: QueryEngineOverrides,
+    /// CC `runHeadlessStreaming`'s `commands` parameter (`print.ts:867`), which
+    /// the `initialize` response lists (`:2885`, `:4453-4460`). Asks use
+    /// `overrides.commands`, CC's `currentCommands`, which skill changes and
+    /// the plugin refresh replace.
+    launch_commands: Arc<Vec<crate::commands::Command>>,
     /// CC QueryEngineConfig.getAppState/setAppState refer to the print-owned
     /// store (main.tsx:3728-3731), independently of any submit's outcome.
     app_store: Option<crate::state::store::AppStore>,
@@ -304,6 +309,7 @@ impl QueryEngine {
             None => (Vec::new(), None),
         };
         Self {
+            launch_commands: Arc::clone(&config.commands),
             overrides: QueryEngineOverrides {
                 mcp_state: config.mcp_state,
                 model: config.user_specified_model,
@@ -359,9 +365,10 @@ impl QueryEngine {
     }
 
     /// The launch's command table (`print.ts:867`), which the SDK
-    /// `initialize` response lists (`:4453-4460`).
+    /// `initialize` response lists (`:4453-4460`) — never the table a skill
+    /// change or the plugin refresh swapped in.
     pub(crate) fn commands(&self) -> &Arc<Vec<crate::commands::Command>> {
-        &self.overrides.commands
+        &self.launch_commands
     }
 
     /// Maps to: CC print's `currentCommands = await getCommands(cwd())`
