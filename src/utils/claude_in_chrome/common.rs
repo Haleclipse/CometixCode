@@ -58,7 +58,7 @@ pub fn track_claude_in_chrome_tab_id(tab_id: f64) {
 }
 
 /// Maps to CC `common.ts:425-427` `isTrackedClaudeInChromeTabId`. Its
-/// reader, `usePromptsFromClaudeInChrome`, is not ported.
+/// reader is `usePromptsFromClaudeInChrome`.
 pub fn is_tracked_claude_in_chrome_tab_id(tab_id: f64) -> bool {
     TRACKED_TAB_IDS
         .lock()

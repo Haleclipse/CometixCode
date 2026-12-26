@@ -56,8 +56,9 @@ pub struct QueuedCommand {
     /// (`types/textInputTypes.ts:300`): the blocks as sent. `value` then holds
     /// their text; a turn's `queued_command` attachment and print's ask
     /// (`print.ts:2148-2154`) take the whole value ([`Self::prompt_value`]).
-    /// Only SDK user messages and the prompts print queues from them carry
-    /// blocks.
+    /// SDK user messages, the prompts print queues from them and a Claude in
+    /// Chrome prompt with an image (`usePromptsFromClaudeInChrome.tsx:80-95`)
+    /// carry blocks.
     pub value_blocks: Option<Vec<serde_json::Value>>,
     /// Expanded input sent to the model; the raw value remains available for
     /// hook and keyword checks, matching CC `preExpansionValue`.
@@ -409,6 +410,34 @@ pub fn is_slash_command(command: &QueuedCommand) -> bool {
         && !command.skip_slash_commands
 }
 
+/// Maps to CC `messageQueueManager.ts:390-412` `extractImagesFromValue`: a
+/// value's base64 image blocks as pasted images, numbered from `start_id`;
+/// none for a string value (`None`).
+fn extract_images_from_value(
+    blocks: Option<&[serde_json::Value]>,
+    start_id: usize,
+) -> Vec<crate::components::prompt_input::input_paste::PastedContent> {
+    let Some(blocks) = blocks else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for block in blocks {
+        if block["type"] == "image" && block["source"]["type"] == "base64" {
+            images.push(
+                crate::components::prompt_input::input_paste::PastedContent::Image {
+                    id: start_id + images.len(),
+                    media_type: block["source"]["media_type"].as_str().map(str::to_owned),
+                    data: block["source"]["data"].as_str().map(str::to_owned),
+                    filename: Some(format!("image{}", images.len() + 1)),
+                    dimensions: None,
+                    source_path: None,
+                },
+            );
+        }
+    }
+    images
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PopAllEditableResult {
     pub text: String,
@@ -450,20 +479,33 @@ pub fn pop_all_editable(
     } else {
         queued_text.len() + 1 + current_cursor_offset.min(current_input.len())
     };
-    let images = editable
-        .iter()
-        .flat_map(|command| command.pasted_contents.values())
-        .filter(|content| {
-            matches!(
-                content,
-                crate::components::prompt_input::input_paste::PastedContent::Image {
-                    data: Some(data),
-                    ..
-                } if !data.is_empty()
-            )
-        })
-        .cloned()
-        .collect();
+    let mut images = Vec::new();
+    // Use timestamp as base for unique IDs
+    let mut next_image_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as usize);
+    for command in &editable {
+        images.extend(
+            command
+                .pasted_contents
+                .values()
+                .filter(|content| {
+                    matches!(
+                        content,
+                        crate::components::prompt_input::input_paste::PastedContent::Image {
+                            data: Some(data),
+                            ..
+                        } if !data.is_empty()
+                    )
+                })
+                .cloned(),
+        );
+        // Bridge/remote commands may embed images directly in ContentBlockParam[].
+        let command_images =
+            extract_images_from_value(command.value_blocks.as_deref(), next_image_id);
+        next_image_id += command_images.len();
+        images.extend(command_images);
+    }
     *queue = retained;
     drop(queue);
     notify_subscribers();

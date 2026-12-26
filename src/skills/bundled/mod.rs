@@ -7,6 +7,7 @@
 pub mod batch;
 pub mod claude_api;
 pub mod claude_api_content;
+pub mod claude_in_chrome;
 pub mod debug;
 pub mod keybindings;
 pub mod r#loop;
@@ -51,7 +52,10 @@ pub fn init_bundled_skills() {
         // `:64-69`.
         claude_api::register_claude_api_skill();
     }
-    // `:70-72`: claude-in-chrome (`shouldAutoEnableClaudeInChrome()`).
+    // `:70-72`.
+    if crate::utils::claude_in_chrome::setup::should_auto_enable_claude_in_chrome() {
+        claude_in_chrome::register_claude_in_chrome_skill();
+    }
     if feature_enabled(FeatureFlag::RunSkillGenerator) {
         // `:73-78`: run-skill-generator, a generated stub in 2.1.88.
     }

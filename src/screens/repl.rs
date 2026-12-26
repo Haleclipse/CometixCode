@@ -1561,6 +1561,7 @@ enum LocalCommandPanel {
     Skills,
     Stats,
     Mobile,
+    Chrome,
     Feedback {
         initial_description: String,
     },
@@ -3453,6 +3454,7 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Skills => LocalCommandPanel::Skills,
         LocalCommandUi::Stats => LocalCommandPanel::Stats,
         LocalCommandUi::Mobile => LocalCommandPanel::Mobile,
+        LocalCommandUi::Chrome => LocalCommandPanel::Chrome,
         LocalCommandUi::Feedback {
             initial_description,
         } => LocalCommandPanel::Feedback {
@@ -4795,6 +4797,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mcp_manager_store = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
+    // Maps to: CC `REPL.tsx:1148` `useChromeExtensionNotification()`.
+    crate::hooks::use_chrome_extension_notification::use_chrome_extension_notification(&mut hooks);
     // Maps to: CC `REPL.tsx:1149` `useOfficialMarketplaceNotification()`: the
     // official marketplace auto-install. A constant condition keeps the hook
     // order stable.
@@ -6453,6 +6457,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     crate::hooks::notifs::mcp_connectivity_status::use_mcp_connectivity_status(
         &mut hooks,
         &mcp_clients,
+    );
+    // Maps to: CC `REPL.tsx:1186-1189`: allow Claude in Chrome MCP to send
+    // prompts through MCP notifications and sync permission mode changes to
+    // the Chrome extension. CC's `mcpClients` is `mcp.clients` merged with
+    // `initialMcpClients`, which is always empty here; a remote session
+    // passes none. It sits here, ahead of CC's place (after the startup
+    // checks), to share the clients read above; its effects touch nothing
+    // the hooks between read.
+    let tool_permission_mode = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state.tool_permission_context.mode
+    });
+    crate::hooks::use_prompts_from_claude_in_chrome::use_prompts_from_claude_in_chrome(
+        &mut hooks,
+        if crate::bootstrap::state::get_is_remote_mode() {
+            &[]
+        } else {
+            &mcp_clients
+        },
+        tool_permission_mode,
     );
     // Maps to: CC `REPL.tsx:1139` `usePluginInstallationStatus()`.
     crate::hooks::notifs::use_plugin_installation_status::use_plugin_installation_status(
@@ -9116,9 +9139,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
                 // CC `processUserInput.ts:141-147`, for the first command
                 // (`handlePromptSubmit.ts:484-486`): a prompt-mode, non-meta
-                // input shows as the one being processed while its hooks run.
+                // string input shows as the one being processed while its
+                // hooks run; one queued as blocks does not.
                 if !is_query_active_for_immediate
                     && first_command.mode == "prompt"
+                    && first_command.value_blocks.is_none()
                     && !first_command.is_meta
                 {
                     // CC `setUserInputOnProcessing` (`REPL.tsx:1701-1709`)
@@ -9131,9 +9156,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // `getPromptForCommand` inside `processUserInput`; for one
                 // whose prompt is awaited work (an MCP prompt, /insights) the
                 // port fetches it here, then runs the rest of
-                // `processUserInput` on it.
+                // `processUserInput` on it. A command queued as blocks takes
+                // the general path, which reads its slash command as CC does
+                // (`processUserInput.ts:338-344`, `:533-537`).
                 let awaited_prompt = (queued_commands.len() == 1
                     && first_command.mode == "prompt"
+                    && first_command.value_blocks.is_none()
                     && !first_command.skip_slash_commands)
                     .then(|| crate::utils::slash_command_parsing::parse_slash_command(&first_command.value))
                     .flatten()
@@ -12685,6 +12713,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
+                    LocalCommandPanel::Chrome => Some(element! {
+                        crate::commands::chrome::chrome::ChromeCommand(
+                            on_done: on_local_command_ui_done.clone(),
+                            on_error: move |_| active_local_command_ui.set(None),
+                        )
+                    }.into_any()),
                     LocalCommandPanel::Feedback { ref initial_description } => Some(element! {
                         crate::components::feedback::Feedback(
                             initial_description: initial_description.clone(),
@@ -12920,6 +12954,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Mobile => Some(element! {
                         crate::commands::mobile::mobile::MobileQRCode(
                             on_done: on_local_command_ui_done.clone(),
+                        )
+                    }.into_any()),
+                    LocalCommandPanel::Chrome => Some(element! {
+                        crate::commands::chrome::chrome::ChromeCommand(
+                            on_done: on_local_command_ui_done.clone(),
+                            on_error: move |_| active_local_command_ui.set(None),
                         )
                     }.into_any()),
                     LocalCommandPanel::Feedback { ref initial_description } => Some(element! {

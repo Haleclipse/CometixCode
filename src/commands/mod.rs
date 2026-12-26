@@ -18,6 +18,7 @@ pub mod agents;
 pub mod branch;
 pub mod brief;
 pub mod btw;
+pub mod chrome;
 pub mod clear;
 pub mod color;
 pub mod compact;
@@ -690,10 +691,6 @@ fn is_console_user() -> bool {
         && crate::utils::model::providers::is_first_party_anthropic_base_url()
 }
 
-fn chrome_enabled() -> bool {
-    is_interactive()
-}
-
 fn desktop_supported() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
         || cfg!(all(target_os = "windows", target_arch = "x86_64"))
@@ -804,9 +801,7 @@ fn commands() -> Vec<Command> {
             .argument_hint("<question>")
             .immediate()
             .executable(btw::call),
-        Command::local_ui("chrome", "Claude in Chrome (Beta) settings")
-            .availability(&[ClaudeAi])
-            .enabled_when(chrome_enabled),
+        chrome::command(),
         Command::local("clear", "Clear conversation history and free up context")
             .aliases(&["reset", "new"])
             .executable(execution::call_clear),

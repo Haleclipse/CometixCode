@@ -493,10 +493,43 @@ impl HandlePromptSubmit {
             } else {
                 Default::default()
             };
-            let input = command.value.clone();
+            // CC `input: cmd.value`: the blocks when it was queued as blocks
+            // (a Claude in Chrome prompt with an image). `processUserInputBase`
+            // resizes a block input's images first (`processUserInput.ts:
+            // 316-336`), their metadata texts ahead of the pasted images'; a
+            // failed resize rejects the submit. It runs in the turn's async
+            // context (PORTING A5).
+            let (prompt_value, mut image_metadata_texts) =
+                match super::process_user_input::PromptValue::from_json(command.prompt_value()) {
+                    super::process_user_input::PromptValue::Blocks(blocks) => {
+                        let resize_async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
+                        let (blocks, texts) = tokio::task::spawn_blocking(move || {
+                            resize_async_context.sync_scope(|| {
+                                super::process_user_input::normalize_input_blocks(blocks)
+                            })
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                        (
+                            super::process_user_input::PromptValue::Blocks(blocks),
+                            texts,
+                        )
+                    }
+                    text => (text, Vec::new()),
+                };
+            image_metadata_texts.extend(images.metadata_texts);
+            // CC `primaryInput` (`handlePromptSubmit.ts:553-556`): a command
+            // queued as blocks has none.
+            let input = if command.value_blocks.is_some() {
+                String::new()
+            } else {
+                command.value.clone()
+            };
             let result = process_user_input(ProcessUserInputParams {
-                input: super::process_user_input::PromptValue::Text(input.clone()),
-                image_metadata_texts: images.metadata_texts,
+                input: prompt_value,
+                image_metadata_texts,
                 uuid: Some(turn_id.clone()),
                 mode: ProcessInputMode::Prompt,
                 pre_expansion_input: command.pre_expansion_value.clone(),

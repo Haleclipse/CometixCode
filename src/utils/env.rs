@@ -8,10 +8,11 @@
 //!   never reaches them, as in CC;
 //! - call time: `isSSH` (`env.ts:308-314`) reads the environment on every
 //!   call ([`is_ssh_session`]);
-//! - first call: `getGlobalClaudeFile` (`env.ts:14-26`) is memoized without a
-//!   key ([`get_global_claude_file`]).
+//! - first call: `getGlobalClaudeFile` (`env.ts:14-26`) and
+//!   `isWslEnvironment` (`env.ts:73-83`) are memoized without a key
+//!   ([`get_global_claude_file`], [`is_wsl_environment`]).
 //!
-//! The rest of CC's `env` (package managers, runtimes, WSL, deployment
+//! The rest of CC's `env` (package managers, runtimes, deployment
 //! environment) has no Rust caller yet.
 
 use std::io::IsTerminal;
@@ -52,6 +53,16 @@ pub fn get_global_claude_file() -> std::path::PathBuf {
     }
     #[cfg(test)]
     global_claude_file()
+}
+
+/// Maps to: CC `utils/env.ts:73-83` `isWslEnvironment`, memoized.
+pub fn is_wsl_environment() -> bool {
+    static IS_WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_WSL.get_or_init(|| {
+        // Check for WSLInterop file which is a reliable indicator of WSL
+        crate::utils::fs_operations::get_fs_implementation()
+            .exists_sync(std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop"))
+    })
 }
 
 /// The body of [`get_global_claude_file`].

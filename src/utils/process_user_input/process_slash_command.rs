@@ -70,6 +70,8 @@ pub enum LocalCommandUi {
     Skills,
     Stats,
     Mobile,
+    /// Maps to CC `commands/chrome/chrome.tsx`.
+    Chrome,
     Feedback {
         initial_description: String,
     },
@@ -1477,6 +1479,7 @@ pub(crate) fn call_usage(
 define_local_ui_call!(call_help, LocalCommandUi::Help);
 define_local_ui_call!(call_hooks, LocalCommandUi::Hooks);
 define_local_ui_call!(call_mobile, LocalCommandUi::Mobile);
+define_local_ui_call!(call_chrome, LocalCommandUi::Chrome);
 /// Maps to: CC `commands/feedback/feedback.tsx:38-50` `call`: the arguments
 /// start the description.
 pub(crate) fn call_feedback(

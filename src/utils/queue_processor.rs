@@ -11,14 +11,25 @@ use super::message_queue_manager::{
 
 /// Checks whether a queued command is slash-shaped.
 ///
-/// Maps to CC `utils/queueProcessor.ts:20-29` `isSlashCommand`, which is a private
-/// queue-processing predicate rather than a message-queue-manager API. Rust's
-/// queue carrier currently stores the normalized text form, so the
-/// ContentBlockParam branch in CC is represented by the single string field.
+/// Maps to CC `utils/queueProcessor.ts:20-31` `isSlashCommand`, which is a private
+/// queue-processing predicate rather than a message-queue-manager API.
 fn is_slash_command(command: &QueuedCommand) -> bool {
     use crate::utils::string_utils::JsTrim;
-    // `cmd.value.trim()`: JS whitespace, U+FEFF included.
-    command.value.js_trim().starts_with('/')
+    let Some(blocks) = &command.value_blocks else {
+        // `cmd.value.trim()`: JS whitespace, U+FEFF included.
+        return command.value.js_trim().starts_with('/');
+    };
+    // For ContentBlockParam[], check the first text block
+    blocks
+        .iter()
+        .find(|block| block["type"] == "text")
+        .is_some_and(|block| {
+            block["text"]
+                .as_str()
+                .unwrap_or_default()
+                .js_trim()
+                .starts_with('/')
+        })
 }
 
 /// Dequeues one executable group from the main-thread queue.
