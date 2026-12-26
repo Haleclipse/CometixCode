@@ -2246,13 +2246,28 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // env and before the full apply. Its module-level
     // `isBackgroundTasksDisabled` is evaluated at that point.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
-    // Maps to CC main.tsx's fire-and-forget orphaned-plugin exclusion warm.
-    // Bare mode skips plugin initialization entirely. DEVIATION(SCOPE): plugin
-    // orphan GC belongs to the later Plugin batch; non-bare startup warms the
-    // current disk state and retains Glob's lazy fallback.
+    // Maps to CC `main.tsx:3610-3638`, the interactive branch: fire-and-forget
+    // `initializeVersionedPlugins()`, then the orphaned plugin version GC, then
+    // the Grep/Glob exclusion warm, in that order (the warm scans for the GC's
+    // markers). Bare mode skips all of it. The headless branch is in
+    // `cli/print.rs`.
+    //
+    // @cometix offset: the version migration and the GC write and delete in
+    // the plugin directories shared with CC, so they are off with the other
+    // plugin automation triggers (`PLUGIN_AUTO_TRIGGERS_ENABLED`); the warm
+    // still runs on the current disk state.
     let is_bare = config.bare || utils::env_utils::is_bare_mode();
     if !is_bare {
-        utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+        if utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
+            rt.spawn(async {
+                utils::plugins::installed_plugins_manager::initialize_versioned_plugins().await;
+                utils::plugins::cache_utils::cleanup_orphaned_plugin_versions_in_background().await;
+                utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background(
+                );
+            });
+        } else {
+            utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+        }
     }
     if let Err(error) = configure_teammate_from_cli(&argv) {
         eprintln!("{error}");

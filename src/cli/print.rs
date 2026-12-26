@@ -442,6 +442,29 @@ pub fn run(config: &CliConfig) -> i32 {
     // and the launch's checks below. A non-interactive session's trust is
     // implicit, so no trust check gates it.
     crate::services::lsp::manager::initialize_lsp_server_manager();
+    // CC `main.tsx:3610-3631`, the headless branch: await
+    // `initializeVersionedPlugins()` so the plugin sync completes before the
+    // CLI exits, then the orphaned plugin version GC and the exclusion warm
+    // in the background. Bare mode skips all of it.
+    //
+    // @cometix offset: the migration and the GC are off with the other plugin
+    // automation triggers (`PLUGIN_AUTO_TRIGGERS_ENABLED`); the warm still
+    // runs.
+    if !crate::utils::env_utils::is_bare_mode() {
+        if crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
+            runtime.block_on(
+                crate::utils::plugins::installed_plugins_manager::initialize_versioned_plugins(),
+            );
+            runtime.spawn(async {
+                crate::utils::plugins::cache_utils::cleanup_orphaned_plugin_versions_in_background(
+                )
+                .await;
+                crate::utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+            });
+        } else {
+            crate::utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+        }
+    }
     if config.init_only {
         return runtime.block_on(run_init_only(mcp_startup));
     }
