@@ -543,6 +543,35 @@ impl JsoncValue {
         value.children = children;
         value
     }
+    /// An object literal: a plain object with these own properties, in
+    /// order, the keys as UTF-16 units.
+    pub fn object(properties: Vec<(Vec<u16>, Self)>) -> Self {
+        let mut value = Self::null();
+        value.kind = 1;
+        value.value = Value::Object(
+            properties
+                .iter()
+                .map(|(key, child)| (String::from_utf16_lossy(key), child.value.clone()))
+                .collect(),
+        );
+        value.properties = properties;
+        value
+    }
+    /// ECMAScript object rest, `const { a: _, ...rest } = object`, of an
+    /// object's own properties: a plain object with the others, in order.
+    pub fn object_rest(&self, excluded: &[&str]) -> Self {
+        let excluded: Vec<Vec<u16>> = excluded
+            .iter()
+            .map(|key| key.encode_utf16().collect())
+            .collect();
+        Self::object(
+            self.properties
+                .iter()
+                .filter(|(key, _)| !excluded.contains(key))
+                .cloned()
+                .collect(),
+        )
+    }
     pub fn into_array(self) -> Option<Vec<Self>> {
         (self.kind == 3).then_some(self.children)
     }

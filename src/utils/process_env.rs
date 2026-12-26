@@ -271,6 +271,8 @@ pub fn capture_startup() {
 /// startup PATH even after process.env.PATH changes; it does not consult the
 /// mutable JS environment object. Retain that existing capture separately
 /// from current versions, without changing any ordinary process.env reader.
+/// Bun's `os.userInfo().username` reads the startup `USER` the same way
+/// (`node_os::user_info_username`).
 pub(crate) fn startup_snapshot() -> EnvSnapshot {
     assert_global_access();
     EnvSnapshot(Arc::clone(&PROCESS_ENV.startup))

@@ -1,7 +1,8 @@
 //! Maps to: CC `entrypoints/cli.tsx`.
 //!
 //! Bootstrap entrypoint — truly zero-dep `--version` remains here for the
-//! historical fast-path; remaining flags parse through [`crate::cli`]
+//! historical fast-path, then `--chrome-native-host` (the Claude in Chrome
+//! native messaging host); remaining flags parse through [`crate::cli`]
 //! `CliConfig` then dispatch (Unimplemented short-circuit or [`crate::main::run`]).
 
 use crate::cli::{dispatch, parse_cli_config};
@@ -113,6 +114,29 @@ pub fn run() -> ! {
     let args: Vec<String> = argv.iter().skip(1).cloned().collect();
 
     if let Some(code) = try_version_fast_path(&args) {
+        crate::utils::cleanup_registry::exit_process(code);
+    }
+
+    // CC `cli.tsx:84-90`: Chrome starts the native messaging host through
+    // the wrapper script, `<binary> --chrome-native-host`. Its runtime is the
+    // process's one event loop, published as such. A server that cannot
+    // start rejects `main()`, which the runtime reports and exits 1 for.
+    if argv.get(1).is_some_and(|arg| arg == "--chrome-native-host") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime");
+        crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+        let result = runtime
+            .block_on(crate::utils::claude_in_chrome::chrome_native_host::run_chrome_native_host());
+        let code = match result {
+            Ok(()) => 0,
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Error: {error}");
+                1
+            }
+        };
         crate::utils::cleanup_registry::exit_process(code);
     }
 

@@ -1,10 +1,12 @@
-//! Maps to: Node's `os` built-in, for the two functions CC calls from it
-//! directly (55 files), with no wrapper of its own: `homedir()` and
-//! `tmpdir()`. Call sites call these in place, as CC calls `os`.
+//! Maps to: Node's `os` built-in, for the functions CC calls from it
+//! directly with no wrapper of its own: `homedir()` and `tmpdir()` (55
+//! files), and `userInfo().username` (3 files; `claudeInChrome/common.ts`
+//! calls this one, the keychain helpers' port still looks the account up).
+//! Call sites call these in place, as CC calls `os`.
 //!
-//! Neither is its Rust standard library counterpart. Both read `process.env`,
-//! which here is the carrier, while the standard library reads the OS
-//! environment. `std::env::home_dir()` also gives `None` where Node throws,
+//! Neither of the first two is its Rust standard library counterpart. Both
+//! read `process.env`, which here is the carrier, while the standard library
+//! reads the OS environment. `std::env::home_dir()` also gives `None` where Node throws,
 //! and on Unix looks up the real user (`getuid`) with a single call.
 //! `std::env::temp_dir()` ignores `TMP` and `TEMP`, returns an empty `TMPDIR`
 //! as is, keeps a trailing slash, and on macOS falls back to the per-user
@@ -119,6 +121,22 @@ fn account_home_dir_from(initial_size: usize) -> Option<PathBuf> {
 #[allow(clippy::disallowed_methods)] // The account lookup behind libuv's fallback.
 fn account_home_dir() -> Option<PathBuf> {
     std::env::home_dir()
+}
+
+/// Maps to: `os.userInfo().username` as CC's native build runs it (Bun
+/// 1.4.2 on macOS, measured): the `USER` the process started with (Windows:
+/// `USERNAME`), `"unknown"` when it was unset; an empty value stays empty.
+/// Later `process.env` writes are not seen, and the lookup never throws.
+/// Node's reads the account instead (`uv_os_get_passwd`) and throws when that
+/// fails.
+pub fn user_info_username() -> String {
+    let variable = if cfg!(windows) { "USERNAME" } else { "USER" };
+    process_env::startup_snapshot()
+        .var_os(variable)
+        .map_or_else(
+            || "unknown".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
 }
 
 /// Maps to: Node `lib/os.js` `tmpdir()`. Reads the current environment, as
