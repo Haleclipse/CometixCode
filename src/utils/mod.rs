@@ -23,6 +23,7 @@ pub mod background;
 pub mod bash;
 pub mod betas;
 pub mod billing;
+pub mod binary_check;
 pub mod browser;
 pub mod buffered_writer;
 pub mod build_profile;

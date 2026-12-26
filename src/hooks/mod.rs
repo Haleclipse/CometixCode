@@ -38,6 +38,7 @@ pub mod use_ide_selection;
 pub mod use_inbox_poller;
 pub mod use_input_buffer;
 pub mod use_log_messages;
+pub mod use_lsp_plugin_recommendation;
 pub mod use_main_loop_model;
 pub mod use_memory_usage;
 pub mod use_merged_commands;

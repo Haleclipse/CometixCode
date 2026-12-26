@@ -1,15 +1,21 @@
 //! Maps to: CC `components/LspRecommendation/LspRecommendationMenu.tsx`.
 //!
-//! LSP plugin recommendation prompt. The official component auto-dismisses
-//! after 30 seconds as a `no` response; this Rust boundary exposes the same
-//! response values and safe UI callback while leaving timers/integration to the
-//! caller.
+//! LSP plugin recommendation prompt, including the official 30-second
+//! automatic `no` response. The `<Select>` is the inline Select state carrier
+//! (`use_select_state` + `use_select_input`): `onChange` maps the value,
+//! `onCancel` answers `no`.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::select::SelectOptionLabel;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::permissions::permission_dialog::PermissionDialog;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use std::collections::BTreeMap;
 
+/// Maps to: CC `AUTO_DISMISS_MS`.
 pub const AUTO_DISMISS_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,12 +37,14 @@ impl LspRecommendationResponse {
     }
 }
 
-fn response_from_value(value: &str) -> LspRecommendationResponse {
+/// Maps to: CC `onSelect(value)`: a value outside the four answers nothing.
+fn response_from_value(value: &str) -> Option<LspRecommendationResponse> {
     match value {
-        "yes" => LspRecommendationResponse::Yes,
-        "never" => LspRecommendationResponse::Never,
-        "disable" => LspRecommendationResponse::Disable,
-        _ => LspRecommendationResponse::No,
+        "yes" => Some(LspRecommendationResponse::Yes),
+        "no" => Some(LspRecommendationResponse::No),
+        "never" => Some(LspRecommendationResponse::Never),
+        "disable" => Some(LspRecommendationResponse::Disable),
+        _ => None,
     }
 }
 
@@ -66,12 +74,32 @@ pub fn lsp_recommendation_options(plugin_name: &str) -> Vec<SelectOptionData> {
     ]
 }
 
+/// Maps to: CC's two JSX labels, `<Text>Yes, install <Text
+/// bold>{pluginName}</Text></Text>` and `<Text>Never for <Text
+/// bold>{pluginName}</Text></Text>`.
+fn lsp_recommendation_option_labels(plugin_name: &str) -> BTreeMap<String, SelectOptionLabel> {
+    let bold_name = || {
+        let mut name = StyledSegment::new(plugin_name.to_string());
+        name.styles.bold = Some(true);
+        name
+    };
+    BTreeMap::from([
+        (
+            LspRecommendationResponse::Yes.value().to_string(),
+            vec![StyledSegment::new("Yes, install "), bold_name()],
+        ),
+        (
+            LspRecommendationResponse::Never.value().to_string(),
+            vec![StyledSegment::new("Never for "), bold_name()],
+        ),
+    ])
+}
+
 #[derive(Default, Props)]
 pub struct LspRecommendationMenuProps<'a> {
     pub plugin_name: String,
     pub plugin_description: Option<String>,
     pub file_extension: String,
-    pub focused_index: usize,
     pub on_response: HandlerMut<'a, LspRecommendationResponse>,
 }
 
@@ -83,45 +111,54 @@ pub fn LspRecommendationMenu<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let options = lsp_recommendation_options(&props.plugin_name);
-    let option_count = options.len().max(1);
-    let focused_index = hooks.use_state(|| props.focused_index.min(option_count - 1));
-    let mut pending_response = hooks.use_state(|| Option::<LspRecommendationResponse>::None);
+    let mut timed_out = hooks.use_state(|| false);
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_response = pending_response;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1))
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => focused_index
-                    .set((focused_index.get() + 1).min(options.len().saturating_sub(1))),
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_response.set(Some(response_from_value(&option.value)));
-                    }
-                }
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                    pending_response.set(Some(LspRecommendationResponse::No))
-                }
-                _ => {}
-            }
-        }
-    });
+    // CC's 30-second auto-dismiss timer, set once on mount and cleared on
+    // unmount; it counts as ignored (`no`).
+    hooks.use_interval(
+        move || timed_out.set(true),
+        Some(std::time::Duration::from_millis(AUTO_DISMISS_MS)),
+    );
 
-    let pending = { pending_response.read().clone() };
-    if let Some(response) = pending {
-        pending_response.set(None);
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(response) = events
+        .take_accepted()
+        .as_deref()
+        .and_then(response_from_value)
+    {
         (props.on_response)(response);
     }
+    if events.take_cancelled() {
+        (props.on_response)(LspRecommendationResponse::No);
+    }
+    if timed_out.get() {
+        timed_out.set(false);
+        (props.on_response)(LspRecommendationResponse::No);
+    }
+    let navigation = state.navigation.snapshot();
 
     element! {
         PermissionDialog(title: "LSP Plugin Recommendation".to_string()) {
@@ -152,10 +189,11 @@ pub fn LspRecommendationMenu<'a>(
                 View {
                     Select(
                         options: options,
-                        focused_index: focused_index.get().min(option_count - 1),
-                        visible_option_count: option_count,
-                        layout: SelectLayout::CompactVertical,
-                        hide_indexes: true,
+                        option_labels: lsp_recommendation_option_labels(&props.plugin_name),
+                        focused_index: navigation.focused_index().unwrap_or(0),
+                        selected_value: state.committed_value(),
+                        visible_option_count: navigation.visible_option_count,
+                        visible_from_index: navigation.visible_from_index,
                     )
                 }
             }

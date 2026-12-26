@@ -11,6 +11,7 @@ pub mod load_plugin_agents;
 pub mod load_plugin_hooks;
 pub mod load_plugin_output_styles;
 pub mod lsp_plugin_integration;
+pub mod lsp_recommendation;
 pub mod managed_plugins;
 pub mod marketplace_helpers;
 pub mod marketplace_manager;

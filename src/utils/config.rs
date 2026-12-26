@@ -740,6 +740,11 @@ pub struct GlobalConfig {
     pub has_used_background_task: Option<bool>,
     /// Maps to CC `GlobalConfig.claudeCodeHints` show-once state.
     pub claude_code_hints: Option<ClaudeCodeHintsConfig>,
+    /// Maps to CC `utils/config.ts:505-508`, the LSP plugin recommendation
+    /// preferences.
+    pub lsp_recommendation_disabled: Option<bool>,
+    pub lsp_recommendation_never_plugins: Option<Vec<String>>,
+    pub lsp_recommendation_ignored_count: Option<u32>,
     pub show_expanded_todos: Option<bool>,
     /// Maps to CC `GlobalConfig.showSpinnerTree` — persisted expandedView
     /// 'teammates' leg (see state/onChangeAppState.ts:114-128).
@@ -952,6 +957,9 @@ impl Default for GlobalConfig {
             has_used_stash: None,
             has_used_background_task: None,
             claude_code_hints: None,
+            lsp_recommendation_disabled: None,
+            lsp_recommendation_never_plugins: None,
+            lsp_recommendation_ignored_count: None,
             show_expanded_todos: None,
             show_spinner_tree: None,
             memory_usage_count: None,

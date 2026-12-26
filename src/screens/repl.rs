@@ -1400,11 +1400,10 @@ fn apply_repl_query_turn_context(
 ///
 /// Only the members this REPL has state for are listed, in CC's order. CC's
 /// `prompt` (hook PromptDialog queue), `cost`, `idle-return`,
-/// `ultraplan-choice` / `ultraplan-launch`, `ide-onboarding`, `model-switch`,
-/// `undercover-callout`, `effort-callout` and `lsp-recommendation` have no
-/// producing state here yet; each joins at its CC position when that state is
-/// ported. (`init-onboarding` is in CC's union but the function never returns
-/// it.)
+/// `ultraplan-choice` / `ultraplan-launch`, `model-switch`,
+/// `undercover-callout` and `effort-callout` have no producing state here
+/// yet; each joins at its CC position when that state is ported.
+/// (`init-onboarding` is in CC's union but the function never returns it.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FocusedInputDialog {
     MessageSelector,
@@ -1414,6 +1413,7 @@ enum FocusedInputDialog {
     Elicitation,
     IdeOnboarding,
     RemoteCallout,
+    LspRecommendation,
     PluginHint,
     DesktopUpsell,
 }
@@ -1430,6 +1430,7 @@ impl FocusedInputDialog {
             Self::Elicitation => "elicitation",
             Self::IdeOnboarding => "ide-onboarding",
             Self::RemoteCallout => "remote-callout",
+            Self::LspRecommendation => "lsp-recommendation",
             Self::PluginHint => "plugin-hint",
             Self::DesktopUpsell => "desktop-upsell",
         }
@@ -1460,6 +1461,8 @@ struct FocusedInputDialogInput {
     has_elicitation: bool,
     show_ide_onboarding: bool,
     show_remote_callout: bool,
+    /// `lspRecommendation`
+    has_lsp_recommendation: bool,
     /// `hintRecommendation`
     has_hint_recommendation: bool,
     show_desktop_upsell_startup: bool,
@@ -1504,6 +1507,11 @@ fn get_focused_input_dialog(input: &FocusedInputDialogInput) -> Option<FocusedIn
     if allow && input.show_remote_callout {
         return Some(RemoteCallout);
     }
+    // LSP plugin recommendation (lowest priority - non-blocking suggestion).
+    if allow && input.has_lsp_recommendation {
+        return Some(LspRecommendation);
+    }
+    // Plugin hint from CLI/SDK stderr (same priority band as LSP rec).
     if allow && input.has_hint_recommendation {
         return Some(PluginHint);
     }
@@ -4795,6 +4803,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     crate::hooks::notifs::use_teammate_shutdown_notification::use_teammate_lifecycle_notification(
         &mut hooks,
     );
+    // Maps to: CC `REPL.tsx:1152-1155` `useLspPluginRecommendation()`.
+    let crate::hooks::use_lsp_plugin_recommendation::UseLspPluginRecommendationResult {
+        recommendation: lsp_recommendation,
+        handle_response: handle_lsp_response,
+    } = crate::hooks::use_lsp_plugin_recommendation::use_lsp_plugin_recommendation(&mut hooks);
     // Maps to: CC `REPL.tsx:1169` `useTasksV2WithCollapseEffect()`: the
     // REPL holds the task list store's subscription for the whole session, so
     // the spinner mounting and unmounting every turn never stops the store,
@@ -11583,6 +11596,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         has_elicitation: elicitation_queued,
         show_ide_onboarding: show_ide_onboarding.get(),
         show_remote_callout,
+        has_lsp_recommendation: lsp_recommendation.is_some(),
         has_hint_recommendation: hint_recommendation_snapshot.is_some(),
         show_desktop_upsell_startup: show_desktop_upsell_startup.get(),
     });
@@ -12920,7 +12934,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
             // Maps to: CC REPL.tsx:6564-6569, :6607-6653 `{focusedInputDialog
             // === 'ide-onboarding' / 'remote-callout' / 'plugin-hint' /
-            // 'desktop-upsell' && ...}`.
+            // 'lsp-recommendation' / 'desktop-upsell' && ...}`.
             #(match mounted_input_dialog {
                 Some(FocusedInputDialog::IdeOnboarding) => Some(element! {
                     crate::components::ide_onboarding_dialog::IdeOnboardingDialog(
@@ -12937,6 +12951,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         marketplace_name: recommendation.marketplace_name,
                         source_command: recommendation.source_command,
                         on_response: on_plugin_hint_response,
+                    )
+                }.into_any()),
+                Some(FocusedInputDialog::LspRecommendation) => lsp_recommendation.clone().map(|recommendation| element! {
+                    crate::components::lsp_recommendation::LspRecommendationMenu(
+                        plugin_name: recommendation.plugin_name,
+                        plugin_description: recommendation.plugin_description,
+                        file_extension: recommendation.file_extension,
+                        on_response: {
+                            let handle_lsp_response = Arc::clone(&handle_lsp_response);
+                            move |response| handle_lsp_response(response)
+                        },
                     )
                 }.into_any()),
                 Some(FocusedInputDialog::DesktopUpsell) => Some(element! {

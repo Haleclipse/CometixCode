@@ -1,14 +1,120 @@
-//! Shared plugin-recommendation install helper.
+//! Shared state machine and install helper for the plugin-recommendation
+//! hooks.
 //!
-//! Maps to: CC `hooks/usePluginRecommendationBase.tsx`
-//! `installPluginAndNotify(...)`.
+//! Maps to: CC `hooks/usePluginRecommendationBase.tsx`:
+//! `usePluginRecommendationBase<T>()` and `installPluginAndNotify(...)`.
 //!
-//! CC starts an async promise from the React callback. The Rust TUI adapts that
-//! promise to a tracked dedicated worker, using the existing sync/async bridge.
-//! Cleanup joins workers even after the interactive runtime has been dropped;
-//! filesystem materialization never occupies the shared TUI runtime.
+//! `tryResolve`'s `void resolve()` promise runs on the process runtime and
+//! outlives the component, as a detached promise does; only its delivery to
+//! the recommendation State is mount-scoped, through a channel drained by a
+//! component future.
+//!
+//! CC starts `installPluginAndNotify`'s promise from the React callback. The
+//! Rust TUI adapts that promise to a tracked dedicated worker, using the
+//! existing sync/async bridge. Cleanup joins workers even after the
+//! interactive runtime has been dropped; filesystem materialization never
+//! occupies the shared TUI runtime.
 
-use std::sync::{LazyLock, Mutex, Once};
+use iocraft::prelude::*;
+use std::sync::{Arc, LazyLock, Mutex, Once};
+
+/// Maps to: CC `usePluginRecommendationBase<T>()`'s return value:
+/// `recommendation`, `clearRecommendation` and `tryResolve`.
+pub struct PluginRecommendationBase<T: Send + Sync + Unpin + 'static> {
+    pub recommendation: State<Option<T>>,
+    /// CC `isCheckingRef`.
+    is_checking: Ref<bool>,
+    resolutions: async_channel::Sender<tokio::task::JoinHandle<Option<T>>>,
+}
+
+impl<T: Send + Sync + Unpin + 'static> Clone for PluginRecommendationBase<T> {
+    fn clone(&self) -> Self {
+        Self {
+            recommendation: self.recommendation,
+            is_checking: self.is_checking,
+            resolutions: self.resolutions.clone(),
+        }
+    }
+}
+
+impl<T: Send + Sync + Unpin + 'static> PluginRecommendationBase<T> {
+    /// Maps to: CC `tryResolve(resolve)`: the remote-mode, already-showing
+    /// and in-flight gates, then `resolve()`. The closure is the synchronous
+    /// head of CC's async `resolve` (everything before its first `await`);
+    /// the future it returns is the rest.
+    pub fn try_resolve<F, Fut>(&mut self, resolve: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<T>> + Send + 'static,
+    {
+        if crate::bootstrap::state::get_is_remote_mode() {
+            return;
+        }
+        if self.recommendation.read().is_some() {
+            return;
+        }
+        if self.is_checking.get() {
+            return;
+        }
+        let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work()
+        else {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(
+                "Process runtime unavailable for plugin recommendation resolution".to_string(),
+            ));
+            return;
+        };
+        self.is_checking.set(true);
+        let task = runtime.spawn(resolve());
+        if self.resolutions.try_send(task).is_err() {
+            // Dropping the JoinHandle detaches the task, as an unawaited
+            // promise is; only its delivery is lost.
+            self.is_checking.set(false);
+        }
+    }
+
+    /// Maps to: CC `clearRecommendation()`.
+    pub fn clear_recommendation(&mut self) {
+        self.recommendation.set(None);
+    }
+}
+
+/// Maps to: CC `usePluginRecommendationBase<T>()`. Pass a dependency that
+/// changes with `recommendation` to the caller's effect, as CC's effect
+/// depends on `tryResolve`, whose identity does: clearing the recommendation
+/// re-triggers resolution.
+pub fn use_plugin_recommendation_base<T>(hooks: &mut Hooks) -> PluginRecommendationBase<T>
+where
+    T: Send + Sync + Unpin + 'static,
+{
+    let recommendation = hooks.use_state(|| Option::<T>::None);
+    let is_checking = hooks.use_ref(|| false);
+    let resolutions = hooks
+        .use_const(|| Arc::new(async_channel::unbounded::<tokio::task::JoinHandle<Option<T>>>()));
+    hooks.use_future({
+        let receiver = resolutions.1.clone();
+        let mut recommendation = recommendation;
+        let mut is_checking = is_checking;
+        async move {
+            while let Ok(task) = receiver.recv().await {
+                // then(setRecommendation), catch(logError),
+                // finally(isCheckingRef = false), in order.
+                match task.await {
+                    Ok(Some(resolved)) => recommendation.set(Some(resolved)),
+                    Ok(None) => {}
+                    Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(
+                        error.to_string(),
+                    )),
+                }
+                is_checking.set(false);
+            }
+        }
+    });
+    PluginRecommendationBase {
+        recommendation,
+        is_checking,
+        resolutions: resolutions.0.clone(),
+    }
+}
 
 static INSTALL_PLUGIN_AND_NOTIFY_WORKERS: LazyLock<Mutex<Vec<std::thread::JoinHandle<()>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));

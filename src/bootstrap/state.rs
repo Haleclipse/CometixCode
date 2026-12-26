@@ -90,6 +90,21 @@ pub fn set_is_remote_mode(value: bool) {
     *IS_REMOTE_MODE.write().unwrap_or_else(|p| p.into_inner()) = value;
 }
 
+/// Maps to: CC `STATE.lspRecommendationShownThisSession`: one LSP plugin
+/// recommendation a session.
+static LSP_RECOMMENDATION_SHOWN_THIS_SESSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Maps to: CC `bootstrap/state.ts:1402-1404` `hasShownLspRecommendationThisSession`.
+pub fn has_shown_lsp_recommendation_this_session() -> bool {
+    LSP_RECOMMENDATION_SHOWN_THIS_SESSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Maps to: CC `bootstrap/state.ts:1406-1408` `setLspRecommendationShownThisSession`.
+pub fn set_lsp_recommendation_shown_this_session(value: bool) {
+    LSP_RECOMMENDATION_SHOWN_THIS_SESSION.store(value, std::sync::atomic::Ordering::Release);
+}
+
 /// Maps to: CC `bootstrap/state.ts:1199-1201` `setLastClassifierRequests`.
 pub fn set_last_classifier_requests(requests: Option<Vec<serde_json::Value>>) {
     *LAST_CLASSIFIER_REQUESTS
