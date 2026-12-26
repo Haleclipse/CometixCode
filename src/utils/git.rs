@@ -175,6 +175,12 @@ fn normalize_unicode(path: PathBuf) -> PathBuf {
     PathBuf::from(path.to_string_lossy().nfc().collect::<String>())
 }
 
+/// Maps to: CC `utils/git.ts:253-255` `dirIsInGitRepo`: a filesystem walk
+/// for the `.git` marker, no subprocess.
+pub fn dir_is_in_git_repo(cwd: &Path) -> bool {
+    find_git_root(cwd).is_some()
+}
+
 /// Maps to: CC `utils/git.ts:261-263` `getBranch` → `getCachedBranch()`:
 /// the branch name, or `'HEAD'` outside a repository or when detached, read
 /// from `.git/HEAD` without a spawn and cached until a watched git file
