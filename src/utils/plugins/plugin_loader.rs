@@ -453,7 +453,7 @@ pub async fn resolve_plugin_path(plugin_id: &str, version: Option<&str>) -> Path
         .unwrap_or(legacy)
 }
 // Native UTF-16 carrier for the source non-u ASCII replacement regex.
-fn sanitize_cache_name(value: &str, allow_at: bool) -> String {
+pub(super) fn sanitize_cache_name(value: &str, allow_at: bool) -> String {
     value
         .encode_utf16()
         .map(|c| {

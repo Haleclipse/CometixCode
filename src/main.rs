@@ -1516,6 +1516,42 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     // traffic starts only after setup/trust and remains off the
                     // retained frame.
                     crate::services::claude_ai_limits::spawn_quota_status_preflight();
+                    // Maps to CC `main.tsx:3611-3638`, the interactive branch:
+                    // after setup and trust (`:3250`), the LSP manager and the
+                    // prefetches, fire-and-forget `initializeVersionedPlugins()`,
+                    // then the orphaned plugin version GC, then the Grep/Glob
+                    // exclusion warm (it scans for the GC's markers). Bare
+                    // mode skips all of it. The headless branch is in
+                    // `cli/print.rs`.
+                    //
+                    // @cometix offset: the migration and the GC write and
+                    // delete in the plugin directories shared with CC, so
+                    // they are off with the other plugin automation triggers
+                    // (`PLUGIN_AUTO_TRIGGERS_ENABLED`); the warm still runs.
+                    if !crate::utils::env_utils::is_bare_mode() {
+                        if crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
+                            let run = crate::utils::process_runtime::AsyncContextSnapshot::capture()
+                                .scope(async {
+                                    crate::utils::plugins::installed_plugins_manager::initialize_versioned_plugins().await;
+                                    crate::utils::plugins::cache_utils::cleanup_orphaned_plugin_versions_in_background().await;
+                                    crate::utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+                                });
+                            match crate::utils::process_runtime::runtime_handle_for_detached_work()
+                            {
+                                Some(runtime) => {
+                                    runtime.spawn(run);
+                                }
+                                None => {
+                                    crate::utils::log::log_error(crate::utils::log::LogError::new(
+                                        "Process runtime unavailable for plugin initialization"
+                                            .to_string(),
+                                    ))
+                                }
+                            }
+                        } else {
+                            crate::utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
+                        }
+                    }
                     // CC `renderAndRun` → `startDeferredPrefetches()`
                     // (`interactiveHelpers.tsx:142`, `main.tsx:689`): after setup.
                     start_settings_change_detector();
@@ -2246,29 +2282,9 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // env and before the full apply. Its module-level
     // `isBackgroundTasksDisabled` is evaluated at that point.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
-    // Maps to CC `main.tsx:3610-3638`, the interactive branch: fire-and-forget
-    // `initializeVersionedPlugins()`, then the orphaned plugin version GC, then
-    // the Grep/Glob exclusion warm, in that order (the warm scans for the GC's
-    // markers). Bare mode skips all of it. The headless branch is in
-    // `cli/print.rs`.
-    //
-    // @cometix offset: the version migration and the GC write and delete in
-    // the plugin directories shared with CC, so they are off with the other
-    // plugin automation triggers (`PLUGIN_AUTO_TRIGGERS_ENABLED`); the warm
-    // still runs on the current disk state.
+    // The versioned plugins initialization, orphan GC and exclusion warm
+    // (CC `main.tsx:3611-3638`) start after setup, in `Main`.
     let is_bare = config.bare || utils::env_utils::is_bare_mode();
-    if !is_bare {
-        if utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
-            rt.spawn(async {
-                utils::plugins::installed_plugins_manager::initialize_versioned_plugins().await;
-                utils::plugins::cache_utils::cleanup_orphaned_plugin_versions_in_background().await;
-                utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background(
-                );
-            });
-        } else {
-            utils::plugins::orphaned_plugin_filter::warm_plugin_cache_exclusions_in_background();
-        }
-    }
     if let Err(error) = configure_teammate_from_cli(&argv) {
         eprintln!("{error}");
         utils::cleanup_registry::exit_process(1);

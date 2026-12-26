@@ -4,8 +4,10 @@
 
 /// @cometix offset: plugin automation is ported but its automatic triggers
 /// are off — the official marketplace auto-install and the background
-/// installation of declared marketplaces when the REPL starts, and the
-/// marketplace and plugin autoupdate of the background housekeeping. The
+/// installation of declared marketplaces when the REPL starts, the
+/// marketplace and plugin autoupdate of the background housekeeping, and the
+/// startup `initializeVersionedPlugins` migration with the orphaned plugin
+/// version GC after it (`main.rs`, `cli/print.rs`). The
 /// plugin directories and `known_marketplaces.json` are shared with CC, so
 /// each would change the plugins CC runs. Each trigger keeps its CC call
 /// site behind this constant. Registered in `docs/NOT_PORTING.md`.

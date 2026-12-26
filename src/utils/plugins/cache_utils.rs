@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 const ORPHANED_AT_FILENAME: &str = ".orphaned_at";
 const CLEANUP_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Maps to: CC cacheUtils.ts:24-44#clearAllPluginCaches.
+/// Maps to: CC cacheUtils.ts:26-42#clearAllPluginCaches.
 pub fn clear_all_plugin_caches() {
     super::plugin_loader::clear_plugin_cache(None);
     super::load_plugin_commands::clear_plugin_command_cache();
@@ -28,13 +28,13 @@ pub fn clear_all_plugin_caches() {
     // memoized here.
     super::load_plugin_output_styles::clear_plugin_output_style_cache();
 }
-/// Maps to: CC cacheUtils.ts:46-52#clearAllCaches.
+/// Maps to: CC cacheUtils.ts:44-50#clearAllCaches.
 pub fn clear_all_caches() {
     clear_all_plugin_caches();
     crate::commands::clear_commands_cache();
     crate::utils::attachments::reset_sent_skill_names();
 }
-/// Maps to: CC cacheUtils.ts:58-66#markPluginVersionOrphaned.
+/// Maps to: CC cacheUtils.ts:56-64#markPluginVersionOrphaned.
 pub async fn mark_plugin_version_orphaned(version_path: &Path) {
     if let Err(error) = tokio::fs::write(
         get_orphaned_at_path(version_path),
@@ -48,11 +48,11 @@ pub async fn mark_plugin_version_orphaned(version_path: &Path) {
         ));
     }
 }
-/// Maps to: CC cacheUtils.ts:126-128#getOrphanedAtPath.
+/// Maps to: CC cacheUtils.ts:118-120#getOrphanedAtPath.
 fn get_orphaned_at_path(version_path: &Path) -> PathBuf {
     version_path.join(ORPHANED_AT_FILENAME)
 }
-/// Maps to: CC cacheUtils.ts:130-140#removeOrphanedAtMarker.
+/// Maps to: CC cacheUtils.ts:122-131#removeOrphanedAtMarker.
 async fn remove_orphaned_at_marker(version_path: &Path) {
     if let Err(error) = tokio::fs::remove_file(get_orphaned_at_path(version_path)).await {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -63,7 +63,7 @@ async fn remove_orphaned_at_marker(version_path: &Path) {
         }
     }
 }
-/// Maps to: CC cacheUtils.ts:142-157#getInstalledVersionPaths. `None` when the
+/// Maps to: CC cacheUtils.ts:133-147#getInstalledVersionPaths. `None` when the
 /// registry cannot be loaded, and the cleanup stops.
 ///
 /// `@cometix offset:` CC never reaches its `return null`: its loader answers a
@@ -95,7 +95,7 @@ fn get_installed_version_paths() -> Option<Vec<PathBuf>> {
     }
     Some(paths)
 }
-/// Maps to: CC cacheUtils.ts:159-190#processOrphanedPluginVersion.
+/// Maps to: CC cacheUtils.ts:149-177#processOrphanedPluginVersion.
 async fn process_orphaned_plugin_version(version_path: &Path, now: i64) {
     let orphaned_at = match tokio::fs::metadata(get_orphaned_at_path(version_path)).await {
         Ok(stat) => match stat.modified() {
@@ -134,7 +134,7 @@ async fn process_orphaned_plugin_version(version_path: &Path, now: i64) {
         }
     }
 }
-/// Maps to: CC cacheUtils.ts:192-202#removeIfEmpty.
+/// Maps to: CC cacheUtils.ts:179-187#removeIfEmpty.
 async fn remove_if_empty(path: &Path) {
     if read_subdirs(path).await.is_empty() {
         if let Err(error) = tokio::fs::remove_dir_all(path).await {
@@ -147,7 +147,7 @@ async fn remove_if_empty(path: &Path) {
         }
     }
 }
-/// Maps to: CC cacheUtils.ts:204-211#readSubdirs.
+/// Maps to: CC cacheUtils.ts:189-196#readSubdirs.
 async fn read_subdirs(path: &Path) -> Vec<String> {
     let Ok(mut entries) = tokio::fs::read_dir(path).await else {
         return vec![];
@@ -167,7 +167,7 @@ async fn read_subdirs(path: &Path) -> Vec<String> {
     result.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     result
 }
-/// Maps to: CC cacheUtils.ts:77-124#cleanupOrphanedPluginVersionsInBackground.
+/// Maps to: CC cacheUtils.ts:74-116#cleanupOrphanedPluginVersionsInBackground.
 pub async fn cleanup_orphaned_plugin_versions_in_background() {
     if super::zip_cache::is_plugin_zip_cache_enabled() {
         return;

@@ -11,9 +11,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-/// Maps to: CC installedPluginsManager.ts:41#InstalledPluginsMapV2.
+/// Maps to: CC installedPluginsManager.ts:38#InstalledPluginsMapV2.
 type InstalledPluginsMapV2 = serde_json::Map<String, Value>;
-/// Maps to: CC installedPluginsManager.ts:44#PersistableScope.
+/// Maps to: CC installedPluginsManager.ts:41#PersistableScope.
 pub type PersistableScope = PluginScope;
 /// Necessary mutable JavaScript object-reference carrier: getters share one
 /// object, while save replaces the memo without replacing the session snapshot.
@@ -21,7 +21,11 @@ pub type PersistableScope = PluginScope;
 /// erase construction-vs-parse field order when serializing a newly added entry.
 pub type InstalledPluginsReference = Arc<Mutex<Value>>;
 
-/// Maps to: CC installedPluginsManager.ts:64,71 module state.
+/// Maps to: CC installedPluginsManager.ts:59 `migrationCompleted`.
+static MIGRATION_COMPLETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Maps to: CC installedPluginsManager.ts:66,73 module state.
 static INSTALLED_PLUGINS_CACHE_V2: LazyLock<Mutex<Option<InstalledPluginsReference>>> =
     LazyLock::new(|| Mutex::new(None));
 static IN_MEMORY_INSTALLED_PLUGINS: LazyLock<Mutex<Option<InstalledPluginsReference>>> =
@@ -85,9 +89,13 @@ pub fn get_installed_plugins_v2_file_path() -> PathBuf {
     )
 }
 
-/// Maps to: CC installedPluginsManager.ts:59 `migrationCompleted`.
-static MIGRATION_COMPLETED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Maps to: CC installedPluginsManager.ts:99-103#clearInstalledPluginsCache.
+pub fn clear_installed_plugins_cache() {
+    let _turn = InstalledPluginsTurn::enter();
+    *INSTALLED_PLUGINS_CACHE_V2.lock().unwrap() = None;
+    *IN_MEMORY_INSTALLED_PLUGINS.lock().unwrap() = None;
+    log_for_debugging("Cleared installed plugins cache");
+}
 
 /// Maps to: CC installedPluginsManager.ts:115-182#migrateToSinglePluginFile:
 /// once a session, renames `installed_plugins_v2.json` over
@@ -105,17 +113,22 @@ pub fn migrate_to_single_plugin_file() {
     let main_file_path = get_installed_plugins_file_path();
     let v2_file_path = get_installed_plugins_v2_file_path();
 
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> Result<(), LogError> {
         // Case 1: try renaming v2 -> main directly; ENOENT = v2 doesn't exist.
         match fs.rename_sync(&v2_file_path, &main_file_path) {
             Ok(()) => {
                 log_for_debugging("Renamed installed_plugins_v2.json to installed_plugins.json");
                 // Clean up legacy cache directories.
                 // @cometix offset: from the file as it now reads, and not at
-                // all if it cannot be read, where CC's loadInstalledPluginsV2
-                // answers an empty table that leaves every legacy directory
-                // unreferenced.
-                match read_installed_plugins_from_disk() {
+                // all if it is gone or cannot be read, where CC's
+                // loadInstalledPluginsV2 answers an empty table that leaves
+                // every legacy directory unreferenced.
+                let v2_data = match read_installed_plugins_file_raw() {
+                    Ok(Some(_)) => read_installed_plugins_from_disk(),
+                    Ok(None) => Err(LogError::new("installed_plugins.json does not exist")),
+                    Err(error) => Err(error),
+                };
+                match v2_data {
                     Ok(v2_data) => cleanup_legacy_cache(&v2_data),
                     Err(error) => log_for_debugging_with_level(
                         &format!(
@@ -130,7 +143,7 @@ pub fn migrate_to_single_plugin_file() {
             }
             Err(error) if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") => {}
             // FsOperations errors already carry Node's wording.
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(LogError::new(error.to_string())),
         }
 
         // Case 2: v2 absent — try reading main; ENOENT = neither exists (case 3).
@@ -144,11 +157,11 @@ pub fn migrate_to_single_plugin_file() {
                 MIGRATION_COMPLETED.store(true, Ordering::Release);
                 return Ok(());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(LogError::new(error.to_string())),
         };
 
         let main_data = crate::utils::slow_operations::json_parse(&main_content)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            .map_err(|error| LogError::named("SyntaxError", error.to_string()))?
             .to_json();
         let version = main_data
             .get("version")
@@ -161,7 +174,7 @@ pub fn migrate_to_single_plugin_file() {
                 super::schemas::installed_plugins_file_schema_v1(),
                 &main_data,
             )
-            .map_err(|error| anyhow::anyhow!(error.message()))?;
+            .map_err(|error| LogError::named("ZodError", error.message()))?;
             let plugin_count = v1_data["plugins"]
                 .as_object()
                 .map_or(0, |plugins| plugins.len());
@@ -170,7 +183,8 @@ pub fn migrate_to_single_plugin_file() {
                 &main_file_path,
                 &crate::utils::slow_operations::json_stringify(&v2_data, 2),
                 true,
-            )?;
+            )
+            .map_err(|error| LogError::new(error.to_string()))?;
             log_for_debugging(&format!(
                 "Converted installed_plugins.json from V1 to V2 format ({plugin_count} plugins)"
             ));
@@ -184,10 +198,10 @@ pub fn migrate_to_single_plugin_file() {
     })();
     if let Err(error) = result {
         log_for_debugging_with_level(
-            &format!("Failed to migrate plugin files: {error}"),
+            &format!("Failed to migrate plugin files: {}", error.message),
             DebugLogLevel::Error,
         );
-        log_error(LogError::new(error.to_string()));
+        log_error(error);
         // Mark as completed to avoid retrying failed migration.
         MIGRATION_COMPLETED.store(true, Ordering::Release);
     }
@@ -263,14 +277,6 @@ fn cleanup_legacy_cache(v2_data: &Value) {
             DebugLogLevel::Warn,
         );
     }
-}
-
-/// Maps to: CC installedPluginsManager.ts:99-103#clearInstalledPluginsCache.
-pub fn clear_installed_plugins_cache() {
-    let _turn = InstalledPluginsTurn::enter();
-    *INSTALLED_PLUGINS_CACHE_V2.lock().unwrap() = None;
-    *IN_MEMORY_INSTALLED_PLUGINS.lock().unwrap() = None;
-    log_for_debugging("Cleared installed plugins cache");
 }
 
 /// Maps to: CC installedPluginsManager.ts:259-278#readInstalledPluginsFileRaw.
@@ -513,7 +519,7 @@ pub async fn initialize_versioned_plugins() {
 
     // Step 2: sync enabledPlugins from settings.json to installed_plugins.json.
     if let Err(error) = migrate_from_enabled_plugins().await {
-        log_error(LogError::new(error.to_string()));
+        log_error(error);
     }
 
     // Step 3: load into the in-memory session state.
@@ -656,10 +662,15 @@ pub async fn get_git_commit_sha(dir_path: &Path) -> Option<String> {
 }
 
 /// Maps to: CC installedPluginsManager.ts:1010-1025#getPluginVersionFromManifest:
-/// the manifest's `version`, else `unknown`.
-fn get_plugin_version_from_manifest(plugin_cache_path: &Path, plugin_id: &str) -> String {
-    let manifest_path = plugin_cache_path.join(".claude-plugin").join("plugin.json");
-    let version = crate::utils::fs_operations::get_fs_implementation()
+/// `manifest.version || 'unknown'` — a truthy version of any JSON type as it
+/// is, as CC returns it untyped. An unreadable, unparseable or `null`
+/// manifest (whose `.version` throws in CC) is logged.
+fn get_plugin_version_from_manifest(plugin_cache_path: &Path, plugin_id: &str) -> Value {
+    let manifest_path = super::plugin_loader::node_path_join(
+        &super::plugin_loader::node_path_join(plugin_cache_path, ".claude-plugin"),
+        "plugin.json",
+    );
+    let manifest = crate::utils::fs_operations::get_fs_implementation()
         .read_file_sync(
             &manifest_path,
             crate::utils::fs_operations::BufferEncoding::Utf8,
@@ -669,19 +680,18 @@ fn get_plugin_version_from_manifest(plugin_cache_path: &Path, plugin_id: &str) -
             crate::utils::slow_operations::json_parse(&content.to_string_lossy())
                 .ok()
                 .map(|manifest| manifest.to_json())
-        });
-    match version {
-        // `manifest.version || 'unknown'`.
-        Some(manifest) => manifest["version"]
-            .as_str()
-            .filter(|version| !version.is_empty())
-            .unwrap_or("unknown")
-            .to_string(),
+        })
+        .filter(|manifest| !manifest.is_null());
+    match manifest {
+        Some(manifest) if crate::utils::zod::js_to_boolean(&manifest["version"]) => {
+            manifest["version"].clone()
+        }
+        Some(_) => Value::String("unknown".to_string()),
         None => {
             log_for_debugging(&format!(
                 "Could not read version from manifest for {plugin_id}"
             ));
-            "unknown".to_string()
+            Value::String("unknown".to_string())
         }
     }
 }
@@ -693,11 +703,14 @@ fn get_plugin_version_from_manifest(plugin_cache_path: &Path, plugin_id: &str) -
 /// path, manifest version, git commit). Being in `enabledPlugins`, true or
 /// false, means installed.
 ///
-/// @cometix offset: when the file exists it is read with
+/// @cometix offset: when the file exists it is read fresh with
 /// `load_installed_plugins_for_write`, which refuses an unreadable or invalid
-/// file, where CC's `loadInstalledPluginsV2` would answer an empty table and
-/// the save would drop every other record.
-pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
+/// file. CC's `loadInstalledPluginsV2` answers an empty table there, so the
+/// save would drop every other record; it is also the memo, often filled by
+/// the command load before this runs, whose entries CC's spread shares, so
+/// CC's scope updates also reach the session snapshot. Here they reach the
+/// file only.
+pub async fn migrate_from_enabled_plugins() -> Result<(), LogError> {
     // Merged settings for the skip check (getSettings_DEPRECATED).
     let settings = crate::utils::settings::get_initial_settings();
     let enabled_plugins = settings
@@ -713,8 +726,7 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
     }
 
     // Check if the main file exists and has V2 format.
-    let raw_file_data =
-        read_installed_plugins_file_raw().map_err(|error| anyhow::anyhow!(error.message))?;
+    let raw_file_data = read_installed_plugins_file_raw()?;
     let file_exists = raw_file_data.is_some();
 
     // V2: skip the expensive lookup when every plugin from settings exists.
@@ -777,7 +789,8 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
 
     // Step 2: start with the existing data, or empty when there is no file.
     let mut v2_plugins = if file_exists {
-        load_installed_plugins_for_write()?["plugins"]
+        load_installed_plugins_for_write()
+            .map_err(|error| LogError::new(error.to_string()))?["plugins"]
             .as_object()
             .cloned()
             .unwrap_or_default()
@@ -789,7 +802,7 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
     let mut updated_count = 0usize;
     let mut added_count = 0usize;
     for (plugin_id, (scope, scope_project_path)) in &plugin_scope_from_settings {
-        let scope_name = serde_json::to_value(scope)?;
+        let scope_name = serde_json::to_value(scope).expect("PluginScope serializes");
         if let Some(installations) = v2_plugins
             .get_mut(plugin_id)
             .and_then(Value::as_array_mut)
@@ -840,11 +853,11 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                 log_for_debugging(&format!(
                     "Plugin {plugin_id} not found in any marketplace, skipping"
                 ));
-                return anyhow::Ok(None);
+                return Ok::<_, LogError>(None);
             };
             let entry = &plugin_info.entry;
 
-            let mut version = "unknown".to_string();
+            let mut version = Value::String("unknown".to_string());
             let git_commit_sha;
             if let Some(source) = entry["source"].as_str() {
                 // Node `path.join` rejects a non-string segment.
@@ -853,8 +866,9 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                     .as_ref()
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "The \"path\" argument must be of type string. Received undefined"
+                        LogError::named(
+                            "TypeError",
+                            "The \"path\" argument must be of type string. Received undefined",
                         )
                     })?;
                 let install_path =
@@ -863,16 +877,8 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                 git_commit_sha = get_git_commit_sha(&install_path).await;
             } else {
                 let cache_path = super::plugin_loader::get_plugin_cache_path();
-                let sanitized_name = plugin_name
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect::<String>();
+                // `/[^a-zA-Z0-9-_]/g` without the `u` flag: per UTF-16 unit.
+                let sanitized_name = super::plugin_loader::sanitize_cache_name(&plugin_name, false);
                 let plugin_cache_path =
                     super::plugin_loader::node_path_join(&cache_path, &sanitized_name);
 
@@ -889,7 +895,7 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                         ));
                         return Ok(None);
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(LogError::new(error.to_string())),
                 };
 
                 // Only read the manifest if the .claude-plugin dir is present.
@@ -902,16 +908,24 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                 git_commit_sha = get_git_commit_sha(&plugin_cache_path).await;
             }
 
-            if version == "unknown"
-                && let Some(entry_version) = entry["version"].as_str().filter(|v| !v.is_empty())
+            if version.as_str() == Some("unknown")
+                && crate::utils::zod::js_to_boolean(&entry["version"])
             {
-                version = entry_version.to_string();
+                version = entry["version"].clone();
             }
-            if version == "unknown"
+            if version.as_str() == Some("unknown")
                 && let Some(sha) = git_commit_sha.as_deref()
             {
-                version = sha.chars().take(12).collect();
+                version = Value::String(sha.chars().take(12).collect());
             }
+            // `getVersionedCachePath` calls `version.replace`, which throws for
+            // a version that is not a string.
+            let Value::String(version) = version else {
+                return Err(LogError::named(
+                    "TypeError",
+                    "version.replace is not a function",
+                ));
+            };
 
             let mut installation = serde_json::Map::new();
             installation.insert("scope".into(), scope_name.clone());
@@ -947,9 +961,10 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
                 ));
             }
             Ok(None) => {}
+            // `${error}`: the error's name and message.
             Err(error) => log_for_debugging(&format!(
-                "Failed to add plugin {plugin_id}: {}",
-                crate::utils::errors::js_error_string(&error)
+                "Failed to add plugin {plugin_id}: {}: {}",
+                error.name, error.message
             )),
         }
     }
@@ -958,7 +973,8 @@ pub async fn migrate_from_enabled_plugins() -> anyhow::Result<()> {
     if !file_exists || updated_count > 0 || added_count > 0 {
         save_installed_plugins_v2(Arc::new(Mutex::new(
             serde_json::json!({"version": 2, "plugins": v2_plugins}),
-        )))?;
+        )))
+        .map_err(|error| LogError::new(error.to_string()))?;
         log_for_debugging(&format!(
             "Sync completed: {added_count} added, {updated_count} updated in installed_plugins.json"
         ));
