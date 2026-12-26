@@ -2008,6 +2008,8 @@ fn build_sdk_message_create_plan(
     let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
         &options.model,
         request_tools,
+        options.tool_permission_context.as_ref(),
+        &options.agents,
     );
     let deferred_tool_names = if tool_search_enabled {
         request_tools
@@ -2587,6 +2589,8 @@ fn sdk_request_beta_capture_for_testing(
     let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
         &options.model,
         request_tools,
+        options.tool_permission_context.as_ref(),
+        &options.agents,
     );
     let deferred_tool_names = if tool_search_enabled {
         request_tools
@@ -2885,6 +2889,8 @@ pub async fn query_model_streaming_items(
         let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
             &options.model,
             request_tools,
+            options.tool_permission_context.as_ref(),
+            &options.agents,
         );
         let deferred_tool_names = if tool_search_enabled {
             request_tools
@@ -3577,6 +3583,8 @@ pub async fn query_model_with_streaming(
         let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
             &options.model,
             request_tools,
+            options.tool_permission_context.as_ref(),
+            &options.agents,
         );
         let deferred_tool_names = if tool_search_enabled {
             request_tools

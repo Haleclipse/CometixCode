@@ -176,6 +176,84 @@ fn is_auto_tool_search_mode(value: Option<&str>) -> bool {
     value.is_some_and(|value| value == "auto" || value.starts_with("auto:"))
 }
 
+/// Maps to CC `DEFAULT_AUTO_TOOL_SEARCH_PERCENTAGE`: of the context window.
+const DEFAULT_AUTO_TOOL_SEARCH_PERCENTAGE: f64 = 10.0;
+
+/// Maps to CC `CHARS_PER_TOKEN`, for tool definitions.
+const CHARS_PER_TOKEN: f64 = 2.5;
+
+/// Maps to CC `utils/toolSearch.ts:83-93` `getAutoToolSearchPercentage()`.
+fn get_auto_tool_search_percentage() -> f64 {
+    let value = crate::utils::process_env::var("ENABLE_TOOL_SEARCH");
+    match value.as_deref() {
+        None | Some("") | Some("auto") => DEFAULT_AUTO_TOOL_SEARCH_PERCENTAGE,
+        Some(value) => parse_auto_percentage(value).unwrap_or(DEFAULT_AUTO_TOOL_SEARCH_PERCENTAGE),
+    }
+}
+
+/// Maps to CC `utils/toolSearch.ts:104-109` `getAutoToolSearchTokenThreshold`.
+fn get_auto_tool_search_token_threshold(model: &str) -> f64 {
+    let betas = crate::utils::betas::get_merged_betas(model, false);
+    let context_window = crate::utils::context::get_context_window_for_model(model, &betas) as f64;
+    (context_window * (get_auto_tool_search_percentage() / 100.0)).floor()
+}
+
+/// Maps to CC `utils/toolSearch.ts:115-117` `getAutoToolSearchCharThreshold`.
+pub fn get_auto_tool_search_char_threshold(model: &str) -> f64 {
+    (get_auto_tool_search_token_threshold(model) * CHARS_PER_TOKEN).floor()
+}
+
+/// Maps to CC `utils/toolSearch.ts:340-365`
+/// `calculateDeferredToolDescriptionChars`: name, prompt and input schema,
+/// in UTF-16 units as JS counts them.
+fn calculate_deferred_tool_description_chars(
+    tools: &[crate::types::tools::Tool],
+    tool_permission_context: &crate::tool::ToolPermissionContext,
+    agents: &[crate::tools::agent_tool::load_agents_dir::AgentDefinition],
+) -> usize {
+    let length = |text: &str| text.encode_utf16().count();
+    tools
+        .iter()
+        .filter(|tool| crate::tools::tool_search_tool::prompt::is_deferred_tool(tool))
+        .map(|tool| {
+            let description = tool.prompt(&crate::tool::ToolPromptOptions {
+                tool_permission_context,
+                tools,
+                agents,
+                allowed_agent_types: None,
+            });
+            let input_schema = crate::utils::slow_operations::json_stringify(&tool.input_schema, 0);
+            length(&tool.name) + length(&description) + length(&input_schema)
+        })
+        .sum()
+}
+
+/// Maps to CC `utils/toolSearch.ts:712-756` `checkAutoThreshold`, its
+/// character fallback: whether the deferred tools are worth deferring, and the
+/// debug description.
+///
+/// @cometix offset: CC first counts the deferred tools' tokens with the token
+/// counting API (`getDeferredToolTokenCount`), and falls back to characters
+/// when that is unavailable (a provider or gateway without it). The decision
+/// is made here while the request is built, synchronously, so the characters
+/// decide.
+fn check_auto_threshold(
+    tools: &[crate::types::tools::Tool],
+    tool_permission_context: &crate::tool::ToolPermissionContext,
+    agents: &[crate::tools::agent_tool::load_agents_dir::AgentDefinition],
+    model: &str,
+) -> (bool, String) {
+    let chars = calculate_deferred_tool_description_chars(tools, tool_permission_context, agents);
+    let threshold = get_auto_tool_search_char_threshold(model);
+    (
+        chars as f64 >= threshold,
+        format!(
+            "{chars} chars (threshold: {threshold}, {}% of context) (char fallback)",
+            get_auto_tool_search_percentage()
+        ),
+    )
+}
+
 /// Maps to CC `utils/toolSearch.ts:172-198` `getToolSearchMode()`.
 pub fn get_tool_search_mode() -> ToolSearchMode {
     // The beta kill switch forces 'standard' even when ENABLE_TOOL_SEARCH is
@@ -254,17 +332,50 @@ pub fn is_tool_search_tool_available(tools: &[crate::types::tools::Tool]) -> boo
     })
 }
 
-/// Maps to CC `utils/toolSearch.ts:385-460` `isToolSearchEnabled(...)`, the
+/// Maps to CC `utils/toolSearch.ts:385-473` `isToolSearchEnabled(...)`, the
 /// request-time check: the model supports `tool_reference`, ToolSearch is in
-/// the pool, and the mode is not 'standard'. The 'tst-auto' token threshold
-/// (`checkAutoThreshold`) is not ported; that mode counts as on.
+/// the pool, and the mode turns it on — 'tst-auto' once the deferred tools
+/// pass the threshold.
 pub fn is_tool_search_enabled_for_request(
     model: &str,
     tools: &[crate::types::tools::Tool],
+    tool_permission_context: Option<&crate::tool::ToolPermissionContext>,
+    agents: &[crate::tools::agent_tool::load_agents_dir::AgentDefinition],
 ) -> bool {
-    model_supports_tool_reference(model)
-        && is_tool_search_tool_available(tools)
-        && is_tool_search_enabled_optimistic()
+    use crate::utils::debug::log_for_debugging;
+    if !model_supports_tool_reference(model) {
+        log_for_debugging(&format!(
+            "Tool search disabled for model '{model}': model does not support tool_reference blocks. This feature is only available on Claude Sonnet 4+, Opus 4+, and newer models."
+        ));
+        return false;
+    }
+    if !is_tool_search_tool_available(tools) {
+        log_for_debugging(
+            "Tool search disabled: ToolSearchTool is not available (may have been disallowed via disallowedTools).",
+        );
+        return false;
+    }
+    match get_tool_search_mode() {
+        ToolSearchMode::Tst => true,
+        ToolSearchMode::Standard => false,
+        ToolSearchMode::TstAuto => {
+            let default_context;
+            let tool_permission_context = match tool_permission_context {
+                Some(context) => context,
+                None => {
+                    default_context = crate::tool::ToolPermissionContext::default();
+                    &default_context
+                }
+            };
+            let (enabled, description) =
+                check_auto_threshold(tools, tool_permission_context, agents, model);
+            log_for_debugging(&format!(
+                "Auto tool search {}: {description}",
+                if enabled { "enabled" } else { "disabled" }
+            ));
+            enabled
+        }
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +384,51 @@ mod tests {
     use crate::types::ids::ToolUseId;
     use crate::types::message::{ToolResult, UserMessage};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    // `auto`: on once the deferred tools pass 10% of the context window, at
+    // 2.5 characters a token; `auto:N` moves the threshold.
+    #[test]
+    fn auto_mode_defers_only_past_the_threshold() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let model = "claude-sonnet-4-6";
+        let mcp = |description_chars: usize| crate::types::tools::Tool {
+            name: "mcp__srv__big".into(),
+            description: "x".repeat(description_chars),
+            is_mcp: true,
+            ..Default::default()
+        };
+        let enabled = |mode: &str, description_chars: usize| {
+            let _mode = EnvVarGuard::set("ENABLE_TOOL_SEARCH", mode);
+            let tools = vec![
+                crate::tools::tool_search_tool::tool_search_tool_schema(),
+                mcp(description_chars),
+            ];
+            is_tool_search_enabled_for_request(model, &tools, None, &[])
+        };
+        let threshold = {
+            let _mode = EnvVarGuard::set("ENABLE_TOOL_SEARCH", "auto");
+            get_auto_tool_search_char_threshold(model) as usize
+        };
+        assert!(threshold > 1000, "{threshold}");
+        assert!(!enabled("auto", 10));
+        assert!(enabled("auto", threshold));
+        assert!(enabled("auto:1", threshold / 5));
+        assert!(enabled("true", 10));
+        assert!(!enabled("false", threshold * 2));
+        assert!(
+            !enabled("auto", 10)
+                && !is_tool_search_enabled_for_request(
+                    "claude-haiku-4-5",
+                    &[
+                        crate::tools::tool_search_tool::tool_search_tool_schema(),
+                        mcp(threshold * 2)
+                    ],
+                    None,
+                    &[],
+                )
+        );
+    }
 
     /// CC `utils/toolSearch.ts:172-198` `getToolSearchMode()`: ENABLE_TOOL_SEARCH
     /// picks the mode, `auto:N` is parsed and clamped, and the beta kill switch
