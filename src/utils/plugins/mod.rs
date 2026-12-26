@@ -15,6 +15,7 @@ pub const PLUGIN_AUTO_TRIGGERS_ENABLED: bool = false;
 
 pub mod fetch_telemetry;
 pub mod git_availability;
+pub mod headless_plugin_install;
 pub mod hint_recommendation;
 pub mod install_counts;
 pub mod installed_plugins_manager;
@@ -52,6 +53,7 @@ pub mod plugin_flagging;
 pub mod plugin_versioning;
 
 pub mod zip_cache;
+pub mod zip_cache_adapters;
 
 pub mod plugin_blocklist;
 

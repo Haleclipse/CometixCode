@@ -364,6 +364,13 @@ impl QueryEngine {
         &self.overrides.commands
     }
 
+    /// Maps to: CC print's `currentCommands = await getCommands(cwd())`
+    /// (`print.ts:1770`, in `refreshPluginState`): the next ask uses the
+    /// fresh table.
+    pub(crate) fn set_commands(&mut self, commands: Vec<crate::commands::Command>) {
+        self.overrides.commands = Arc::new(commands);
+    }
+
     /// Maps to CC `QueryEngine.ts:209-1156` `QueryEngine.submitMessage()`.
     /// `prompt` is a string or blocks (`string | ContentBlockParam[]`); a
     /// `String` is the string.
