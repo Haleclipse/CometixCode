@@ -1,21 +1,37 @@
 //! Maps to: CC `utils/backgroundHousekeeping.ts`: the background jobs a
 //! session starts once — interactively on the first submit
 //! (`REPL.tsx:5206-5210`), headless once MCP is up unless bare
-//! (`main.tsx:3910-3916`).
+//! (`main.tsx:3912-3916`).
 //!
 //! Of its jobs only the plugin autoupdate is ported, and its trigger is off
-//! (`plugins::PLUGIN_AUTO_TRIGGERS_ENABLED`). Not ported: `initMagicDocs`,
-//! `initSkillImprovement`, `initExtractMemories` (EXTRACT_MEMORIES),
-//! `initAutoDream`, the deep-link protocol registration (LODESTONE), and the
-//! ant-only daily npm-cache and old-version cleanup.
-//!
-//! @cometix offset: `runVerySlowOps`' age-based cleanups
-//! (`cleanupOldMessageFilesInBackground`, `cleanupOldVersions`) are not run;
-//! sessions are deleted one at a time (`utils/cleanup.rs` `delete_session`).
+//! (`plugins::PLUGIN_AUTO_TRIGGERS_ENABLED`); the body lists the others where
+//! CC starts them.
 
-/// Maps to: CC `startBackgroundHousekeeping()`.
+/// Maps to: CC `backgroundHousekeeping.ts:31-94` `startBackgroundHousekeeping()`.
 pub fn start_background_housekeeping() {
+    // CC `:32` `void initMagicDocs()` — not ported (services/MagicDocs).
+    // CC `:33` `void initSkillImprovement()` — not ported
+    // (utils/hooks/skillImprovement).
+    // CC `:34-36` `initExtractMemories()` (EXTRACT_MEMORIES) — not ported
+    // (services/extractMemories).
+    // CC `:37` `initAutoDream()` — not ported (services/autoDream).
+
+    // CC `:38` `void autoUpdateMarketplacesAndPluginsInBackground()`.
+    // @cometix offset: the trigger is off (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
     if crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
         crate::utils::plugins::plugin_autoupdate::auto_update_marketplaces_and_plugins_in_background();
     }
+
+    // CC `:39-41` `ensureDeepLinkProtocolRegistered()` (LODESTONE,
+    // interactive) — not ported (utils/deepLink).
+
+    // CC `:43-79` `runVerySlowOps`, 10 minutes after start and again while
+    // the user is active: `cleanupOldMessageFilesInBackground()` then
+    // `cleanupOldVersions()`.
+    // @cometix offset: these age-based cleanups are not run; sessions are
+    // deleted one at a time (`utils/cleanup.rs` `delete_session`).
+
+    // CC `:84-93` the ant-only daily `cleanupNpmCacheForAnthropicPackages()`
+    // and `cleanupOldVersionsThrottled()` — not ported, with the age-based
+    // cleanups above.
 }

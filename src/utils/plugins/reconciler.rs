@@ -11,7 +11,7 @@ use crate::utils::fs_operations::path::SugarPath as _;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Maps to: CC `MarketplaceDiff['sourceChanged'][number]`.
+/// Maps to: CC `reconciler.ts:34-38` `MarketplaceDiff['sourceChanged'][number]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketplaceSourceChange {
     pub name: String,
@@ -19,7 +19,7 @@ pub struct MarketplaceSourceChange {
     pub materialized_source: Value,
 }
 
-/// Maps to: CC `MarketplaceDiff`.
+/// Maps to: CC `reconciler.ts:30-41` `MarketplaceDiff`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MarketplaceDiff {
     /// Declared in settings, absent from known_marketplaces.json.
@@ -30,44 +30,45 @@ pub struct MarketplaceDiff {
     pub up_to_date: Vec<String>,
 }
 
-/// Maps to: CC `diffMarketplaces(declared, materialized, opts)`: relative
-/// directory/file paths in `declared` are resolved first, so project
-/// settings' `./path` matches the JSON's absolute path.
+/// Maps to: CC `reconciler.ts:50-83` `diffMarketplaces(declared, materialized, opts)`:
+/// relative directory/file paths in `declared` are resolved first, so project
+/// settings' `./path` matches the JSON's absolute path. Walked in
+/// `Object.entries` order (integer-like names first).
 pub fn diff_marketplaces(
     declared: &serde_json::Map<String, Value>,
     materialized: &KnownMarketplacesConfig,
     project_root: Option<&Path>,
 ) -> MarketplaceDiff {
     let mut diff = MarketplaceDiff::default();
-    for (name, intent) in declared {
+    for (name, intent) in crate::utils::process_env::ecmascript_object_entries(declared) {
         let state = materialized
             .get(name)
             .filter(|state| crate::utils::zod::js_to_boolean(state));
         let normalized_intent = normalize_source(&intent["source"], project_root);
 
         match state {
-            None => diff.missing.push(name.clone()),
+            None => diff.missing.push(name.to_string()),
             // Fallback: presence suffices. The declared source is only a
             // default for the missing branch; comparing would re-clone over
             // whatever seed, prior install or mirror materialized.
             Some(_) if crate::utils::zod::js_to_boolean(&intent["sourceIsFallback"]) => {
-                diff.up_to_date.push(name.clone())
+                diff.up_to_date.push(name.to_string())
             }
             // lodash `isEqual`: deep, key-order-insensitive equality.
             Some(state) if normalized_intent != state["source"] => {
                 diff.source_changed.push(MarketplaceSourceChange {
-                    name: name.clone(),
+                    name: name.to_string(),
                     declared_source: normalized_intent,
                     materialized_source: state["source"].clone(),
                 })
             }
-            Some(_) => diff.up_to_date.push(name.clone()),
+            Some(_) => diff.up_to_date.push(name.to_string()),
         }
     }
     diff
 }
 
-/// Maps to: CC `ReconcileProgressEvent`.
+/// Maps to: CC `reconciler.ts:91-100` `ReconcileProgressEvent`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReconcileProgressEvent {
     Installing {
@@ -87,7 +88,7 @@ pub enum ReconcileProgressEvent {
     },
 }
 
-/// Maps to: CC `ReconcileOptions`.
+/// Maps to: CC `reconciler.ts:85-89` `ReconcileOptions`.
 #[derive(Default)]
 pub struct ReconcileOptions<'a> {
     /// Skip a declared marketplace. Used by zip-cache mode for unsupported
@@ -96,14 +97,14 @@ pub struct ReconcileOptions<'a> {
     pub on_progress: Option<&'a (dyn Fn(ReconcileProgressEvent) + Send + Sync)>,
 }
 
-/// Maps to: CC `ReconcileResult['failed'][number]`.
+/// Maps to: CC `reconciler.ts:105` `ReconcileResult['failed'][number]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReconcileFailure {
     pub name: String,
     pub error: String,
 }
 
-/// Maps to: CC `ReconcileResult`.
+/// Maps to: CC `reconciler.ts:102-108` `ReconcileResult`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconcileResult {
     pub installed: Vec<String>,
@@ -113,7 +114,8 @@ pub struct ReconcileResult {
     pub skipped: Vec<String>,
 }
 
-/// Maps to: CC `reconcileMarketplaces(opts)`. Does not touch AppState.
+/// Maps to: CC `reconciler.ts:114-234` `reconcileMarketplaces(opts)`. Does not
+/// touch AppState.
 pub async fn reconcile_marketplaces(opts: ReconcileOptions<'_>) -> ReconcileResult {
     let declared = get_declared_marketplaces();
     if declared.is_empty() {
@@ -261,14 +263,14 @@ pub async fn reconcile_marketplaces(opts: ReconcileOptions<'_>) -> ReconcileResu
     }
 }
 
-/// Maps to: CC `normalizeSource(source, projectRoot)`: a relative directory
+/// Maps to: CC `reconciler.ts:249-265` `normalizeSource(source, projectRoot)`: a relative directory
 /// or file path resolves against the main checkout of the project's git
 /// repository (stable across worktrees), else against the project root.
 fn normalize_source(source: &Value, project_root: Option<&Path>) -> Value {
     let relative_path = matches!(source["source"].as_str(), Some("directory" | "file"))
         .then(|| source["path"].as_str())
         .flatten()
-        .filter(|path| !Path::new(path).is_absolute());
+        .filter(|path| !crate::utils::fs_operations::native::is_absolute(Path::new(path)));
     let Some(path) = relative_path else {
         return source.clone();
     };
@@ -286,7 +288,8 @@ fn normalize_source(source: &Value, project_root: Option<&Path>) -> Value {
     normalized
 }
 
-#[cfg(test)]
+// POSIX paths: `/root/project` is absolute only there.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

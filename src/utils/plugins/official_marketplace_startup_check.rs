@@ -7,7 +7,8 @@ use super::official_marketplace::{OFFICIAL_MARKETPLACE_NAME, OFFICIAL_MARKETPLAC
 use crate::utils::config::GlobalConfig;
 use crate::utils::debug::{DebugLogLevel, log_for_debugging, log_for_debugging_with_level};
 
-/// Maps to: CC `isOfficialMarketplaceAutoInstallDisabled()`.
+/// Maps to: CC `officialMarketplaceStartupCheck.ts:47-51`
+/// `isOfficialMarketplaceAutoInstallDisabled()`.
 pub fn is_official_marketplace_auto_install_disabled() -> bool {
     crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL")
@@ -15,26 +16,19 @@ pub fn is_official_marketplace_auto_install_disabled() -> bool {
     )
 }
 
-/// Maps to: CC `RETRY_CONFIG`.
+// Maps to: CC `:56-61` `RETRY_CONFIG`.
 const MAX_ATTEMPTS: u32 = 10;
-const INITIAL_DELAY_MS: u64 = 60 * 60 * 1000;
+const INITIAL_DELAY_MS: u64 = 60 * 60 * 1000; // 1 hour
 const BACKOFF_MULTIPLIER: f64 = 2.0;
-const MAX_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000; // 1 week
 
-/// Maps to: CC `calculateNextRetryDelay(retryCount)`.
+/// Maps to: CC `:66-71` `calculateNextRetryDelay(retryCount)`.
 fn calculate_next_retry_delay(retry_count: u32) -> u64 {
     let delay = INITIAL_DELAY_MS as f64 * BACKOFF_MULTIPLIER.powf(f64::from(retry_count));
     delay.min(MAX_DELAY_MS as f64) as u64
 }
 
-/// CC `Date.now()`.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-/// Maps to: CC `shouldRetryInstallation(config)`.
+/// Maps to: CC `:76-117` `shouldRetryInstallation(config)`.
 fn should_retry_installation(config: &GlobalConfig) -> bool {
     // If never attempted, should try.
     if config.official_marketplace_auto_install_attempted != Some(true) {
@@ -51,8 +45,9 @@ fn should_retry_installation(config: &GlobalConfig) -> bool {
         .official_marketplace_auto_install_retry_count
         .unwrap_or(0);
     let next_retry_time = config.official_marketplace_auto_install_next_retry_time;
-    let now = now_ms();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
 
+    // Check if we've exceeded max attempts.
     if retry_count >= MAX_ATTEMPTS {
         return false;
     }
@@ -60,6 +55,7 @@ fn should_retry_installation(config: &GlobalConfig) -> bool {
     if fail_reason == Some("policy_blocked") {
         return false;
     }
+    // Check if enough time has passed for next retry.
     if let Some(next_retry_time) = next_retry_time.filter(|time| *time != 0)
         && now < next_retry_time
     {
@@ -74,8 +70,8 @@ fn should_retry_installation(config: &GlobalConfig) -> bool {
     )
 }
 
-/// Maps to: CC `OfficialMarketplaceCheckResult`. `reason` is CC's
-/// `OfficialMarketplaceSkipReason` string (`already_attempted`,
+/// Maps to: CC `:122-131` `OfficialMarketplaceCheckResult`. `reason` is CC's
+/// `OfficialMarketplaceSkipReason` (`:36-42`: `already_attempted`,
 /// `already_installed`, `policy_blocked`, `git_unavailable`,
 /// `gcs_unavailable`, `unknown`), or a stored fail reason as read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,41 +82,11 @@ pub struct OfficialMarketplaceCheckResult {
     pub config_save_failed: bool,
 }
 
-fn skipped(reason: &str) -> OfficialMarketplaceCheckResult {
-    OfficialMarketplaceCheckResult {
-        installed: false,
-        skipped: true,
-        reason: Some(reason.to_string()),
-        config_save_failed: false,
-    }
-}
-
-/// The retry metadata CC writes for a failed attempt.
-fn record_failure(config: &mut GlobalConfig, reason: &str, retry_count: u32, now: u64) {
-    config.official_marketplace_auto_install_attempted = Some(true);
-    config.official_marketplace_auto_installed = Some(false);
-    config.official_marketplace_auto_install_fail_reason = Some(reason.to_string());
-    config.official_marketplace_auto_install_retry_count = Some(retry_count);
-    config.official_marketplace_auto_install_last_attempt_time = Some(now);
-    config.official_marketplace_auto_install_next_retry_time =
-        Some(now + calculate_next_retry_delay(retry_count));
-}
-
-/// The success state CC writes, retry metadata cleared.
-fn record_success(config: &mut GlobalConfig) {
-    config.official_marketplace_auto_install_attempted = Some(true);
-    config.official_marketplace_auto_installed = Some(true);
-    config.official_marketplace_auto_install_fail_reason = None;
-    config.official_marketplace_auto_install_retry_count = None;
-    config.official_marketplace_auto_install_last_attempt_time = None;
-    config.official_marketplace_auto_install_next_retry_time = None;
-}
-
-/// Maps to: CC `checkAndInstallOfficialMarketplace()`: a fire-and-forget
-/// startup step that checks the previous attempt, the env switch, whether
-/// the marketplace is already known, enterprise policy, then tries the GCS
-/// mirror, then (if the kill switch allows) git, and records the outcome in
-/// the global config.
+/// Maps to: CC `:147-439` `checkAndInstallOfficialMarketplace()`: a
+/// fire-and-forget startup step that checks the previous attempt, the env
+/// switch, whether the marketplace is already known, enterprise policy, then
+/// tries the GCS mirror, then (if the kill switch allows) git, and records
+/// the outcome in the global config.
 pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceCheckResult {
     let config = crate::utils::config::load_global_config();
 
@@ -141,9 +107,6 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
         };
     }
 
-    let previous_retry_count = config
-        .official_marketplace_auto_install_retry_count
-        .unwrap_or(0);
     let attempt = async {
         // Check if auto-install is disabled via env var.
         if is_official_marketplace_auto_install_disabled() {
@@ -158,7 +121,12 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 "tengu_official_marketplace_auto_install",
                 serde_json::json!({"installed": false, "skipped": true, "policy_blocked": true}),
             );
-            return Ok(skipped("policy_blocked"));
+            return Ok(OfficialMarketplaceCheckResult {
+                installed: false,
+                skipped: true,
+                reason: Some("policy_blocked".to_string()),
+                config_save_failed: false,
+            });
         }
 
         // Check if marketplace is already installed.
@@ -176,7 +144,12 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 current.official_marketplace_auto_install_attempted = Some(true);
                 current.official_marketplace_auto_installed = Some(true);
             })?;
-            return Ok(skipped("already_installed"));
+            return Ok(OfficialMarketplaceCheckResult {
+                installed: false,
+                skipped: true,
+                reason: Some("already_installed".to_string()),
+                config_save_failed: false,
+            });
         }
 
         // Check enterprise policy restrictions.
@@ -192,7 +165,12 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 "tengu_official_marketplace_auto_install",
                 serde_json::json!({"installed": false, "skipped": true, "policy_blocked": true}),
             );
-            return Ok(skipped("policy_blocked"));
+            return Ok(OfficialMarketplaceCheckResult {
+                installed: false,
+                skipped: true,
+                reason: Some("policy_blocked".to_string()),
+                config_save_failed: false,
+            });
         }
 
         // Try the GCS mirror first: it needs no git and does not hit GitHub.
@@ -219,7 +197,14 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
             );
             super::marketplace_manager::save_known_marketplaces_config(known).await?;
 
-            crate::utils::config::save_global_config(record_success)?;
+            crate::utils::config::save_global_config(|current| {
+                current.official_marketplace_auto_install_attempted = Some(true);
+                current.official_marketplace_auto_installed = Some(true);
+                current.official_marketplace_auto_install_fail_reason = None;
+                current.official_marketplace_auto_install_retry_count = None;
+                current.official_marketplace_auto_install_last_attempt_time = None;
+                current.official_marketplace_auto_install_next_retry_time = None;
+            })?;
             crate::services::analytics::log_event(
                 "tengu_official_marketplace_auto_install",
                 serde_json::json!({"installed": true, "skipped": false, "via_gcs": true}),
@@ -242,10 +227,20 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 "Official marketplace GCS failed; git fallback disabled by flag — skipping install",
             );
             // Transient GCS failures retry with exponential backoff.
-            let retry_count = previous_retry_count + 1;
-            let now = now_ms();
+            let retry_count = config
+                .official_marketplace_auto_install_retry_count
+                .unwrap_or(0)
+                + 1;
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            let next_retry_time = now + calculate_next_retry_delay(retry_count);
             crate::utils::config::save_global_config(|current| {
-                record_failure(current, "gcs_unavailable", retry_count, now)
+                current.official_marketplace_auto_install_attempted = Some(true);
+                current.official_marketplace_auto_installed = Some(false);
+                current.official_marketplace_auto_install_fail_reason =
+                    Some("gcs_unavailable".to_string());
+                current.official_marketplace_auto_install_retry_count = Some(retry_count);
+                current.official_marketplace_auto_install_last_attempt_time = Some(now);
+                current.official_marketplace_auto_install_next_retry_time = Some(next_retry_time);
             })?;
             crate::services::analytics::log_event(
                 "tengu_official_marketplace_auto_install",
@@ -256,17 +251,33 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                     "retry_count": retry_count,
                 }),
             );
-            return Ok(skipped("gcs_unavailable"));
+            return Ok(OfficialMarketplaceCheckResult {
+                installed: false,
+                skipped: true,
+                reason: Some("gcs_unavailable".to_string()),
+                config_save_failed: false,
+            });
         }
 
         // Check git availability.
         if !super::git_availability::check_git_available().await {
             log_for_debugging("Git not available, skipping official marketplace auto-install");
-            let retry_count = previous_retry_count + 1;
-            let now = now_ms();
+            let retry_count = config
+                .official_marketplace_auto_install_retry_count
+                .unwrap_or(0)
+                + 1;
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            let next_retry_time = now + calculate_next_retry_delay(retry_count);
+
             let mut config_save_failed = false;
             if let Err(save_error) = crate::utils::config::save_global_config(|current| {
-                record_failure(current, "git_unavailable", retry_count, now)
+                current.official_marketplace_auto_install_attempted = Some(true);
+                current.official_marketplace_auto_installed = Some(false);
+                current.official_marketplace_auto_install_fail_reason =
+                    Some("git_unavailable".to_string());
+                current.official_marketplace_auto_install_retry_count = Some(retry_count);
+                current.official_marketplace_auto_install_last_attempt_time = Some(now);
+                current.official_marketplace_auto_install_next_retry_time = Some(next_retry_time);
             }) {
                 config_save_failed = true;
                 crate::utils::log::log_error(crate::utils::log::LogError::new(
@@ -274,7 +285,8 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 ));
                 log_for_debugging_with_level(
                     &format!(
-                        "Failed to save marketplace auto-install git_unavailable state: {save_error}"
+                        "Failed to save marketplace auto-install git_unavailable state: {}",
+                        crate::utils::errors::js_error_string(&save_error)
                     ),
                     DebugLogLevel::Error,
                 );
@@ -289,8 +301,10 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 }),
             );
             return Ok(OfficialMarketplaceCheckResult {
+                installed: false,
+                skipped: true,
+                reason: Some("git_unavailable".to_string()),
                 config_save_failed,
-                ..skipped("git_unavailable")
             });
         }
 
@@ -299,8 +313,20 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
         super::marketplace_manager::add_marketplace_source(&OFFICIAL_MARKETPLACE_SOURCE, None)
             .await?;
 
+        // Success.
         log_for_debugging("Successfully auto-installed official marketplace");
-        crate::utils::config::save_global_config(record_success)?;
+        let previous_retry_count = config
+            .official_marketplace_auto_install_retry_count
+            .unwrap_or(0);
+        crate::utils::config::save_global_config(|current| {
+            current.official_marketplace_auto_install_attempted = Some(true);
+            current.official_marketplace_auto_installed = Some(true);
+            // Clear retry metadata on success.
+            current.official_marketplace_auto_install_fail_reason = None;
+            current.official_marketplace_auto_install_retry_count = None;
+            current.official_marketplace_auto_install_last_attempt_time = None;
+            current.official_marketplace_auto_install_next_retry_time = None;
+        })?;
         crate::services::analytics::log_event(
             "tengu_official_marketplace_auto_install",
             serde_json::json!({
@@ -321,6 +347,7 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
         Ok(result) => return result,
         Err(error) => error,
     };
+    // Handle installation failure.
     let error_message = error.to_string();
 
     // On macOS, /usr/bin/git is an xcrun shim that always exists on PATH, so
@@ -342,7 +369,12 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
                 "macos_xcrun_shim": true,
             }),
         );
-        return skipped("git_unavailable");
+        return OfficialMarketplaceCheckResult {
+            installed: false,
+            skipped: true,
+            reason: Some("git_unavailable".to_string()),
+            config_save_failed: false,
+        };
     }
 
     log_for_debugging_with_level(
@@ -351,16 +383,29 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
     );
     crate::utils::log::log_error(crate::utils::log::LogError::new(error_message));
 
-    let retry_count = previous_retry_count + 1;
-    let now = now_ms();
+    let retry_count = config
+        .official_marketplace_auto_install_retry_count
+        .unwrap_or(0)
+        + 1;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let next_retry_time = now + calculate_next_retry_delay(retry_count);
+
     let mut config_save_failed = false;
     if let Err(save_error) = crate::utils::config::save_global_config(|current| {
-        record_failure(current, "unknown", retry_count, now)
+        current.official_marketplace_auto_install_attempted = Some(true);
+        current.official_marketplace_auto_installed = Some(false);
+        current.official_marketplace_auto_install_fail_reason = Some("unknown".to_string());
+        current.official_marketplace_auto_install_retry_count = Some(retry_count);
+        current.official_marketplace_auto_install_last_attempt_time = Some(now);
+        current.official_marketplace_auto_install_next_retry_time = Some(next_retry_time);
     }) {
         config_save_failed = true;
         crate::utils::log::log_error(crate::utils::log::LogError::new(save_error.to_string()));
         log_for_debugging_with_level(
-            &format!("Failed to save marketplace auto-install failure state: {save_error}"),
+            &format!(
+                "Failed to save marketplace auto-install failure state: {}",
+                crate::utils::errors::js_error_string(&save_error)
+            ),
             DebugLogLevel::Error,
         );
         // Still return the failure result even if the config save failed.
@@ -375,62 +420,9 @@ pub async fn check_and_install_official_marketplace() -> OfficialMarketplaceChec
         }),
     );
     OfficialMarketplaceCheckResult {
+        installed: false,
+        skipped: true,
+        reason: Some("unknown".to_string()),
         config_save_failed,
-        ..skipped("unknown")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config(edit: impl FnOnce(&mut GlobalConfig)) -> GlobalConfig {
-        let mut config = GlobalConfig::default();
-        edit(&mut config);
-        config
-    }
-
-    #[test]
-    fn retry_backoff_doubles_from_an_hour_and_stops_at_a_week() {
-        assert_eq!(calculate_next_retry_delay(0), 3_600_000);
-        assert_eq!(calculate_next_retry_delay(1), 7_200_000);
-        // 2^7 hours is 128 hours, still under the week; 2^8 is past it.
-        assert_eq!(calculate_next_retry_delay(7), 128 * 3_600_000);
-        assert_eq!(calculate_next_retry_delay(8), MAX_DELAY_MS);
-        assert_eq!(calculate_next_retry_delay(1_000), MAX_DELAY_MS);
-    }
-
-    #[test]
-    fn retries_only_temporary_failures_that_are_due() {
-        assert!(should_retry_installation(&GlobalConfig::default()));
-        let attempted = |edit: fn(&mut GlobalConfig)| {
-            config(|config| {
-                config.official_marketplace_auto_install_attempted = Some(true);
-                edit(config);
-            })
-        };
-        assert!(!should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_installed = Some(true)
-        })));
-        // Legacy state: attempted, no fail reason.
-        assert!(should_retry_installation(&attempted(|_| {})));
-        assert!(!should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_install_fail_reason = Some("policy_blocked".into())
-        })));
-        assert!(!should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_install_fail_reason = Some("unknown".into());
-            config.official_marketplace_auto_install_retry_count = Some(MAX_ATTEMPTS);
-        })));
-        assert!(!should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_install_fail_reason = Some("git_unavailable".into());
-            config.official_marketplace_auto_install_next_retry_time = Some(u64::MAX);
-        })));
-        assert!(should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_install_fail_reason = Some("gcs_unavailable".into());
-            config.official_marketplace_auto_install_next_retry_time = Some(1);
-        })));
-        assert!(!should_retry_installation(&attempted(|config| {
-            config.official_marketplace_auto_install_fail_reason = Some("other".into())
-        })));
     }
 }

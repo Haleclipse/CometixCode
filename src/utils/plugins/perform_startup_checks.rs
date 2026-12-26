@@ -9,7 +9,7 @@ use crate::state::store::{AppStore, UpdateDecision};
 use crate::utils::debug::log_for_debugging;
 use std::sync::Arc;
 
-/// Maps to: CC `performStartupChecks(setAppState)`.
+/// Maps to: CC `performStartupChecks.tsx:28-77` `performStartupChecks(setAppState)`.
 pub async fn perform_startup_checks(store: &AppStore) {
     log_for_debugging("performStartupChecks called");
 
@@ -59,7 +59,8 @@ pub async fn perform_startup_checks(store: &AppStore) {
     if let Err(error) = attempt.await {
         // Even if something fails here, don't block startup.
         log_for_debugging(&format!(
-            "Error initiating background plugin installations: {error}"
+            "Error initiating background plugin installations: {}",
+            crate::utils::errors::js_error_string(&error)
         ));
     }
 }

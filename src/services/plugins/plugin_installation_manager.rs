@@ -9,7 +9,8 @@ use crate::utils::plugins::reconciler::{
 };
 use std::sync::Arc;
 
-/// Maps to: CC `updateMarketplaceStatus(setAppState, name, status, error)`.
+/// Maps to: CC `PluginInstallationManager.ts:30-48`
+/// `updateMarketplaceStatus(setAppState, name, status, error)`.
 fn update_marketplace_status(store: &AppStore, name: &str, status: &str, error: Option<String>) {
     store.set_state(|previous| {
         let mut next = (**previous).clone();
@@ -27,22 +28,7 @@ fn update_marketplace_status(store: &AppStore, name: &str, status: &str, error: 
     });
 }
 
-/// `setAppState(prev => prev.plugins.needsRefresh ? prev : {...needsRefresh: true})`.
-fn set_needs_refresh(store: &AppStore) {
-    store.set_state(|previous| {
-        if previous.plugins.needs_refresh {
-            return UpdateDecision::Same(());
-        }
-        let mut next = (**previous).clone();
-        Arc::make_mut(&mut next.plugins).needs_refresh = true;
-        UpdateDecision::Replace {
-            next: Arc::new(next),
-            result: (),
-        }
-    });
-}
-
-/// Maps to: CC `performBackgroundPluginInstallations(setAppState)`: a thin
+/// Maps to: CC `:60-184` `performBackgroundPluginInstallations(setAppState)`: a thin
 /// wrapper around `reconcileMarketplaces` that maps its progress onto
 /// AppState. After reconciling, new installs auto-refresh the plugins;
 /// updates alone set `needsRefresh` for `/reload-plugins`.
@@ -145,13 +131,26 @@ pub async fn perform_background_plugin_installations(store: &AppStore) {
                     refresh_error.to_string(),
                 ));
                 log_for_debugging_with_level(
-                    &format!("Auto-refresh failed, falling back to needsRefresh: {refresh_error}"),
+                    &format!(
+                        "Auto-refresh failed, falling back to needsRefresh: {}",
+                        crate::utils::errors::js_error_string(&refresh_error)
+                    ),
                     DebugLogLevel::Warn,
                 );
                 crate::utils::plugins::plugin_loader::clear_plugin_cache(Some(
                     "performBackgroundPluginInstallations: auto-refresh failed",
                 ));
-                set_needs_refresh(store);
+                store.set_state(|previous| {
+                    if previous.plugins.needs_refresh {
+                        return UpdateDecision::Same(());
+                    }
+                    let mut next = (**previous).clone();
+                    Arc::make_mut(&mut next.plugins).needs_refresh = true;
+                    UpdateDecision::Replace {
+                        next: Arc::new(next),
+                        result: (),
+                    }
+                });
             }
         } else if !result.updated.is_empty() {
             // Existing marketplaces updated: the user chooses when to apply
@@ -160,7 +159,17 @@ pub async fn perform_background_plugin_installations(store: &AppStore) {
             crate::utils::plugins::plugin_loader::clear_plugin_cache(Some(
                 "performBackgroundPluginInstallations: marketplaces reconciled",
             ));
-            set_needs_refresh(store);
+            store.set_state(|previous| {
+                if previous.plugins.needs_refresh {
+                    return UpdateDecision::Same(());
+                }
+                let mut next = (**previous).clone();
+                Arc::make_mut(&mut next.plugins).needs_refresh = true;
+                UpdateDecision::Replace {
+                    next: Arc::new(next),
+                    result: (),
+                }
+            });
         }
         Ok(())
     };

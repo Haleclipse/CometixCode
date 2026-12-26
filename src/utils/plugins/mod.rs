@@ -8,7 +8,7 @@
 /// marketplace and plugin autoupdate of the background housekeeping. The
 /// plugin directories and `known_marketplaces.json` are shared with CC, so
 /// each would change the plugins CC runs. Each trigger keeps its CC call
-/// site behind this constant.
+/// site behind this constant. Registered in `docs/NOT_PORTING.md`.
 pub const PLUGIN_AUTO_TRIGGERS_ENABLED: bool = false;
 
 pub mod fetch_telemetry;

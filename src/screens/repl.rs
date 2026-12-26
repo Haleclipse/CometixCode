@@ -4796,9 +4796,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
     // Maps to: CC `REPL.tsx:1149` `useOfficialMarketplaceNotification()`: the
-    // official marketplace auto-install. Its trigger is off
-    // (`PLUGIN_AUTO_TRIGGERS_ENABLED`); a constant condition keeps the hook
+    // official marketplace auto-install. A constant condition keeps the hook
     // order stable.
+    //
+    // @cometix offset: the trigger is off (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
     if crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
         crate::hooks::use_official_marketplace_notification::use_official_marketplace_notification(
             &mut hooks,
@@ -4823,34 +4824,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // and it folds the expanded task view away once the list hides. Its value
     // feeds the standalone task list (`:6279-6287`).
     let tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2_with_collapse_effect(&mut hooks);
-    // Maps to: CC `REPL.tsx:1170-1181`: start the background plugin
-    // installations. The REPL mounts only after the trust dialog, so a
-    // repository cannot install plugins without consent
-    // (`performStartupChecks` checks trust again). There is no remote session
-    // (`isRemoteSession`) here. The trigger is off
-    // (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
-    let startup_checks_store = crate::state::app_state::use_app_state_store(&mut hooks);
-    hooks.use_effect(
-        move || {
-            if !crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED {
-                return;
-            }
-            let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work()
-            else {
-                crate::utils::log::log_error(crate::utils::log::LogError::new(
-                    "Process runtime unavailable for plugin startup checks".to_string(),
-                ));
-                return;
-            };
-            runtime.spawn(async move {
-                crate::utils::plugins::perform_startup_checks::perform_startup_checks(
-                    &startup_checks_store,
-                )
-                .await
-            });
-        },
-        (),
-    );
     // Maps to: CC `REPL.tsx:983`, passed to the spinner (`:6221`).
     let spinner_tip =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.spinner_tip.clone());
@@ -5447,6 +5420,37 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     crate::hooks::use_manage_plugins::use_manage_plugins(
         &mut hooks,
         !crate::bootstrap::state::get_is_remote_mode(),
+    );
+    // Maps to: CC `REPL.tsx:1171-1182`: start the background plugin
+    // installations. The REPL mounts only after the trust dialog, so a
+    // repository cannot install plugins without consent
+    // (`performStartupChecks` checks trust again). `isRemoteSession` is
+    // `get_is_remote_mode()`, as for `use_manage_plugins` above.
+    //
+    // @cometix offset: the trigger is off (`PLUGIN_AUTO_TRIGGERS_ENABLED`).
+    let startup_checks_store = app_store.clone();
+    hooks.use_effect(
+        move || {
+            if !crate::utils::plugins::PLUGIN_AUTO_TRIGGERS_ENABLED
+                || crate::bootstrap::state::get_is_remote_mode()
+            {
+                return;
+            }
+            let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work()
+            else {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(
+                    "Process runtime unavailable for plugin startup checks".to_string(),
+                ));
+                return;
+            };
+            runtime.spawn(async move {
+                crate::utils::plugins::perform_startup_checks::perform_startup_checks(
+                    &startup_checks_store,
+                )
+                .await
+            });
+        },
+        (),
     );
     // Maps to: CC REPL.tsx `useKickOffCheckAndDisable*PermissionsIfNeeded`.
     crate::utils::permissions::bypass_permissions_killswitch::use_kick_off_check_and_disable_bypass_permissions_if_needed(&mut hooks);
@@ -6451,9 +6455,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         &mcp_clients,
     );
     // Maps to: CC `REPL.tsx:1139` `usePluginInstallationStatus()`.
-    crate::hooks::notifs::plugin_notifications::use_plugin_installation_status(&mut hooks);
+    crate::hooks::notifs::use_plugin_installation_status::use_plugin_installation_status(
+        &mut hooks,
+    );
     // Maps to: CC `REPL.tsx:1140` `usePluginAutoupdateNotification()`.
-    crate::hooks::notifs::plugin_notifications::use_plugin_autoupdate_notification(&mut hooks);
+    crate::hooks::notifs::use_plugin_autoupdate_notification::use_plugin_autoupdate_notification(
+        &mut hooks,
+    );
     let ide_selection_rx = ide_selection_channel.1.clone();
     hooks.use_future(async move {
         // Live State handle captured by the recv loop (no snapshot): each

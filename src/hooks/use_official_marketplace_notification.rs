@@ -5,9 +5,10 @@
 use crate::context::notifications::{Notification, NotificationColor, NotificationPriority};
 use crate::utils::debug::log_for_debugging;
 
-/// Maps to: CC `useOfficialMarketplaceNotification()`.
+/// Maps to: CC `useOfficialMarketplaceNotification.tsx:12-67`
+/// `useOfficialMarketplaceNotification()`.
 pub fn use_official_marketplace_notification(hooks: &mut iocraft::prelude::Hooks) {
-    super::notifs::startup::use_startup_notification(hooks, || async {
+    super::notifs::use_startup_notification::use_startup_notification(hooks, || async {
         let result =
             crate::utils::plugins::official_marketplace_startup_check::check_and_install_official_marketplace()
                 .await;
