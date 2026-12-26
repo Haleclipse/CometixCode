@@ -2,14 +2,11 @@
 //!
 //! Ported: `getLocalInstallDir` (`:19-21`) and `localInstallationExists`
 //! (`:144-151`) — the pure existence probe the `AutoUpdater` child uses for its
-//! `hasLocalInstall` state (CC `AutoUpdater.tsx:53-55`). The install/update
-//! actions (`ensureLocalPackageEnvironment`, `installOrUpdateClaudePackage`,
+//! `hasLocalInstall` state (CC `AutoUpdater.tsx:53-55`) and
+//! `doctorDiagnostic`'s installation checks read. The install/update actions
+//! (`ensureLocalPackageEnvironment`, `installOrUpdateClaudePackage`,
 //! wrapper-script setup) remain unported; their control-flow stand-ins are
 //! short-circuited in [`crate::utils::auto_updater`].
-//!
-//! Pre-existing seam: `utils/doctor_diagnostic.rs` keeps a private, coarser
-//! probe (checks only that the `~/.claude/local` directory exists) where CC
-//! doctorDiagnostic imports this util; unify when the doctor slice is ported.
 
 use std::path::PathBuf;
 

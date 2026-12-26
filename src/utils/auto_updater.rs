@@ -101,13 +101,12 @@ pub fn current_version() -> String {
 }
 
 /// Maps to: CC `"production" === 'test' || "production" === 'development'`
-/// build-time guard inside each child `checkForUpdates`.
+/// inside each child `checkForUpdates` (`AutoUpdater.tsx:70-73`,
+/// `NativeAutoUpdater.tsx:87`, `PackageManagerAutoUpdater.tsx:35-38`): the
+/// build defined `NODE_ENV`, so the guard is false in what CC ships, whatever
+/// the environment says. The test build stands for CC's `NODE_ENV === 'test'`.
 pub(crate) fn is_test_or_dev_env() -> bool {
     cfg!(test)
-        || crate::utils::process_env::var("NODE_ENV")
-            .is_some_and(|v| matches!(v.as_str(), "test" | "development"))
-        || crate::utils::process_env::var("COMETIX_ENV")
-            .is_some_and(|v| matches!(v.as_str(), "test" | "development"))
 }
 
 /// Maps to: CC `shouldSkipVersion` (settings.minimumVersion gate).

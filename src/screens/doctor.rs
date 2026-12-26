@@ -1,7 +1,9 @@
 //! Maps to: CC `screens/Doctor.tsx`.
 //!
-//! The dist-tag fetch is not ported: its row always reads as CC's failure. The
-//! screen cleans no version locks.
+//! The diagnostic is that of a development build (`utils/doctor_diagnostic.rs`).
+//! The dist-tag fetch, the published versions of CC's own package, is not
+//! ported: nothing publishes builds of this port, and its row always reads as
+//! CC's failure. The screen cleans no version locks.
 
 use crate::components::design_system::pane::Pane;
 use crate::components::keybinding_warnings::{KeybindingWarningItem, KeybindingWarnings};
@@ -79,11 +81,11 @@ fn env_validation_warnings() -> Vec<EnvValidationWarning> {
     .collect()
 }
 
+/// CC `Doctor.tsx:132-133`: `getInitialSettings()?.autoUpdatesChannel ??
+/// 'latest'`.
 fn doctor_auto_update_channel() -> String {
     crate::utils::settings::get_initial_settings()
         .auto_updates_channel
-        .or_else(|| crate::utils::process_env::var("COMETIX_AUTO_UPDATE_CHANNEL"))
-        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "latest".to_string())
 }
 
@@ -200,13 +202,31 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
         });
     }
 
-    // CC `Doctor.tsx:122-131`, `:171-172`: read once, not per frame.
-    let diagnostic = hooks.use_const(get_doctor_diagnostic);
+    // CC `Doctor.tsx:171-172` `void getDoctorDiagnostic().then(setDiagnostic)`:
+    // fetched off the render thread (it runs `npm`), the loading row standing
+    // until it is in (`:244-251`). `@cometix offset:` fetched once per
+    // mount; CC's effect fetches again when the tools, the agent definitions
+    // or the permission context change (`:229`), none of which the
+    // diagnostic reads.
+    let mut diagnostic = hooks.use_state(|| None::<DiagnosticInfo>);
+    let diagnostic_receiver = hooks.use_const(|| {
+        let (sender, receiver) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("doctor-diagnostic".to_string())
+            .spawn(move || {
+                let _ = sender.send_blocking(get_doctor_diagnostic());
+            });
+        Arc::new(receiver)
+    });
+    hooks.use_future(async move {
+        if let Ok(built) = diagnostic_receiver.recv().await {
+            diagnostic.set(Some(built));
+        }
+    });
     // CC `Doctor.tsx:157-168` `useMemo(..., [])`: validated once per mount, so
     // its debug logging does not repeat on every frame.
     let env_warnings = hooks.use_memo(env_validation_warnings, ());
     let auto_update_channel = doctor_auto_update_channel();
-    let search_status = doctor_search_status(&diagnostic);
     let keybinding_warnings = props.keybinding_warnings.clone();
     let keybindings_path = props.keybindings_path.clone();
     let keybinding_customization_enabled = props.keybinding_customization_enabled;
@@ -256,6 +276,18 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
     let has_context_usage_warnings =
         claude_md_warning.is_some() || agent_warning.is_some() || mcp_warning.is_some();
     let warning_symbol = figures::get().warning.to_string();
+
+    // Loading state
+    let diagnostic = diagnostic.read().clone();
+    let Some(diagnostic) = diagnostic else {
+        return element! {
+            Pane {
+                Text(content: "Checking installation status…".to_string(), color: theme.inactive)
+            }
+        }
+        .into_any();
+    };
+    let search_status = doctor_search_status(&diagnostic);
 
     element! {
         Pane {
@@ -523,6 +555,7 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
             }
         }
     }
+    .into_any()
 }
 
 #[cfg(test)]

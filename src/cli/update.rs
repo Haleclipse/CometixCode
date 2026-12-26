@@ -2,8 +2,10 @@
 //! Maps to: CC `cli/update.ts`.
 //!
 //! `@cometix offset:` nothing publishes builds of this port, so every build is
-//! handled as CC handles a development build: the diagnostic is reported and
-//! nothing is checked, downloaded or written. CC records the install method
+//! handled as CC handles a development build
+//! ([`crate::utils::config::INSTALLATION_IS_DEVELOPMENT_BUILD`], which also
+//! makes the diagnostic's installation type `development`): the diagnostic is
+//! reported and nothing is checked, downloaded or written. CC records the install method
 //! first (`:76-106`) in the config file it shares with this port, which is not
 //! done; its package manager, npm and native updates (`:117-421`) are not
 //! ported.

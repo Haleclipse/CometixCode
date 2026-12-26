@@ -2579,9 +2579,8 @@ mod tests {
     /// Clears every variable that disables auto-updates
     /// (`get_auto_updater_disabled_reason`), so the row reads the default
     /// `latest` channel whatever the host exports.
-    fn latest_channel_env_guards() -> [EnvVarGuard; 3] {
+    fn latest_channel_env_guards() -> [EnvVarGuard; 2] {
         [
-            EnvVarGuard::unset("NODE_ENV"),
             EnvVarGuard::unset("DISABLE_AUTOUPDATER"),
             EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
         ]

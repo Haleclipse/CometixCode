@@ -81,9 +81,11 @@ pub fn build_setting_sources_properties() -> Vec<Property> {
 /// Maps to: CC `utils/status.tsx:251-254` `buildInstallationDiagnostics`, the
 /// messages of `checkInstall()` (`nativeInstaller/installer.ts:800-940`).
 ///
-/// The native installer is not ported (`docs/MODULE_MAP.tsv` row
-/// `utils/nativeInstaller/installer.ts`, missing), so there is no
-/// `checkInstall` to ask and no installation message to show.
+/// `checkInstall` returns none for a development build (`:811-815`), which
+/// every build of this port is
+/// ([`crate::utils::config::INSTALLATION_IS_DEVELOPMENT_BUILD`]); its checks
+/// for other builds are not ported (`docs/MODULE_MAP.tsv` row
+/// `utils/nativeInstaller/installer.ts`, missing).
 pub fn build_installation_diagnostics() -> Vec<String> {
     Vec::new()
 }

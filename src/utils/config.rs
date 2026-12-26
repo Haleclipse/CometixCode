@@ -2536,13 +2536,27 @@ pub fn format_auto_updater_disabled_reason(reason: &AutoUpdaterDisabledReason) -
     }
 }
 
+/// `@cometix offset:` `process.env.NODE_ENV === 'development'` where CC
+/// decides installation and updates by it: the auto-updater's disabled
+/// reason (`config.ts:1736`), and `doctorDiagnostic`'s installation type and
+/// path (`doctorDiagnostic.ts:87`, `:151`). CC's bundle defines
+/// `process.env.NODE_ENV` as "production" (`scripts/build.ts:155-157`), so
+/// what it ships folds these away; nothing publishes builds of this port, so
+/// every build takes them, as CC run from its source does. With the disabled
+/// reason come its readers: the auto-update channel row reads `disabled`,
+/// and `/plugin`'s marketplace screen offers no auto-update toggle
+/// (`shouldSkipPluginAutoupdate`). Every other development branch CC has
+/// (the desktop deep link's development protocol, `getNodeEnv`, analytics,
+/// slow operations, warnings, the reconciler) stays folded.
+///
+/// The test build stands for CC's `NODE_ENV === 'test'`, where
+/// `=== 'development'` is false, so its tests (the auto-update channel rows
+/// among them) run the branches CC ships.
+pub(crate) const INSTALLATION_IS_DEVELOPMENT_BUILD: bool = !cfg!(test);
+
 /// Maps to: CC `config.ts:1735-1755` `getAutoUpdaterDisabledReason`.
 pub fn get_auto_updater_disabled_reason() -> Option<AutoUpdaterDisabledReason> {
-    // `process.env.NODE_ENV === 'development'`: the official bundle defines
-    // `process.env.NODE_ENV` as "production" (`scripts/build.ts:155-157`), so
-    // the branch is folded away; the call stays visible behind the constant.
-    const NODE_ENV_IS_DEVELOPMENT: bool = false;
-    if NODE_ENV_IS_DEVELOPMENT {
+    if INSTALLATION_IS_DEVELOPMENT_BUILD {
         return Some(AutoUpdaterDisabledReason::Development);
     }
     if crate::utils::env_utils::is_env_truthy(

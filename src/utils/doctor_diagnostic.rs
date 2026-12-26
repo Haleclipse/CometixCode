@@ -1,11 +1,14 @@
 //! Maps to: CC `utils/doctorDiagnostic.ts`.
 //!
-//! Official Claude Code probes npm/native/package-manager installs, ripgrep,
-//! shell aliases, managed-settings warnings, and updater permissions. This Rust
-//! port keeps the same data model and safe local probes that do not mutate the
-//! system or execute package-manager/OAuth flows. Expensive or potentially
-//! mutating checks (npm config, package-manager command execution, PID cleanup)
-//! remain deferred to their dedicated service slices.
+//! Every build of this port is a development build
+//! ([`crate::utils::config::INSTALLATION_IS_DEVELOPMENT_BUILD`]): the
+//! installation type is `development`, the path the working directory, and
+//! the configuration warnings stop after the managed-settings check, as CC's
+//! do for a development build. The other installations on the machine are
+//! still listed, CC's own among them, with no advice to remove them (CC
+//! gives that only to a native installation). The installation detection a
+//! published build would need (bundled mode, the package-manager detectors
+//! after Homebrew's, the npm prefix of the running binary) is not ported.
 
 use std::path::Path;
 
@@ -90,7 +93,9 @@ pub struct DiagnosticInfo {
     pub ripgrep_status: RipgrepStatus,
 }
 
-/// Maps to CC local `getNormalizedPaths()`.
+/// Maps to CC local `getNormalizedPaths()`. Its reader, the installation
+/// detection of a published build, is not ported
+/// ([`get_current_installation_type`]).
 pub fn get_normalized_paths() -> (String, String) {
     let mut invoked_path = std::env::args().next().unwrap_or_default();
     let mut exec_path = std::env::current_exe()
@@ -105,36 +110,12 @@ pub fn get_normalized_paths() -> (String, String) {
     (invoked_path, exec_path)
 }
 
-/// Maps to CC `getCurrentInstallationType()`.
+/// Maps to CC `getCurrentInstallationType()` (`doctorDiagnostic.ts:86-148`):
+/// `development` for every build of this port (module docs). The detection
+/// after that branch, for a published build, is not ported.
 pub fn get_current_installation_type() -> InstallationType {
-    if crate::utils::process_env::var("NODE_ENV").as_deref() == Some("development") {
+    if crate::utils::config::INSTALLATION_IS_DEVELOPMENT_BUILD {
         return InstallationType::Development;
-    }
-
-    let (invoked_path, exec_path) = get_normalized_paths();
-    let combined = format!("{invoked_path}\n{exec_path}");
-
-    if combined.contains("/target/debug/") || combined.contains("/target/release/") {
-        return InstallationType::Development;
-    }
-    if combined.contains("/.claude/local/") {
-        return InstallationType::NpmLocal;
-    }
-    if combined.contains("/node_modules/")
-        || combined.contains("/.nvm/versions/node/")
-        || combined.contains("/npm/")
-    {
-        return InstallationType::NpmGlobal;
-    }
-    if crate::utils::process_env::var("COMETIX_INSTALLATION_TYPE").as_deref()
-        == Some("package-manager")
-    {
-        return InstallationType::PackageManager;
-    }
-    if crate::utils::process_env::var("COMETIX_BUNDLED")
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
-    {
-        return InstallationType::Native;
     }
 
     InstallationType::Unknown
@@ -142,7 +123,7 @@ pub fn get_current_installation_type() -> InstallationType {
 
 /// Maps to CC local `getInstallationPath()`.
 pub fn get_installation_path() -> String {
-    if crate::utils::process_env::var("NODE_ENV").as_deref() == Some("development") {
+    if crate::utils::config::INSTALLATION_IS_DEVELOPMENT_BUILD {
         // CC `doctorDiagnostic.ts:151-152`: `return getCwd()`.
         return crate::utils::cwd::get_cwd().display().to_string();
     }
@@ -160,28 +141,112 @@ pub fn get_invoked_binary() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Maps to CC local `detectMultipleInstallations()` safe filesystem subset.
+/// Maps to CC local `detectMultipleInstallations()` (`doctorDiagnostic.ts:205-315`):
+/// CC's installations on this machine. The npm global one is found from
+/// `npm -g config get prefix`, run in the working directory as
+/// `execFileNoThrow` runs it; the test build does not run it (it would read
+/// the host's npm). The native binary is `~/.local/bin/claude` on every
+/// platform, as CC looks for it (the Windows installer writes `claude.exe`
+/// there).
 pub fn detect_multiple_installations() -> Vec<InstallationRecord> {
+    let fs = crate::utils::fs_operations::get_fs_implementation();
     let mut installations = Vec::new();
     let home = crate::utils::node_os::homedir();
 
+    // Check for local installation
     let local_path = home.join(".claude").join("local");
-    if local_path.exists() {
+    if crate::utils::local_installer::local_installation_exists() {
         installations.push(InstallationRecord {
             install_type: "npm-local".to_string(),
             path: local_path.display().to_string(),
         });
     }
 
-    let native_bin = home
-        .join(".local")
-        .join("bin")
-        .join(if cfg!(target_os = "windows") {
-            "claude.exe"
-        } else {
-            "claude"
+    // Check for global npm installation
+    let packages_to_check = ["@anthropic-ai/claude-code"];
+    let npm_result = if cfg!(test) {
+        None
+    } else {
+        Some(
+            crate::utils::exec_file_no_throw::exec_file_no_throw_with_cwd(
+                "npm",
+                &["-g", "config", "get", "prefix"],
+                std::time::Duration::from_secs(10 * 60),
+                Some(&crate::utils::cwd::get_cwd()),
+                true,
+            ),
+        )
+    };
+    // execa strips the final newline (`stripFinalNewline`), so output that
+    // is only one is empty.
+    let npm_stdout = npm_result
+        .as_ref()
+        .filter(|result| result.code == 0)
+        .map(|result| {
+            result
+                .stdout
+                .strip_suffix('\n')
+                .map_or(result.stdout.as_str(), |stdout| {
+                    stdout.strip_suffix('\r').unwrap_or(stdout)
+                })
         });
-    if native_bin.exists() {
+    if let Some(npm_stdout) = npm_stdout.filter(|stdout| !stdout.is_empty()) {
+        let npm_prefix = Path::new(crate::utils::string_utils::JsTrim::js_trim(npm_stdout));
+        let is_windows =
+            crate::utils::platform::get_platform() == crate::utils::platform::Platform::Windows;
+
+        // First check for active installations via bin/claude. Linux / macOS
+        // have prefix/bin/claude and prefix/lib/node_modules; Windows has
+        // prefix/claude and prefix/node_modules.
+        let global_bin_path = if is_windows {
+            npm_prefix.join("claude")
+        } else {
+            npm_prefix.join("bin").join("claude")
+        };
+
+        if fs.stat_sync(&global_bin_path).is_ok() {
+            // Check if this is actually a Homebrew cask installation, not
+            // npm-global: when npm is installed via Homebrew, both can exist
+            // at /opt/homebrew/bin/claude, so the symlink is resolved. Only
+            // the Homebrew installation this is running from is skipped; one
+            // that cannot be resolved is included.
+            let is_current_homebrew_installation =
+                crate::utils::fs_operations::native::realpath(&global_bin_path)
+                    .is_ok_and(|real_path| real_path.to_string_lossy().contains("/Caskroom/"))
+                    && crate::utils::native_installer::package_managers::detect_homebrew();
+
+            if !is_current_homebrew_installation {
+                installations.push(InstallationRecord {
+                    install_type: "npm-global".to_string(),
+                    path: global_bin_path.display().to_string(),
+                });
+            }
+        } else {
+            // If no bin/claude exists, check for orphaned packages. The
+            // scoped name is joined a segment at a time, so the path takes
+            // the platform's separator throughout, as `path.join` gives it.
+            for package_name in packages_to_check {
+                let node_modules = if is_windows {
+                    npm_prefix.join("node_modules")
+                } else {
+                    npm_prefix.join("lib").join("node_modules")
+                };
+                let global_package_path = package_name
+                    .split('/')
+                    .fold(node_modules, |path, segment| path.join(segment));
+                if fs.stat_sync(&global_package_path).is_ok() {
+                    installations.push(InstallationRecord {
+                        install_type: "npm-global-orphan".to_string(),
+                        path: global_package_path.display().to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Check common native installation paths
+    let native_bin = home.join(".local").join("bin").join("claude");
+    if fs.stat_sync(&native_bin).is_ok() {
         installations.push(InstallationRecord {
             install_type: "native".to_string(),
             path: native_bin.display().to_string(),
@@ -191,7 +256,7 @@ pub fn detect_multiple_installations() -> Vec<InstallationRecord> {
     let config = crate::utils::config::load_global_config();
     if config.install_method.as_deref() == Some("native") {
         let native_data = home.join(".local").join("share").join("claude");
-        if native_data.exists()
+        if fs.stat_sync(&native_data).is_ok()
             && !installations
                 .iter()
                 .any(|installation| installation.install_type == "native")
@@ -247,7 +312,9 @@ pub fn detect_configuration_issues(installation_type: &InstallationType) -> Vec<
         }
     }
 
-    if *installation_type == InstallationType::NpmGlobal && local_installation_exists() {
+    if *installation_type == InstallationType::NpmGlobal
+        && crate::utils::local_installer::local_installation_exists()
+    {
         warnings.push(DiagnosticWarning {
             issue: "Local installation exists but not being used".to_string(),
             fix: "Consider using native installation: claude install".to_string(),
@@ -316,9 +383,14 @@ pub fn get_doctor_diagnostic() -> DiagnosticInfo {
         .clone()
         .unwrap_or_else(|| "not set".to_string());
     let ripgrep_status = get_ripgrep_status();
+    // Get package manager info if running from package manager
     let package_manager = (installation_type == InstallationType::PackageManager).then(|| {
-        crate::utils::process_env::var("COMETIX_PACKAGE_MANAGER")
-            .unwrap_or_else(|| "unknown".to_string())
+        crate::utils::process_runtime::block_on_from_sync(
+            crate::utils::native_installer::package_managers::get_package_manager(),
+        )
+        .unwrap_or_default()
+        .as_str()
+        .to_string()
     });
 
     DiagnosticInfo {
@@ -432,13 +504,6 @@ fn json_type_name(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }
-}
-
-fn local_installation_exists() -> bool {
-    crate::utils::node_os::homedir()
-        .join(".claude")
-        .join("local")
-        .exists()
 }
 
 fn path_contains_local_bin() -> bool {
