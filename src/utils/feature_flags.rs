@@ -122,6 +122,9 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('CHICAGO_MCP')` build feature (Computer Use:
     /// `main.tsx:2292`, `services/mcp/config.ts:1512`).
     ChicagoMcp,
+    /// Maps to CC `feature('WEB_BROWSER_TOOL')` build feature (the Claude in
+    /// Chrome auto-enable hint: `main.tsx:2380-2385`).
+    WebBrowserTool,
     /// Maps to CC `feature('AGENT_TRIGGERS')` build feature (cron tools:
     /// `tools/ScheduleCronTool/prompt.ts:37`, `constants/tools.ts:85`).
     AgentTriggers,
@@ -586,6 +589,14 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // `CHICAGO_MCP: true`.
         enabled: true,
         note: "Build feature: SrcRef scripts/build.ts:103, on in the official 2.1.88 build. With it, \"computer-use\" is a reserved --mcp-config name (main.tsx:2292-2298) and a configured server of that name is a default-disabled built-in that needs enabledMcpServers (config.ts:1512-1533). Not ported: the startup injection of the server, which waits on getChicagoEnabled() (GrowthBook tengu_malort_pedway, off; main.tsx:2436-2450); the in-process Computer Use server that replaces a stdio \"computer-use\" server's command once a user enables it (client.ts:926-944, tool overrides :1983-1987), so the port runs the configured command there; addMcpConfig's reserved-name check (config.ts:641-648, its host unported); the --computer-use-mcp fast path (cli.tsx:92-101).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::WebBrowserTool,
+        cc_growthbook_name: "WEB_BROWSER_TOOL",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:104`
+        // `WEB_BROWSER_TOOL: isDev`, off in production.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:104, on only in a dev build. Where on, and Bun has a WebView, the Claude in Chrome auto-enable hint names the WebBrowser tool too (main.tsx:2380-2385). Not ported: the WebBrowser tool; the port has no Bun WebView, so the hint stays the plain one.",
     },
     FeatureSwitch {
         flag: FeatureFlag::AgentTriggers,

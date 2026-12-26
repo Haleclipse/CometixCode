@@ -656,24 +656,44 @@ pub struct McpStartupConfig {
     pub bare: bool,
 }
 
+/// Maps to: CC `main.tsx:2190-2197` and `:2216-2422`, the action's
+/// `--mcp-config` checks with what sits between them: the session's
+/// bypass-permissions mode, the dynamic MCP servers, Claude in Chrome (its
+/// server joins them, its tools join `--allowedTools`, its prompt joins
+/// `--append-system-prompt`, which is already read from its file), and the
+/// enterprise checks over the lot. A warning is on stderr where CC writes
+/// it; an `Err` is what CC writes there before exiting 1, its newline
+/// included. The `bool` is `enableClaudeInChrome`.
 pub fn resolve_mcp_startup_config(
-    cli: &crate::cli::CliConfig,
-) -> Result<(McpStartupConfig, Vec<String>), String> {
-    resolve_mcp_startup_config_with_enterprise(
-        cli,
-        crate::services::mcp::config::does_enterprise_mcp_config_exist_readonly(),
-    )
-}
+    cli: &mut crate::cli::CliConfig,
+) -> Result<(McpStartupConfig, bool), String> {
+    use crate::utils::process_env::JsTruthy as _;
 
-fn resolve_mcp_startup_config_with_enterprise(
-    cli: &crate::cli::CliConfig,
-    enterprise_exists: bool,
-) -> Result<(McpStartupConfig, Vec<String>), String> {
+    // CC `main.tsx:2190-2197`: the CLI permission mode, the session's
+    // bypass-permissions mode for the trust dialog check (and the Claude in
+    // Chrome server's permission mode below).
+    let (permission_mode, _) =
+        crate::utils::permissions::permission_setup::initial_permission_mode_from_cli(
+            cli.permission_mode.as_deref(),
+            cli.dangerously_skip_permissions,
+        );
+    bootstrap::state::set_session_bypass_permissions_mode(
+        permission_mode == crate::types::permissions::PermissionMode::BypassPermissions,
+    );
+
     let parsed = crate::services::mcp::config::parse_dynamic_mcp_configs_readonly(&cli.mcp_config);
     if !parsed.errors.is_empty() {
+        let formatted_errors =
+            crate::services::mcp::config::format_dynamic_mcp_config_errors(&parsed.errors);
+        utils::debug::log_for_debugging_with_level(
+            &format!(
+                "--mcp-config validation failed ({} errors): {formatted_errors}",
+                parsed.errors.len()
+            ),
+            utils::debug::DebugLogLevel::Error,
+        );
         return Err(format!(
-            "Error: Invalid MCP configuration:\n{}",
-            crate::services::mcp::config::format_dynamic_mcp_config_errors(&parsed.errors)
+            "Error: Invalid MCP configuration:\n{formatted_errors}\n"
         ));
     }
 
@@ -690,7 +710,7 @@ fn resolve_mcp_startup_config_with_enterprise(
         .any(|name| crate::utils::claude_in_chrome::common::is_claude_in_chrome_mcp_server(name))
     {
         return Err(
-            "Error: Invalid MCP configuration: \"claude-in-chrome\" is a reserved MCP name."
+            "Error: Invalid MCP configuration: \"claude-in-chrome\" is a reserved MCP name.\n"
                 .to_string(),
         );
     } else if crate::utils::feature_flags::feature_enabled(
@@ -700,32 +720,13 @@ fn resolve_mcp_startup_config_with_enterprise(
         .any(|name| crate::utils::computer_use::common::is_computer_use_mcp_server(name))
     {
         return Err(format!(
-            "Error: Invalid MCP configuration: \"{}\" is a reserved MCP name.",
+            "Error: Invalid MCP configuration: \"{}\" is a reserved MCP name.\n",
             crate::utils::computer_use::common::COMPUTER_USE_MCP_SERVER_NAME
         ));
     }
-    if enterprise_exists && cli.strict_mcp_config {
-        return Err(
-            "You cannot use --strict-mcp-config when an enterprise MCP config is present"
-                .to_string(),
-        );
-    }
-    if enterprise_exists
-        && parsed
-            .servers
-            .values()
-            .any(|config| config.transport != crate::services::mcp::types::Transport::Sdk)
-    {
-        return Err(
-            "You cannot dynamically configure MCP servers when an enterprise MCP config is present"
-                .to_string(),
-        );
-    }
-
-    let warnings = if parsed.blocked.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!(
+    // CC `:2325-2329`.
+    if !parsed.blocked.is_empty() {
+        eprintln!(
             "Warning: MCP {} blocked by enterprise policy: {}",
             if parsed.blocked.len() == 1 {
                 "server"
@@ -733,17 +734,107 @@ fn resolve_mcp_startup_config_with_enterprise(
                 "servers"
             },
             parsed.blocked.join(", ")
-        )]
-    };
+        );
+    }
+    let mut dynamic_mcp_config = parsed.servers;
+
+    // CC `main.tsx:2334-2393`: Claude in Chrome, enforcing the claude.ai
+    // subscriber check (unless the build is internal). The explicit
+    // `--chrome` / `--no-chrome` is stored so teammates can inherit it.
+    bootstrap::state::set_chrome_flag_override(cli.chrome);
+    let enable_claude_in_chrome = should_enable_claude_in_chrome(cli.chrome)
+        && (has_internal_capability(InternalCapability::Authentication)
+            || is_claude_ai_subscriber());
+    let auto_enable_claude_in_chrome = !enable_claude_in_chrome
+        && crate::utils::claude_in_chrome::setup::should_auto_enable_claude_in_chrome();
+
+    if enable_claude_in_chrome {
+        let platform = crate::utils::platform::get_platform();
+        crate::services::analytics::log_event(
+            "tengu_claude_in_chrome_setup",
+            serde_json::json!({ "platform": platform.as_str() }),
+        );
+        match crate::utils::claude_in_chrome::setup::setup_claude_in_chrome() {
+            Ok(setup) => {
+                dynamic_mcp_config.extend(setup.mcp_config);
+                cli.allowed_tools.extend(setup.allowed_tools);
+                if !setup.system_prompt.is_empty() {
+                    cli.append_system_prompt =
+                        Some(match cli.append_system_prompt.take().truthy() {
+                            Some(append) => format!("{}\n\n{append}", setup.system_prompt),
+                            None => setup.system_prompt,
+                        });
+                }
+            }
+            Err(error) => {
+                crate::services::analytics::log_event(
+                    "tengu_claude_in_chrome_setup_failed",
+                    serde_json::json!({ "platform": platform.as_str() }),
+                );
+                utils::debug::log_for_debugging(&format!(
+                    "[Claude in Chrome] Error: {}",
+                    crate::utils::errors::js_error_string(&error)
+                ));
+                utils::log::log_error(utils::log::LogError::new(error.to_string()));
+                return Err("Error: Failed to run with Claude in Chrome.\n".to_string());
+            }
+        }
+    } else if auto_enable_claude_in_chrome {
+        match crate::utils::claude_in_chrome::setup::setup_claude_in_chrome() {
+            Ok(setup) => {
+                dynamic_mcp_config.extend(setup.mcp_config);
+
+                // `typeof Bun !== 'undefined' && 'WebView' in Bun`: there is
+                // no Bun WebView.
+                const BUN_WEBVIEW: bool = false;
+                let hint = if crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::WebBrowserTool,
+                ) && BUN_WEBVIEW
+                {
+                    crate::utils::claude_in_chrome::prompt::CLAUDE_IN_CHROME_SKILL_HINT_WITH_WEBBROWSER
+                } else {
+                    crate::utils::claude_in_chrome::prompt::CLAUDE_IN_CHROME_SKILL_HINT
+                };
+                cli.append_system_prompt = Some(match cli.append_system_prompt.take().truthy() {
+                    Some(append) => format!("{append}\n\n{hint}"),
+                    None => hint.to_owned(),
+                });
+            }
+            // Silently skip any errors for the auto-enable
+            Err(error) => utils::debug::log_for_debugging(&format!(
+                "[Claude in Chrome] Error (auto-enable): {}",
+                crate::utils::errors::js_error_string(&error)
+            )),
+        }
+    }
+
+    // CC `main.tsx:2398-2422`: beside an enterprise MCP config, no
+    // `--strict-mcp-config`, and only the dynamic servers it allows. The
+    // errors are red, by stdout's colour level, with no newline.
+    if crate::services::mcp::config::does_enterprise_mcp_config_exist_readonly() {
+        if cli.strict_mcp_config {
+            return Err(chalk::red(
+                "You cannot use --strict-mcp-config when an enterprise MCP config is present",
+            ));
+        }
+        if !crate::services::mcp::config::are_mcp_configs_allowed_with_enterprise_mcp_config(
+            &dynamic_mcp_config,
+        ) {
+            return Err(chalk::red(
+                "You cannot dynamically configure MCP servers when an enterprise MCP config is present",
+            ));
+        }
+    }
+
     Ok((
         McpStartupConfig {
-            dynamic: parsed.servers,
+            dynamic: dynamic_mcp_config,
             strict: cli.strict_mcp_config,
             // CC `main.tsx:2674` asks `isBareMode()`: `CLAUDE_CODE_SIMPLE`
             // counts as the flag does.
             bare: cli.bare || crate::utils::env_utils::is_bare_mode(),
         },
-        warnings,
+        enable_claude_in_chrome,
     ))
 }
 
@@ -2273,7 +2364,7 @@ pub(crate) fn run_pre_action(config: &crate::cli::CliConfig) -> tokio::runtime::
     rt
 }
 
-pub fn run(config: crate::cli::CliConfig) -> ! {
+pub fn run(mut config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     let rt = run_pre_action(&config);
     apply_cli_agents(&argv);
@@ -2317,6 +2408,35 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     {
         bootstrap::state::set_user_msg_opt_in(true);
     }
+
+    // CC `main.tsx:2109-2174`: the prompt files are read once, at launch,
+    // before the `--mcp-config` checks; one that cannot be read ends the
+    // launch on stderr with 1.
+    match utils::system_prompt::resolve_cli_system_prompts(
+        config.system_prompt.as_deref(),
+        config.system_prompt_file.as_deref(),
+        config.append_system_prompt.as_deref(),
+        config.append_system_prompt_file.as_deref(),
+    ) {
+        Ok((system_prompt, append_system_prompt)) => {
+            config.system_prompt = system_prompt;
+            config.system_prompt_file = None;
+            config.append_system_prompt = append_system_prompt;
+            config.append_system_prompt_file = None;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            utils::cleanup_registry::exit_process(1);
+        }
+    }
+    // CC `main.tsx:2190-2422`, before the input is read.
+    let (mcp_startup, enable_claude_in_chrome) = match resolve_mcp_startup_config(&mut config) {
+        Ok(result) => result,
+        Err(error) => {
+            eprint!("{error}");
+            utils::cleanup_registry::exit_process(1);
+        }
+    };
 
     // Maps to: CC `main.tsx:2743-2747`, ahead of `setup()`. For stream-json
     // input CC has stdin itself here, which no interactive launch can use.
@@ -2363,27 +2483,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     );
 
     let startup_settings = Arc::new(get_settings_with_errors());
-    let (mcp_startup, mcp_warnings) = match resolve_mcp_startup_config(&config) {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("{error}");
-            utils::cleanup_registry::exit_process(1);
-        }
-    };
-    for warning in mcp_warnings {
-        eprintln!("{warning}");
-    }
-    // Maps to: CC `main.tsx:2334-2340`. The explicit `--chrome` /
-    // `--no-chrome` is stored for teammates to inherit, and Claude in Chrome
-    // is enabled for a claude.ai subscriber (anyone in an internal build).
-    // `autoEnableClaudeInChrome` (`:2341-2342`, whose cached extension check
-    // records `cachedChromeExtensionInstalled`) and what CC then sets up
-    // (`:2344-2389`: the MCP server, tools and prompt, its events) are not
-    // ported.
-    bootstrap::state::set_chrome_flag_override(config.chrome);
-    let enable_claude_in_chrome = should_enable_claude_in_chrome(config.chrome)
-        && (has_internal_capability(InternalCapability::Authentication)
-            || is_claude_ai_subscriber());
     let mcp_startup = Arc::new(mcp_startup);
     // Maps to CC `Project.shouldSkipPersistence()` cleanupPeriodDays=0 gate.
     bootstrap::state::set_session_persistence_disabled(
@@ -2392,19 +2491,8 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     );
     let workspace_trusted = check_has_trust_dialog_accepted();
 
-    let (system_prompt, append_system_prompt) =
-        match utils::system_prompt::resolve_cli_system_prompts(
-            config.system_prompt.as_deref(),
-            config.system_prompt_file.as_deref(),
-            config.append_system_prompt.as_deref(),
-            config.append_system_prompt_file.as_deref(),
-        ) {
-            Ok((custom, append)) => (custom.map(Arc::<str>::from), append.map(Arc::<str>::from)),
-            Err(error) => {
-                eprintln!("{error}");
-                utils::cleanup_registry::exit_process(1);
-            }
-        };
+    let system_prompt = config.system_prompt.as_deref().map(Arc::<str>::from);
+    let append_system_prompt = config.append_system_prompt.as_deref().map(Arc::<str>::from);
 
     let mut session_launch = commands::resume::resolve_cli_session_launch(
         config.continue_session,

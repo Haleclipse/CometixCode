@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::bootstrap::state::{
     get_chrome_flag_override, get_flag_settings_path, get_inline_plugins,
-    get_main_loop_model_override,
+    get_main_loop_model_override, get_session_bypass_permissions_mode,
 };
 use crate::types::permissions::PermissionMode;
 use crate::utils::bash::shell_quote::quote;
@@ -70,8 +70,6 @@ pub fn get_teammate_command() -> String {
 ///
 /// The `PaneBackendExecutor` copy: no `auto` branch, and `--teammate-mode` is
 /// appended (`:77-78`). See the module doc for the spawnMultiAgent twin.
-/// `getSessionBypassPermissionsMode()` has no Rust state yet; only the
-/// `permissionMode` argument gives `--dangerously-skip-permissions`.
 pub fn build_inherited_cli_flags(
     plan_mode_required: bool,
     permission_mode: Option<PermissionMode>,
@@ -80,7 +78,9 @@ pub fn build_inherited_cli_flags(
 
     // CC `:45-56`.
     if !plan_mode_required {
-        if permission_mode == Some(PermissionMode::BypassPermissions) {
+        if permission_mode == Some(PermissionMode::BypassPermissions)
+            || get_session_bypass_permissions_mode()
+        {
             flags.push("--dangerously-skip-permissions".to_string());
         } else if let Some(PermissionMode::AcceptEdits) = permission_mode {
             flags.push("--permission-mode acceptEdits".to_string());

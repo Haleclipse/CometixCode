@@ -162,9 +162,7 @@ pub fn resolve_teammate_model(input_model: Option<&str>, leader_model: Option<&s
 ///   * it emits NO `--teammate-mode`.
 /// `spawnMultiAgent.ts:52` imports only `buildInheritedEnvVars` from spawnUtils,
 /// so these handlers never see the other copy. The CLI overrides are read
-/// from the session state, as CC's are; `getSessionBypassPermissionsMode()`
-/// has no Rust state yet, so only the `permissionMode` argument gives
-/// `--dangerously-skip-permissions`.
+/// from the session state, as CC's are.
 fn build_inherited_cli_flags(
     plan_mode_required: bool,
     permission_mode: Option<PermissionMode>,
@@ -173,7 +171,9 @@ fn build_inherited_cli_flags(
 
     // CC `:217-231` — plan mode takes precedence over bypass for safety.
     if !plan_mode_required {
-        if permission_mode == Some(PermissionMode::BypassPermissions) {
+        if permission_mode == Some(PermissionMode::BypassPermissions)
+            || crate::bootstrap::state::get_session_bypass_permissions_mode()
+        {
             flags.push("--dangerously-skip-permissions".to_string());
         } else if permission_mode == Some(PermissionMode::AcceptEdits) {
             flags.push("--permission-mode acceptEdits".to_string());

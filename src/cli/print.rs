@@ -305,10 +305,10 @@ pub fn run(config: &CliConfig) -> i32 {
     if let Err(error) = validate_headless_options(config) {
         return fail(&error);
     }
-    // CC `main.tsx:2108-2170`: the prompt files are read once, at launch,
+    // CC `main.tsx:2109-2174`: the prompt files are read once, at launch,
     // and every ask gets their text; one that cannot be read ends the launch
     // on stderr with 1.
-    let config = &match crate::utils::system_prompt::resolve_cli_system_prompts(
+    let mut config = match crate::utils::system_prompt::resolve_cli_system_prompts(
         config.system_prompt.as_deref(),
         config.system_prompt_file.as_deref(),
         config.append_system_prompt.as_deref(),
@@ -326,22 +326,46 @@ pub fn run(config: &CliConfig) -> i32 {
             return 1;
         }
     };
-    // CC `main.tsx:2218-2420`: the `--mcp-config` checks end the launch on
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(&format!("failed to initialize async runtime: {error}")),
+    };
+    // Publish this session runtime as the process runtime (PORTING.md § "Node
+    // 异步模型 → tokio" A3: every entrypoint publishes). CC's `void <promise>`
+    // detach semantics are process-lifetime in print mode too — cli/print.ts
+    // serves the same AgentTool/teammate detach paths as the REPL. Print
+    // branches at cli/dispatch.rs BEFORE main.rs::run() ever publishes, and
+    // inside tool execution the ambient runtime is a per-query current_thread
+    // runtime (`query.rs#spawn_query`), so without this publish
+    // `runtime_handle_for_detached_work()` has nothing process-lifetime to
+    // hand out and a background Agent in a stream-json multi-turn session dies
+    // with its turn (#150, headless re-creation). This current_thread runtime
+    // IS the process runtime here: it is block_on-driven for the whole session
+    // (every branch below), so tasks spawned onto its handle DO progress.
+    // (Secondary native-Rust precedent: grok-build registers its
+    // process-lifetime handle from every agent entrypoint, idempotently.)
+    //
+    // It is published before the launch's `--mcp-config` checks: Claude in
+    // Chrome's native host install there is a `void` that runs once the
+    // session drives the runtime, as CC's runs on the event loop. Nothing
+    // between here and the first `block_on` waits on work spawned onto it.
+    crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+    // CC `main.tsx:2216-2422`: the `--mcp-config` checks end the launch on
     // stderr with 1 before the input is read, and servers the enterprise
-    // policy blocks are a warning on stderr (`:2325-2329`). The configured
-    // servers are read later (`resolve_headless_mcp_configs`).
-    let mcp_startup = match crate::main::resolve_mcp_startup_config(config) {
-        Ok((startup, warnings)) => {
-            for warning in warnings {
-                eprintln!("{warning}");
-            }
-            startup
-        }
+    // policy blocks are a warning on stderr (`:2325-2329`). Claude in Chrome
+    // (`--chrome`) adds its server, tools and prompt between them. The
+    // configured servers are read later (`resolve_headless_mcp_configs`).
+    let mcp_startup = match crate::main::resolve_mcp_startup_config(&mut config) {
+        Ok((startup, _)) => startup,
         Err(error) => {
-            eprintln!("{error}");
+            eprint!("{error}");
             return 1;
         }
     };
+    let config = &config;
     // CC `main.tsx:2566-2634`: the launch's tool permission context, with its
     // warnings on stderr, before the input is read; the headless initial
     // state takes it (`:3701-3731`). A throw there rejects the action, which
@@ -414,28 +438,6 @@ pub fn run(config: &CliConfig) -> i32 {
     // CC `main.tsx:3162`, ahead of the headless branch: `--brief` and
     // `CLAUDE_CODE_BRIEF` opt a print session in too.
     crate::main::maybe_activate_brief(config.brief);
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => return fail(&format!("failed to initialize async runtime: {error}")),
-    };
-    // Publish this session runtime as the process runtime (PORTING.md § "Node
-    // 异步模型 → tokio" A3: every entrypoint publishes). CC's `void <promise>`
-    // detach semantics are process-lifetime in print mode too — cli/print.ts
-    // serves the same AgentTool/teammate detach paths as the REPL. Print
-    // branches at cli/dispatch.rs BEFORE main.rs::run() ever publishes, and
-    // inside tool execution the ambient runtime is a per-query current_thread
-    // runtime (`query.rs#spawn_query`), so without this publish
-    // `runtime_handle_for_detached_work()` has nothing process-lifetime to
-    // hand out and a background Agent in a stream-json multi-turn session dies
-    // with its turn (#150, headless re-creation). This current_thread runtime
-    // IS the process runtime here: it is block_on-driven for the whole session
-    // (every branch below), so tasks spawned onto its handle DO progress.
-    // (Secondary native-Rust precedent: grok-build registers its
-    // process-lifetime handle from every agent entrypoint, idempotently.)
-    crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
     // Maps to CC `entrypoints/init.ts:110`, as in `main::run`.
     crate::main::start_oauth_account_info_populate(runtime.handle());
     // CC `main.tsx:3352-3356`: the LSP manager, before `--init-only` (`:3643`)

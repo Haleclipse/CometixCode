@@ -1,14 +1,8 @@
-//! Maps to: CC `utils/claudeInChrome/setup.ts`.
+//! Maps to: CC `utils/claudeInChrome/setup.ts`, the whole file.
 //!
-//! Ported: `shouldEnableClaudeInChrome`, the native host install
-//! (`getNativeMessagingHostsDirs`, `installChromeNativeHostManifest`,
-//! `registerWindowsNativeHosts`, `createWrapperScript`) and
-//! `isChromeExtensionInstalled`. `setupClaudeInChrome` (the MCP server, tools
-//! and system prompt, and the install's caller),
-//! `shouldAutoEnableClaudeInChrome` and
-//! `isChromeExtensionInstalled_CACHED_MAY_BE_STALE` are not, so nothing
-//! installs the native host yet. Paths that leave the process (the manifest's
+//! Paths that leave the process (the manifest's
 //! `path`, the registry value) are joined as Node's `path.join` joins them.
+//! A test build installs nothing and scans no browser profile of the host.
 //!
 //! @cometix offset: the native host is registered as
 //! `dev.cometix.cometix_code_browser_extension` where CC registers
@@ -78,6 +72,118 @@ pub fn should_enable_claude_in_chrome(chrome_flag: Option<bool>) -> bool {
     }
 
     false
+}
+
+/// Maps to: CC `setup.ts:70` `shouldAutoEnable`, the memo.
+static SHOULD_AUTO_ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Maps to: CC `setup.ts:72-84` `shouldAutoEnableClaudeInChrome`, once per
+/// process: an interactive session, the extension found (as last cached),
+/// and the internal audience (`USER_TYPE === 'ant'`) or the
+/// `tengu_chrome_auto_enable` gate.
+pub fn should_auto_enable_claude_in_chrome() -> bool {
+    *SHOULD_AUTO_ENABLE.get_or_init(|| {
+        crate::bootstrap::state::get_is_interactive()
+            && is_chrome_extension_installed_cached_may_be_stale()
+            && (has_internal_capability(InternalCapability::Tools)
+                || crate::services::analytics::growthbook::get_feature_value_cached_may_be_stale(
+                    "tengu_chrome_auto_enable",
+                    false,
+                ))
+    })
+}
+
+/// Maps to: CC `setupClaudeInChrome`'s result (`setup.ts:91-95`): the MCP
+/// server's dynamic config, the tools to allow, the system prompt.
+pub struct ClaudeInChromeSetup {
+    pub mcp_config: indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>,
+    pub allowed_tools: Vec<String>,
+    pub system_prompt: String,
+}
+
+/// Maps to: CC `setup.ts:91-171` `setupClaudeInChrome`: the Claude in Chrome
+/// MCP server (this binary, `--claude-in-chrome-mcp`, with
+/// `CLAUDE_CHROME_PERMISSION_MODE=skip_all_permission_checks` when the
+/// session bypasses permissions), its tools, its system prompt; and, run on
+/// after it returns and best-effort, the wrapper script and the native host
+/// manifest that point Chrome at `--chrome-native-host`.
+///
+/// This port is one binary, so CC's native build branch
+/// (`isInBundledMode()`) is the one taken; the other runs `cli.js` under
+/// Node. Fails where `process.execPath` cannot be read, which CC cannot.
+pub fn setup_claude_in_chrome() -> anyhow::Result<ClaudeInChromeSetup> {
+    use crate::services::mcp::types::{ConfigScope, ScopedMcpServerConfig, Transport};
+
+    let allowed_tools = crate::utils::claude_for_chrome_mcp::BROWSER_TOOLS
+        .iter()
+        .map(|tool| {
+            format!(
+                "mcp__claude-in-chrome__{}",
+                tool["name"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+
+    let mut env = indexmap::IndexMap::new();
+    if crate::bootstrap::state::get_session_bypass_permissions_mode() {
+        env.insert(
+            "CLAUDE_CHROME_PERMISSION_MODE".to_owned(),
+            "skip_all_permission_checks".to_owned(),
+        );
+    }
+    let has_env = !env.is_empty();
+
+    let exec_path = std::env::current_exe()?.to_string_lossy().into_owned();
+
+    // Create a wrapper script that calls the same binary with --chrome-native-host. This
+    // is needed because the native host manifest "path" field cannot contain arguments.
+    let exec_command = format!("\"{exec_path}\" --chrome-native-host");
+
+    // Run asynchronously without blocking; best-effort so swallow errors
+    if !cfg!(test) {
+        let wrapper_script = create_wrapper_script(&exec_command);
+        drop(run_to_end(async move {
+            let installed = match wrapper_script.await {
+                Ok(manifest_binary_path) => {
+                    install_chrome_native_host_manifest(&manifest_binary_path).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = installed {
+                crate::utils::debug::log_for_debugging_with_level(
+                    &format!("[Claude in Chrome] Failed to install native host: Error: {error}"),
+                    crate::utils::debug::DebugLogLevel::Error,
+                );
+            }
+        }));
+    }
+
+    let mut mcp_config = indexmap::IndexMap::new();
+    mcp_config.insert(
+        super::common::CLAUDE_IN_CHROME_MCP_SERVER_NAME.to_owned(),
+        ScopedMcpServerConfig {
+            scope: ConfigScope::Dynamic,
+            transport: Transport::Stdio,
+            name: None,
+            command: Some(exec_path),
+            args: vec!["--claude-in-chrome-mcp".to_owned()],
+            env: has_env.then_some(env),
+            url: None,
+            headers: None,
+            headers_helper: None,
+            oauth: None,
+            ide_name: None,
+            ide_running_in_windows: None,
+            auth_token: None,
+            id: None,
+            plugin_source: None,
+        },
+    );
+    Ok(ClaudeInChromeSetup {
+        mcp_config,
+        allowed_tools,
+        system_prompt: super::prompt::get_chrome_system_prompt().to_owned(),
+    })
 }
 
 /// Maps to: CC `setup.ts:177-189` `getNativeMessagingHostsDirs`: where the
@@ -272,9 +378,14 @@ fn register_windows_native_hosts(manifest_path: &Path) {
 /// `<config home>/chrome/chrome-native-host` (Windows: `.bat`), a script that
 /// runs `command`, unless it already holds exactly that, and returns its
 /// path. Chrome's manifest `path` cannot carry arguments, so the manifest
-/// points here. Private in CC; public here until its caller in this file,
-/// `setupClaudeInChrome`, is ported.
-pub async fn create_wrapper_script(command: &str) -> std::io::Result<PathBuf> {
+/// points here.
+///
+/// As the async function runs up to its first `await` when called, the
+/// platform, the path and the script are taken here; the returned future
+/// does the file work.
+fn create_wrapper_script(
+    command: &str,
+) -> impl std::future::Future<Output = std::io::Result<PathBuf>> + Send + 'static {
     let platform = get_platform();
     let chrome_dir = join_path(&get_claude_config_home_dir(), Path::new("chrome"));
     let wrapper_path = if platform == Platform::Windows {
@@ -293,37 +404,74 @@ pub async fn create_wrapper_script(command: &str) -> std::io::Result<PathBuf> {
         )
     };
 
-    // Check if content matches to avoid unnecessary writes
-    let existing_content = tokio::fs::read(&wrapper_path)
-        .await
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    if existing_content.as_deref() == Some(script_content.as_str()) {
-        return Ok(wrapper_path);
-    }
-
-    tokio::fs::create_dir_all(&chrome_dir)
-        .await
-        .map_err(|error| native_fs_error(error, "mkdir", &chrome_dir, None))?;
-    tokio::fs::write(&wrapper_path, &script_content)
-        .await
-        .map_err(|error| native_fs_error(error, "open", &wrapper_path, None))?;
-
-    if platform != Platform::Windows {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            tokio::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
-                .await
-                .map_err(|error| native_fs_error(error, "chmod", &wrapper_path, None))?;
+    async move {
+        // Check if content matches to avoid unnecessary writes
+        let existing_content = tokio::fs::read(&wrapper_path)
+            .await
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        if existing_content.as_deref() == Some(script_content.as_str()) {
+            return Ok(wrapper_path);
         }
+
+        tokio::fs::create_dir_all(&chrome_dir)
+            .await
+            .map_err(|error| native_fs_error(error, "mkdir", &chrome_dir, None))?;
+        tokio::fs::write(&wrapper_path, &script_content)
+            .await
+            .map_err(|error| native_fs_error(error, "open", &wrapper_path, None))?;
+
+        if platform != Platform::Windows {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                tokio::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
+                    .await
+                    .map_err(|error| native_fs_error(error, "chmod", &wrapper_path, None))?;
+            }
+        }
+
+        log_for_debugging(&format!(
+            "[Claude in Chrome] Created Chrome native host wrapper script: {}",
+            wrapper_path.display()
+        ));
+        Ok(wrapper_path)
+    }
+}
+
+/// Maps to: CC `setup.ts:362-383` `isChromeExtensionInstalled_CACHED_MAY_BE_STALE`:
+/// the cached answer at once, while a check in the background caches a
+/// positive one. Only positive detections are persisted: a negative may come
+/// from a machine that shares `~/.claude.json` but has no local Chrome, and
+/// caching it would stop auto-enable for every machine that reads that
+/// config. A test build does not run the check (it reads the host's browser
+/// profiles).
+fn is_chrome_extension_installed_cached_may_be_stale() -> bool {
+    // Update cache in background without blocking
+    if !cfg!(test) {
+        let check = is_chrome_extension_installed();
+        drop(run_to_end(async move {
+            let snapshot = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            let checked = tokio::task::spawn_blocking(move || snapshot.sync_scope(check)).await;
+            // Only persist positive detections — see the doc. The cost of a stale
+            // `true` is one silent MCP connection attempt per session; the cost of a
+            // stale `false` is auto-enable never working again without manual repair.
+            let Ok(Ok(true)) = checked else {
+                return;
+            };
+            let config = load_global_config();
+            if config.cached_chrome_extension_installed != Some(true) {
+                let _ = crate::utils::config::save_global_config(|config| {
+                    config.cached_chrome_extension_installed = Some(true);
+                });
+            }
+        }));
     }
 
-    log_for_debugging(&format!(
-        "[Claude in Chrome] Created Chrome native host wrapper script: {}",
-        wrapper_path.display()
-    ));
-    Ok(wrapper_path)
+    // Return cached value immediately from disk
+    load_global_config()
+        .cached_chrome_extension_installed
+        .unwrap_or(false)
 }
 
 /// Maps to: CC `setup.ts:391-400` `isChromeExtensionInstalled`. As the async

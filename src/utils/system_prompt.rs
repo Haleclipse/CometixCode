@@ -138,7 +138,7 @@ pub fn build_effective_system_prompt(args: BuildEffectiveSystemPromptArgs<'_>) -
 
 /// Resolve CLI system-prompt flags (inline text or file contents).
 ///
-/// Maps to: CC `main.tsx:2108-2170`, the launch block both the REPL and print
+/// Maps to: CC `main.tsx:2109-2174`, the launch block both the REPL and print
 /// read the flags through. An error is the line CC writes to stderr before
 /// `process.exit(1)`.
 pub fn resolve_cli_system_prompts(

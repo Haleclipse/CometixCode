@@ -652,6 +652,10 @@ pub struct GlobalConfig {
     pub has_completed_claude_in_chrome_onboarding: Option<bool>,
     /// Maps to CC `utils/config.ts` `GlobalConfig.claudeInChromeDefaultEnabled`.
     pub claude_in_chrome_default_enabled: Option<bool>,
+    /// Maps to CC `utils/config.ts:497`
+    /// `GlobalConfig.cachedChromeExtensionInstalled`: cached result of
+    /// whether Chrome extension is installed.
+    pub cached_chrome_extension_installed: Option<bool>,
     /// Maps to CC `utils/config.ts:500-503` `GlobalConfig.chromeExtension`:
     /// Chrome extension pairing state (persisted across sessions).
     pub chrome_extension: Option<ChromeExtension>,
@@ -925,6 +929,7 @@ impl Default for GlobalConfig {
             has_reset_auto_mode_opt_in_for_default_offer: None,
             has_completed_claude_in_chrome_onboarding: None,
             claude_in_chrome_default_enabled: None,
+            cached_chrome_extension_installed: None,
             chrome_extension: None,
             theme: None,
             editor_mode: None,

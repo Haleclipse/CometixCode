@@ -154,6 +154,9 @@ static INLINE_PLUGINS: LazyLock<RwLock<Vec<PathBuf>>> = LazyLock::new(|| RwLock:
 /// Maps to: CC `bootstrap/state.ts` `chromeFlagOverride`.
 static CHROME_FLAG_OVERRIDE: LazyLock<RwLock<Option<bool>>> = LazyLock::new(|| RwLock::new(None));
 static USE_COWORK_PLUGINS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
+/// Maps to: CC `bootstrap/state.ts:133,357` `sessionBypassPermissionsMode`.
+static SESSION_BYPASS_PERMISSIONS_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ADDITIONAL_DIRECTORIES_FOR_CLAUDE_MD: LazyLock<RwLock<Vec<PathBuf>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 /// Maps to CC `STATE.allowedSettingSources`; policy/flag are added by the
@@ -689,6 +692,19 @@ pub fn set_use_cowork_plugins(value: bool) {
         *slot = value;
     }
     crate::utils::settings::settings_cache::reset_settings_cache();
+}
+
+/// Maps to: CC `bootstrap/state.ts:1264-1266`
+/// `setSessionBypassPermissionsMode`: whether the launch's CLI permission
+/// mode is `bypassPermissions`.
+pub fn set_session_bypass_permissions_mode(enabled: bool) {
+    SESSION_BYPASS_PERMISSIONS_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Maps to: CC `bootstrap/state.ts:1268-1270`
+/// `getSessionBypassPermissionsMode`.
+pub fn get_session_bypass_permissions_mode() -> bool {
+    SESSION_BYPASS_PERMISSIONS_MODE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 // ---------------------------------------------------------------------------

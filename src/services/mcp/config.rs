@@ -1272,6 +1272,22 @@ pub fn does_enterprise_mcp_config_exist_readonly() -> bool {
     super::utils::get_enterprise_mcp_file_path_readonly().is_file()
 }
 
+/// Maps to: CC `services/mcp/config.ts:1494-1504`
+/// `areMcpConfigsAllowedWithEnterpriseMcpConfig`: dynamic configs are allowed
+/// beside an enterprise MCP config only when every one is the VS Code
+/// extension's SDK server.
+pub fn are_mcp_configs_allowed_with_enterprise_mcp_config(
+    configs: &indexmap::IndexMap<String, ScopedMcpServerConfig>,
+) -> bool {
+    // NOTE: While all SDK MCP servers should be safe from a security perspective, we are still discussing
+    // what the best way to do this is. In the meantime, we are limiting this to claude-vscode for now to
+    // unbreak the VSCode extension for certain enterprise customers who have enterprise MCP config enabled.
+    configs.values().all(|config| {
+        config.transport == crate::services::mcp::types::Transport::Sdk
+            && config.name.as_deref() == Some("claude-vscode")
+    })
+}
+
 /// Shared/eager JS Promise carrier at the source's fetch call sites. This
 /// carries the already-existing claude.ai fetch, without another fetch/cache.
 pub(super) type McpConfigPromise = futures::future::Shared<
