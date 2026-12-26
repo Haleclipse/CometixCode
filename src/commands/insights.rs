@@ -33,8 +33,10 @@
 //!
 //! JS strings are UTF-16: lengths and `slice` count code units, and a cut
 //! through a surrogate pair leaves U+FFFD where CC keeps the lone half.
-//! `toLocaleString()` writes numbers in en-US, as elsewhere in the port
-//! (CC uses the runtime's default locale).
+//! `toLocaleString()` writes numbers in en-US: what CC's native build (Bun)
+//! always writes, whatever the locale, and what CC itself pins for the same
+//! kind of number elsewhere (`utils/format.ts`, `utils/tokenBudget.ts`). Its
+//! npm build on Node follows `LANG`.
 //!
 //! The file I/O CC awaits, yielding to its event loop between batches, runs
 //! on blocking workers, so the executor awaiting the report (the REPL's
