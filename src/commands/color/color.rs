@@ -202,7 +202,8 @@ mod tests {
             serde_json::json!({"type":"agent-color", "agentColor":"green", "sessionId":"color-session"})
         );
         assert!(rows[1..].iter().all(|row| row["agentColor"] == "default"));
-        let restored = crate::utils::session_storage::load_session_structured_from_path(&path);
+        let restored =
+            crate::utils::session_storage::load_session_structured_from_path(&path, None);
         assert_eq!(
             restored
                 .agent_colors

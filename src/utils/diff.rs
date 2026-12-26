@@ -154,24 +154,6 @@ struct LineDiffPart {
     lines: Vec<String>,
 }
 
-fn line_tokens(value: &str) -> Vec<&str> {
-    if value.is_empty() {
-        return Vec::new();
-    }
-    let mut tokens = Vec::new();
-    let mut start = 0;
-    for (index, byte) in value.bytes().enumerate() {
-        if byte == b'\n' {
-            tokens.push(&value[start..=index]);
-            start = index + 1;
-        }
-    }
-    if start < value.len() {
-        tokens.push(&value[start..]);
-    }
-    tokens
-}
-
 /// `buildValues` (`diff/libesm/diff/base.js:226-250`) with each component's
 /// lines kept apart, as `structuredPatch` splits them back out of its value.
 fn build_line_diff_parts(
@@ -222,8 +204,8 @@ fn npm_line_diff_with_timeout(
     new: &str,
     timeout: std::time::Duration,
 ) -> Option<Vec<LineDiffPart>> {
-    let old_tokens = line_tokens(old);
-    let new_tokens = line_tokens(new);
+    let old_tokens = crate::utils::jsdiff::tokenize_lines(old);
+    let new_tokens = crate::utils::jsdiff::tokenize_lines(new);
     let components = crate::utils::jsdiff::diff_tokens(&old_tokens, &new_tokens, Some(timeout))?;
     Some(build_line_diff_parts(components, &new_tokens, &old_tokens))
 }

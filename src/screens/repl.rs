@@ -9127,17 +9127,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     user_input_baseline_ref_for_submit.set(baseline);
                     user_input_on_processing_for_submit.set(Some(first_command.value.clone()));
                 }
-                // CC `processSlashCommand.tsx:1170` awaits an MCP prompt
-                // command's `getPromptForCommand` inside `processUserInput`;
-                // the port fetches it here, then runs the rest of
+                // CC `processSlashCommand.tsx:1170` awaits a prompt command's
+                // `getPromptForCommand` inside `processUserInput`; for one
+                // whose prompt is awaited work (an MCP prompt, /insights) the
+                // port fetches it here, then runs the rest of
                 // `processUserInput` on it.
-                let mcp_prompt = (queued_commands.len() == 1
+                let awaited_prompt = (queued_commands.len() == 1
                     && first_command.mode == "prompt"
                     && !first_command.skip_slash_commands)
                     .then(|| crate::utils::slash_command_parsing::parse_slash_command(&first_command.value))
                     .flatten()
                     .and_then(|parsed| {
-                        crate::services::mcp::client::find_mcp_prompt_command(
+                        crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
                             &parsed.name,
                             &commands_for_submit,
                         )
@@ -9167,7 +9168,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // messages (`handlePromptSubmit.ts:503-512`); this branch does
                 // not, as no command reaching it has an origin: only channel
                 // messages carry one, and they skip slash commands.
-                let mut result = if let Some((mcp_command, args)) = mcp_prompt {
+                let mut result = if let Some((awaited_command, args)) = awaited_prompt {
                     let turn_id = first_command
                         .uuid
                         .clone()
@@ -9185,9 +9186,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // error (`processSlashCommand.tsx:989-1003`), which reach
                     // `onQuery` below without a query. A typed command has no
                     // preceding blocks.
-                    let mut processed = crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
+                    let mut processed = crate::utils::process_user_input::process_slash_command::process_awaited_prompt_slash_command(
                         Some(turn_id),
-                        &mcp_command,
+                        &awaited_command,
                         &args,
                         &command_context,
                         images.content_blocks,

@@ -1640,19 +1640,23 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .input_string()
             .is_some_and(|input| input.starts_with('/')))
     .then(|| prompt.to_json());
-    // An MCP prompt command: CC awaits its `getPromptForCommand` inside
+    // A prompt command whose prompt is awaited work (an MCP prompt,
+    // /insights): CC awaits its `getPromptForCommand` inside
     // `processUserInput` (`processSlashCommand.tsx:1170`); the port fetches
     // it first, as the REPL does, and the result takes the same hook tail
     // (`processUserInput.ts:174-262`). A block input's command is its last
     // text block (`inputString`, `:338-344`).
-    let mcp_prompt = prompt
+    let awaited_prompt = prompt
         .input_string()
         .filter(|input| input.starts_with('/'))
         .and_then(crate::utils::slash_command_parsing::parse_slash_command)
         .and_then(|parsed| {
-            crate::services::mcp::client::find_mcp_prompt_command(&parsed.name, &context.commands)
-                .filter(|command| crate::commands::is_command_enabled(command))
-                .map(|command| (command.clone(), parsed.args))
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                &parsed.name,
+                &context.commands,
+            )
+            .filter(|command| crate::commands::is_command_enabled(command))
+            .map(|command| (command.clone(), parsed.args))
         });
     // CC `QueryEngine.ts:425`: the SDK message's own id is the submitted
     // message's (`uuid || randomUUID()`, so an empty one is none).
@@ -1660,7 +1664,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         .as_ref()
         .and_then(|input| input.uuid.clone())
         .filter(|uuid| !uuid.is_empty());
-    let submitted = if let Some((mcp_command, args)) = mcp_prompt {
+    let submitted = if let Some((awaited_command, args)) = awaited_prompt {
         // CC `processUserInput.ts:151` reads `appState` ahead of the awaited
         // dispatch (`:153`) and hands that read's mode to the hooks (`:184`).
         let permission_mode = context.get_app_state().tool_permission_context.mode;
@@ -1668,13 +1672,13 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // images' metadata message follows the command's
         // (`processUserInput.ts:533-550`), ahead of the hooks.
         let mut processed =
-            crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
+            crate::utils::process_user_input::process_slash_command::process_awaited_prompt_slash_command(
                 Some(
                     submitted_uuid
                         .clone()
                         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 ),
-                &mcp_command,
+                &awaited_command,
                 &args,
                 &context,
                 // Headless input carries no pasted images.

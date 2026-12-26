@@ -292,6 +292,31 @@ impl std::fmt::Display for TelemetrySafeError {
 
 impl std::error::Error for TelemetrySafeError {}
 
+/// The `TypeError` the JS engine throws where CC's code reads a property of
+/// `null`/`undefined` or calls a method a value does not have, with V8's
+/// message (`Cannot read properties of undefined (reading 'replace')`,
+/// `s.replace is not a function`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsTypeError {
+    pub message: String,
+}
+
+impl JsTypeError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for JsTypeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JsTypeError {}
+
 /// What the MCP SDK rejects a request with when it is no `McpError`: an error
 /// of its transports, of the `fetch` under them, or of the result's schema.
 /// It is put over rmcp's own error as its context, where there is one.
@@ -324,6 +349,7 @@ impl std::fmt::Display for McpSdkError {
 ///   `McpToolCallError` (`services/mcp/client.ts:152-186`) set their own
 ///   names.
 /// - [`McpSdkError`] is what an MCP request rejects with otherwise.
+/// - [`JsTypeError`] is the engine's own `TypeError`.
 pub fn js_error_string(error: &anyhow::Error) -> String {
     let (name, message) = js_error_name_and_message(error);
     format!("{name}: {message}")
@@ -346,6 +372,9 @@ pub fn js_error_name_and_message(error: &anyhow::Error) -> (&'static str, String
     }
     if let Some(error) = error.downcast_ref::<TelemetrySafeError>() {
         return ("TelemetrySafeError", error.to_string());
+    }
+    if let Some(error) = error.downcast_ref::<JsTypeError>() {
+        return ("TypeError", error.to_string());
     }
     if let Some(error) = error.downcast_ref::<McpSdkError>() {
         // Neither `StreamableHTTPError` (`client/streamableHttp.js:12-16`)

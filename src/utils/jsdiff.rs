@@ -12,6 +12,9 @@
 //!   given), run on it.
 //! - `diff_words_with_space` is `libesm/diff/word.js:282-296`, as
 //!   `components/StructuredDiff/Fallback.tsx:209-218` calls it.
+//! - `tokenize_lines` and `diff_lines` are `libesm/diff/line.js`; the line
+//!   diff under `utils/diff.rs`'s `structuredPatch` uses the same tokens,
+//!   and `commands/insights.ts` calls `diffLines`.
 //!
 //! Only what CC passes exists here: no `oneChangePerToken`, `comparator`,
 //! `ignoreCase` (Fallback passes `false`), `maxEditLength` or callback mode.
@@ -291,4 +294,36 @@ pub(crate) fn diff_words_with_space(old_str: &str, new_str: &str) -> Vec<ChangeO
             }
         })
         .collect()
+}
+
+/// Maps to: `tokenize` (`line.js:44-65`) without `stripTrailingCr` or
+/// `newlineIsToken`, which no caller passes: each line with its `\n` (a
+/// `\r\n` stays whole, as the split separator `/(\n|\r\n)/` keeps it), the
+/// last line without one, and no tokens for an empty string, so
+/// `removeEmpty` finds nothing to drop.
+pub(crate) fn tokenize_lines(value: &str) -> Vec<&str> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        if byte == b'\n' {
+            tokens.push(&value[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < value.len() {
+        tokens.push(&value[start..]);
+    }
+    tokens
+}
+
+/// Maps to: `diffLines(oldStr, newStr)` (`line.js:36-38`) without options,
+/// through the base `diff` (`base.js:2-19`): the components in order. Their
+/// values are left out, as the caller, `commands/insights.ts:570-573`, reads
+/// only `count`, `added` and `removed`; without a timeout the Myers loop
+/// always ends.
+pub(crate) fn diff_lines(old_str: &str, new_str: &str) -> Vec<Component> {
+    diff_tokens(&tokenize_lines(old_str), &tokenize_lines(new_str), None).unwrap_or_default()
 }

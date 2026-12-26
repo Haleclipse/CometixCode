@@ -979,7 +979,7 @@ pub(crate) fn get_agent_transcript_from_path(
     path: &Path,
     agent_id: &str,
 ) -> Option<AgentTranscript> {
-    let session = load_session_structured_from_path(path);
+    let session = load_session_structured_from_path(path, None);
     let agent_message_uuids = session
         .message_order
         .iter()
@@ -1393,7 +1393,7 @@ pub fn load_full_log(log: &LogOption) -> LogOption {
     let Some(session_file) = log.full_path.as_deref() else {
         return log.clone();
     };
-    let session = load_session_structured_from_path(session_file);
+    let session = load_session_structured_from_path(session_file, None);
     if session.messages.is_empty() {
         return log.clone();
     }
@@ -1766,7 +1766,8 @@ pub fn load_same_repo_message_logs(worktree_paths: &[String]) -> Vec<LogOption> 
 }
 
 /// Maps to: CC `loadAllProjectsMessageLogs` (`sessionStorage.ts:3963-3976`)
-/// without `skipIndex` (only the unported /insights passes it).
+/// without `skipIndex`, which no caller passes (/insights scans the session
+/// files itself, `commands/insights.ts:2755-2789`).
 pub fn load_all_projects_message_logs() -> Vec<LogOption> {
     load_all_projects_message_logs_progressive().logs
 }
@@ -1957,51 +1958,236 @@ fn get_stat_only_logs_for_worktrees(worktree_paths: &[String]) -> Vec<LogOption>
     deduplicate_logs_by_session_id(all_logs)
 }
 
-/// Maps to: CC `getSessionFilesLite` (`sessionStorage.ts:4975-5016`) with
-/// `getSessionFilesWithMtime` (`:4526-4569`): every regular file (a symlink
-/// is not one) named `<uuid>.jsonl`, newest mtime first, a truthy `limit`
-/// keeping that many, built as lite logs, by `sortLogs` and numbered. The
-/// times are Node's `Stats` dates, whole milliseconds: `mtime`, and
-/// `birthtime` as `created` (the epoch where the file system keeps none).
+/// Maps to: CC `getSessionFilesWithMtime`'s values (`sessionStorage.ts:4529`).
+#[derive(Clone, Debug)]
+pub struct SessionFileInfo {
+    pub path: PathBuf,
+    pub mtime: std::time::SystemTime,
+    pub ctime: std::time::SystemTime,
+    pub size: u64,
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:4526-4569` `getSessionFilesWithMtime`:
+/// session ID → the file, for every regular file (a symlink is not one)
+/// named `<uuid>.jsonl`, in the order the directory is read (CC inserts in
+/// the order its stats complete; callers sort by mtime, so only files with
+/// the same mtime can come out in another order). A directory that cannot be read
+/// has none; a file that cannot be stat'ed is logged and left out. The times
+/// are Node's `Stats` dates, whole milliseconds: `mtime`, and `birthtime` as
+/// `ctime` (the epoch where the file system keeps none).
+pub fn get_session_files_with_mtime(
+    project_dir: &Path,
+) -> indexmap::IndexMap<String, SessionFileInfo> {
+    let mut session_files_map = indexmap::IndexMap::new();
+    let Ok(dirents) = std::fs::read_dir(project_dir) else {
+        // Directory doesn't exist - return empty map
+        return session_files_map;
+    };
+
+    let mut candidates = Vec::new();
+    for dirent in dirents.filter_map(Result::ok) {
+        if !dirent.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(name) = dirent.file_name().into_string() else {
+            continue;
+        };
+        let Some(session_id) = name.strip_suffix(".jsonl").filter(|id| validate_uuid(id)) else {
+            continue;
+        };
+        candidates.push((session_id.to_string(), project_dir.join(&name)));
+    }
+
+    for (session_id, file_path) in candidates {
+        let stats = std::fs::metadata(&file_path).map(crate::utils::fs_operations::FsStats::from);
+        match stats.and_then(|stats| Ok((stats.mtime()?, stats))) {
+            Ok((mtime, stats)) => {
+                session_files_map.insert(
+                    session_id,
+                    SessionFileInfo {
+                        ctime: stats.birthtime().unwrap_or(std::time::UNIX_EPOCH),
+                        path: file_path,
+                        mtime,
+                        size: stats.size,
+                    },
+                );
+            }
+            Err(_) => crate::utils::debug::log_for_debugging(&format!(
+                "Failed to stat session file: {}",
+                file_path.display()
+            )),
+        }
+    }
+
+    session_files_map
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:4598-4699`
+/// `loadAllLogsFromSessionFile`: a full log for each leaf of the file, every
+/// leaf kept, its chain followed by the messages whose parent it is (none of
+/// them a leaf) in timestamp order. The session-scoped fields are read by
+/// the leaf's session ID. A timestamp that does not parse dates the log at
+/// the epoch (CC's is an invalid `Date`; /insights tells them apart from
+/// the timestamps themselves), and a trailing message whose timestamp is not
+/// a string sorts first (CC's comparator calls it equal to any other).
+pub fn load_all_logs_from_session_file(
+    session_file: &Path,
+    project_path_override: Option<&str>,
+) -> Vec<LogOption> {
+    let session = load_session_structured_from_path(
+        session_file,
+        Some(LoadTranscriptFileOptions {
+            keep_all_leaves: true,
+        }),
+    );
+
+    if session.messages.is_empty() {
+        return Vec::new();
+    }
+
+    let mut leaf_messages = Vec::new();
+    // Build parentUuid → children index once (O(n)), so trailing-message
+    // lookup is O(1) per leaf.
+    let mut children_by_parent: HashMap<&str, Vec<&serde_json::Value>> = HashMap::new();
+    for uuid in &session.message_order {
+        let Some(msg) = session.messages.get(uuid) else {
+            continue;
+        };
+        if session.leaf_uuids.contains(uuid) {
+            leaf_messages.push((uuid, msg));
+        } else if let Some(parent_uuid) = msg
+            .get("parentUuid")
+            .and_then(serde_json::Value::as_str)
+            .truthy()
+        {
+            children_by_parent.entry(parent_uuid).or_default().push(msg);
+        }
+    }
+
+    let field = |message: &serde_json::Value, key: &str| {
+        message
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let date_of = |message: &serde_json::Value| {
+        message
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::utils::js_date::parse_date)
+            .map(std::time::SystemTime::from)
+            .unwrap_or(std::time::UNIX_EPOCH)
+    };
+
+    let mut logs = Vec::new();
+    for (leaf_uuid, leaf_message) in leaf_messages {
+        let mut chain = build_conversation_chain(&session, leaf_uuid);
+        if chain.is_empty() {
+            continue;
+        }
+
+        // Append trailing messages that are children of the leaf.
+        if let Some(trailing_messages) = children_by_parent.get_mut(leaf_uuid.as_str()) {
+            // ISO-8601 UTC timestamps are lexically sortable.
+            trailing_messages.sort_by(|a, b| {
+                let timestamp = |message: &serde_json::Value| {
+                    message
+                        .get("timestamp")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|timestamp| timestamp.encode_utf16().collect::<Vec<_>>())
+                };
+                timestamp(a).cmp(&timestamp(b))
+            });
+            chain.extend(trailing_messages.iter().map(|message| (*message).clone()));
+        }
+
+        let first_message = &chain[0];
+        let session_id = leaf_message
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str);
+        let by_session = |map: &HashMap<String, String>| {
+            session_id
+                .and_then(|session_id| map.get(session_id))
+                .cloned()
+        };
+        let log = LogOption {
+            date: field(leaf_message, "timestamp").unwrap_or_default(),
+            full_path: Some(session_file.to_path_buf()),
+            value: 0,
+            created: date_of(first_message),
+            modified: date_of(leaf_message),
+            first_prompt: extract_first_prompt(&chain),
+            message_count: count_visible_messages(&chain),
+            is_sidechain: first_message
+                .get("isSidechain")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            session_id: session_id.map(str::to_string),
+            leaf_uuid: Some(leaf_uuid.clone()),
+            summary: session.summaries.get(leaf_uuid).cloned(),
+            custom_title: by_session(&session.custom_titles),
+            tag: by_session(&session.tags),
+            agent_name: by_session(&session.agent_names),
+            agent_color: by_session(&session.agent_colors),
+            agent_setting: by_session(&session.agent_settings),
+            mode: by_session(&session.modes),
+            pr_number: session_id
+                .and_then(|session_id| session.pr_numbers.get(session_id).copied()),
+            pr_url: by_session(&session.pr_urls),
+            pr_repository: by_session(&session.pr_repositories),
+            git_branch: field(leaf_message, "gitBranch"),
+            project_path: project_path_override
+                .map(str::to_string)
+                .or_else(|| field(first_message, "cwd")),
+            file_history_snapshots: Some(build_file_history_snapshot_chain(
+                &session.file_history_snapshots,
+                &chain,
+            )),
+            attribution_snapshots: Some(session.attribution_snapshots.clone()),
+            content_replacements: Some(
+                session_id
+                    .and_then(|session_id| session.content_replacements.get(session_id))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            ..LogOption::default()
+        };
+        logs.push(LogOption {
+            messages: remove_extra_fields(chain),
+            ..log
+        });
+    }
+
+    logs
+}
+
+/// Maps to: CC `getSessionFilesLite` (`sessionStorage.ts:4975-5016`): the
+/// session files newest mtime first, a truthy `limit` keeping that many,
+/// built as lite logs, by `sortLogs` and numbered.
 fn get_session_files_lite(
     project_dir: &Path,
     limit: Option<usize>,
     project_path: Option<&str>,
 ) -> Vec<LogOption> {
-    let Ok(entries) = std::fs::read_dir(project_dir) else {
-        return Vec::new();
-    };
-    let mut files = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let session_id = name.strip_suffix(".jsonl")?.to_string();
-            if !validate_uuid(&session_id) {
-                return None;
-            }
-            let path = entry.path();
-            let stats = crate::utils::fs_operations::FsStats::from(std::fs::metadata(&path).ok()?);
-            let modified = stats.mtime().ok()?;
-            let created = stats.birthtime().unwrap_or(std::time::UNIX_EPOCH);
-            Some((session_id, path, modified, created, stats.size))
-        })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| b.2.cmp(&a.2));
+    let session_files_map = get_session_files_with_mtime(project_dir);
+
+    // Sort by mtime descending and apply limit
+    let mut entries = session_files_map.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|a, b| b.1.mtime.cmp(&a.1.mtime));
     if let Some(limit) = limit.filter(|limit| *limit > 0) {
-        files.truncate(limit);
+        entries.truncate(limit);
     }
 
-    let mut logs = files
+    let mut logs = entries
         .into_iter()
-        .map(|(session_id, path, modified, created, size)| LogOption {
-            date: chrono::DateTime::<chrono::Utc>::from(modified)
+        .map(|(session_id, file_info)| LogOption {
+            date: chrono::DateTime::<chrono::Utc>::from(file_info.mtime)
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             is_lite: Some(true),
-            full_path: Some(path),
-            created,
-            modified,
-            file_size: Some(size),
+            full_path: Some(file_info.path),
+            created: file_info.ctime,
+            modified: file_info.mtime,
+            file_size: Some(file_info.size),
             session_id: Some(session_id),
             project_path: project_path.map(str::to_string),
             ..LogOption::default()
@@ -2579,9 +2765,12 @@ struct TranscriptRead {
 /// `CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP` is truthy ("load everything, skip
 /// nothing", `:3568-3571`), is read whole and parsed whole. Dead fork
 /// branches are excised before parsing only from a large buffer without a
-/// preserved segment (`keepAllLeaves`, for the unported /insights, is
-/// absent). Errors propagate; the caller swallows them as CC's `try` does.
-fn read_transcript_for_parse(path: &Path) -> std::io::Result<TranscriptRead> {
+/// preserved segment, and only when the caller does not keep all leaves.
+/// Errors propagate; the caller swallows them as CC's `try` does.
+fn read_transcript_for_parse(
+    path: &Path,
+    opts: Option<LoadTranscriptFileOptions>,
+) -> std::io::Result<TranscriptRead> {
     let skip_disabled = || {
         crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP").as_deref(),
@@ -2608,7 +2797,11 @@ fn read_transcript_for_parse(path: &Path) -> std::io::Result<TranscriptRead> {
         Some(buf) => buf,
         None => std::fs::read(path)?,
     };
-    if !has_preserved_segment && !skip_disabled() && buf.len() as u64 > SKIP_PRECOMPACT_THRESHOLD {
+    if !opts.is_some_and(|opts| opts.keep_all_leaves)
+        && !has_preserved_segment
+        && !skip_disabled()
+        && buf.len() as u64 > SKIP_PRECOMPACT_THRESHOLD
+    {
         buf = walk_chain_before_parse(buf);
     }
     Ok(TranscriptRead {
@@ -3034,7 +3227,7 @@ fn pick_depth_one_uuid_candidate(buf: &[u8], line_start: usize, candidates: &[us
 /// ends the search. A transcript that cannot be read finds nothing. The
 /// entry is returned as loaded, as CC's is.
 pub(crate) fn find_unresolved_tool_use(tool_use_id: &str) -> Option<serde_json::Value> {
-    let session = load_session_structured_from_path(&get_transcript_path(None));
+    let session = load_session_structured_from_path(&get_transcript_path(None), None);
     let blocks_of = |message: &serde_json::Value| {
         message
             .pointer("/message/content")
@@ -3073,17 +3266,28 @@ pub(crate) fn find_unresolved_tool_use(tool_use_id: &str) -> Option<serde_json::
 
 pub fn load_session_structured(project_path: &str, session_id: &str) -> LoadedSession {
     let path = get_session_file_path(project_path, session_id);
-    load_session_structured_from_path(&path)
+    load_session_structured_from_path(&path, None)
 }
 
-/// Maps to: CC `utils/sessionStorage.ts:3472-3813` `loadTranscriptFile`
-/// (without `keepAllLeaves`, whose only caller is the unported /insights). A
+/// Maps to: CC `utils/sessionStorage.ts:3474` `loadTranscriptFile`'s `opts`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadTranscriptFileOptions {
+    /// Every leaf is wanted (`loadAllLogsFromSessionFile`, for /insights,
+    /// picks the branch with the most user messages, not the latest), so
+    /// dead fork branches are not excised before parsing (`:3563-3575`).
+    pub keep_all_leaves: bool,
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:3472-3813` `loadTranscriptFile`. A
 /// file that cannot be read loads empty, as CC's `try` swallows the error;
 /// the preserved-segment relinks, the snip removals and the leaves run after
 /// it either way.
-pub fn load_session_structured_from_path(path: &Path) -> LoadedSession {
+pub fn load_session_structured_from_path(
+    path: &Path,
+    opts: Option<LoadTranscriptFileOptions>,
+) -> LoadedSession {
     let mut session = LoadedSession::default();
-    if let Ok(read) = read_transcript_for_parse(path) {
+    if let Ok(read) = read_transcript_for_parse(path, opts) {
         // CC `:3581-3612`: the pre-boundary metadata lines fill only the
         // session-scoped maps, before the main pass overwrites them.
         if let Some(lines) = read.metadata_lines.filter(|lines| !lines.is_empty()) {
@@ -3816,7 +4020,7 @@ pub(crate) fn load_session_file_path(session_id: &str) -> PathBuf {
 
 /// Maps to: CC `utils/sessionStorage.ts#loadSessionFile:3818-3836`.
 fn load_session_file(session_id: &str) -> LoadedSession {
-    load_session_structured_from_path(&load_session_file_path(session_id))
+    load_session_structured_from_path(&load_session_file_path(session_id), None)
 }
 
 type SessionMessageSet = std::sync::Arc<RwLock<HashSet<String>>>;
@@ -9649,7 +9853,7 @@ mod tests {
             ],
         );
 
-        let session = load_session_structured_from_path(&path);
+        let session = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
 
         assert_eq!(session.attribution_snapshots.len(), 1);
@@ -9709,7 +9913,7 @@ mod tests {
             ],
         );
 
-        let session = load_session_structured_from_path(&path);
+        let session = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
 
         assert!(!session.messages.contains_key(&before));
@@ -9779,7 +9983,7 @@ mod tests {
         );
 
         let entries =
-            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path).unwrap().buf);
+            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path, None).unwrap().buf);
         fs::remove_file(&path).ok();
         let parsed_uuids = uuids(&entries);
 
@@ -9827,8 +10031,8 @@ mod tests {
         );
 
         let raw_entries =
-            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path).unwrap().buf);
-        let session = load_session_structured_from_path(&path);
+            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path, None).unwrap().buf);
+        let session = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
         let chain = build_conversation_chain(&session, &live);
 
@@ -9947,7 +10151,7 @@ mod tests {
             "sessionId": "loader-session",
         }));
         fs::write(&path, format!("{small}\n{large_boundary}")).unwrap();
-        let last_line = load_session_structured_from_path(&path);
+        let last_line = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
         assert_eq!(order(&last_line), vec!["u0", "b1"]);
     }
@@ -10045,7 +10249,7 @@ mod tests {
     fn load_lines(label: &str, lines: Vec<String>) -> LoadedSession {
         let path = temp_jsonl_path(label);
         write_lines(&path, lines);
-        let session = load_session_structured_from_path(&path);
+        let session = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
         session
     }
@@ -10377,7 +10581,7 @@ mod tests {
         bytes.extend_from_slice(&second[marker + 4..]);
         bytes.push(b'\n');
         fs::write(&path, &bytes).unwrap();
-        let session = load_session_structured_from_path(&path);
+        let session = load_session_structured_from_path(&path, None);
         fs::remove_file(&path).ok();
 
         assert_eq!(order(&session), vec!["u1", "a1"]);
@@ -10478,7 +10682,7 @@ mod tests {
         let rows = crate::utils::json::parse_jsonl(&fs::read(&path).unwrap());
         clear_session_messages_cache();
         clear_session_metadata();
-        let loaded = load_session_structured_from_path(&path);
+        let loaded = load_session_structured_from_path(&path, None);
         let chain = get_latest_leaf_uuid(&loaded)
             .map(|leaf| build_conversation_chain(&loaded, &leaf))
             .unwrap_or_default();
@@ -10560,7 +10764,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let session = load_session_structured_from_path(&path);
+        let session = load_session_structured_from_path(&path, None);
         let _ = fs::remove_file(&path);
 
         assert!(!session.messages.contains_key("p1"));
@@ -11555,7 +11759,7 @@ mod tests {
         restore.drained = true;
         result.unwrap();
         let path = restore.root.join(format!("{id}.jsonl"));
-        let reloaded = load_session_structured_from_path(&path);
+        let reloaded = load_session_structured_from_path(&path, None);
         let saved = reloaded.messages.get(&uuid).expect("persisted sentinel");
         assert_eq!(saved["parentUuid"], "interrupted-user");
         assert_eq!(saved["sessionId"], id);

@@ -415,14 +415,33 @@ pub fn mcp_prompt_slash_command_result(
     )
 }
 
-/// CC `processSlashCommand.tsx:705-708` then `:1170` for an MCP prompt
-/// command: its use is recorded, its prompt fetched from the server, and the
-/// answer is the prompt turn, with its attachments, or, on a failed fetch,
-/// the prompt-command catch (`:989-1003`). The port's slash dispatch is
-/// synchronous, so callers fetch it here, before the hook tail.
-/// `image_content_blocks` are the pasted images and `preceding_input_blocks`
-/// a block input's blocks before its command text (`precedingInputBlocks`).
-pub(crate) async fn process_mcp_prompt_slash_command(
+/// Maps to: CC `commands.ts:688-698` `findCommand`, for an enabled command
+/// whose prompt is awaited work: an MCP prompt, or a built-in with
+/// [`Command::get_prompt_for_command_async`]. Such a prompt is fetched with
+/// [`process_awaited_prompt_slash_command`] before the slash dispatch. Like
+/// any command it matches by name, user-facing name (an MCP prompt's
+/// `server:prompt (MCP)`) or alias. An MCP prompt carries the client it was
+/// fetched from, whose `getPromptForCommand` goes through
+/// `ensureConnectedClient` whatever that server's record says now.
+pub(crate) fn find_awaited_prompt_command<'a>(
+    command_name: &str,
+    commands: &'a [Command],
+) -> Option<&'a Command> {
+    commands::find_command(command_name, commands).filter(|command| {
+        (command.mcp_prompt.is_some() || command.get_prompt_for_command_async.is_some())
+            && commands::is_command_enabled(command)
+    })
+}
+
+/// CC `processSlashCommand.tsx:705-708` then `:1170` for a prompt command
+/// whose `getPromptForCommand` is awaited work: its use is recorded, its
+/// prompt fetched (an MCP prompt's from the server), and the answer is the
+/// prompt turn, with its attachments, or, on a failure, the prompt-command
+/// catch (`:989-1003`). The port's slash dispatch is synchronous, so callers
+/// fetch it here, before the hook tail. `image_content_blocks` are the
+/// pasted images and `preceding_input_blocks` a block input's blocks before
+/// its command text (`precedingInputBlocks`).
+pub(crate) async fn process_awaited_prompt_slash_command(
     uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
@@ -433,42 +452,50 @@ pub(crate) async fn process_mcp_prompt_slash_command(
     if command.user_invocable {
         crate::utils::suggestions::skill_usage_tracking::record_skill_usage(&command.name);
     }
-    let Some(binding) = command.mcp_prompt.as_ref() else {
-        return mcp_prompt_slash_command_error_result(
-            uuid,
-            command,
-            submitted_args,
-            &anyhow::anyhow!("MCP prompt {} has no server", command.name),
-            preceding_input_blocks,
-        );
+    let prompt = match (
+        command.get_prompt_for_command_async,
+        command.mcp_prompt.as_ref(),
+    ) {
+        (Some(get_prompt), _) => get_prompt(submitted_args.to_string(), context.clone()).await,
+        (None, Some(binding)) => {
+            let arg_names = command
+                .arg_names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            crate::services::mcp::client::get_mcp_prompt_for_command(
+                &binding.connection,
+                &binding.prompt_name,
+                &arg_names,
+                submitted_args,
+            )
+            .await
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| {
+                        crate::utils::conversation::parse_user_content_block(block, &Value::Null)
+                    })
+                    .collect()
+            })
+        }
+        (None, None) => Err(anyhow::anyhow!("MCP prompt {} has no server", command.name)),
     };
-    let arg_names = command
-        .arg_names
-        .iter()
-        .map(|name| name.to_string())
-        .collect::<Vec<_>>();
-    match crate::services::mcp::client::get_mcp_prompt_for_command(
-        &binding.connection,
-        &binding.prompt_name,
-        &arg_names,
-        submitted_args,
-    )
-    .await
-    {
-        Ok(blocks) => {
+    match prompt {
+        Ok(prompt) => {
             let leading_blocks = image_content_blocks.len() + preceding_input_blocks.len();
-            let mut result = mcp_prompt_slash_command_result(
-                uuid,
+            let mut result = prompt_slash_command_messages(
                 command,
                 submitted_args,
-                &blocks,
+                prompt,
                 image_content_blocks,
                 preceding_input_blocks,
+                uuid,
             );
             add_prompt_command_attachments(&mut result, leading_blocks, context).await;
             result
         }
-        Err(error) => mcp_prompt_slash_command_error_result(
+        Err(error) => prompt_slash_command_error_result(
             uuid,
             command,
             submitted_args,
@@ -478,13 +505,14 @@ pub(crate) async fn process_mcp_prompt_slash_command(
     }
 }
 
-/// Builds the transcript result for an MCP prompt slash-command error.
+/// Builds the transcript result for an awaited prompt command's error (an
+/// MCP prompt's failed fetch among them).
 /// Maps to CC `processSlashCommand.tsx:989-1003`, the prompt-command catch:
 /// `formatCommandInput(command, args)` (the command's user-facing name) plus
 /// `<local-command-stderr>String(e)`, no query; and, since that resolves
 /// outside `process_slash_command_with_context`, the caveat its exit
 /// prepends (`:675-681`).
-pub fn mcp_prompt_slash_command_error_result(
+pub fn prompt_slash_command_error_result(
     _uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
@@ -803,13 +831,32 @@ fn get_messages_for_prompt_slash_command(
             commands::get_command_name(command),
         );
     }
-    let Some(get_prompt) = command.get_prompt_for_command else {
-        anyhow::bail!(
+    let prompt = match (
+        command.get_prompt_for_command,
+        command.get_prompt_for_command_async,
+    ) {
+        (Some(get_prompt), _) => get_prompt(command, args, context)?,
+        // An awaited prompt that reaches the synchronous dispatch is waited
+        // for here, through the PORTING A4 bridge. The submits fetch theirs
+        // first; what reaches this is the Skill tool's
+        // `process_prompt_slash_command`, on the query's own thread (CC
+        // awaits it in the tool's `call`), so the turn waits here and does
+        // not see an interrupt until the prompt is in.
+        (None, Some(get_prompt)) => crate::utils::process_runtime::block_on_from_sync(get_prompt(
+            args.to_string(),
+            context.clone(),
+        ))
+        .unwrap_or_else(|| {
+            Err(anyhow::anyhow!(
+                "no async runtime for /{}",
+                commands::get_command_name(command)
+            ))
+        })?,
+        (None, None) => anyhow::bail!(
             "Command /{} is registered as a prompt slash command, but its execution is not wired.",
             commands::get_command_name(command)
-        );
+        ),
     };
-    let prompt = get_prompt(command, args, context)?;
     Ok(prompt_slash_command_messages(
         command,
         args,
@@ -2648,7 +2695,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_prompt_slash_command_error_result_matches_official_stderr_shape() {
+    fn prompt_slash_command_error_result_matches_official_stderr_shape() {
         let command = crate::services::mcp::client::mcp_command_for_test(
             "docs",
             "summarize",
@@ -2657,7 +2704,7 @@ mod tests {
         );
         // The most common failure: the server cannot be reached
         // (`client.ts:1697-1701`).
-        let result = mcp_prompt_slash_command_error_result(
+        let result = prompt_slash_command_error_result(
             Some("cmd-1".to_string()),
             &command,
             "README.md",
@@ -2729,7 +2776,7 @@ mod tests {
             )
         ));
 
-        let failed = mcp_prompt_slash_command_error_result(
+        let failed = prompt_slash_command_error_result(
             Some("cmd-1".to_string()),
             &command,
             "README.md",

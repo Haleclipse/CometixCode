@@ -714,20 +714,6 @@ pub(crate) fn mcp_command_for_test(
     )
 }
 
-/// Maps to: CC `findCommand(commandName, commands)` (`commands.ts:688-698`)
-/// over the REPL's merged commands, when what it finds is a prompt command
-/// the MCP fetch made. Like any command it matches by name, user-facing
-/// name (`server:prompt (MCP)`) or alias. It carries the client it was
-/// fetched from, whose `getPromptForCommand` goes through
-/// `ensureConnectedClient` whatever that server's record says now.
-pub fn find_mcp_prompt_command<'a>(
-    command_name: &str,
-    commands: &'a [crate::commands::Command],
-) -> Option<&'a crate::commands::Command> {
-    crate::commands::find_command(command_name, commands)
-        .filter(|command| command.mcp_prompt.is_some())
-}
-
 /// Maps to: CC `client.ts:147-159` `McpAuthError` — a tool call failed for
 /// authentication (an expired or invalid OAuth token answering 401). The
 /// tool execution's catch turns the server's AppState client needs-auth
@@ -6635,12 +6621,19 @@ rl.on('line', line => {
             state.commands[0].source,
             crate::commands::CommandSource::Mcp
         );
-        let command = find_mcp_prompt_command("mcp__docs__summarize", &state.commands)
+        let command =
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                "mcp__docs__summarize",
+                &state.commands,
+            )
             .expect("the prompt is found");
         // CC `findCommand` also matches `getCommandName`, the user-facing
         // `server:prompt (MCP)`.
         assert_eq!(
-            find_mcp_prompt_command("docs:summarize (MCP)", &state.commands),
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                "docs:summarize (MCP)",
+                &state.commands
+            ),
             Some(command)
         );
         let binding = command
@@ -6674,7 +6667,11 @@ rl.on('line', line => {
                 .map(McpServerConnection::connection_type),
             Some(McpServerConnectionType::Pending)
         );
-        let command = find_mcp_prompt_command("mcp__docs__summarize", &state.commands)
+        let command =
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                "mcp__docs__summarize",
+                &state.commands,
+            )
             .expect("the prompt is still found while the server reconnects");
         assert_eq!(command.mcp_prompt.as_ref(), Some(&binding));
     }
@@ -6698,12 +6695,20 @@ rl.on('line', line => {
             ),
         ]);
 
-        let binding = find_mcp_prompt_command("mcp__a__b__x__y", &state.commands)
+        let binding =
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                "mcp__a__b__x__y",
+                &state.commands,
+            )
             .and_then(|command| command.mcp_prompt.as_ref())
             .expect("server a__b's prompt is found");
         assert_eq!(binding.connection.name, "a__b");
         assert_eq!(binding.prompt_name, "x__y");
-        let binding = find_mcp_prompt_command("mcp__My_Server__report", &state.commands)
+        let binding =
+            crate::utils::process_user_input::process_slash_command::find_awaited_prompt_command(
+                "mcp__My_Server__report",
+                &state.commands,
+            )
             .and_then(|command| command.mcp_prompt.as_ref())
             .expect("the normalized server's prompt is found");
         assert_eq!(binding.connection.name, "My Server");

@@ -34,6 +34,7 @@ pub mod help;
 pub mod hooks;
 pub mod ide;
 pub mod init;
+pub mod insights;
 pub mod install_slack_app;
 pub mod keybindings;
 pub mod login;
@@ -137,6 +138,19 @@ pub type GetPromptForCommand = fn(
     &crate::tool::ToolUseContext,
 ) -> anyhow::Result<Vec<crate::types::message::UserContent>>;
 
+/// Maps to CC `PromptCommand.getPromptForCommand` for a built-in whose prompt
+/// is awaited work: the args and the context, to a future of the content.
+/// The port's slash dispatch is synchronous, so an interactive or headless
+/// submit fetches such a prompt before it, as it does an MCP prompt's
+/// (`process_slash_command::process_awaited_prompt_slash_command`).
+pub type GetPromptForCommandAsync = fn(
+    String,
+    crate::tool::ToolUseContext,
+) -> futures::future::BoxFuture<
+    'static,
+    anyhow::Result<Vec<crate::types::message::UserContent>>,
+>;
+
 /// Maps to: CC `types/command.ts:33-36#PromptCommand.pluginInfo`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
@@ -202,6 +216,9 @@ pub struct Command {
     pub is_enabled: Option<fn() -> bool>,
     /// Maps to CC prompt-command `getPromptForCommand`.
     pub get_prompt_for_command: Option<GetPromptForCommand>,
+    /// Maps to CC prompt-command `getPromptForCommand` where its work must
+    /// be awaited ([`GetPromptForCommandAsync`]).
+    pub get_prompt_for_command_async: Option<GetPromptForCommandAsync>,
     /// Maps to CC local/local-jsx module `call`.
     pub call: Option<CommandCall>,
     pub is_hidden: bool,
@@ -254,6 +271,8 @@ impl PartialEq for Command {
             && self.availability == other.availability
             && self.is_enabled.is_some() == other.is_enabled.is_some()
             && self.get_prompt_for_command.is_some() == other.get_prompt_for_command.is_some()
+            && self.get_prompt_for_command_async.is_some()
+                == other.get_prompt_for_command_async.is_some()
             && self.call.is_some() == other.call.is_some()
             && self.is_hidden == other.is_hidden
             && self.hidden_resolver.is_some() == other.hidden_resolver.is_some()
@@ -295,6 +314,7 @@ impl Command {
             availability: Vec::new(),
             is_enabled: None,
             get_prompt_for_command: None,
+            get_prompt_for_command_async: None,
             call: None,
             is_hidden: false,
             hidden_resolver: None,
@@ -361,6 +381,11 @@ impl Command {
 
     fn prompt_executable(mut self, get_prompt_for_command: GetPromptForCommand) -> Self {
         self.get_prompt_for_command = Some(get_prompt_for_command);
+        self
+    }
+
+    fn prompt_executable_async(mut self, get_prompt_for_command: GetPromptForCommandAsync) -> Self {
+        self.get_prompt_for_command_async = Some(get_prompt_for_command);
         self
     }
 
@@ -448,6 +473,7 @@ impl Command {
             // `get_mcp_prompt_for_command` over `mcp_prompt` before generic
             // slash dispatch.
             get_prompt_for_command: None,
+            get_prompt_for_command_async: None,
             call: None,
             is_hidden: false,
             hidden_resolver: None,
@@ -509,6 +535,7 @@ impl Command {
             get_prompt_for_command: Some(
                 crate::utils::process_user_input::process_slash_command::call_skill_prompt,
             ),
+            get_prompt_for_command_async: None,
             call: None,
             is_hidden: !skill.user_invocable,
             hidden_resolver: None,
@@ -581,6 +608,7 @@ impl Command {
             availability: Vec::new(),
             is_enabled: definition.is_enabled,
             get_prompt_for_command: Some(crate::skills::bundled_skills::get_bundled_skill_prompt),
+            get_prompt_for_command_async: None,
             call: None,
             is_hidden: !definition.user_invocable,
             hidden_resolver: None,
@@ -955,11 +983,7 @@ fn commands() -> Vec<Command> {
         Command::local_ui("usage", "Show plan usage limits")
             .availability(&[ClaudeAi])
             .executable(execution::call_usage),
-        Command::prompt(
-            "insights",
-            "Generate a report analyzing your Claude Code sessions",
-        )
-        .prompt_metadata("analyzing your sessions", 0),
+        insights::command(),
         Command::local("vim", "Toggle between Vim and Normal editing modes")
             .executable(execution::call_vim),
         Command::local_ui("think-back", "Your 2025 Claude Code Year in Review")

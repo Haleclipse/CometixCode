@@ -35,7 +35,7 @@ pub fn load_messages_from_jsonl_path(
     path: &std::path::Path,
 ) -> (Vec<serde_json::Value>, Option<String>) {
     use crate::utils::session_storage;
-    let session = session_storage::load_session_structured_from_path(path);
+    let session = session_storage::load_session_structured_from_path(path, None);
     let mut tip: Option<(&String, &serde_json::Value)> = None;
     let mut tip_ts = 0i64;
     for uuid in &session.message_order {

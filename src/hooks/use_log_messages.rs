@@ -297,6 +297,7 @@ mod tests {
                     storage::clear_session_metadata();
                     let loaded = storage::load_session_structured_from_path(
                         &fixture.join(format!("{session_id}.jsonl")),
+                        None,
                     );
                     // CC :1441-1448: an all-recorded rewind prefix returns its tail.
                     if tail == c.uuid() {
@@ -321,7 +322,7 @@ mod tests {
         });
         let path = fixture.as_path().join(format!("{session_id}.jsonl"));
         storage::clear_session_metadata();
-        let loaded = storage::load_session_structured_from_path(&path);
+        let loaded = storage::load_session_structured_from_path(&path, None);
         // CC :1400-1407: old messagesToKeep after a new summary cannot advance parent.
         assert_eq!(loaded.messages[f.uuid()]["parentUuid"], summary.uuid());
         // CC sessionStorage.ts:1039-1041/:2087-2093: the boundary is written
