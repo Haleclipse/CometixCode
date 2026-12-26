@@ -19,9 +19,11 @@
 //! implicit "only loop" explicitly, it is not a new mechanism.
 //!
 //! Per A3, **every entrypoint publishes**: interactive `main.rs` right after
-//! building the render-loop runtime, and headless `cli/print.rs` right after
+//! building the render-loop runtime, headless `cli/print.rs` right after
 //! building its session runtime (the print path branches at `cli/dispatch.rs`
-//! before `main.rs::run()` ever executes, so it must publish its own). Detached
+//! before `main.rs::run()` ever executes, so it must publish its own), and
+//! the Claude in Chrome fast paths in `entrypoints/cli.rs`
+//! (`--claude-in-chrome-mcp`, `--chrome-native-host`) theirs. Detached
 //! work that must outlive the spawning turn asks for
 //! [`runtime_handle_for_detached_work`].
 //!

@@ -345,9 +345,10 @@ impl std::fmt::Display for McpSdkError {
 ///   connection (-32000, `Connection closed`) with (`shared/protocol.js`
 ///   `timeoutHandler`, `cancel`, `_onclose`).
 /// - [`TelemetrySafeError`], `ImageResizeError` (`imageResizer.ts:37-42`),
-///   and the MCP client's `McpAuthError`, `McpSessionExpiredError` and
-///   `McpToolCallError` (`services/mcp/client.ts:152-186`) set their own
-///   names.
+///   the MCP client's `McpAuthError`, `McpSessionExpiredError` and
+///   `McpToolCallError` (`services/mcp/client.ts:152-186`), and
+///   `@ant/claude-for-chrome-mcp`'s `SocketConnectionError`
+///   (`mcpSocketClient.ts:13-18`) set their own names.
 /// - [`McpSdkError`] is what an MCP request rejects with otherwise.
 /// - [`JsTypeError`] is the engine's own `TypeError`.
 pub fn js_error_string(error: &anyhow::Error) -> String {
@@ -387,6 +388,11 @@ pub fn js_error_name_and_message(error: &anyhow::Error) -> (&'static str, String
     }
     if let Some(error) = error.downcast_ref::<crate::utils::image_resizer::ImageResizeError>() {
         return ("ImageResizeError", error.to_string());
+    }
+    if let Some(error) = error
+        .downcast_ref::<crate::utils::claude_for_chrome_mcp::mcp_socket_client::SocketConnectionError>()
+    {
+        return ("SocketConnectionError", error.to_string());
     }
     ("Error", error.to_string())
 }

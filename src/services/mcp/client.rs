@@ -2512,6 +2512,51 @@ mod runtime {
         }
     }
 
+    /// Maps to: CC `client.ts:905-924`: a stdio Claude in Chrome server runs
+    /// in-process, to avoid spawning a ~325 MB subprocess. The server serves
+    /// its end of a linked transport pair on the process runtime, set up
+    /// before the connection timeout starts, as CC sets it up before
+    /// `client.connect`; closing or giving up the connection closes both
+    /// ends, and the server with them, as CC's `inProcessServer.close()`
+    /// does. (CC's next branch, the Computer Use server under `CHICAGO_MCP`,
+    /// `:925-943`, is not ported.)
+    async fn serve_in_process_chrome(
+        name: &str,
+        config: &ScopedMcpServerConfig,
+    ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
+        use crate::services::mcp::in_process_transport::{
+            InProcessRmcpTransport, create_linked_transport_pair,
+        };
+        let context =
+            crate::utils::claude_in_chrome::mcp_server::create_chrome_context(config.env.as_ref());
+        let in_process_server =
+            crate::utils::claude_for_chrome_mcp::create_claude_for_chrome_mcp_server(context, None);
+        let (client_transport, server_transport) = create_linked_transport_pair();
+        // `await inProcessServer.connect(serverTransport)`: the server
+        // answers what arrives from here on.
+        let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work()
+        else {
+            anyhow::bail!("no process runtime for the in-process Chrome MCP server");
+        };
+        let server_transport = InProcessRmcpTransport::<rmcp::RoleServer>::new(server_transport);
+        runtime.spawn(
+            crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+                if let Ok(service) =
+                    rmcp::ServiceExt::serve(in_process_server, server_transport).await
+                {
+                    let _ = service.waiting().await;
+                }
+            }),
+        );
+        crate::utils::log::log_mcp_debug(name, "In-process Chrome MCP server started");
+        let client_transport = InProcessRmcpTransport::<RoleClient>::new(client_transport);
+        connect_within_timeout(name, Transport::Stdio, None, async {
+            let handler = CometixMcpClientHandler::new(name);
+            serve_client(handler, client_transport).await
+        })
+        .await
+    }
+
     async fn serve_stdio(
         name: &str,
         config: &ScopedMcpServerConfig,
@@ -3199,6 +3244,11 @@ mod runtime {
         config: &ScopedMcpServerConfig,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
         match config.transport {
+            Transport::Stdio
+                if crate::utils::claude_in_chrome::common::is_claude_in_chrome_mcp_server(name) =>
+            {
+                serve_in_process_chrome(name, config).await
+            }
             Transport::Stdio => serve_stdio(name, config).await,
             Transport::Sse => {
                 let url = config

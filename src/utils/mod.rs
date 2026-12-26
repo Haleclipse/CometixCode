@@ -37,6 +37,7 @@ pub mod classifier_approvals;
 pub mod classifier_approvals_hook;
 pub mod claude_code_hints;
 pub mod claude_desktop;
+pub mod claude_for_chrome_mcp;
 pub mod claude_in_chrome;
 pub mod claudemd;
 pub mod cleanup;

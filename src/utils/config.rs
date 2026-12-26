@@ -195,6 +195,15 @@ pub fn get_user_claude_rules_dir() -> PathBuf {
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// Maps to CC `utils/config.ts:500-503`, the `chromeExtension` object.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct ChromeExtension {
+    pub paired_device_id: Option<String>,
+    pub paired_device_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
@@ -643,6 +652,9 @@ pub struct GlobalConfig {
     pub has_completed_claude_in_chrome_onboarding: Option<bool>,
     /// Maps to CC `utils/config.ts` `GlobalConfig.claudeInChromeDefaultEnabled`.
     pub claude_in_chrome_default_enabled: Option<bool>,
+    /// Maps to CC `utils/config.ts:500-503` `GlobalConfig.chromeExtension`:
+    /// Chrome extension pairing state (persisted across sessions).
+    pub chrome_extension: Option<ChromeExtension>,
 
     pub theme: Option<String>,
     pub editor_mode: Option<String>,
@@ -913,6 +925,7 @@ impl Default for GlobalConfig {
             has_reset_auto_mode_opt_in_for_default_offer: None,
             has_completed_claude_in_chrome_onboarding: None,
             claude_in_chrome_default_enabled: None,
+            chrome_extension: None,
             theme: None,
             editor_mode: None,
             verbose: None,

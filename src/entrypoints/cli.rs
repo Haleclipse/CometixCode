@@ -1,8 +1,9 @@
 //! Maps to: CC `entrypoints/cli.tsx`.
 //!
 //! Bootstrap entrypoint — truly zero-dep `--version` remains here for the
-//! historical fast-path, then `--chrome-native-host` (the Claude in Chrome
-//! native messaging host); remaining flags parse through [`crate::cli`]
+//! historical fast-path, then the Claude in Chrome processes
+//! (`--claude-in-chrome-mcp`, its MCP server, and `--chrome-native-host`,
+//! its native messaging host); remaining flags parse through [`crate::cli`]
 //! `CliConfig` then dispatch (Unimplemented short-circuit or [`crate::main::run`]).
 
 use crate::cli::{dispatch, parse_cli_config};
@@ -117,7 +118,34 @@ pub fn run() -> ! {
         crate::utils::cleanup_registry::exit_process(code);
     }
 
-    // CC `cli.tsx:84-90`: Chrome starts the native messaging host through
+    // CC `cli.tsx:78-84`: the Claude in Chrome MCP server on stdio, which
+    // `setupClaudeInChrome` configures as `<binary> --claude-in-chrome-mcp`.
+    // Its runtime is the process's one event loop, published as such; the
+    // process exits 0 once stdin ends, or 1 when the configuration cannot be
+    // read, as an unhandled rejection does.
+    if argv
+        .get(1)
+        .is_some_and(|arg| arg == "--claude-in-chrome-mcp")
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime");
+        crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+        let result = runtime.block_on(
+            crate::utils::claude_in_chrome::mcp_server::run_claude_in_chrome_mcp_server(),
+        );
+        let code = match result {
+            Ok(()) => 0,
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Error: {error}");
+                1
+            }
+        };
+        crate::utils::cleanup_registry::exit_process(code);
+    }
+    // CC `cli.tsx:85-91`: Chrome starts the native messaging host through
     // the wrapper script, `<binary> --chrome-native-host`. Its runtime is the
     // process's one event loop, published as such. A server that cannot
     // start rejects `main()`, which the runtime reports and exits 1 for.

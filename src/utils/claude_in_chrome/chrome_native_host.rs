@@ -2,7 +2,7 @@
 //!
 //! The native messaging host Chrome starts through the manifest
 //! `setup.rs#install_chrome_native_host_manifest` writes (CC
-//! `entrypoints/cli.tsx:84-90`, `--chrome-native-host`). It speaks Chrome's
+//! `entrypoints/cli.tsx:85-91`, `--chrome-native-host`). It speaks Chrome's
 //! native messaging protocol on stdin and stdout — a 4-byte little-endian
 //! length, then that many bytes of UTF-8 JSON — and listens on the bridge
 //! socket (`common.rs#get_secure_socket_path`, a named pipe on Windows) for
