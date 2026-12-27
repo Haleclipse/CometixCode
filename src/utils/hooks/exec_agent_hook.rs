@@ -13,7 +13,7 @@ use crate::types::permissions::{PermissionMode, PermissionRuleSource};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Maps to: CC `execAgentHook` (:39-339). `_messages` deliberately does not
+/// Maps to: CC `execAgentHook` (:36-339). `_messages` deliberately does not
 /// seed the child conversation; the transcript path is supplied instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn exec_agent_hook(
@@ -118,6 +118,14 @@ where
     );
     context.is_non_interactive_session = true;
     context.thinking_config = Some(crate::utils::thinking::ThinkingConfig::Disabled);
+    // @cometix offset: CC 2.1.88 keeps the parent's `refreshTools` through the
+    // `...toolUseContext.options` spread (`execAgentHook.ts:129-135`), so in an
+    // interactive session `query.ts:1659-1671` swaps the main thread's pool in
+    // after the first tool round: the agent loses `StructuredOutput` and gets
+    // back the disallowed agent tools filtered out above. CC 2.1.161 clears it
+    // (`refreshTools: void 0`) on the hook agent's options; this follows that
+    // fix.
+    context.refresh_tools = crate::tool::RefreshToolsCallback::default();
     // CC `execAgentHook.ts:136` replaces this setter alone; the spread keeps
     // the parent's `setHasInterruptibleToolInProgress`.
     context.set_in_progress_tool_use_ids = SetInProgressToolUseIds::default();
