@@ -9,6 +9,7 @@
 //! screen now follows the official Claude Code LogoV2 shapes, with the
 //! Cometix mark (`cometix_logo.rs`) where they mount Clawd.
 
+use crate::components::design_system::color::{ColorType, color};
 use crate::components::logo_v2::channels_notice::ChannelsNotice;
 use crate::components::logo_v2::clawd::Clawd;
 use crate::components::logo_v2::cometix_logo::{COMETIX_MARK_REPLACES_CLAWD, CometixLogo};
@@ -37,6 +38,7 @@ use crate::utils::file::get_display_path;
 use crate::utils::logo_v2_utils;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::release_notes as release_notes_utils;
+use crate::utils::theme::ThemeName;
 use crate::utils::truncate::{truncate_to_width, truncate_to_width_no_ellipsis};
 use iocraft::prelude::*;
 use iocraft::string_width;
@@ -288,6 +290,8 @@ impl LogoDisplayData {
 struct LogoShapeProps {
     columns: usize,
     data: LogoDisplayData,
+    /// CC `LogoV2.tsx:252` `userTheme`.
+    user_theme: ThemeName,
     /// LogoV2's `useShowGuestPassesUpsell()` (`LogoV2.tsx:90`), for the
     /// feed choice (`:414-417`).
     show_guest_passes_upsell: bool,
@@ -332,13 +336,18 @@ pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // (`Messages.tsx:78-96`; LogoHeader's `logo` Memo is keyed on the theme
     // alone) and the GrowthBook refresh `useMainLoopModel` forces
     // (`useMainLoopModel.ts:24-25`, not ported). Either joins the deps once it
-    // does.
-    let data = hooks.use_memo(
+    // does. CC `LogoV2.tsx:252` `userTheme`, read from the saved config on the
+    // same renders, is kept with it: the border titles are coloured with the
+    // saved theme, not the provider's.
+    let (data, user_theme) = hooks.use_memo(
         || {
-            LogoDisplayData::current(
-                &main_loop_model,
-                effort_value.as_ref(),
-                app_state_agent.clone(),
+            (
+                LogoDisplayData::current(
+                    &main_loop_model,
+                    effort_value.as_ref(),
+                    app_state_agent.clone(),
+                ),
+                crate::components::design_system::theme_provider::initial_theme_name(),
             )
         },
         (
@@ -368,7 +377,7 @@ pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         (show_guest_passes_upsell, show_onboarding, is_condensed_mode),
     );
 
-    let logo = official_logo_variant(mode, columns, data, show_guest_passes_upsell);
+    let logo = official_logo_variant(mode, columns, data, user_theme, show_guest_passes_upsell);
     element! {
         Fragment {
             #(logo)
@@ -380,6 +389,7 @@ fn official_logo_variant(
     mode: LogoLayoutMode,
     columns: usize,
     data: LogoDisplayData,
+    user_theme: ThemeName,
     show_guest_passes_upsell: bool,
 ) -> AnyElement<'static> {
     let logo = match mode {
@@ -393,11 +403,11 @@ fn official_logo_variant(
         }
         .into_any(),
         LogoLayoutMode::Compact => element! {
-            CompactLogo(columns: columns, data: data.clone())
+            CompactLogo(columns: columns, data: data.clone(), user_theme: user_theme)
         }
         .into_any(),
         LogoLayoutMode::Horizontal => element! {
-            HorizontalLogo(columns: columns, data: data.clone(), show_guest_passes_upsell: show_guest_passes_upsell)
+            HorizontalLogo(columns: columns, data: data.clone(), user_theme: user_theme, show_guest_passes_upsell: show_guest_passes_upsell)
         }
         .into_any(),
     };
@@ -537,6 +547,10 @@ fn LogoRuntimeNotices(
 #[component]
 fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `LogoV2.tsx:254`.
+    let user_theme = crate::utils::theme::get_theme(props.user_theme);
+    let compact_border_title =
+        color(Some(user_theme.claude), ColorType::Foreground)(&format!(" {LOGO_DISPLAY_NAME} "));
     let columns = props.columns.max(1);
     let layout_width = 4usize;
     let mut welcome_message = format_welcome_message(props.data.username.as_deref());
@@ -559,7 +573,7 @@ fn CompactLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'st
                 border_style: BorderStyle::Round,
                 border_color: theme.claude,
                 border_text: Some(BorderText {
-                    content: format!(" {LOGO_DISPLAY_NAME} "),
+                    content: compact_border_title,
                     position: BorderTextPosition::Top,
                     align: BorderTextAlign::Start,
                     offset: 1,
@@ -595,6 +609,16 @@ fn left_panel_model_display_name(data: &LogoDisplayData) -> String {
 #[component]
 fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `LogoV2.tsx:253`.
+    let user_theme = crate::utils::theme::get_theme(props.user_theme);
+    let border_title = format!(
+        " {} {} ",
+        color(Some(user_theme.claude), ColorType::Foreground)(LOGO_DISPLAY_NAME),
+        color(Some(user_theme.inactive), ColorType::Foreground)(&format!(
+            "v{}",
+            props.data.version
+        )),
+    );
     let columns = props.columns.max(1);
     let welcome_message = format_welcome_message(props.data.username.as_deref());
     let model_display_name = left_panel_model_display_name(&props.data);
@@ -642,7 +666,7 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
                 border_style: BorderStyle::Round,
                 border_color: theme.claude,
                 border_text: Some(BorderText {
-                    content: format!(" {LOGO_DISPLAY_NAME} v{} ", props.data.version),
+                    content: border_title,
                     position: BorderTextPosition::Top,
                     align: BorderTextAlign::Start,
                     offset: 3,
