@@ -44,8 +44,8 @@ pub enum PillTask {
     /// CC `MonitorMcpTaskState` (pillLabel.ts:59-60).
     /// SEAM (producer missing): no Rust producer.
     MonitorMcp,
-    /// CC `DreamTaskState` (pillLabel.ts:61-62); produced by
-    /// `tasks/dream_task.rs` (driver `services/autoDream` still unported).
+    /// CC `DreamTaskState` (pillLabel.ts:61-62); registered by
+    /// `tasks/dream_task.rs` for auto-dream (`services/auto_dream`).
     Dream,
 }
 

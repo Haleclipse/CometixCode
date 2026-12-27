@@ -448,6 +448,10 @@ pub(crate) fn system_message_from_entry(
         "memory_saved" => SystemMessage::MemorySaved {
             base,
             written_paths: string_array_field(entry, &["writtenPaths", "written_paths"]),
+            verb: entry
+                .get("verb")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
         },
         "agents_killed" => SystemMessage::AgentsKilled { base },
         "api_metrics" => SystemMessage::ApiMetrics {

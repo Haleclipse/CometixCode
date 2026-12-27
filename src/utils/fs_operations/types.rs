@@ -127,8 +127,9 @@ impl FsStats {
     }
 }
 /// Node `internal/fs/utils` `dateFromMs`: `new Date(Math.round(ms))`; JS
-/// `Math.round` takes halves up.
-fn date_from_ms(ms: f64) -> f64 {
+/// `Math.round` takes halves up. `stat(...).mtime.getTime()` is this of
+/// `mtime_ms` (`utils/list_sessions_impl.rs`).
+pub(crate) fn date_from_ms(ms: f64) -> f64 {
     (ms + 0.5).floor()
 }
 fn time(ms: f64) -> io::Result<SystemTime> {

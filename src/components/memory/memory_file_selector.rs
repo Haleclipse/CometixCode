@@ -30,10 +30,6 @@ pub const OPEN_FOLDER_PREFIX: &str = "__open_folder__";
 
 static LAST_SELECTED_PATH: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Live AppState task projection for the official dream-running status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryDreamTaskRunning(pub bool);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MemorySelectorAction {
     Cancel,
@@ -242,23 +238,6 @@ fn unix_time_millis(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-fn dream_status(auto_memory_path: Option<&Path>) -> String {
-    let Some(path) = auto_memory_path else {
-        return String::new();
-    };
-    match std::fs::metadata(path.join(".consolidate-lock")).and_then(|metadata| metadata.modified())
-    {
-        Ok(modified) => format!(
-            "last ran {}",
-            format_relative_time_ago_millis(
-                unix_time_millis(modified),
-                unix_time_millis(SystemTime::now()),
-            )
-        ),
-        Err(_) => "never".to_string(),
-    }
-}
-
 fn persist_user_memory_toggle(key: &str, value: bool) {
     let updates = serde_json::Map::from_iter([(key.to_string(), serde_json::Value::Bool(value))]);
     // Official updateSettingsForSource reports through the settings subsystem;
@@ -300,6 +279,36 @@ pub fn MemoryFileSelector<'a>(
     let mut auto_dream_on =
         hooks.use_state(crate::services::auto_dream::config::is_auto_dream_enabled);
     let show_dream_row = hooks.use_state(crate::memdir::paths::is_auto_memory_enabled);
+    // CC `:214-221`: dream status prefers the live task state (this session
+    // fired it), falling back to the cross-process lock mtime.
+    let dream_running = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state.tasks.values().any(|task| {
+            crate::tasks::dream_task::is_dream_task(task)
+                .is_some_and(|task| task.status == "running")
+        })
+    });
+    // CC `:222-226`: the lock's mtime, read again whenever the dream row
+    // shows or the running state changes; `None` while the stat is in flight.
+    let mut last_dream_at = hooks.use_state(|| Option::<f64>::None);
+    let dream_reads = hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<()>()));
+    let dream_read_requests = dream_reads.1.clone();
+    hooks.use_future(async move {
+        while dream_read_requests.recv().await.is_ok() {
+            let read =
+                crate::services::auto_dream::consolidation_lock::read_last_consolidated_at().await;
+            last_dream_at.set(Some(read));
+        }
+    });
+    let dream_read_sender = dream_reads.0.clone();
+    let shows_dream_row = show_dream_row.get();
+    hooks.use_effect(
+        move || {
+            if shows_dream_row {
+                let _ = dream_read_sender.try_send(());
+            }
+        },
+        (shows_dream_row, dream_running),
+    );
     let existing_files = hooks.use_state(discover_claude_md_files);
     // CC `:166-170`: the folder rows follow `isAutoMemoryEnabled()` as it
     // reads now, not the toggle.
@@ -483,13 +492,20 @@ pub fn MemoryFileSelector<'a>(
 
     let focused = focused_index.get().min(option_count.saturating_sub(1));
     let visible_count = VISIBLE_MEMORY_OPTION_COUNT.min(option_count.max(1));
-    let dream_running = hooks
-        .try_use_context::<MemoryDreamTaskRunning>()
-        .is_some_and(|running| running.0);
+    // CC `:228-234` `dreamStatus`.
     let status = if dream_running {
         "running".to_string()
     } else {
-        dream_status(Some(&resolved_auto_memory_path))
+        match last_dream_at.get() {
+            // stat in flight
+            None => String::new(),
+            Some(at) if at == 0.0 => "never".to_string(),
+            // `new Date(lastDreamAt)`: a time value is whole milliseconds.
+            Some(at) => format!(
+                "last ran {}",
+                format_relative_time_ago_millis(at as i64, unix_time_millis(SystemTime::now()))
+            ),
+        }
     };
     let dream_suffix = if !dream_running && auto_dream_on.get() {
         format!(" · {status} · /dream to run")

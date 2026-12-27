@@ -134,6 +134,7 @@ pub mod js_sort;
 pub(crate) mod jsdiff;
 pub mod json;
 pub mod kill_ring;
+pub mod list_sessions_impl;
 pub mod local_installer;
 pub mod lockfile;
 pub mod lodash;

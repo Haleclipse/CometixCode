@@ -8,16 +8,9 @@
 //! background tasks dialog lists it, shows its details and stops it on `x`
 //! (`components/tasks/background_tasks_dialog.rs`), and TaskStopTool / the
 //! SDK stop_task dispatch can kill a dream (`tasks/stop_task.rs` "dream" arm
-//! → [`kill_dream_task`]).
-//!
-//! SEAMS:
-//! - driver missing: CC's producer is `services/autoDream/autoDream.ts`
-//!   (fork + onMessage feed), not ported (auto-dream TODO in
-//!   `query/stop_hooks.rs`) — `register_dream_task` has no production caller,
-//!   so none of the surfaces above sees a dream yet.
-//! - `rollbackConsolidationLock` unported: CC DreamTask.ts:150-155 rewinds
-//!   the lock mtime on kill via services/autoDream/consolidationLock.ts:91;
-//!   `prior_mtime` is carried for that wiring but no lock file exists yet.
+//! → [`kill_dream_task`]). The producer is auto-dream
+//! (`services/auto_dream/auto_dream.rs`), which registers the task and feeds
+//! it the fork's turns.
 
 use crate::state::store::AppStore;
 use crate::task::{TaskType, generate_task_id};
@@ -76,8 +69,8 @@ pub struct DreamTaskState {
     pub turns: Vec<DreamTurn>,
     pub abort_controller: Option<AbortController>,
     /// Stashed so kill can rewind the consolidation-lock mtime (CC `:39-40`).
-    /// Epoch ms (CC stores `mtimeMs`).
-    pub prior_mtime: u64,
+    /// Epoch ms with their fraction (CC stores `mtimeMs`).
+    pub prior_mtime: f64,
 }
 
 impl Eq for DreamTaskState {}
@@ -95,7 +88,7 @@ pub fn is_dream_task(task: &TaskState) -> Option<&DreamTaskState> {
 pub fn register_dream_task(
     store: &AppStore,
     sessions_reviewing: usize,
-    prior_mtime: u64,
+    prior_mtime: f64,
     abort_controller: AbortController,
 ) -> String {
     let id = generate_task_id(TaskType::Dream);
@@ -192,14 +185,17 @@ pub fn fail_dream_task(task_id: &str, store: &AppStore) {
 
 /// Maps to: CC `DreamTask.ts:132-157` `DreamTask.kill`.
 ///
-/// Returns true when a running task transitioned to killed.
-///
-/// SEAM (service missing): CC rewinds the consolidation-lock mtime via
-/// `rollbackConsolidationLock(priorMtime)` (`:153-155`) so the next session
-/// can retry — `services/autoDream/consolidationLock.ts` has no Rust port, so
-/// no lock file exists to rewind; `prior_mtime` is carried for that wiring.
-pub fn kill_dream_task(task_id: &str, store: &AppStore) -> bool {
+/// As the async function runs up to its first `await` when called, the task
+/// is killed here; the returned future rewinds the lock and resolves to
+/// whether a running task transitioned to killed. `stopTask` awaits it
+/// (`stopTask.ts:64`); the background tasks dialog does not
+/// (`void killDreamTask`, `BackgroundTasksDialog.tsx:362`).
+pub fn kill_dream_task(
+    task_id: &str,
+    store: &AppStore,
+) -> impl std::future::Future<Output = bool> + Send + 'static {
     let mut killed = false;
+    let mut prior_mtime = None;
     update_task_state(task_id, store, |existing| {
         let TaskState::Dream(task) = existing.as_ref() else {
             return Arc::clone(existing);
@@ -213,6 +209,7 @@ pub fn kill_dream_task(task_id: &str, store: &AppStore) -> bool {
             abort.abort();
         }
         killed = true;
+        prior_mtime = Some(task.prior_mtime);
         let mut next = task.clone();
         next.status = "killed".to_string();
         next.end_time = Some(crate::utils::task::framework::now_ms());
@@ -220,5 +217,16 @@ pub fn kill_dream_task(task_id: &str, store: &AppStore) -> bool {
         next.abort_controller = None;
         Arc::new(TaskState::Dream(next))
     });
-    killed
+    async move {
+        // Rewind the lock mtime so the next session can retry. Same path as the
+        // fork-failure catch in autoDream.ts. If updateTaskState was a no-op
+        // (already terminal), priorMtime stays undefined and we skip.
+        if let Some(prior_mtime) = prior_mtime {
+            crate::services::auto_dream::consolidation_lock::rollback_consolidation_lock(
+                prior_mtime,
+            )
+            .await;
+        }
+        killed
+    }
 }

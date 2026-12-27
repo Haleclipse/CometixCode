@@ -525,9 +525,10 @@ pub struct AppState {
     /// v2 store and `AppState.todos` only serves SDK/non-interactive callers,
     /// and Cometix has zero render-path consumers of this map.
     pub todos: Arc<std::collections::BTreeMap<String, Vec<TodoItem>>>,
-    /// Maps to: CC `AppState.tasks` — taskId → TaskState. In-process
-    /// teammates use [`TaskState::InProcessTeammate`]; other types are
-    /// [`TaskState::Other`] stubs until registries merge.
+    /// Maps to: CC `AppState.tasks` — taskId → TaskState, the one task
+    /// registry; a task type the port has no variant for (remote agents,
+    /// workflows, MCP monitors) would be [`TaskState::Other`], which no
+    /// production code builds.
     /// P4 identity (2026-08-02): double-layer Arc — CC writes
     /// `{...prev, tasks: {...prev.tasks, [id]: task}}` at every mutation
     /// (utils/task/framework.ts:64-70, stopTask.ts:78-84,

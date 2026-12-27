@@ -706,6 +706,7 @@ fn build_repl_process_user_input_context(
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
     set_local_ui: crate::tool::SetLocalUi,
+    append_system_message: crate::tool::AppendSystemMessage,
 ) -> ToolUseContext {
     let app_snapshot = app_store.get();
     let main_loop_model = repl_main_loop_model(&app_snapshot);
@@ -723,6 +724,8 @@ fn build_repl_process_user_input_context(
     context.on_compact_progress = on_compact_progress;
     // CC `REPL.tsx:3245` `setToolJSX`.
     context.set_local_ui = set_local_ui;
+    // CC `REPL.tsx:3247` `appendSystemMessage`.
+    context.append_system_message = append_system_message;
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`. Runs AFTER `with_app_store`,
     // which is the `const s = store.getState()` half (`:3165`): the overlay is
     // the builder's LAST word on `agentDefinitions`, never the store read's.
@@ -1261,6 +1264,7 @@ fn apply_repl_query_turn_context(
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
     set_local_ui: crate::tool::SetLocalUi,
+    append_system_message: crate::tool::AppendSystemMessage,
 ) {
     // C3c-4: the submitted user rows already entered the ONE history as
     // `Message` entries; both query views below are projections of that one
@@ -1391,8 +1395,10 @@ fn apply_repl_query_turn_context(
     params.tool_use_context.response_length_sink = response_length_sink;
     params.tool_use_context.stream_mode_sink = stream_mode_sink;
     params.tool_use_context.on_compact_progress = on_compact_progress;
-    // CC `REPL.tsx:3245` `setToolJSX` on the same builder call.
+    // CC `REPL.tsx:3245` `setToolJSX` and `:3247` `appendSystemMessage` on
+    // the same builder call.
     params.tool_use_context.set_local_ui = set_local_ui;
+    params.tool_use_context.append_system_message = append_system_message;
 }
 
 /// Maps to: CC `screens/REPL.tsx`:2664-2683, the return type of
@@ -3705,6 +3711,19 @@ fn repl_set_local_ui(
     })
 }
 
+/// Maps to: CC `REPL.tsx:3247` `appendSystemMessage: msg => setMessages(prev
+/// => [...prev, msg])`. The caller (a turn's stop hooks, on the query's
+/// thread) sends the message to the REPL, which appends it to the history on
+/// its own thread.
+fn repl_append_system_message(
+    sender: State<async_channel::Sender<crate::types::message::SystemMessage>>,
+) -> crate::tool::AppendSystemMessage {
+    let sender = sender.read().clone();
+    crate::tool::AppendSystemMessage(Some(Arc::new(move |message| {
+        let _ = sender.try_send(message);
+    })))
+}
+
 fn local_command_result_messages(
     command_name: &str,
     args: &str,
@@ -5940,6 +5959,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     }
 
     let mut active_local_command_ui = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
+    // Maps to: CC `REPL.tsx:3247` `appendSystemMessage`: what a turn's
+    // context appends (auto-dream's completion) arrives here and joins the
+    // history, as `setMessages(prev => [...prev, msg])` does.
+    let append_system_message_channel = hooks.use_const(|| {
+        std::sync::Arc::new(async_channel::unbounded::<
+            crate::types::message::SystemMessage,
+        >())
+    });
+    // The sender is kept in a `State`, which is `Copy`, so each of the
+    // closures that build a turn's context takes it as they take
+    // `active_local_command_ui`.
+    let append_system_message_tx = hooks.use_state({
+        let sender = append_system_message_channel.0.clone();
+        move || sender
+    });
+    let append_system_message_rx = append_system_message_channel.1.clone();
+    hooks.use_future(async move {
+        let mut history_state = history_state;
+        while let Ok(message) = append_system_message_rx.recv().await {
+            append_history_messages(&mut history_state, [Message::System(message)]);
+        }
+    });
     // The last member of each payload below is the `done` sender of the
     // `execute_user_input` that dispatched the work, which awaits it: the
     // consumer drops it once the result is handled, and CC's finally runs
@@ -6053,6 +6094,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_stream_mode_sink(stream_mode),
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     repl_set_local_ui(active_local_command_ui),
+                    repl_append_system_message(append_system_message_tx),
                 );
                 // The messages, the prompts and the contexts are the turn's,
                 // written by `apply_repl_query_turn_context` below.
@@ -6108,6 +6150,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_stream_mode_sink(stream_mode),
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     repl_set_local_ui(active_local_command_ui),
+                    repl_append_system_message(append_system_message_tx),
                 );
                 stream_mode.set(SpinnerMode::Responding);
                 response_length_ref.set(0);
@@ -6326,6 +6369,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             spinner_shimmer_color,
                         ),
                         repl_set_local_ui(active_local_command_ui),
+                        repl_append_system_message(append_system_message_tx),
                     );
                     // The messages, the prompts and the contexts are the
                     // turn's, written by `apply_repl_query_turn_context` below.
@@ -6385,6 +6429,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             spinner_shimmer_color,
                         ),
                         repl_set_local_ui(active_local_command_ui),
+                        repl_append_system_message(append_system_message_tx),
                     );
                     stream_mode.set(SpinnerMode::Responding);
                     response_length_ref.set(0);
@@ -7133,6 +7178,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 repl_set_local_ui(active_local_command_ui),
+                repl_append_system_message(append_system_message_tx),
             );
             let overrides = overrides.clone();
             async move {
@@ -7281,6 +7327,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 spinner_shimmer_color,
                             ),
                             repl_set_local_ui(active_local_command_ui),
+                            repl_append_system_message(append_system_message_tx),
                         );
                         // CC `void resumeAgentBackground(...).catch(...)`
                         // (`:4770-4793`), started here rather than when the
@@ -7538,6 +7585,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 repl_set_local_ui(active_local_command_ui),
+                repl_append_system_message(append_system_message_tx),
             );
             // CC `:3296-3299`, two members CC's builder has and the port's
             // installs per turn (`apply_repl_query_turn_context`), which this
@@ -8992,6 +9040,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_stream_mode_sink(stream_mode),
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     repl_set_local_ui(active_local_command_ui),
+                    repl_append_system_message(append_system_message_tx),
                 );
                 command_context.abort_controller = turn_abort.clone();
                 // CC `processBashCommand` awaits `BashTool.call` inside
@@ -9846,6 +9895,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     spinner_shimmer_color,
                                 ),
                                 repl_set_local_ui(active_local_command_ui),
+                                repl_append_system_message(append_system_message_tx),
                             );
                             stream_mode.set(SpinnerMode::Responding);
                             response_length_ref.set(0);
@@ -10419,6 +10469,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 repl_set_local_ui(active_local_command_ui),
+                repl_append_system_message(append_system_message_tx),
             );
             // The messages, the prompts and the contexts are the turn's,
             // written by `apply_repl_query_turn_context` below.
@@ -10463,6 +10514,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 repl_set_local_ui(active_local_command_ui),
+                repl_append_system_message(append_system_message_tx),
             );
             stream_mode.set(SpinnerMode::Responding);
             response_length_ref.set(0);
@@ -17361,6 +17413,7 @@ mod tests {
             crate::tool::StreamModeSink::default(),
             crate::tool::CompactProgressCallback::default(),
             crate::tool::SetLocalUi::default(),
+            crate::tool::AppendSystemMessage::default(),
         );
 
         assert_eq!(context.messages, messages);
@@ -17486,6 +17539,7 @@ mod tests {
             crate::tool::StreamModeSink::default(),
             crate::tool::CompactProgressCallback::default(),
             crate::tool::SetLocalUi::default(),
+            crate::tool::AppendSystemMessage::default(),
         ));
         apply_repl_query_turn_context(
             &mut builder_params,
@@ -17506,6 +17560,7 @@ mod tests {
             repl_stream_mode_sink.clone(),
             repl_compact_progress.clone(),
             repl_set_local_ui.clone(),
+            crate::tool::AppendSystemMessage::default(),
         );
 
         // Shape 2: the MCP-prompt slash path's permission-only shell.
@@ -17535,6 +17590,7 @@ mod tests {
             repl_stream_mode_sink.clone(),
             repl_compact_progress.clone(),
             repl_set_local_ui.clone(),
+            crate::tool::AppendSystemMessage::default(),
         );
 
         let builder = &builder_params.tool_use_context;
@@ -17746,6 +17802,7 @@ mod tests {
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
                 crate::tool::SetLocalUi::default(),
+                crate::tool::AppendSystemMessage::default(),
             );
             params.tool_use_context
         };
@@ -17902,6 +17959,7 @@ mod tests {
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
                 crate::tool::SetLocalUi::default(),
+                crate::tool::AppendSystemMessage::default(),
             ))
         };
         // Shape B — MCP-prompt slash path: no builder at all.
@@ -17950,6 +18008,7 @@ mod tests {
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
                 crate::tool::SetLocalUi::default(),
+                crate::tool::AppendSystemMessage::default(),
             );
         }
 
@@ -18011,6 +18070,7 @@ mod tests {
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
                 crate::tool::SetLocalUi::default(),
+                crate::tool::AppendSystemMessage::default(),
             );
         }
         for (params, seed) in &unrestricted {

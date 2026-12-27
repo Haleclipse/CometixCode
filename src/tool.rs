@@ -670,6 +670,50 @@ impl PartialEq for AddNotification {
     }
 }
 
+/// Maps to: CC `Tool.ts:207-209` `ToolUseContext.appendSystemMessage?`:
+/// appends a UI-only system message to the REPL's message list. Only the
+/// REPL installs it (`REPL.tsx:3247`); a subagent's context has none
+/// (`forkedAgent.ts:376-461` does not carry it). CC's parameter excludes
+/// `SystemLocalCommandMessage`; no caller here passes one.
+#[derive(Clone, Default)]
+pub struct AppendSystemMessage(
+    pub Option<std::sync::Arc<dyn Fn(crate::types::message::SystemMessage) + Send + Sync>>,
+);
+
+impl AppendSystemMessage {
+    /// Whether the context has one (CC `appendSystemMessage &&`).
+    pub fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// CC `appendSystemMessage?.(msg)`.
+    pub fn call(&self, message: crate::types::message::SystemMessage) {
+        if let Some(append) = &self.0 {
+            append(message);
+        }
+    }
+}
+
+impl std::fmt::Debug for AppendSystemMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "AppendSystemMessage(set)"
+        } else {
+            "AppendSystemMessage(unset)"
+        })
+    }
+}
+
+impl PartialEq for AppendSystemMessage {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Maps to: CC `Tool.ts:227`
 /// `setInProgressToolUseIDs: (f: (prev: Set<string>) => Set<string>) => void`.
 ///
@@ -1603,6 +1647,8 @@ pub struct ToolUseContext {
     pub tool_progress_sink: ToolProgressSink,
     /// Maps to: CC `Tool.ts:204` optional notification provider callback.
     pub add_notification: AddNotification,
+    /// Maps to: CC `Tool.ts:207-209` `appendSystemMessage`.
+    pub append_system_message: AppendSystemMessage,
     /// Maps to CC `ToolUseContext.setResponseLength` / `pushApiMetricsEntry`.
     pub response_length_sink: ResponseLengthSink,
     /// Maps to CC `ToolUseContext.updateFileHistoryState`: installed by the
@@ -1774,6 +1820,7 @@ impl ToolUseContext {
             abort_controller: AbortController::default(),
             tool_progress_sink: ToolProgressSink::default(),
             add_notification: AddNotification::default(),
+            append_system_message: AppendSystemMessage::default(),
             response_length_sink: ResponseLengthSink::default(),
             update_file_history_state: UpdateFileHistoryState::default(),
             stream_mode_sink: StreamModeSink::default(),

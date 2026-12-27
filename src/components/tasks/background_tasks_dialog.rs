@@ -450,7 +450,11 @@ fn dispatch_action(
                     crate::tasks::in_process_teammate_task::kill_in_process_teammate(id, store);
                 }
                 Some(TaskState::Dream(_)) => {
-                    crate::tasks::dream_task::kill_dream_task(id, store);
+                    // `void killDreamTask(...)` (`BackgroundTasksDialog.tsx:362`):
+                    // killed now, the lock's rewind left to run.
+                    drop(crate::utils::process_runtime::run_to_end(
+                        crate::tasks::dream_task::kill_dream_task(id, store),
+                    ));
                 }
                 // Remote agents, workflows and MCP monitors have no runtime
                 // here, so no row to stop.

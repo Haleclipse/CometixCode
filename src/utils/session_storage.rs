@@ -5056,8 +5056,15 @@ pub(crate) fn system_entry_json(
         SystemMessage::AwaySummary { content, .. } => {
             set("content", serde_json::json!(content));
         }
-        SystemMessage::MemorySaved { written_paths, .. } => {
+        SystemMessage::MemorySaved {
+            written_paths,
+            verb,
+            ..
+        } => {
             set("writtenPaths", serde_json::json!(written_paths));
+            if let Some(verb) = verb {
+                set("verb", serde_json::json!(verb));
+            }
         }
         SystemMessage::CompactBoundary {
             compact_metadata,

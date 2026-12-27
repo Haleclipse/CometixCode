@@ -1024,6 +1024,17 @@ pub fn create_turn_duration_message(
     }
 }
 
+/// Maps to: CC `utils/messages.ts:4460-4471` `createMemorySavedMessage(writtenPaths)`.
+pub fn create_memory_saved_message(
+    written_paths: Vec<String>,
+) -> crate::types::message::SystemMessage {
+    crate::types::message::SystemMessage::MemorySaved {
+        base: crate::types::message::SystemBase::new(),
+        written_paths,
+        verb: None,
+    }
+}
+
 /// Maps to: CC `utils/messages.ts:4473-4481` `createAgentsKilledMessage()`.
 pub fn create_agents_killed_message() -> crate::types::message::SystemMessage {
     crate::types::message::SystemMessage::AgentsKilled {

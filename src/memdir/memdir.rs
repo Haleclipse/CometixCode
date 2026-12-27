@@ -500,7 +500,11 @@ fn how_to_save_lines(skip_index: bool) -> Vec<String> {
     lines
 }
 
-fn display_memory_dir(path: &Path) -> String {
+/// A memory directory as CC's paths spell it: with one trailing separator,
+/// the contract of `getAutoMemPath()` (`memdir/paths.ts:136-149`,
+/// `:231-233`). Auto-dream's prompt, permission check and lock messages take
+/// the auto-memory directory so too.
+pub(crate) fn display_memory_dir(path: &Path) -> String {
     let mut display = path.display().to_string();
     let sep = std::path::MAIN_SEPARATOR;
     if !display.ends_with(sep) {

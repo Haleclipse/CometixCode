@@ -1,11 +1,25 @@
-//! Maps to: CC `utils/genericProcessUtils.ts`, for `getAncestorPidsAsync`.
-//! `isProcessRunning` is in `native_installer/pid_lock.rs`; the command-line
-//! and child-process helpers have no caller here yet.
+//! Maps to: CC `utils/genericProcessUtils.ts`, for `isProcessRunning` and
+//! `getAncestorPidsAsync`. `pidLock.ts` has an `isProcessRunning` of its own
+//! (`native_installer/pid_lock.rs`); the command-line and child-process
+//! helpers have no caller here yet.
 
 use crate::utils::exec_file_no_throw::{
     ExecFileWithCwdOptions, exec_file_no_throw_with_cwd_options,
 };
 use crate::utils::string_utils::{JsTrim, js_parse_int};
+
+/// Maps to: CC `genericProcessUtils.ts:20-28` `isProcessRunning`:
+/// `process.kill(pid, 0)` not throwing, never for pid 0 or 1. A pid that is
+/// not an int32 makes `process.kill` throw.
+pub fn is_process_running(pid: f64) -> bool {
+    if pid <= 1.0 {
+        return false;
+    }
+    if pid.fract() != 0.0 || pid > f64::from(i32::MAX) {
+        return false;
+    }
+    crate::utils::native_installer::pid_lock::is_process_running_platform(pid as i32)
+}
 
 /// Node `process.ppid`.
 #[cfg(unix)]

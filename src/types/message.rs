@@ -1341,6 +1341,10 @@ pub enum SystemMessage {
     MemorySaved {
         base: SystemBase,
         written_paths: Vec<String>,
+        /// The headline's verb, `Saved` when absent; auto-dream's completion
+        /// spreads `verb: 'Improved'` over the message
+        /// (`services/autoDream/autoDream.ts:244-247`).
+        verb: Option<String>,
     },
     /// CC `SystemCompactBoundaryMessage` (`types/message.ts:91`) —
     /// `compactMetadata?: CompactMetadata & { preCompactDiscoveredTools?:

@@ -5,8 +5,8 @@
 //! stop hooks, task/teammate hooks, prompt suggestions, memory extraction,
 //! auto-dream, and cache-safe parameter writes. Cometix executes the official
 //! Stop hook seam when configured, saves the cache-safe parameters and starts
-//! the prompt suggestion, while keeping the other side-effecting background
-//! systems as explicit TODO seams.
+//! the prompt suggestion and auto-dream, while keeping memory extraction and
+//! the teammate/task hooks as explicit TODO seams.
 
 use crate::constants::query_source::QuerySource;
 use crate::services::hooks::lifecycle::HookProgress;
@@ -107,9 +107,9 @@ pub struct StopHookParams {
 /// Production loads the merged hooks settings and executes configured Stop
 /// hooks through `services::hooks::lifecycle::execute_stop_hooks(...)`, and
 /// starts the prompt suggestion
-/// ([`execute_prompt_suggestion_in_background`]). The remaining upstream side
-/// effects (extract memories, auto-dream, and teammate/task hooks)
-/// intentionally stay TODO seams here rather than being folded into
+/// ([`execute_prompt_suggestion_in_background`]) and auto-dream. The
+/// remaining upstream side effects (extract memories, and teammate/task
+/// hooks) intentionally stay TODO seams here rather than being folded into
 /// `query.rs`.
 /// Maps to: CC `handleStopHooks` saving `CacheSafeParams` for `/btw` and
 /// side_question SDK control requests. Only main-session sources overwrite.
@@ -203,6 +203,37 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> Result<StopHookResult,
                 crate::services::prompt_suggestion::prompt_suggestion::execute_prompt_suggestion,
             );
         }
+    }
+    // CC `stopHooks.ts:141-153` `executeExtractMemories` (EXTRACT_MEMORIES,
+    // `isExtractModeActive()`) — not ported: `services/extract_memories`
+    // holds only the permission check auto-dream shares, and the GrowthBook
+    // gate `tengu_passport_quail` is not attached (CC's fallback is off).
+    // CC `stopHooks.ts:154-156`: `void executeAutoDream(stopHookContext,
+    // toolUseContext.appendSystemMessage)` on the main thread outside bare
+    // mode, a background promise with the turn's stores (PORTING A3, A5).
+    if !crate::utils::env_utils::is_bare_mode() && params.tool_use_context.agent_id.is_none() {
+        let mut messages = params.messages_for_query.clone();
+        messages.extend(
+            params
+                .assistant_messages
+                .iter()
+                .cloned()
+                .map(Message::Assistant),
+        );
+        let stop_hook_context = crate::utils::hooks::post_sampling_hooks::REPLHookContext {
+            messages,
+            system_prompt: params.system_prompt.clone(),
+            user_context: params.user_context.clone(),
+            system_context: params.system_context.clone(),
+            tool_use_context: params.tool_use_context.clone(),
+            query_source: Some(params.query_source.clone()),
+        };
+        drop(crate::utils::process_runtime::run_to_end(
+            crate::services::auto_dream::auto_dream::execute_auto_dream(
+                stop_hook_context,
+                params.tool_use_context.append_system_message.clone(),
+            ),
+        ));
     }
     // No early return on `stop_hook_active`: CC only hands it to the hooks
     // (`stopHooks.ts:184`, `hooks.ts:3674/3683`), and the hook decides.

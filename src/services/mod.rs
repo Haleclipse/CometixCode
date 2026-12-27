@@ -11,6 +11,7 @@ pub mod claude_ai_limits;
 pub mod compact;
 pub mod context_collapse;
 pub mod diagnostic_tracking;
+pub mod extract_memories;
 pub mod hooks;
 pub mod lsp;
 pub mod mcp;

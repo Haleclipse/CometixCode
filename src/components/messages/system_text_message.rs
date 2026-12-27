@@ -59,9 +59,17 @@ pub fn SystemTextMessage(
             .into_any();
         }
         // CC `:65-67`.
-        SystemMessage::MemorySaved { written_paths, .. } => {
+        SystemMessage::MemorySaved {
+            written_paths,
+            verb,
+            ..
+        } => {
             return element! {
-                MemorySavedMessage(written_paths: written_paths.clone(), add_margin: props.add_margin)
+                MemorySavedMessage(
+                    written_paths: written_paths.clone(),
+                    verb: verb.clone(),
+                    add_margin: props.add_margin,
+                )
             }
             .into_any();
         }
@@ -261,16 +269,16 @@ fn SystemTextMessageInner(
 #[derive(Default, Props)]
 struct MemorySavedMessageProps {
     written_paths: Vec<String>,
+    verb: Option<String>,
     add_margin: bool,
 }
 
 /// Maps to: CC `SystemTextMessage.tsx:403-441` `MemorySavedMessage` and
 /// `:443-458` `MemoryFileRow`: a `●` headline `{verb ?? 'Saved'} N
 /// memories`, then each written path's basename as a link inside a
-/// `MessageResponse`. Seam: the message carries neither `verb` nor
-/// TEAMMEM's `teamCount` (`teamMemSaved.ts:10-19`), so the headline is the
-/// default verb over the private count; the row's hover underline is
-/// fullscreen-only.
+/// `MessageResponse`. Seam: the message does not carry TEAMMEM's
+/// `teamCount` (`teamMemSaved.ts:10-19`), so the headline counts every path
+/// as private; the row's hover underline is fullscreen-only.
 #[component]
 fn MemorySavedMessage(
     props: &MemorySavedMessageProps,
@@ -282,7 +290,11 @@ fn MemorySavedMessage(
         .then(|| format!("{count} {}", if count == 1 { "memory" } else { "memories" }))
         .into_iter()
         .collect::<Vec<_>>();
-    let headline = format!("Saved {}", parts.join(" \u{b7} "));
+    let headline = format!(
+        "{} {}",
+        props.verb.as_deref().unwrap_or("Saved"),
+        parts.join(" \u{b7} ")
+    );
     let rows = props
         .written_paths
         .iter()

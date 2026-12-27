@@ -188,6 +188,9 @@ pub fn create_subagent_context(
     // (`:376-461`), so a subagent's own compaction leaves the parent's
     // spinner alone.
     child.add_notification = crate::tool::AddNotification::default();
+    // Not among the fields CC lists either: a subagent appends nothing to
+    // the parent's message list.
+    child.append_system_message = crate::tool::AppendSystemMessage::default();
     child.set_local_ui = crate::tool::SetLocalUi::default();
     child.stream_mode_sink = crate::tool::StreamModeSink::default();
     child.set_sdk_status = crate::tool::SetSdkStatus::default();

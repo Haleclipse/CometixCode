@@ -103,7 +103,7 @@ pub async fn stop_task(
         // `DreamTask.ts:132-157`.
         "dream" => {
             if let Some(store) = set_app_state {
-                crate::tasks::dream_task::kill_dream_task(task_id, store);
+                crate::tasks::dream_task::kill_dream_task(task_id, store).await;
             }
         }
         // `remote_agent` is in CC's list, but no Rust site creates remote
