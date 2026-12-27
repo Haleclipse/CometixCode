@@ -1409,6 +1409,17 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
+    /// Runs `call` the way a turn does, on a Tokio runtime. A `futures`
+    /// executor here would nest with the one the progress tick blocks on
+    /// (`TaskOutput::poll_progress`) once a command runs past 2 s.
+    pub(super) fn on_runtime<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
     /// CC `detectBlockedSleepPattern` (`PowerShellTool.tsx:221-248`): the
     /// command is trimmed by ECMAScript whitespace (U+FEFF goes), its regex
     /// is ECMAScript `/i` (no long s for `s`), and the rest is cut by the
@@ -1556,7 +1567,7 @@ mod tests {
         crate::bootstrap::state::set_cwd_state(&sub);
 
         assert_eq!(
-            futures::executor::block_on(call_powershell(
+            on_runtime(call_powershell(
                 "(Get-Location).Path",
                 &crate::tool::ToolUseContext::default()
             )),
@@ -1582,7 +1593,7 @@ mod tests {
         let context = crate::tool::ToolUseContext::default()
             .with_agent_id(Some("agent-powershell".to_string()));
 
-        let result = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+        let result = on_runtime(crate::utils::cwd::run_with_cwd_override(
             worktree.clone(),
             call_powershell("(Get-Location).Path", &context),
         ));
@@ -1638,14 +1649,23 @@ mod tests {
         assert_eq!(timed_out.assistant_auto_backgrounded, Some(false));
 
         // Unlike the timeout's, an interrupt's result carries the output so
-        // far.
+        // far. The interrupt comes once a progress tick shows that output, not
+        // after a fixed wait, which a slow pwsh start under the full suite
+        // outran.
         let interrupted = crate::tool::ToolUseContext::default();
-        let interrupt = interrupt_after(&interrupted, 6);
-        let moved = run(
-            serde_json::json!({ "command": "'b'; Start-Sleep 15" }),
+        let abort = interrupted.abort_controller.clone();
+        let mut interrupt_once_output_shows = |data: PowerShellProgressData| {
+            if data.output.contains('b') {
+                abort.abort_with_reason("interrupt");
+            }
+        };
+        let moved = powershell_output(
+            &serde_json::json!({ "command": "'b'; Start-Sleep 15" }),
             &interrupted,
-        );
-        interrupt.join().unwrap();
+            None,
+            Some(&mut interrupt_once_output_shows),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.content()));
         assert!(moved.background_task_id.is_some());
         assert!(!moved.interrupted);
         assert!(moved.stdout.contains('b'), "{:?}", moved.stdout);
@@ -1974,7 +1994,7 @@ mod tests {
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let call = |write_enabled: &str| {
             let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", write_enabled);
-            futures::executor::block_on(call_powershell(
+            on_runtime(call_powershell(
                 command,
                 &crate::tool::ToolUseContext::default(),
             ))
@@ -2170,7 +2190,7 @@ mod phase_tp_d_tests {
             mode: crate::types::permissions::PermissionMode::Default,
         };
         let context = crate::tool::ToolUseContext::default();
-        let result = futures::executor::block_on(crate::tool::ToolCall::call(
+        let result = super::tests::on_runtime(crate::tool::ToolCall::call(
             &PowerShellTool,
             &args,
             &request,

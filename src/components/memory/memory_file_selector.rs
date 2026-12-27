@@ -582,20 +582,35 @@ mod tests {
         user: Option<SettingsJson>,
     ) -> (Canvas, usize) {
         crate::memdir::paths::seed_settings(settings, user);
+        // The REPL renders inside the runtime's `block_on` (`main.rs`), where
+        // the selector's `tokio::fs` stat of the dream lock runs.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
+        let _runtime = runtime.enter();
         let close_count = Arc::new(Mutex::new(0usize));
         let close_for_handler = Arc::clone(&close_count);
         let current_theme = *theme::current();
 
+        // CC mounts the selector inside the REPL's AppStateProvider; it reads
+        // agent definitions and the task list (`MemoryFileSelector.tsx:165`,
+        // `:216`).
+        let selector = crate::state::app_state::ProviderChildren::new(move || {
+            let close_for_handler = Arc::clone(&close_for_handler);
+            element! {
+                MemoryFileSelector(
+                    on_cancel: move |_| {
+                        *close_for_handler.lock().expect("close mutex") += 1;
+                    },
+                )
+            }
+            .into_any()
+        });
         let app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(current_theme)) {
-                    MemoryFileSelector(
-                        on_cancel: move |_| {
-                            *close_for_handler.lock().expect("close mutex") += 1;
-                        },
-                    )
+                    crate::state::app_state::AppStateProvider(children: selector)
                 }
             }
         }

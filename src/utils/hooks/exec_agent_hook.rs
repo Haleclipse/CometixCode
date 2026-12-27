@@ -450,6 +450,8 @@ mod tests {
         alias.name = "Read".into();
         alias.aliases.clear();
         parent.tools.push(alias);
+        // The REPL's `computeTools`; the hook agent must not take it along.
+        parent.refresh_tools = crate::tool::RefreshToolsCallback::new(Vec::new);
         let mut definition = hook();
         definition.model = Some(String::new());
         let seen_id = Arc::new(Mutex::new(String::new()));
@@ -467,6 +469,9 @@ mod tests {
                 assert_eq!(context.thinking_config, Some(crate::utils::thinking::ThinkingConfig::Disabled));
                 assert!(context.is_non_interactive_session);
                 assert!(context.set_in_progress_tool_use_ids.0.is_none());
+                // @cometix offset (HT-14): cleared as CC 2.1.161 does, so the
+                // pool keeps StructuredOutput past the first tool round.
+                assert!(context.refresh_tools.refresh().is_none());
                 assert_eq!(context.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Read", "StructuredOutput"]);
                 let id = context.agent_id.as_ref().unwrap();
                 assert!(id.starts_with("hook-agent-"));

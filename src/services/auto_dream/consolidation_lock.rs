@@ -187,3 +187,61 @@ pub async fn list_sessions_touched_since(since_ms: f64) -> Vec<String> {
         .map(|candidate| candidate.session_id)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// Official CC on the same memory directory reads this file too: the body
+    /// is the holder's PID, the mtime the last consolidation, and both sides
+    /// apply the same hold, reclaim and rollback rules
+    /// (`consolidationLock.ts:29-108`).
+    #[tokio::test]
+    async fn lock_body_and_mtime_follow_the_shared_protocol() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-consolidation-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", &root);
+        let path = root.join(LOCK_FILE);
+
+        // No lock: never consolidated; acquiring writes our PID, prior 0.
+        assert_eq!(read_last_consolidated_at().await, 0.0);
+        assert_eq!(try_acquire_consolidation_lock().await.unwrap(), Some(0.0));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            std::process::id().to_string()
+        );
+        assert!(now_ms() - read_last_consolidated_at().await < 60_000.0);
+
+        // A live holder inside the hour blocks.
+        assert_eq!(try_acquire_consolidation_lock().await.unwrap(), None);
+
+        // Rolling back to 0 restores "no file".
+        rollback_consolidation_lock(0.0).await;
+        assert!(!path.exists());
+
+        // A live PID past the hour is reclaimed (PID reuse guard), and the
+        // pre-acquire mtime comes back for the rollback.
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        let old = (now_ms() - 2.0 * HOLDER_STALE_MS).floor();
+        crate::utils::lockfile::set_mtime(&path, old).unwrap();
+        let prior = try_acquire_consolidation_lock().await.unwrap().unwrap();
+        assert_eq!(prior, old);
+
+        // Any other rollback empties the body and rewinds the mtime.
+        rollback_consolidation_lock(prior).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(read_last_consolidated_at().await, old);
+
+        // An empty or foreign body is no holder, even inside the hour.
+        crate::utils::lockfile::set_mtime(&path, (now_ms() - 1000.0).floor()).unwrap();
+        assert!(try_acquire_consolidation_lock().await.unwrap().is_some());
+        std::fs::write(&path, "not a pid").unwrap();
+        assert!(try_acquire_consolidation_lock().await.unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

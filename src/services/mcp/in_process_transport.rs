@@ -335,6 +335,31 @@ mod tests {
         assert!(!server.is_closed());
     }
 
+    /// `queueMicrotask` runs in order: an MCP session's `initialize`, then
+    /// `notifications/initialized`, then its requests. One side's messages
+    /// reach the peer's `onmessage` in the order they were sent.
+    #[tokio::test]
+    async fn in_process_transport_delivers_one_sides_messages_in_send_order() {
+        let (client, server) = create_linked_transport_pair();
+        let (tx, rx) = async_channel::unbounded();
+        server.set_on_message(Some(Arc::new(move |message: Value| {
+            tx.try_send(message["id"].as_u64().unwrap()).unwrap();
+        })));
+
+        for id in 0..200u64 {
+            client
+                .send(serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }))
+                .await
+                .unwrap();
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            received.push(rx.recv().await.unwrap());
+        }
+        assert_eq!(received, (0..200).collect::<Vec<_>>());
+    }
+
     #[tokio::test]
     async fn in_process_transport_close_closes_both_sides_once() {
         let (client, server) = create_linked_transport_pair();

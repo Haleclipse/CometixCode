@@ -227,3 +227,39 @@ fn find_chrome_client(clients: &[McpServerConnection]) -> Option<&ConnectedMcpSe
             .filter(|client| client.name == CLAUDE_IN_CHROME_MCP_SERVER_NAME)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The hand-written check stands in for zod (CC `:19-39`): optional keys
+    /// may be absent but not `null`, unknown keys pass, the image `type` is
+    /// only `base64`, `media_type` one of four, `tabId` a number.
+    #[test]
+    fn prompt_params_are_checked_as_the_official_schema() {
+        let accepted = |params: Value| parse_prompt_notification_params(Some(&params)).is_some();
+        let image = |kind: &str, media_type: &str| json!({ "prompt": "hi", "image": { "type": kind, "media_type": media_type, "data": "aGk=" } });
+        assert!(accepted(json!({ "prompt": "hi" })));
+        assert!(accepted(json!({ "prompt": "hi", "extra": 1, "tabId": 7 })));
+        assert!(accepted(image("base64", "image/webp")));
+        assert!(!accepted(json!({ "prompt": 1 })));
+        assert!(!accepted(json!({ "prompt": "hi", "tabId": null })));
+        assert!(!accepted(json!({ "prompt": "hi", "image": null })));
+        assert!(!accepted(json!({ "prompt": "hi", "tabId": "7" })));
+        assert!(!accepted(image("url", "image/png")));
+        assert!(!accepted(image("base64", "image/bmp")));
+        assert!(!accepted(
+            json!({ "prompt": "hi", "image": { "type": "base64", "media_type": "image/png" } })
+        ));
+        assert!(parse_prompt_notification_params(None).is_none());
+        assert!(!accepted(json!(["hi"])));
+
+        let parsed =
+            parse_prompt_notification_params(Some(&json!({ "prompt": "p", "tabId": 7.5 })))
+                .unwrap();
+        assert_eq!(parsed.prompt, "p");
+        assert_eq!(parsed.tab_id, Some(7.5));
+        assert!(parsed.image.is_none());
+    }
+}

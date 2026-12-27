@@ -1476,6 +1476,24 @@ mod tests {
             "--dangerously-skip-permissions"
         );
 
+        // A leader launched with `--dangerously-skip-permissions` keeps the
+        // session flag (`main.tsx:2197`) whatever mode it is in now; both
+        // copies read it, and plan mode still wins.
+        state::set_session_bypass_permissions_mode(true);
+        assert_eq!(
+            build_inherited_cli_flags(false, Some(PermissionMode::Default)),
+            "--dangerously-skip-permissions"
+        );
+        assert_eq!(
+            build_inherited_cli_flags(true, Some(PermissionMode::Default)),
+            ""
+        );
+        assert!(
+            crate::utils::swarm::spawn_utils::build_inherited_cli_flags(false, None)
+                .starts_with("--dangerously-skip-permissions")
+        );
+        state::set_session_bypass_permissions_mode(false);
+
         // CC `:234-257`: the session's `--model`, `--settings`,
         // `--plugin-dir` and `--chrome` / `--no-chrome`, as `main` stored
         // them.
