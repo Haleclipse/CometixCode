@@ -569,6 +569,52 @@ pub fn update_agent_progress(task_id: &str, progress: AgentProgress, store: &App
     });
 }
 
+/// Maps to CC `LocalAgentTask.tsx:454-504` `updateAgentSummary`: the
+/// background summary of an agent task, which the periodic summarization
+/// service writes (`services/agent_summary`).
+pub fn update_agent_summary(task_id: &str, summary: &str, store: &AppStore) {
+    let mut captured = None;
+    update_task_state(task_id, store, |task| {
+        if task.status != "running" {
+            return None;
+        }
+        let progress = task.progress.clone().unwrap_or_default();
+        captured = Some((
+            progress.token_count,
+            progress.tool_use_count,
+            task.start_time_ms,
+            task.tool_use_id.clone(),
+        ));
+        Some(LocalAgentTaskState {
+            progress: Some(AgentProgress {
+                summary: Some(summary.to_string()),
+                ..progress
+            }),
+            ..task.clone()
+        })
+    });
+
+    // Emit summary to SDK consumers (e.g. VS Code subagent panel). No-op in TUI.
+    // Gate on the SDK option so coordinator-mode sessions without the flag don't
+    // leak summary events to consumers who didn't opt in.
+    if let Some((token_count, tool_use_count, start_time_ms, tool_use_id)) = captured {
+        if crate::bootstrap::state::get_sdk_agent_progress_summaries_enabled() {
+            crate::utils::task::sdk_progress::emit_task_progress(
+                crate::utils::task::sdk_progress::EmitTaskProgressParams {
+                    task_id,
+                    tool_use_id: tool_use_id.as_deref(),
+                    description: summary,
+                    start_time_ms,
+                    total_tokens: token_count,
+                    tool_uses: tool_use_count,
+                    last_tool_name: None,
+                    summary: Some(summary),
+                },
+            );
+        }
+    }
+}
+
 /// Maps to CC `LocalAgentTask.tsx:509-534` `completeAgentTask`.
 ///
 /// Status transition ONLY. CC's closing note (`:533`) — "Notification is sent

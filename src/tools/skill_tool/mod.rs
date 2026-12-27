@@ -373,6 +373,7 @@ async fn execute_forked_skill(
         content_replacement_state: None,
         background_signal: None,
         on_message: None,
+        on_cache_safe_params: None,
         prompt_messages: Some(prepared.prompt_messages),
     })
     .await;

@@ -1135,7 +1135,24 @@ fn continue_backgrounded_agent(
         context.agent_id.as_deref(),
     );
 
+    let root_store = context.app_store.store_for_tasks().clone();
+
     handle.spawn(async_context.scope(async move {
+        // Maps to CC `AgentTool.tsx:1247-1257`: with SDK summaries on, the
+        // re-run's cache-safe params start its background summary.
+        let summarization = std::sync::Mutex::new(None);
+        let start_summarization = |params: crate::utils::forked_agent::CacheSafeParams| {
+            *summarization
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                crate::services::agent_summary::agent_summary::start_agent_summarization(
+                    &agent_id_for_run,
+                    &agent_id_for_run,
+                    params,
+                    root_store.clone(),
+                ),
+            );
+        };
         let result = run_agent::run_agent(run_agent::RunAgentInput {
             agent_definition: &background_agent,
             prompt: &prompt_owned,
@@ -1193,6 +1210,9 @@ fn continue_backgrounded_agent(
             content_replacement_state: None,
             background_signal: None,
             on_message: None,
+            on_cache_safe_params:
+                crate::bootstrap::state::get_sdk_agent_progress_summaries_enabled()
+                    .then_some(&start_summarization),
             // CC `:1240` spreads the original runAgentParams — the re-run
             // starts from the original prompt, not from the foreground
             // transcript.
@@ -1208,6 +1228,15 @@ fn continue_backgrounded_agent(
             move || cleanup_worktree_if_needed(worktree_info, cleanup_metadata),
         )
         .await;
+        // CC `:1384-1390`, the continuation's `finally`: its summary stops
+        // after the terminal handling, not when the stream ends.
+        if let Some(summarization) = summarization
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            summarization.stop();
+        }
     }));
 
     async_launched_tool_result(
@@ -1795,9 +1824,30 @@ fn launch_background_agent(
         context.agent_id.as_deref(),
     );
 
+    // Maps to CC `AgentTool.tsx:1019-1022` `enableSummarization`.
+    let enable_summarization = crate::coordinator::coordinator_mode::is_coordinator_mode()
+        || fork_subagent::is_fork_subagent_enabled()
+        || crate::bootstrap::state::get_sdk_agent_progress_summaries_enabled();
+    let root_store = context.app_store.store_for_tasks().clone();
+
     handle.spawn(async_context.scope(async move {
         crate::utils::agent_context::run_with_agent_context(agent_context, || {
             wrap_with_cwd(cwd_override_path, async move {
+                // Maps to CC `agentToolUtils.ts:536-553`: the run's cache-safe
+                // params start its background summary.
+                let summarization = std::sync::Mutex::new(None);
+                let start_summarization = |params: crate::utils::forked_agent::CacheSafeParams| {
+                    *summarization
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                        crate::services::agent_summary::agent_summary::start_agent_summarization(
+                            &agent_id_for_run,
+                            &agent_id_for_run,
+                            params,
+                            root_store.clone(),
+                        ),
+                    );
+                };
                 let result = run_agent::run_agent(run_agent::RunAgentInput {
                     agent_definition: &background_agent,
                     prompt: &prompt_owned,
@@ -1849,12 +1899,22 @@ fn launch_background_agent(
                     content_replacement_state: None,
                     background_signal: None,
                     on_message: None,
+                    on_cache_safe_params: enable_summarization.then_some(&start_summarization),
                     // Maps to CC `AgentTool.tsx:877` `promptMessages` — the fork
                     // arm's `buildForkedMessages` output (plus the worktree notice)
                     // instead of a bare user message.
                     prompt_messages: Some(prompt_messages),
                 })
                 .await;
+                // CC `agentToolUtils.ts:595`, `:639`: the summary stops with
+                // the run, however it ended.
+                if let Some(summarization) = summarization
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    summarization.stop();
+                }
                 finish_async_agent_run(
                     &agent_id_for_run,
                     result,
@@ -2482,9 +2542,10 @@ impl crate::tool::ToolCall for AgentTool {
                     );
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
                     // is `undefined` when background tasks are disabled (`:1098`,
-                    // `:1104`). Only the auto-background race and the progress mirror
-                    // read it; the RUN's id is `syncAgentId` either way (`:1136`), so
-                    // disabling background tasks does not rename the agent.
+                    // `:1104`). Only the auto-background race, the progress mirror
+                    // and the summary (`:1129` `summaryTaskId`) read it; the RUN's id
+                    // is `syncAgentId` either way (`:1136`), so disabling background
+                    // tasks does not rename the agent.
                     let foreground_background_task_id = foreground_registration
                         .as_ref()
                         .map(|registration| registration.task_id.clone());
@@ -2531,6 +2592,26 @@ impl crate::tool::ToolCall for AgentTool {
                     // backgrounded — or here, panicked or was dropped.
                     let background_hint_finally =
                         crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
+                    // Maps to CC `AgentTool.tsx:1127-1149`: with a foreground
+                    // task and SDK summaries on, the run's cache-safe params
+                    // start its summary, under the task's id.
+                    let foreground_summarization = std::sync::Mutex::new(None);
+                    let summary_task_id = foreground_background_task_id.clone();
+                    let start_foreground_summarization =
+                        |params: crate::utils::forked_agent::CacheSafeParams| {
+                            if let Some(summary_task_id) = &summary_task_id {
+                                *foreground_summarization
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                                    crate::services::agent_summary::agent_summary::start_agent_summarization(
+                                        summary_task_id,
+                                        &sync_agent_id,
+                                        params,
+                                        context.app_store.store_for_tasks().clone(),
+                                    ),
+                                );
+                            }
+                        };
                     let run_result = run_agent::run_agent(run_agent::RunAgentInput {
                         agent_definition: &agent_definition,
                         prompt,
@@ -2583,6 +2664,9 @@ impl crate::tool::ToolCall for AgentTool {
                         content_replacement_state: None,
                         background_signal: foreground_background_signal,
                         on_message: Some(&show_background_hint),
+                        on_cache_safe_params: (summary_task_id.is_some()
+                            && crate::bootstrap::state::get_sdk_agent_progress_summaries_enabled())
+                        .then_some(&start_foreground_summarization),
                         // Maps to CC `AgentTool.tsx:874` `runAgentParams.promptMessages`
                         // — AgentTool owns the construction and hands the SAME array to
                         // both the progress message above and the run, so the prompt the
@@ -2591,6 +2675,16 @@ impl crate::tool::ToolCall for AgentTool {
                     })
                     .await;
                     drop(background_hint_finally);
+                    // CC `:1209` (backgrounded) and `:1545` (the foreground's
+                    // `finally`, after the hint): its summary stops once the
+                    // run hands back.
+                    if let Some(summarization) = foreground_summarization
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        summarization.stop();
+                    }
                     if let Some(registration) = &foreground_registration {
                         if let Some(cancel) = &registration.cancel_auto_background {
                             cancel.cancel();
@@ -2600,7 +2694,7 @@ impl crate::tool::ToolCall for AgentTool {
                         // leaves. Two premises: the port's tracker writes the
                         // foreground task's progress on every message, where CC
                         // writes it only with SDK progress summaries on
-                        // (`:1441-1447`); and the write needs the task still
+                        // (`:1445-1451`); and the write needs the task still
                         // running (`update_agent_progress`), so a foreground
                         // task the SDK stopped (`stop_task`) while the run went
                         // on keeps its counts from that moment, where CC's
@@ -4037,6 +4131,7 @@ mod tests {
             content_replacement_state: Some(holder.clone()),
             background_signal: None,
             on_message: None,
+            on_cache_safe_params: None,
             prompt_messages: None,
         })
         .await

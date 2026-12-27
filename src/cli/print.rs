@@ -4019,10 +4019,22 @@ async fn handle_control_request(
                 .get("promptSuggestions")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
+            // `:2904-2909`, after it as well.
+            let progress_summaries_requested = control
+                .request
+                .get("agentProgressSummaries")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::SdkAgentProgressSummaries,
+                );
             if *initialized {
                 control_error(&control.request_id, "Already initialized");
                 if suggestions_requested {
                     let _ = engine.enable_prompt_suggestions().await;
+                }
+                if progress_summaries_requested {
+                    crate::bootstrap::state::set_sdk_agent_progress_summaries_enabled(true);
                 }
                 return false;
             }
@@ -4165,6 +4177,9 @@ async fn handle_control_request(
             }
             if suggestions_requested {
                 let _ = engine.enable_prompt_suggestions().await;
+            }
+            if progress_summaries_requested {
+                crate::bootstrap::state::set_sdk_agent_progress_summaries_enabled(true);
             }
         }
         "set_model" => {

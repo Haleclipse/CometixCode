@@ -235,6 +235,9 @@ static SESSION_CREATED_TEAMS: LazyLock<RwLock<HashSet<String>>> =
 static IS_INTERACTIVE: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(true));
 /// Maps to CC `bootstrap/state.ts` `STATE.kairosActive`.
 static KAIROS_ACTIVE: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
+/// Maps to: CC `bootstrap/state.ts:78,303` `sdkAgentProgressSummariesEnabled`.
+static SDK_AGENT_PROGRESS_SUMMARIES_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Maps to: CC bootstrap/state.ts:792-824 scroll drain debounce and poll.
 const SCROLL_DRAIN_IDLE_MS: u64 = 150;
 static SCROLL_DRAIN_TIMER: LazyLock<std::sync::Mutex<Option<std::time::Instant>>> =
@@ -1409,6 +1412,19 @@ pub fn set_client_type(client_type: &str) {
 /// `preferThirdPartyAuthentication`.
 pub fn prefer_third_party_authentication() -> bool {
     get_is_non_interactive_session() && get_client_type() != "claude-vscode"
+}
+
+/// Maps to: CC `bootstrap/state.ts:1077-1079`
+/// `getSdkAgentProgressSummariesEnabled`.
+pub fn get_sdk_agent_progress_summaries_enabled() -> bool {
+    SDK_AGENT_PROGRESS_SUMMARIES_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Maps to: CC `bootstrap/state.ts:1081-1083`
+/// `setSdkAgentProgressSummariesEnabled`: an SDK's `initialize` asking for
+/// `agentProgressSummaries` (`cli/print.ts:2904-2909`).
+pub fn set_sdk_agent_progress_summaries_enabled(value: bool) {
+    SDK_AGENT_PROGRESS_SUMMARIES_ENABLED.store(value, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Maps to CC `getKairosActive()`.

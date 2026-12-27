@@ -27,6 +27,11 @@ use std::time::Instant;
 
 pub type AgentMessageCallbackFn<'a> = &'a (dyn Fn(&Message) + Send + Sync);
 
+/// CC `onCacheSafeParams?: (params: CacheSafeParams) => void`
+/// (`runAgent.ts:304`).
+pub type CacheSafeParamsCallbackFn<'a> =
+    &'a (dyn Fn(crate::utils::forked_agent::CacheSafeParams) + Send + Sync);
+
 /// Maps to CC `runAgent.ts:281-287`:
 ///
 /// ```ts
@@ -223,6 +228,10 @@ pub struct RunAgentInput<'a> {
     /// `utils/swarm/inProcessRunner.ts` observe each generated message as soon
     /// as query emits it, before the completed aggregate is returned.
     pub on_message: Option<AgentMessageCallbackFn<'a>>,
+    /// Maps to CC `runAgent.ts:304` `onCacheSafeParams`: handed the agent's
+    /// cache-safe params once, before its query loop, so a caller can start
+    /// background summarization (`services/agent_summary`).
+    pub on_cache_safe_params: Option<CacheSafeParamsCallbackFn<'a>>,
     /// Maps to CC `runAgent.ts` `promptMessages`, used by resumed agents to
     /// continue from a sidechain transcript plus the new SendMessage prompt.
     pub prompt_messages: Option<Vec<Message>>,
@@ -1111,6 +1120,18 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     // subagents with viewable transcripts (in-process teammates).
     if input.preserve_tool_use_results {
         agent_tool_use_context.preserve_tool_use_results = true;
+    }
+
+    // Maps to CC `runAgent.ts:722-730`: expose cache-safe params for
+    // background summarization (prompt cache sharing).
+    if let Some(on_cache_safe_params) = input.on_cache_safe_params {
+        on_cache_safe_params(crate::utils::forked_agent::CacheSafeParams {
+            system_prompt: system_prompt.clone(),
+            user_context: resolved_user_context.clone(),
+            system_context: resolved_system_context.clone(),
+            tool_use_context: agent_tool_use_context.clone(),
+            fork_context_messages: std::sync::Arc::new(prompt_messages.clone()),
+        });
     }
 
     let query_params = crate::query::QueryParams {
@@ -4334,6 +4355,7 @@ mod input_contract_tests {
                 content_replacement_state: None,
                 background_signal: None,
                 on_message: None,
+                on_cache_safe_params: None,
                 prompt_messages: None,
             };
             // The caller runs the agent under its cwd override, as
@@ -4529,6 +4551,7 @@ mod input_contract_tests {
             content_replacement_state: None,
             background_signal: None,
             on_message: Some(&on_message),
+            on_cache_safe_params: None,
             prompt_messages: None,
         };
         let outcome = crate::utils::cwd::run_with_cwd_override(root.clone(), run_agent(input))
@@ -4647,6 +4670,7 @@ mod input_contract_tests {
                         content_replacement_state: None,
                         background_signal: None,
                         on_message: None,
+                        on_cache_safe_params: None,
                         prompt_messages: None,
                     })
                     .await;
@@ -4870,6 +4894,7 @@ mod subagent_start_tests {
             content_replacement_state: None,
             background_signal: None,
             on_message: None,
+            on_cache_safe_params: None,
             prompt_messages: None,
         };
 

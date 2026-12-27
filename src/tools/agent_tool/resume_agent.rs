@@ -228,9 +228,30 @@ pub async fn resume_agent_background(
         params.tool_use_context.agent_id.as_deref(),
     );
 
+    // Maps to CC `resumeAgent.ts:250-253` `enableSummarization`.
+    let enable_summarization = crate::coordinator::coordinator_mode::is_coordinator_mode()
+        || super::fork_subagent::is_fork_subagent_enabled()
+        || crate::bootstrap::state::get_sdk_agent_progress_summaries_enabled();
+    let root_store = params.tool_use_context.app_store.store_for_tasks().clone();
+
     handle.spawn(async_context.scope(async move {
         crate::utils::agent_context::run_with_agent_context(agent_context, || {
             super::wrap_with_cwd(cwd_override_path, async move {
+                // Maps to CC `agentToolUtils.ts:536-553`, the lifecycle resume
+                // drives: the run's cache-safe params start its summary.
+                let summarization = std::sync::Mutex::new(None);
+                let start_summarization = |params: crate::utils::forked_agent::CacheSafeParams| {
+                    *summarization
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                        crate::services::agent_summary::agent_summary::start_agent_summarization(
+                            &agent_id_for_run,
+                            &agent_id_for_run,
+                            params,
+                            root_store.clone(),
+                        ),
+                    );
+                };
                 let result = run_agent::run_agent(RunAgentInput {
                     agent_definition: &selected_agent_for_run,
                     prompt: &prompt_owned,
@@ -262,12 +283,6 @@ pub async fn resume_agent_background(
                     // recomputes under the restored cwd), and every resume adds
                     // `agentId` + `abortController:
                     // agentBackgroundTask.abortController!` on top.
-                    //
-                    // CC `:187-189` also pins `forkContextMessages: undefined`
-                    // ("Transcript already contains the parent context slice…
-                    // duplicate tool_use IDs"); `RunAgentInput` has no
-                    // forkContextMessages carrier yet, and this caller would pass
-                    // nothing anyway.
                     r#override: run_agent::RunAgentOverride {
                         system_prompt: fork_parent_system_prompt,
                         abort_controller: Some(background_context.abort_controller.clone()),
@@ -293,38 +308,25 @@ pub async fn resume_agent_background(
                     content_replacement_state: resumed_replacement_state,
                     background_signal: None,
                     on_message: None,
+                    on_cache_safe_params: enable_summarization.then_some(&start_summarization),
                     prompt_messages: Some(prompt_messages),
                 })
                 .await;
+                // CC `agentToolUtils.ts:595`, `:639`: the summary stops with
+                // the run, however it ended.
+                if let Some(summarization) = summarization
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    summarization.stop();
+                }
                 // Maps to CC `resumeAgent.ts:232-256`: resume drives the SAME
                 // `runAsyncAgentLifecycle` as the async-from-start path, so it gets
                 // the same status-before-worktree ordering and the same
                 // `getWorktreeResult` seam — here CC's `:254-255` `resumedWorktreePath
                 // ? { worktreePath: resumedWorktreePath } : {}`, which is a plain
                 // read with no git exec.
-                //
-                // SEAM (unported, whole feature): CC `:250-253` also passes
-                // `enableSummarization: isCoordinatorMode() ||
-                // isForkSubagentEnabled() || getSdkAgentProgressSummariesEnabled()`
-                // (the async-from-start twin is `AgentTool.tsx:1019-1022`). That
-                // flag has exactly ONE consumer — `agentToolUtils.ts:543-553` turns
-                // it into the `onCacheSafeParams` callback handed to
-                // `makeStream`, i.e. `runAgent`'s `onCacheSafeParams`
-                // (`runAgent.ts:304`, fired at `:721-729` with the agent's system
-                // prompt / user+system context / subagent ToolUseContext /
-                // initialMessages), and the callback starts
-                // `startAgentSummarization(taskId, agentId, params,
-                // rootSetAppState)` (`services/AgentSummary/agentSummary.ts:46`,
-                // 179 lines) whose `stop` is called at `agentToolUtils.ts:595`.
-                // None of that chain exists in this port: `RunAgentInput` has no
-                // `on_cache_safe_params`, there is no `services/agent_summary`
-                // module, and `tasks/local_agent_task.rs` has no
-                // `updateAgentSummary` writer (`LocalAgentTask.tsx:454`) — the
-                // only trace is the `QuerySource::AgentSummary` enum variant. A
-                // parameter added here would feed nothing, so the flag is recorded
-                // rather than faked; porting it is an
-                // `agentSummary.ts` + `updateAgentSummary` + `onCacheSafeParams`
-                // batch, not a resume-site change.
                 super::finish_async_agent_run(
                 &agent_id_for_run,
                 result,

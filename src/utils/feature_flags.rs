@@ -14,6 +14,9 @@ pub enum FeatureFlag {
     KeybindingCustomization,
     /// Maps to CC GrowthBook external-user killswitch `tengu_amber_flint`.
     AgentSwarmsExternalKillswitch,
+    /// Maps to CC GrowthBook `tengu_slate_prism` (SDK agent progress
+    /// summaries; fallback true, `cli/print.ts:2904-2909`).
+    SdkAgentProgressSummaries,
     /// Maps to CC GrowthBook `tengu_amber_stoat` (Explore/Plan built-in
     /// agents A/B gate; fallback true).
     BuiltinExplorePlanAgents,
@@ -290,6 +293,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_amber_flint",
         enabled: true,
         note: "External agent-swarms kill switch default; env/--agent-teams opt-in is checked separately.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::SdkAgentProgressSummaries,
+        cc_growthbook_name: "tengu_slate_prism",
+        enabled: true,
+        note: "CC fallback true: an SDK initialize asking for agentProgressSummaries turns the periodic sub-agent summaries on (cli/print.ts:2904-2909, services/AgentSummary/agentSummary.ts). The same GrowthBook name is read again at utils/betas.ts:295 with the fallback false (the internal connector-text summarization beta, not ported): that reader must not reuse this entry.",
     },
     FeatureSwitch {
         flag: FeatureFlag::BuiltinExplorePlanAgents,

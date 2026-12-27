@@ -764,6 +764,7 @@ pub(crate) async fn execute_forked_slash_command(
         content_replacement_state: None,
         background_signal: None,
         on_message: Some(&on_message),
+        on_cache_safe_params: None,
         prompt_messages: Some(prepared.prompt_messages.clone()),
     })
     .await;

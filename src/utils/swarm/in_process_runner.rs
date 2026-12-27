@@ -1575,6 +1575,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                         content_replacement_state: teammate_replacement_state.clone(),
                         background_signal: None,
                         on_message: Some(&on_agent_message),
+                        on_cache_safe_params: None,
                         // Maps to: CC `inProcessRunner.ts:1177` `promptMessages,`
                         // — CC's `promptMessages` is `[userMessage]` (`:1069`),
                         // never the accumulator. Handing the whole history here

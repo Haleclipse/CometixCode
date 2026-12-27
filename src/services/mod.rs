@@ -4,6 +4,7 @@
 //! between `query` and REPL-owned state; retained components only consume their
 //! typed snapshots/events.
 
+pub mod agent_summary;
 pub mod analytics;
 pub mod api;
 pub mod auto_dream;

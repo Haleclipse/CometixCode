@@ -25,11 +25,9 @@
 //! (`constants/prompts.ts:316-319`), `/branch` gives up its `fork` alias
 //! (`commands/branch/index.ts:8`), and a fork child's boilerplate collapses to
 //! its directive (`UserTextMessage.tsx:154-161`). [`is_fork_subagent_enabled`]
-//! keeps the two runtime exits CC has (`forkSubagent.ts:33-38`).
-//!
-//! Not ported under the gate: `enableSummarization`'s OR
-//! (`AgentTool.tsx:1021`, `resumeAgent.ts:252`) — agent-progress
-//! summarization is unported as a whole.
+//! keeps the two runtime exits CC has (`forkSubagent.ts:33-38`); it is also
+//! a term of `enableSummarization` (`AgentTool.tsx:1021`,
+//! `resumeAgent.ts:252`).
 
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
 use crate::types::ids::ToolUseId;
