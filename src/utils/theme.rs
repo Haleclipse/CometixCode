@@ -1,6 +1,7 @@
 //! Maps to: CC utils/theme.ts — complete 6-variant color system.
 //! 1:1 port of all 69 theme color keys from CC's Theme type.
-//! Every field, every variant, every RGB value matches the CC source.
+//! Every field, every variant, every RGB value matches the CC source, except
+//! the three accent keys `COMETIX_ACCENT_REPLACES_CLAUDE` switches.
 //! Source: rebuild/src/utils/theme.ts lines 4-89 (type), 115-596 (6 themes).
 
 use iocraft::Color;
@@ -394,14 +395,44 @@ macro_rules! rgb {
     };
 }
 
+/// @cometix offset: the `claude`, `claudeShimmer` and `briefLabelClaude` keys
+/// carry the tail blue of the Cometix comet mark in place of Claude orange.
+/// The keys keep CC's names and every table below writes CC's value beside
+/// Cometix's, so `false` here gives back the official tables unchanged.
+///
+/// - Dark: `#31B3FC`, the mark's dark tail stop 0.55
+///   (`components/logo_v2/cometix_logo.rs`); its shimmer `#6CD6FD` is the
+///   midpoint of stops 0.55 and 1.0.
+/// - Light: `#0B87D1`, the light tail's hue (202°) darkened so it reads on
+///   white (3.9:1, where the mark's `#1E9FE6` gives 2.9:1 and CC's orange
+///   3.2:1); shimmer `#3FB3EE`.
+/// - Daltonized: the plain values. CC moves orange there for its closeness to
+///   red and green, which blue does not share.
+/// - ANSI: cyan, with whiteBright / cyanBright as the shimmer.
+///
+/// In the plain themes the accent (202°) sits about 30° from the permission
+/// and system-spinner blues (233°, 230°). The daltonized blues are closer
+/// (permission 210°), and in ANSI cyan is also `planMode`, `background` and
+/// `agent_cyan`; the overlaps are listed with the deviation (UI-210).
+const COMETIX_ACCENT_REPLACES_CLAUDE: bool = true;
+
+/// `cc`, or `cometix` while [`COMETIX_ACCENT_REPLACES_CLAUDE`] holds.
+const fn accent(cc: Color, cometix: Color) -> Color {
+    if COMETIX_ACCENT_REPLACES_CLAUDE {
+        cometix
+    } else {
+        cc
+    }
+}
+
 // ══════════════════════════════════════════════════════════════════
 // Dark theme — maps to CC darkTheme (theme.ts:440-515)
 // ══════════════════════════════════════════════════════════════════
 pub static DARK: Theme = Theme {
     auto_accept: rgb!(175, 135, 255),
     bash_border: rgb!(253, 93, 177),
-    claude: rgb!(215, 119, 87),
-    claude_shimmer: rgb!(235, 159, 127),
+    claude: accent(rgb!(215, 119, 87), rgb!(49, 179, 252)),
+    claude_shimmer: accent(rgb!(235, 159, 127), rgb!(108, 214, 253)),
     claude_blue: rgb!(147, 165, 255),
     claude_blue_shimmer: rgb!(177, 195, 255),
     permission: rgb!(177, 185, 249),
@@ -452,7 +483,7 @@ pub static DARK: Theme = Theme {
     fast_mode: rgb!(255, 120, 20),
     fast_mode_shimmer: rgb!(255, 165, 70),
     brief_label_you: rgb!(122, 180, 232),
-    brief_label_claude: rgb!(215, 119, 87),
+    brief_label_claude: accent(rgb!(215, 119, 87), rgb!(49, 179, 252)),
     rainbow_red: rgb!(235, 95, 87),
     rainbow_orange: rgb!(245, 139, 87),
     rainbow_yellow: rgb!(250, 195, 95),
@@ -475,8 +506,8 @@ pub static DARK: Theme = Theme {
 pub static LIGHT: Theme = Theme {
     auto_accept: rgb!(135, 0, 255),
     bash_border: rgb!(255, 0, 135),
-    claude: rgb!(215, 119, 87),
-    claude_shimmer: rgb!(245, 149, 117),
+    claude: accent(rgb!(215, 119, 87), rgb!(11, 135, 209)),
+    claude_shimmer: accent(rgb!(245, 149, 117), rgb!(63, 179, 238)),
     claude_blue: rgb!(87, 105, 247),
     claude_blue_shimmer: rgb!(117, 135, 255),
     permission: rgb!(87, 105, 247),
@@ -527,7 +558,7 @@ pub static LIGHT: Theme = Theme {
     fast_mode: rgb!(255, 106, 0),
     fast_mode_shimmer: rgb!(255, 150, 50),
     brief_label_you: rgb!(37, 99, 235),
-    brief_label_claude: rgb!(215, 119, 87),
+    brief_label_claude: accent(rgb!(215, 119, 87), rgb!(11, 135, 209)),
     rainbow_red: rgb!(235, 95, 87),
     rainbow_orange: rgb!(245, 139, 87),
     rainbow_yellow: rgb!(250, 195, 95),
@@ -550,8 +581,8 @@ pub static LIGHT: Theme = Theme {
 pub static DARK_ANSI: Theme = Theme {
     auto_accept: Color::Magenta,
     bash_border: Color::Magenta,
-    claude: Color::Red,
-    claude_shimmer: Color::Yellow,
+    claude: accent(Color::Red, Color::Cyan),
+    claude_shimmer: accent(Color::Yellow, Color::White),
     claude_blue: Color::Blue,
     claude_blue_shimmer: Color::Blue,
     permission: Color::Blue,
@@ -602,7 +633,7 @@ pub static DARK_ANSI: Theme = Theme {
     fast_mode: Color::Red,
     fast_mode_shimmer: Color::Red,
     brief_label_you: Color::Blue,
-    brief_label_claude: Color::Red,
+    brief_label_claude: accent(Color::Red, Color::Cyan),
     rainbow_red: Color::DarkRed,
     rainbow_orange: Color::Red,
     rainbow_yellow: Color::DarkYellow,
@@ -625,8 +656,8 @@ pub static DARK_ANSI: Theme = Theme {
 pub static LIGHT_ANSI: Theme = Theme {
     auto_accept: Color::DarkMagenta,
     bash_border: Color::DarkMagenta,
-    claude: Color::Red,
-    claude_shimmer: Color::Yellow,
+    claude: accent(Color::Red, Color::DarkCyan),
+    claude_shimmer: accent(Color::Yellow, Color::Cyan),
     claude_blue: Color::DarkBlue,
     claude_blue_shimmer: Color::Blue,
     permission: Color::DarkBlue,
@@ -677,7 +708,7 @@ pub static LIGHT_ANSI: Theme = Theme {
     fast_mode: Color::DarkRed,
     fast_mode_shimmer: Color::Red,
     brief_label_you: Color::DarkBlue,
-    brief_label_claude: Color::Red,
+    brief_label_claude: accent(Color::Red, Color::DarkCyan),
     rainbow_red: Color::DarkRed,
     rainbow_orange: Color::Red,
     rainbow_yellow: Color::DarkYellow,
@@ -700,8 +731,8 @@ pub static LIGHT_ANSI: Theme = Theme {
 pub static DARK_DALTONIZED: Theme = Theme {
     auto_accept: rgb!(175, 135, 255),
     bash_border: rgb!(51, 153, 255),
-    claude: rgb!(255, 153, 51),
-    claude_shimmer: rgb!(255, 183, 101),
+    claude: accent(rgb!(255, 153, 51), rgb!(49, 179, 252)),
+    claude_shimmer: accent(rgb!(255, 183, 101), rgb!(108, 214, 253)),
     claude_blue: rgb!(153, 204, 255),
     claude_blue_shimmer: rgb!(183, 224, 255),
     permission: rgb!(153, 204, 255),
@@ -752,7 +783,7 @@ pub static DARK_DALTONIZED: Theme = Theme {
     fast_mode: rgb!(255, 120, 20),
     fast_mode_shimmer: rgb!(255, 165, 70),
     brief_label_you: rgb!(122, 180, 232),
-    brief_label_claude: rgb!(255, 153, 51),
+    brief_label_claude: accent(rgb!(255, 153, 51), rgb!(49, 179, 252)),
     rainbow_red: rgb!(235, 95, 87),
     rainbow_orange: rgb!(245, 139, 87),
     rainbow_yellow: rgb!(250, 195, 95),
@@ -775,8 +806,8 @@ pub static DARK_DALTONIZED: Theme = Theme {
 pub static LIGHT_DALTONIZED: Theme = Theme {
     auto_accept: rgb!(135, 0, 255),
     bash_border: rgb!(0, 102, 204),
-    claude: rgb!(255, 153, 51),
-    claude_shimmer: rgb!(255, 183, 101),
+    claude: accent(rgb!(255, 153, 51), rgb!(11, 135, 209)),
+    claude_shimmer: accent(rgb!(255, 183, 101), rgb!(63, 179, 238)),
     claude_blue: rgb!(51, 102, 255),
     claude_blue_shimmer: rgb!(101, 152, 255),
     permission: rgb!(51, 102, 255),
@@ -827,7 +858,7 @@ pub static LIGHT_DALTONIZED: Theme = Theme {
     fast_mode: rgb!(255, 106, 0),
     fast_mode_shimmer: rgb!(255, 150, 50),
     brief_label_you: rgb!(37, 99, 235),
-    brief_label_claude: rgb!(255, 153, 51),
+    brief_label_claude: accent(rgb!(255, 153, 51), rgb!(11, 135, 209)),
     rainbow_red: rgb!(235, 95, 87),
     rainbow_orange: rgb!(245, 139, 87),
     rainbow_yellow: rgb!(250, 195, 95),
