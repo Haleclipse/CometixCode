@@ -36,20 +36,6 @@ cursor, bracketed paste, grid layout).
 It is a work in progress. Large parts of the interactive loop, tool execution,
 permissions, MCP and slash commands are implemented; other areas are partial.
 
-## Sponsors
-
-<p align="center">
-  <a href="https://www.infistar.cc/register?aff=HALLEY#gh-dark-mode-only"><img src="assets/sponsor-infistar-en-dark.webp#gh-dark-mode-only" alt="Infistar.cc Sponsor"></a><a href="https://www.infistar.cc/register?aff=HALLEY#gh-light-mode-only"><img src="assets/sponsor-infistar-en-light.webp#gh-light-mode-only" alt="Infistar.cc Sponsor"></a>
-</p>
-
-<p align="center">
-  <strong>CometixCode × Infistar.cc | High-Availability AI API</strong><br>
-  Stable routing | 10% rates · Transparent · Failover<br>
-  Top models | ChatGPT · Claude · Gemini · Kimi · GLM · DeepSeek<br>
-  Multimodal | Text · Image · Video · Embedding / Rerank<br>
-  CometixCode users: bonus credits via the <a href="https://www.infistar.cc/register?aff=HALLEY">exclusive link</a>.
-</p>
-
 ## Building
 
 ### Prerequisites
